@@ -486,9 +486,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
    protected:
     using TripletMatrices = std::array<SharedMatrix, 3>;
     struct CoulombTNO {
-        SharedMatrix X, X_tno, S, q_vv;
-        TripletMatrices B, q_ov, q_oo;
-        std::array<SharedVector, 2> e;
+        SharedMatrix X_pao, X_tno, S_pao_tno, q_vv;
+        TripletMatrices q_ov_metric, q_ov, q_oo;
+        std::array<SharedVector, 2> e_pao;
         double energy(double focc, const TripletMatrices& T1, const TripletMatrices& T2, const TripletMatrices& K,
                       const TripletMatrices& Fov, const std::array<SharedVector, 3>& eps, const std::array<int, 3>& spin,
                       const std::array<int, 3>& nvir, const std::function<SharedMatrix(int, int, int)>& pair) const;

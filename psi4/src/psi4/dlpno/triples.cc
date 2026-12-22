@@ -683,8 +683,8 @@ DLPNOCCSD::CoulombTNO DLPNOCCSD::prepare_coulomb_tno(
     const std::vector<int> external(domain.begin(), domain.end() - nsomo);
     if (external.empty()) return data;
 
-    auto S = submatrix_rows_and_cols(*S_pao_, external, external);
-    auto F = submatrix_rows_and_cols(*(ro ? F_pao_a_ : F_pao_), external, external);
+    SharedMatrix S = submatrix_rows_and_cols(*S_pao_, external, external);
+    SharedMatrix F = submatrix_rows_and_cols(*(ro ? F_pao_a_ : F_pao_), external, external);
     if (ro) {
         F->add(submatrix_rows_and_cols(*F_pao_b_, external, external));
         F->scale(0.5);
@@ -696,31 +696,34 @@ DLPNOCCSD::CoulombTNO DLPNOCCSD::prepare_coulomb_tno(
     // The trailing beta SOMOs occur unchanged on both sides of the difference.
     // Keep them on the two spectator axes, omit them on the expanded axis.
     if (nsomo) X = linalg::vertcat({X, std::make_shared<Matrix>(nsomo, m)});
-    data.S = linalg::triplet(X, submatrix_rows_and_cols(*S_pao_, domain, domain), X_tno, true, false, false);
-    for (int a = X_tno->ncol() - nsomo; a < X_tno->ncol(); ++a) data.S->zero_column(0, a);
-    data.X = X;
+    data.S_pao_tno = linalg::triplet(X, submatrix_rows_and_cols(*S_pao_, domain, domain), X_tno, true, false, false);
+    for (int a = X_tno->ncol() - nsomo; a < X_tno->ncol(); ++a) data.S_pao_tno->zero_column(0, a);
+    data.X_pao = X;
     data.X_tno = X_tno;
     data.q_vv = q_vv;
-    data.e[0] = eps;
+    data.e_pao[0] = eps;
     if (ro) {
         for (int s = 0; s < 2; ++s) {
-            auto Fs = submatrix_rows_and_cols(*(s ? F_pao_b_ : F_pao_a_), domain, domain);
-            auto Fa = linalg::triplet(X, Fs, X, true, false, false);
-            data.e[s] = std::make_shared<Vector>(m);
-            for (int a = 0; a < m; ++a) data.e[s]->set(a, Fa->get(a, a));
+            SharedMatrix Fs = submatrix_rows_and_cols(*(s ? F_pao_b_ : F_pao_a_), domain, domain);
+            SharedMatrix Fa = linalg::triplet(X, Fs, X, true, false, false);
+            data.e_pao[s] = std::make_shared<Vector>(m);
+            for (int a = 0; a < m; ++a) data.e_pao[s]->set(a, Fa->get(a, a));
         }
     }
 
     // Put the entire inverse metric on the expanded leg. Solve all three at once.
     for (int p = 0; p < 3; ++p) {
         data.q_oo[p] = ro ? q_oo[p]->clone() : q_oo[p];
-        data.B[p] = linalg::doublet(q_pao[p], X);
+        data.q_ov_metric[p] = linalg::doublet(q_pao[p], X);
     }
-    auto rhs = linalg::horzcat({data.B[0], data.B[1], data.B[2]});
+    SharedMatrix rhs = linalg::horzcat({data.q_ov_metric[0], data.q_ov_metric[1], data.q_ov_metric[2]});
     C_DGESV_wrapper(metric->clone(), rhs);
-    for (int p = 0; p < 3; ++p)
-        for (int q = 0; q < rhs->nrow(); ++q)
-            std::copy_n(rhs->pointer()[q] + p * m, m, data.B[p]->pointer()[q]);
+    Dimension zero(1), begin(1), end(1);
+    for (int p = 0; p < 3; ++p) {
+        begin.fill(p * m);
+        end.fill((p + 1) * m);
+        data.q_ov_metric[p] = rhs->get_block({zero, rhs->rowspi()}, {begin, end});
+    }
     return data;
 }
 
@@ -730,43 +733,52 @@ double DLPNOCCSD::CoulombTNO::energy(
     double focc, const TripletMatrices& T1, const TripletMatrices& T2, const TripletMatrices& K,
     const TripletMatrices& Fov, const std::array<SharedVector, 3>& eps, const std::array<int, 3>& spin,
     const std::array<int, 3>& nvir, const std::function<SharedMatrix(int, int, int)>& pair) const {
-    const int m = X->ncol(), n = S->ncol(), nq = q_vv->nrow(), nl = q_oo[0]->ncol();
+    const int m = X_pao->ncol(), n = X_tno->ncol(), nl = q_oo[0]->ncol();
     double delta = 0.0;
     for (int i = 0; i < 3; ++i) {
         const int j = (i + 1) % 3, k = (i + 2) % 3;
 
-        // I(Q,bc) = B(Q,bd) T_jk(dc) + T_jk(bd) B(Q,cd)
-        //         - B(Q,jl) T_kl(cb) - B(Q,kl) T_jl(bc).
-        auto I = std::make_shared<Matrix>(nq, n * n);
-        auto T = T2[j]->get_pointer();
-        for (int q = 0; q < nq; ++q) {
-            auto Q = q_vv->pointer()[q];
-            C_DGEMM('N', 'N', n, n, n, 1.0, Q, n, T, n, 0.0, I->pointer()[q], n);
-            C_DGEMM('N', 'T', n, n, n, 1.0, T, n, Q, n, 1.0, I->pointer()[q], n);
-        }
-        for (int l = 0; l < nl; ++l) {
-            C_DGER(nq, n * n, -1.0, q_oo[j]->get_pointer() + l, nl, pair(k, j, l)->transpose()->get_pointer(),
-                   1, I->get_pointer(), n * n);
-            C_DGER(nq, n * n, -1.0, q_oo[k]->get_pointer() + l, nl, pair(j, k, l)->get_pointer(),
-                   1, I->get_pointer(), n * n);
-        }
-        auto W = linalg::doublet(B[i], I, true, false);
-        I.reset();
-        auto V = W->clone();
-        auto K_ij = linalg::doublet(B[i], q_ov[j], true, false);
-        auto K_ik = linalg::doublet(B[i], q_ov[k], true, false);
-        auto Ti = linalg::doublet(S, T1[i]);
-        auto Tij = linalg::doublet(S, T2[i]);
-        auto Tik = linalg::doublet(S, T2[k], false, true);
-        auto Fi = linalg::doublet(Fov[i], X);
-        auto Fj = linalg::doublet(Fov[j], X_tno);
-        auto Fk = linalg::doublet(Fov[k], X_tno);
+        // Jiang Eq. 109a with a in the parent PAO space and b,c,d in the TNO space.
+        // (ia|bd) t_jk(dc) + (ia|cd) t_jk(bd)
+        SharedMatrix K_ivvv = linalg::doublet(q_ov_metric[i], q_vv, true, false);
+        K_ivvv->reshape(m * n, n);
+        SharedMatrix W_ijk = linalg::doublet(K_ivvv, T2[j]);
+        SharedMatrix W_ikj = linalg::doublet(K_ivvv, T2[j], false, true);
+        K_ivvv.reset();
+        W_ijk->reshape(m, n * n);
         for (int a = 0; a < m; ++a)
             for (int b = 0; b < nvir[j]; ++b)
                 for (int c = 0; c < nvir[k]; ++c)
-                    (*V)(a, b * n + c) += (*K_ij)(a, b) * (*T1[k])(c, 0) + (*K_ik)(a, c) * (*T1[j])(b, 0) +
-                                          (*K[j])(b, c) * (*Ti)(a, 0) + (*Fi)(0, a) * (*T2[j])(b, c) +
-                                          (*Fj)(0, b) * (*Tik)(a, c) + (*Fk)(0, c) * (*Tij)(a, b);
+                    (*W_ijk)(a, b * n + c) += (*W_ikj)(a * n + c, b);
+        W_ikj.reset();
+
+        // Jiang Eq. 109b, - (ia|jl) t_kl(cb) - (ia|kl) t_jl(bc).
+        SharedMatrix K_iajl = linalg::doublet(q_ov_metric[i], q_oo[j], true, false);
+        SharedMatrix K_iakl = linalg::doublet(q_ov_metric[i], q_oo[k], true, false);
+        for (int l = 0; l < nl; ++l) {
+            SharedMatrix T_kl = pair(k, j, l);
+            SharedMatrix T_jl = pair(j, k, l);
+            for (int a = 0; a < m; ++a)
+                for (int b = 0; b < nvir[j]; ++b)
+                    for (int c = 0; c < nvir[k]; ++c)
+                        (*W_ijk)(a, b * n + c) -= (*K_iajl)(a, l) * (*T_kl)(c, b) + (*K_iakl)(a, l) * (*T_jl)(b, c);
+        }
+
+        SharedMatrix V_ijk = W_ijk->clone();
+        SharedMatrix K_ij = linalg::doublet(q_ov_metric[i], q_ov[j], true, false);
+        SharedMatrix K_ik = linalg::doublet(q_ov_metric[i], q_ov[k], true, false);
+        SharedMatrix T_i = linalg::doublet(S_pao_tno, T1[i]);
+        SharedMatrix T_ij = linalg::doublet(S_pao_tno, T2[i]);
+        SharedMatrix T_ik = linalg::doublet(S_pao_tno, T2[k], false, true);
+        SharedMatrix F_ia = linalg::doublet(Fov[i], X_pao);
+        SharedMatrix F_jb = linalg::doublet(Fov[j], X_tno);
+        SharedMatrix F_kc = linalg::doublet(Fov[k], X_tno);
+        for (int a = 0; a < m; ++a)
+            for (int b = 0; b < nvir[j]; ++b)
+                for (int c = 0; c < nvir[k]; ++c)
+                    (*V_ijk)(a, b * n + c) +=
+                        (*K_ij)(a, b) * (*T1[k])(c, 0) + (*K_ik)(a, c) * (*T1[j])(b, 0) + (*K[j])(b, c) * (*T_i)(a, 0) +
+                        (*F_ia)(0, a) * (*T2[j])(b, c) + (*F_jb)(0, b) * (*T_ik)(a, c) + (*F_kc)(0, c) * (*T_ij)(a, b);
 
         // Project BOTH moments before dividing. S^T (W/D) is not (S^T W)/D_TNO.
         auto direct = [&](const SharedMatrix& w, const SharedMatrix& v, const SharedVector& ea, int na) {
@@ -779,8 +791,9 @@ double DLPNOCCSD::CoulombTNO::energy(
                     }
             return energy;
         };
-        delta += direct(W, V, e[spin[i]], m) -
-                 direct(linalg::doublet(S, W, true, false), linalg::doublet(S, V, true, false), eps[i], nvir[i]);
+        SharedMatrix W_tno = linalg::doublet(S_pao_tno, W_ijk, true, false);
+        SharedMatrix V_tno = linalg::doublet(S_pao_tno, V_ijk, true, false);
+        delta += direct(W_ijk, V_ijk, e_pao[spin[i]], m) - direct(W_tno, V_tno, eps[i], nvir[i]);
     }
     return delta;
 }
@@ -927,7 +940,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, double
         q_jv = linalg::doublet(q_jv, X_tno_[ijk]); // (Q_{ijk} | j u_{ijk}) -> (Q_{ijk} | j a_{ijk})
         q_kv = linalg::doublet(q_kv, X_tno_[ijk]); // (Q_{ijk} | k u_{ijk}) -> (Q_{ijk} | k a_{ijk})
 
-        if (coulomb.X) coulomb.q_ov = {q_iv, q_jv, q_kv};
+        if (coulomb.X_pao) coulomb.q_ov = {q_iv, q_jv, q_kv};
         auto q_iv_clone = q_iv->clone();
         auto q_jv_clone = q_jv->clone();
         auto q_kv_clone = q_kv->clone();
@@ -1003,7 +1016,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, double
                                                         std::make_tuple(k, i, j), std::make_tuple(k, j, i)};
         std::vector<SharedMatrix> Wperms(perms.size());
         std::array<std::vector<SharedMatrix>, 3> T_pl;
-        if (coulomb.X) {
+        if (coulomb.X_pao) {
             for (auto& block : T_pl) block.reserve(nlmo_ijk);
         }
         std::vector<SharedMatrix> Lperms;
@@ -1074,7 +1087,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, double
                 auto T_il = linalg::triplet(S_il_ijk, T_iajb_[il], S_il_ijk, true, false, false);
 
                 // Consecutive permutations share the first occupied index.
-                if (coulomb.X && idx % 2 == 0) T_pl[idx / 2].push_back(T_il);
+                if (coulomb.X_pao && idx % 2 == 0) T_pl[idx / 2].push_back(T_il);
 
                 SharedMatrix lambda_il;
                 if (lambda_requested_) {
@@ -1245,7 +1258,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, double
             prefactor /= 2.0;
         }
 
-        if (coulomb.X) {
+        if (coulomb.X_pao) {
             const auto& domain = lmotriplet_to_paos_[ijk];
             auto fov = [&](int p) { return submatrix_rows_and_cols(*F_lmo_pao_, {p}, domain); };
             const auto& e = e_tno_[ijk];
