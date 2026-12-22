@@ -175,7 +175,8 @@ SharedMatrix DLPNOCCSD::S_PNO(int ij, int kl, const SharedMatrix& S_ij, const st
 }
 
 // Jiang Eq. 65. Transform the common side once over the union of the requested columns.
-void DLPNOCCSD::project_pno_row(int ij, const std::vector<std::pair<int, SharedMatrix*>>& overlaps) const {
+void DLPNOCCSD::project_pno_row(int ij, const std::vector<SharedMatrix>& X,
+                                 const std::vector<std::pair<int, SharedMatrix*>>& overlaps) const {
     if (overlaps.empty()) return;
     std::vector<int> pao_union;
     for (const auto& [mn, S_ij_mn] : overlaps) pao_union = merge_lists(pao_union, lmopair_to_paos_[mn]);
@@ -184,18 +185,18 @@ void DLPNOCCSD::project_pno_row(int ij, const std::vector<std::pair<int, SharedM
     nthreads = omp_get_num_threads();
 #endif
     // Avoid a large union buffer on memory-constrained jobs.
-    if (pao_union.size() * (lmopair_to_paos_[ij].size() + n_pno_[ij]) > memory_ / (20 * nthreads * sizeof(double))) {
+    if (pao_union.size() * (lmopair_to_paos_[ij].size() + X[ij]->ncol()) > memory_ / (20 * nthreads * sizeof(double))) {
         for (const auto& [mn, S_ij_mn] : overlaps) {
             auto S_uv = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[mn]);
-            *S_ij_mn = linalg::triplet(X_pno_[ij], S_uv, X_pno_[mn], true, false, false);
+            *S_ij_mn = linalg::triplet(X[ij], S_uv, X[mn], true, false, false);
         }
         return;
     }
     auto S_uv = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], pao_union);
-    auto S_ij = linalg::doublet(X_pno_[ij], S_uv, true, false);
+    auto S_ij = linalg::doublet(X[ij], S_uv, true, false);
     for (const auto& [mn, S_ij_mn] : overlaps) {
         auto S_mn = submatrix_cols(*S_ij, index_list(pao_union, lmopair_to_paos_[mn]));
-        *S_ij_mn = linalg::doublet(S_mn, X_pno_[mn]);
+        *S_ij_mn = linalg::doublet(S_mn, X[mn]);
     }
 }
 
@@ -226,7 +227,7 @@ void DLPNOCCSD::compute_pno_overlaps() {
         }
 
         if (i > j) {
-            project_pno_row(ij, overlaps);
+            project_pno_row(ij, X_pno_, overlaps);
             continue;
         }
 
@@ -253,7 +254,7 @@ void DLPNOCCSD::compute_pno_overlaps() {
                 overlaps.emplace_back(mn, &S_pno_ij_mn_[ij][mn_ij]);
             }
         }
-        project_pno_row(ij, overlaps);
+        project_pno_row(ij, X_pno_, overlaps);
     }
 }
 
@@ -432,7 +433,7 @@ void DLPNOCCSD::estimate_memory() {
             const size_t v = n_pno_[ij], V = X_pno_large_[ij]->ncol();
             if (i <= j) completion += V * (lmopair_to_paos_[ij].size() + v);
             completion += v * v + (2 + spin_pairs) * V * V;
-            if (lambda_requested_ && R_sc_weak_[ij]) completion += 2 * v * v;
+            if (lambda_requested_ && R_sc_mp2_[ij]) completion += 2 * V * V;
             if (i_j_to_ij_strong_[i][j] != -1) extra_diis += spin_pairs * (V * V - v * v);
             if (ro) eri_buffer = std::max(eri_buffer, 3 * V * lmopair_to_ribfs_[ij].size());
         }
@@ -855,13 +856,23 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     return e_ijs;
 }
 
-std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
+std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<SharedMatrix>& adjoint_source) {
     /* Code borrowed and adapted from Zach Glick's DLPNO-MP2 */
 
     const int naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
 
-    outfile->Printf("\n  ==> PNO-LMP2 Memory Estimate <== \n\n");
+    // A is self-adjoint in the ordered-pair metric. Use the same two Fock
+    // sums, overlap screens, preconditioner and DIIS for A^T Z = -dL/dM.
+    const bool adjoint = !adjoint_source.empty();
+    const auto& X = adjoint ? X_pno_large_ : X_pno_;
+    const auto& eps = adjoint ? e_pno_large_ : e_pno_;
+    const auto& source = adjoint ? adjoint_source : K_iajb_;
+    auto& T = adjoint ? lambda_iajb_large_ : T_iajb_;
+    std::vector<int> rank(n_lmo_pairs);
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) rank[ij] = X[ij]->ncol();
+    const char* label = adjoint ? "Lambda-PNO-LMP2" : "PNO-LMP2";
+    outfile->Printf("\n  ==> %s Memory Estimate <== \n\n", label);
 
     const double F_CUT_MP2 = options_.get_double("F_CUT");
 
@@ -869,7 +880,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : pno_transform_memory, amplitude_memory, pno_overlap_memory)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        const size_t npno_ij = n_pno_[ij];
+        const size_t npno_ij = rank[ij];
         amplitude_memory += npno_ij * npno_ij;
         if (i > j) continue;
         pno_transform_memory += (lmopair_to_paos_[ij].size() + 1) * npno_ij;
@@ -879,20 +890,24 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
             int ik = i_j_to_ij_[i][k];
 
             if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT_MP2) {
-                pno_overlap_memory += npno_ij * n_pno_[kj];
+                pno_overlap_memory += npno_ij * rank[kj];
             }
             if (i != j && ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT_MP2) {
-                pno_overlap_memory += npno_ij * n_pno_[ik];
+                pno_overlap_memory += npno_ij * rank[ik];
             }
         }
     }
 
     // PNO-LMP2 extrapolates all ordered pairs, before the strong-pair screen.
-    const auto R_sc = schur_ ? screened_pair_residual() : std::vector<SharedMatrix>{};
+    const auto R_sc = schur_ && !adjoint ? screened_pair_residual() : std::vector<SharedMatrix>{};
     size_t frozen = 0;
     for (const auto& R : R_sc)
         if (R) frozen += static_cast<size_t>(R->nrow()) * R->ncol();
     if (lambda_requested_) frozen *= 2;  // Also retain the dipole direction.
+    if (adjoint) {
+        for (const auto& R : R_sc_mp2_)
+            if (R) frozen += 2 * static_cast<size_t>(R->nrow()) * R->ncol();
+    }
     if (schur_) print_memory_line("Frozen SC-LMP2 contributions to R2", frozen);
     const size_t df = df_memory();
     const size_t history = 2 * amplitude_memory * std::max(0, options_.get_int("DIIS_MAX_VECS"));
@@ -936,7 +951,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
                 overlaps.emplace_back(ik, &S_pno_ij_ik[ij][k]);
             }
         } // end k
-        project_pno_row(ij, overlaps);
+        project_pno_row(ij, X, overlaps);
         if (i == j) S_pno_ij_ik[ij] = S_pno_ij_kj[ij];
     } // end ij
 
@@ -951,20 +966,24 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
     std::vector<double> e_lmp2_singles_ii(n_lmo_pairs, 0.0);
     double e_lmp2_singles = 0.0;
 #pragma omp parallel for reduction(+ : e_lmp2_singles)
-    for (int i = 0; i < naocc; ++i) {
+    for (int i = 0; i < (adjoint ? 0 : naocc); ++i) {
         const int ii = i_j_to_ij_[i][i];
-        const double e_ia = compute_mp2_singles_energy(i, X_pno_[ii], e_pno_[ii]);
+        const double e_ia = compute_mp2_singles_energy(i, X[ii], eps[ii]);
         e_lmp2_singles_ii[ii] = e_ia;
         e_lmp2_singles += e_ia;
     }
-    e_lmp2_singles_ = e_lmp2_singles;
+    if (!adjoint) e_lmp2_singles_ = e_lmp2_singles;
 
     // => Computing Truncated LMP2 energies (basically running DLPNO-MP2 here)
 
-    outfile->Printf("\n  ==> Iterative Local MP2 with Pair Natural Orbitals (PNOs) <==\n\n");
+    if (adjoint)
+        outfile->Printf("\n  ==> PNO-LMP2 adjoint (strong and weak pairs) <==\n\n");
+    else
+        outfile->Printf("\n  ==> Iterative Local MP2 with Pair Natural Orbitals (PNOs) <==\n\n");
     outfile->Printf("    E_CONVERGENCE = %.2e\n", 0.01 * options_.get_double("E_CONVERGENCE"));
     outfile->Printf("    R_CONVERGENCE = %.2e\n\n", 0.01 * options_.get_double("R_CONVERGENCE"));
-    outfile->Printf("                          Corr. Energy    Delta E    Max RMS   Time (s)\n");
+    outfile->Printf("                      %16s    Delta E    Max RMS   Time (s)\n",
+                    adjoint ? "Pseudoenergy" : "Corr. Energy");
 
     std::vector<SharedMatrix> R_iajb(n_lmo_pairs);
 
@@ -986,34 +1005,34 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
 
             if (i > j) continue;
 
-            R_iajb[ij] = std::make_shared<Matrix>("Residual", n_pno_[ij], n_pno_[ij]);
+            R_iajb[ij] = std::make_shared<Matrix>("Residual", rank[ij], rank[ij]);
 
-            if (n_pno_[ij] == 0) continue;
+            if (rank[ij] == 0) continue;
 
-            for (int a = 0; a < n_pno_[ij]; ++a) {
-                for (int b = 0; b < n_pno_[ij]; ++b) {
+            for (int a = 0; a < rank[ij]; ++a) {
+                for (int b = 0; b < rank[ij]; ++b) {
                     R_iajb[ij]->set(a, b,
-                                    K_iajb_[ij]->get(a, b) +
-                                        (e_pno_[ij]->get(a) + e_pno_[ij]->get(b) - F_lmo_->get(i, i) - F_lmo_->get(j, j)) *
-                                            T_iajb_[ij]->get(a, b));
+                                    source[ij]->get(a, b) +
+                                        (eps[ij]->get(a) + eps[ij]->get(b) - F_lmo_->get(i, i) - F_lmo_->get(j, j)) *
+                                            T[ij]->get(a, b));
                 }
             }
 
-            if (schur_ && R_sc[ij]) R_iajb[ij]->add(R_sc[ij]);
+            if (!R_sc.empty() && R_sc[ij]) R_iajb[ij]->add(R_sc[ij]);
 
             for (int k = 0; k < naocc; ++k) {
                 int kj = i_j_to_ij_[k][j];
                 int ik = i_j_to_ij_[i][k];
 
-                if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT_MP2 && n_pno_[kj] > 0) {
+                if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT_MP2 && rank[kj] > 0) {
                     const auto& S_ij_kj = S_pno_ij_kj[ij][k];
                     R_iajb[ij]->axpy(-F_lmo_->get(i, k),
-                                     linalg::triplet(S_ij_kj, T_iajb_[kj], S_ij_kj, false, false, true));
+                                     linalg::triplet(S_ij_kj, T[kj], S_ij_kj, false, false, true));
                 }
-                if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT_MP2 && n_pno_[ik] > 0) {
+                if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT_MP2 && rank[ik] > 0) {
                     const auto& S_ij_ik = S_pno_ij_ik[ij][k];
                     R_iajb[ij]->axpy(-F_lmo_->get(k, j),
-                                     linalg::triplet(S_ij_ik, T_iajb_[ik], S_ij_ik, false, false, true));
+                                     linalg::triplet(S_ij_ik, T[ik], S_ij_ik, false, false, true));
                 }
             }
 
@@ -1030,16 +1049,16 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
-            for (int a = 0; a < n_pno_[ij]; ++a) {
-                for (int b = 0; b < n_pno_[ij]; ++b) {
-                    T_iajb_[ij]->add(a, b, -R_iajb[ij]->get(a, b) / ((e_pno_[ij]->get(a) + e_pno_[ij]->get(b)) -
+            for (int a = 0; a < rank[ij]; ++a) {
+                for (int b = 0; b < rank[ij]; ++b) {
+                    T[ij]->add(a, b, -R_iajb[ij]->get(a, b) / ((eps[ij]->get(a) + eps[ij]->get(b)) -
                                                                     (F_lmo_->get(i, i) + F_lmo_->get(j, j))));
                 }
             }
         }
 
         // DIIS extrapolation
-        auto T_iajb_flat = flatten_mats(T_iajb_);
+        auto T_iajb_flat = flatten_mats(T);
         auto R_iajb_flat = flatten_mats(R_iajb);
 
         if (iteration == 1) {
@@ -1050,13 +1069,13 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
         diis.add_entry(R_iajb_flat.get(), T_iajb_flat.get());
         diis.extrapolate(T_iajb_flat.get());
 
-        copy_flat_mats(T_iajb_flat, T_iajb_);
+        copy_flat_mats(T_iajb_flat, T);
 
 #pragma omp parallel for schedule(dynamic, 1)
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            Tt_iajb_[ij]->copy(T_iajb_[ij]);
+        for (int ij = 0; ij < (adjoint ? 0 : n_lmo_pairs); ++ij) {
+            Tt_iajb_[ij]->copy(T[ij]);
             Tt_iajb_[ij]->scale(2.0);
-            Tt_iajb_[ij]->subtract(T_iajb_[ij]->transpose());
+            Tt_iajb_[ij]->subtract(T[ij]->transpose());
         }
 
         // evaluate convergence using current amplitudes and residuals
@@ -1065,7 +1084,8 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : e_curr)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
 
-            e_ijs[ij] = K_iajb_[ij]->vector_dot(Tt_iajb_[ij]) + e_lmp2_singles_ii[ij];
+            e_ijs[ij] = adjoint ? 0.5 * source[ij]->vector_dot(T[ij])
+                                : K_iajb_[ij]->vector_dot(Tt_iajb_[ij]) + e_lmp2_singles_ii[ij];
             e_curr += e_ijs[ij];
         }
 
@@ -1076,7 +1096,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
 
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - time_start;
 
-        outfile->Printf("  @PNO-LMP2 iter %3d: %16.12f %10.3e %10.3e %8.3f\n", iteration, e_curr, e_curr - e_prev, r_curr, elapsed.count());
+        outfile->Printf("  @%s iter %3d: %16.12f %10.3e %10.3e %8.3f\n", label, iteration, e_curr, e_curr - e_prev, r_curr, elapsed.count());
 
         iteration++;
 
@@ -1087,7 +1107,10 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
 
     // The raw PNO-LMP2 energy contains both the iterated pair-doubles energy
     // and the retained semicanonical F_ia singles energy.
-    e_lmp2_ = e_curr;
+    if (adjoint)
+        set_scalar_variable("DLPNO MP2 ADJOINT MAX RMS", r_curr);
+    else
+        e_lmp2_ = e_curr;
 
     return e_ijs;
 }
@@ -1168,8 +1191,7 @@ void DLPNOCCSD::swap_pair_space() {
         Tt_iajb_large_.resize(n_pno_.size());
         T_ia_large_.resize(T_ia_.size());
         if (lambda_requested_) {
-            // Here Lambda2 is already converted to the Toth triples convention.
-            lift_doubles(lambda_iajb_, lambda_iajb_large_);
+            // The coupled MP2 adjoint already supplies the completed left doubles.
             lambda_ia_large_.resize(lambda_ia_.size());
         }
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1206,6 +1228,7 @@ void DLPNOCCSD::recompute_pnos() {
     /* Recompute Pair Natural Orbitals for LCCSD iterations */
 
     if (schur_) {
+        if (lambda_requested_) e_pno_large_ = e_pno_;
         X_pno_large_ = X_pno_;
         K_iajb_large_ = K_iajb_;
         T_iajb_mp2_large_ = T_iajb_;
@@ -1349,14 +1372,6 @@ void DLPNOCCSD::recompute_pnos() {
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             T_iajb_mp2_small_[ij] = T_iajb_[ij]->clone();
-            if (!lambda_requested_ || !R_sc_weak_[ij]) continue;
-            const auto& [i, j] = ij_to_i_j_[ij];
-            for (auto* R : {&R_sc_weak_[ij], &dR_sc_weak_[ij]}) {
-                if (i_j_to_ij_weak_[i][j] == -1)
-                    R->reset();
-                else
-                    *R = linalg::triplet(U_ij_[ij], *R, U_ij_[ij], true, false, false);
-            }
         }
     }
 
@@ -1476,7 +1491,7 @@ std::vector<SharedMatrix> DLPNOCCSD::screened_pair_residual() {
     set_scalar_variable("DLPNO DIPOLE TO SC-LMP2 ENERGY", de_sc);
     outfile->Printf("    Dipole contribution included in SC-LMP2 = %16.12f\n", de_sc);
     de_sc_dipole_.clear();
-    if (lambda_requested_) dR_sc_weak_.assign(R.size(), nullptr);
+    if (lambda_requested_) dR_sc_mp2_.assign(R.size(), nullptr);
     double norm2 = 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : norm2)
     for (int ij = 0; ij < ij_to_i_j_.size(); ++ij) {
@@ -1493,8 +1508,8 @@ std::vector<SharedMatrix> DLPNOCCSD::screened_pair_residual() {
                 const double F_pk = F_lmo_->get(p, k);
                 R[ij]->axpy(-F_pk, linalg::triplet(S, T_sc_uv_[mn], S, false, false, true));
                 if (lambda_requested_) {
-                    if (!dR_sc_weak_[ij]) dR_sc_weak_[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
-                    dR_sc_weak_[ij]->axpy(-F_pk, linalg::triplet(S, dT_sc_uv_[mn], S, false, false, true));
+                    if (!dR_sc_mp2_[ij]) dR_sc_mp2_[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
+                    dR_sc_mp2_[ij]->axpy(-F_pk, linalg::triplet(S, dT_sc_uv_[mn], S, false, false, true));
                 }
             }
         }
@@ -1502,7 +1517,7 @@ std::vector<SharedMatrix> DLPNOCCSD::screened_pair_residual() {
     }
     set_scalar_variable("DLPNO SC-LMP2 SOURCE NORM", std::sqrt(norm2));
     outfile->Printf("    Frozen SC-LMP2 source norm (i <= j) = %.10e\n", std::sqrt(norm2));
-    if (lambda_requested_) R_sc_weak_ = R;
+    if (lambda_requested_) R_sc_mp2_ = R;
     dT_sc_uv_.clear();
     T_sc_uv_.clear();
     sc_paos_.clear();
