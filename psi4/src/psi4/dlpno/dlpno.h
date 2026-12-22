@@ -426,7 +426,8 @@ class DLPNO : public Wavefunction {
     /// Compute three-index integrals in LMO/LMO basis with linear scaling
     void compute_qij();
     /// Compute three-index integrals in LMO/PAO basis with linear scaling (EQ 11)
-    void compute_qia();
+    void compute_qia(bool build_qij = false);
+    std::vector<SharedMatrix> fitted_lmos(bool missing_only);
     /// Compute three-index integrals in PAO/PAO basis with linear scaling
     void compute_qab();
 

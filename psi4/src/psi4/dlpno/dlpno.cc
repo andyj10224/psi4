@@ -1764,6 +1764,36 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     }
 }
 
+// Boughton and Pulay Eq. 3. Shells on a center use the same fit. Centers
+// with identical AO lists can solve for the union of their LMO columns.
+std::vector<SharedMatrix> DLPNO::fitted_lmos(bool missing_only) {
+    const int natom = molecule_->natom();
+    std::vector<SharedMatrix> fitted(natom);
+    std::map<std::vector<int>, std::vector<int>> groups;
+    for (int a = 0; a < natom; ++a) {
+        if (atom_to_ribf_[a].empty() || (missing_only && qij_[atom_to_ribf_[a].front()])) continue;
+        groups[riatom_to_bfs1_[a]].push_back(a);
+    }
+    if (groups.empty()) return fitted;
+    auto SC_lmo = linalg::doublet(reference_wavefunction_->S(), C_lmo_);
+    std::vector<int> centers;
+    for (const auto& [aos, group] : groups) centers.push_back(group.front());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int g = 0; g < static_cast<int>(centers.size()); ++g) {
+        const auto& aos = riatom_to_bfs1_[centers[g]];
+        const auto& group = groups.at(aos);
+        std::vector<int> lmos;
+        for (int a : group) lmos = merge_lists(lmos, riatom_to_lmos_ext_[a]);
+        auto coefficients = submatrix_rows_and_cols(*SC_lmo, aos, lmos);
+        C_DGESV_wrapper(submatrix_rows_and_cols(*reference_wavefunction_->S(), aos, aos), coefficients);
+        for (int a : group) {
+            const auto& columns = riatom_to_lmos_ext_[a];
+            fitted[a] = columns == lmos ? coefficients : submatrix_cols(*coefficients, index_list(lmos, columns));
+        }
+    }
+    return fitted;
+}
+
 void DLPNO::compute_qij() {
     timer_on("(mn|K)->(ij|K)");
 
@@ -1787,10 +1817,8 @@ void DLPNO::compute_qij() {
 
     outfile->Printf("\n  ==> Transforming 3-Index Integrals to LMO/LMO basis <==\n");
 
-    auto SC_lmo = linalg::doublet(reference_wavefunction_->S(), C_lmo_, false, false);
-
-    qij_.clear();
     qij_.resize(naux);
+    const auto fitted = fitted_lmos(true);
 
     // LMO-LMO DF ints
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1804,6 +1832,7 @@ void DLPNO::compute_qij() {
         thread = omp_get_thread_num();
 #endif
 
+        if (qij_[qstart]) continue;
         // Sparse lists for LMO/LMO
         auto bf_map_lmo = riatom_to_bfs1_[centerQ];
 
@@ -1867,10 +1896,7 @@ void DLPNO::compute_qij() {
             } // N loop
         } // M loop
 
-        auto C_lmo_slice = submatrix_rows_and_cols(*SC_lmo, riatom_to_bfs1_[centerQ], riatom_to_lmos_ext_[centerQ]);
-        auto S_aa = submatrix_rows_and_cols(*reference_wavefunction_->S(), riatom_to_bfs1_[centerQ], riatom_to_bfs1_[centerQ]);
-        C_DGESV_wrapper(S_aa, C_lmo_slice);
-
+        const auto& C_lmo_slice = fitted[centerQ];
         // (mn|Q) C_mi C_nj ->(ij|Q)
         for (size_t q = 0; q < nq; q++) {
             qij_[qstart+q] = linalg::triplet(C_lmo_slice, qij_[qstart+q], C_lmo_slice, true, false, false);
@@ -1880,7 +1906,7 @@ void DLPNO::compute_qij() {
     timer_off("(mn|K)->(ij|K)");
 }
 
-void DLPNO::compute_qia() {
+void DLPNO::compute_qia(bool build_qij) {
     timer_on("(mn|K) -> (ia|K)");
 
     int nbf = basisset_->nbf();
@@ -1903,9 +1929,8 @@ void DLPNO::compute_qia() {
 
     outfile->Printf("\n  ==> Transforming 3-Index Integrals to LMO/PAO basis <==\n");
 
-    auto SC_lmo =
-        linalg::doublet(reference_wavefunction_->S(), C_lmo_, false, false);  // intermediate for coefficient fitting
-
+    const auto fitted = fitted_lmos(false);
+    if (build_qij) qij_.assign(naux, nullptr);
     qia_.clear();
     qia_.resize(naux);
 
@@ -1984,22 +2009,21 @@ void DLPNO::compute_qia() {
 
         auto C_pao_slice = submatrix_rows_and_cols(*C_pao_, riatom_to_bfs2_[centerQ], riatom_to_paos_ext_[centerQ]);
 
-        //// Here we'll refit the coefficients of C_lmo_slice to minimize residual from unscreened orbitals
-        //// This lets us get away with agressive coefficient screening
-        //// Boughton and Pulay 1992 JCC, Equation 3
-
-        // Solve for C_lmo_slice such that S[local,local] @ C_lmo_slice ~= S[local,all] @ C_lmo_
-        auto C_lmo_slice =
-            submatrix_rows_and_cols(*SC_lmo, riatom_to_bfs1_[centerQ], riatom_to_lmos_ext_[centerQ]);
-        auto S_aa =
-            submatrix_rows_and_cols(*reference_wavefunction_->S(), riatom_to_bfs1_[centerQ], riatom_to_bfs1_[centerQ]);
-        C_DGESV_wrapper(S_aa, C_lmo_slice);
-
-        // (mn|Q) C_mi C_nu -> (iu|Q)
-        for (size_t q = 0; q < nq; q++) {
-            qia_[qstart + q] = linalg::triplet(C_lmo_slice, qia_[qstart + q], C_pao_slice, true, false, false);
+        const auto& C_lmo_slice = fitted[centerQ];
+        // Reuse (in|Q) for the occupied block only if every required AO is present.
+        const bool complete = build_qij && std::includes(bf_map2.begin(), bf_map2.end(), bf_map1.begin(), bf_map1.end());
+        std::vector<int> occupied_aos;
+        if (complete) occupied_aos = index_list(bf_map2, bf_map1);
+        for (int q = qstart; q < qstart + nq; ++q) {
+            if (complete) {
+                auto Q_in = linalg::doublet(C_lmo_slice, qia_[q], true, false);
+                auto Q_im = bf_map1 == bf_map2 ? Q_in : submatrix_cols(*Q_in, occupied_aos);
+                qij_[q] = linalg::doublet(Q_im, C_lmo_slice);
+                qia_[q] = linalg::doublet(Q_in, C_pao_slice);
+            } else {
+                qia_[q] = linalg::triplet(C_lmo_slice, qia_[q], C_pao_slice, true, false, false);
+            }
         }
-
     }  // Q loop
 
     timer_off("(mn|K) -> (ia|K)");
