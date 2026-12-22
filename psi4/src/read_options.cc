@@ -1927,7 +1927,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("DFT_VV10_POSTSCF", false);
         /*- The convergence on the orbital localization procedure -*/
         options.add_double("LOCAL_CONVERGENCE", 1E-12);
-        /*- Maximum orbital-gradient component for Boys, generalized Pipek--Mezey, and IBO localization -*/
+        /*- Maximum orbital-gradient component for Boys, generalized Pipek--Mezey, IBO and ER localization -*/
         options.add_double("LOCAL_GRADIENT_CONVERGENCE", 1E-8);
         /*- The maxiter on the orbital localization procedure -*/
         options.add_int("LOCAL_MAXITER", 200);
@@ -1935,7 +1935,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("LOCAL_USE_AUGMENTED_HESSIAN", true);
         /*- First localization iteration on which the augmented Hessian is used !expert -*/
         options.add_int("LOCAL_AH_START", 3);
-        /*- Maximum number of independent rotations for a dense localization Hessian !expert -*/
+        /*- Deprecated, accepted for compatibility. All allowed orbital rotations enter the matrix-free Hessian. !expert -*/
         options.add_int("LOCAL_AH_MAX_ROTATIONS", 2048);
         /*- Maximum Davidson subspace dimension for a matrix-free localization augmented Hessian !expert -*/
         options.add_int("LOCAL_AH_MAX_SUBSPACE", 20);
@@ -2671,7 +2671,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str("PNO_CONVERGENCE", "NORMAL", "LOOSE NORMAL TIGHT VERY_TIGHT GLACIER");
         /*- Relative objective convergence criterion for orbital localization -*/
         options.add_double("LOCAL_CONVERGENCE", 1.0E-12);
-        /*- Maximum orbital-gradient component for Boys, generalized Pipek--Mezey, and IBO localization -*/
+        /*- Maximum orbital-gradient component for Boys, generalized Pipek--Mezey, IBO and ER localization -*/
         options.add_double("LOCAL_GRADIENT_CONVERGENCE", 1.0E-8);
         /*- Maximum iterations in orbital localization -*/
         options.add_int("LOCAL_MAXITER", 1000);
@@ -2679,9 +2679,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("LOCAL_USE_AUGMENTED_HESSIAN", true);
         /*- First localization iteration on which the augmented Hessian is used !expert -*/
         options.add_int("LOCAL_AH_START", 3);
-        /*- Maximum number of independent rotations for a dense localization Hessian !expert -*/
+        /*- Deprecated, accepted for compatibility. All allowed orbital rotations enter the matrix-free Hessian. !expert -*/
         options.add_int("LOCAL_AH_MAX_ROTATIONS", 2048);
-        /*- Maximum Davidson subspace dimension for the matrix-free THC-ER augmented Hessian !expert -*/
+        /*- Maximum Davidson subspace dimension for a matrix-free localization augmented Hessian !expert -*/
         options.add_int("LOCAL_AH_MAX_SUBSPACE", 20);
         /*- Initial Euclidean trust radius for augmented-Hessian localization rotations !expert -*/
         options.add_double("LOCAL_AH_TRUST_RADIUS", 0.25);

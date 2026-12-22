@@ -765,20 +765,6 @@ std::pair<SharedMatrix, SharedVector> DLPNO::orthocanonicalizer(SharedMatrix S, 
     return std::make_pair(X, e);
 }
 
-void DLPNO::configure_matrix_localizer(Localizer& localizer) {
-    localizer.set_print(print_);
-    localizer.set_debug(debug_);
-    localizer.set_convergence(options_.get_double("LOCAL_CONVERGENCE"));
-    localizer.set_gradient_convergence(options_.get_double("LOCAL_GRADIENT_CONVERGENCE"));
-    localizer.set_maxiter(options_.get_int("LOCAL_MAXITER"));
-    localizer.set_use_augmented_hessian(options_.get_bool("LOCAL_USE_AUGMENTED_HESSIAN"));
-    localizer.set_augmented_hessian_start(options_.get_int("LOCAL_AH_START"));
-    localizer.set_augmented_hessian_max_rotations(options_.get_int("LOCAL_AH_MAX_ROTATIONS"));
-    localizer.set_augmented_hessian_max_subspace(options_.get_int("LOCAL_AH_MAX_SUBSPACE"));
-    localizer.set_augmented_hessian_trust_radius(options_.get_double("LOCAL_AH_TRUST_RADIUS"));
-    localizer.set_saddle_tolerance(options_.get_double("LOCAL_SADDLE_TOLERANCE"));
-}
-
 void DLPNO::setup_orbitals() {
     prepare_reference();
 
@@ -904,12 +890,12 @@ void DLPNO::setup_orbitals() {
         // Choose algorithm based on user settings
         if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "BOYS") {
             BoysLocalizer localizer = BoysLocalizer(basisset_, C_localizer_input);
-            configure_matrix_localizer(localizer);
+            localizer.configure(options_);
             localizer.localize();
             L = localizer.L();
         } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "PIPEK_MEZEY") {
             PMLocalizer localizer = PMLocalizer(basisset_, C_localizer_input);
-            configure_matrix_localizer(localizer);
+            localizer.configure(options_);
             localizer.localize();
             L = localizer.L();
         } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "PIPEK_MEZEY_MBIS") {
@@ -930,7 +916,7 @@ void DLPNO::setup_orbitals() {
             mbis.set_Da_ao(mbis_density);
             auto populations = mbis.compute_mbis_orbital_populations(C_localizer_input, print_ > 1);
             PMLocalizer localizer = PMLocalizer(basisset_, C_localizer_input, populations, "MBIS");
-            configure_matrix_localizer(localizer);
+            localizer.configure(options_);
             localizer.localize();
             L = localizer.L();
         } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "IBO") {
@@ -950,7 +936,7 @@ void DLPNO::setup_orbitals() {
             }
 
             IBOLocalizer localizer(basisset_, get_basisset("MINAO"), C_localizer_input, C_occupied_reference);
-            configure_matrix_localizer(localizer);
+            localizer.configure(options_);
             localizer.set_use_ghosts(options_.get_bool("LOCAL_USE_GHOSTS"));
             localizer.set_condition(options_.get_double("LOCAL_IBO_CONDITION"));
             localizer.set_power(options_.get_int("LOCAL_IBO_POWER"));
@@ -969,12 +955,14 @@ void DLPNO::setup_orbitals() {
                 thc_computer->compute_thc_factorization();
                 er_thc_x_ao_ = thc_computer->get_x1();
                 er_thc_Z_ = thc_computer->get_Z();
+                // Symmetrize once before reusing the ER coupling across Brueckner iterations.
+                er_thc_Z_->hermitivitize();
                 timer_off("ER AO THC Factorization");
             } else if (print_ > 0) {
                 outfile->Printf("    Reusing AO THC factors for ER localization.\n\n");
             }
             ERLocalizer localizer(basisset_, C_localizer_input, er_thc_x_ao_, er_thc_Z_);
-            configure_matrix_localizer(localizer);
+            localizer.configure(options_);
             localizer.localize();
             L = localizer.L();
         } else {

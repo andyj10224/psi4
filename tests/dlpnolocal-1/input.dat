@@ -24,7 +24,7 @@ set {
     local_gradient_convergence 1.0e-8
     local_use_augmented_hessian true
     local_ah_start 1
-    local_ah_max_rotations 512
+    local_ah_max_subspace 6
     local_ah_trust_radius 0.25
     local_saddle_tolerance 1.0e-8
     mbis_radial_points 50
@@ -37,9 +37,23 @@ C_occ = wfn_scf.Ca_subset("AO", "OCC")
 for scheme in ["BOYS", "PIPEK_MEZEY"]:
     localizer = psi4.core.Localizer.build(scheme, wfn_scf.basisset(), C_occ)
     localizer.localize()
-    compare_values(1, int(localizer.converged), 0, scheme + " localization convergence")  #TEST
+    compare_integers(1, int(localizer.converged), scheme + " localization convergence")  #TEST
     U = localizer.U.to_array()
     compare_arrays(np.eye(U.shape[0]), U.T @ U, 1.0e-10, scheme + " unitary rotation")       #TEST
+
+# Tiny rotations can reduce the gradient even when the gain is below
+# machine precision relative to the total PM objective. Isolate the
+# Jacobi sweep, starting close to the converged PM orbitals.
+set local_use_augmented_hessian false
+set local_gradient_convergence 1.0e-10
+theta = 1.e-8
+R = np.array([[np.cos(theta), -np.sin(theta)], [np.sin(theta), np.cos(theta)]])
+C_pair = psi4.core.Matrix.from_array(localizer.L.np[:, :2] @ R)
+pm = psi4.core.Localizer.build("PIPEK_MEZEY", wfn_scf.basisset(), C_pair)
+pm.localize()
+compare_integers(1, int(pm.converged), "PM near a stationary point")                          #TEST
+set local_use_augmented_hessian true
+set local_gradient_convergence 1.0e-8
 
 # The shared libmints IBO implementation constructs IAOs but delegates its
 # fourth-power generalized-PM optimization to the same AH/saddle-controlled
@@ -49,7 +63,7 @@ minao = psi4.core.BasisSet.build(h2o, "BASIS", "CC-PVTZ-MINAO")
 ibo = psi4.core.IBOLocalizer.build(wfn_scf.basisset(), minao, C_occ)
 ibo.set_ranges([0, 1, C_occ.np.shape[1]])
 ibo.localize()
-compare_values(1, int(ibo.converged), 0, "IBO localization convergence")                    #TEST
+compare_integers(1, int(ibo.converged), "IBO localization convergence")                    #TEST
 U_ibo = ibo.U.to_array()
 compare_arrays(np.eye(U_ibo.shape[0]), U_ibo.T @ U_ibo, 1.0e-10,
                "IBO unitary rotation")                                                       #TEST
@@ -60,6 +74,18 @@ compare_arrays(np.eye(A_iao.shape[1]), A_iao.T @ S_ao @ A_iao, 1.0e-8,
 Q_ibo = ibo.Q.to_array()
 compare_arrays(np.ones(Q_ibo.shape[1]), Q_ibo.sum(axis=0), 1.0e-7,
                "IBO population completeness")                                                #TEST
+
+# Reconstruct g_ij = 8 sum_A Q^A_ij [(Q^A_ii)^3 - (Q^A_jj)^3] from the
+# returned orbitals. Only valence-valence rotations are variational.
+C_val = ibo.L.np[:, 1:]
+overlap = C_val.T @ S_ao @ A_iao
+centers = np.array([minao.function_to_center(mu) for mu in range(minao.nbf())])
+gradient = np.zeros((C_val.shape[1], C_val.shape[1]))
+for atom in range(h2o.natom()):
+    Q = overlap[:, centers == atom] @ overlap[:, centers == atom].T
+    gradient += 8 * Q * np.diag(Q)[:, None] ** 3
+compare_values(0.0, np.max(np.abs(gradient - gradient.T)), 1.e-8, "IBO maximum gradient")     #TEST
+compare_arrays(np.eye(C_val.shape[1]), C_val.T @ S_ao @ C_val, 1.e-10, "IBO orthonormality")  #TEST
 
 # The refactored interface retains FISAPT's range-aware Fock ordering without
 # allowing the frozen-core and valence IBO blocks to mix.

@@ -971,10 +971,44 @@ Orbital Localization
 
 ``DLPNO_LOCAL_ORBITALS`` accepts ``BOYS``, ``PIPEK_MEZEY``,
 ``PIPEK_MEZEY_MBIS``, ``IBO``, and ``ER``. The ER implementation uses THC
-integrals. All support ``LOCAL_USE_AUGMENTED_HESSIAN``. The dense Hessian
-rotation limit, ``LOCAL_AH_MAX_ROTATIONS``, defaults to **2048** (previously
-512). The separate matrix-free ER Davidson limit,
-``LOCAL_AH_MAX_SUBSPACE``, retains its default of 20.
+integrals. Boys, generalized Pipek--Mezey and IBO maximize
+
+.. math::
+
+   f(U) = \sum_{Kp} [(U^T A^K U)_{pp}]^\zeta
+
+with orbital rotations restricted to the requested ranges. Near a
+maximum the objective gain is quadratic in the rotation angle, while
+the gradient is first order. Subtracting two nearly equal objectives
+can therefore give zero while the gradient still exceeds
+``LOCAL_GRADIENT_CONVERGENCE``. The Jacobi sweep evaluates the gain
+directly for both powers. For a numerically flat pair it preserves the
+input orientation, including a frame transported between Brueckner steps.
+
+With ``LOCAL_USE_AUGMENTED_HESSIAN`` enabled, all four functionals use
+a matrix-free Davidson solve beginning at ``LOCAL_AH_START``. For a
+skew-symmetric direction :math:`K`, the response of each symmetric
+operator is :math:`\delta A = AK-KA = AK+(AK)^T`. Differentiating the
+gradient and including the orbital-frame connection gives the symmetric
+Hessian product. The Jacobi pair curvatures supply its diagonal for
+preconditioning. ER differentiates the THC contractions using
+:math:`(Z+Z^T)/2`. The antisymmetric part cancels from the ER objective
+and must also cancel from its derivatives.
+
+For :math:`r` independent rotations and a Davidson subspace of size
+:math:`m`, the trial vectors and their products require :math:`O(mr)`
+storage and the projected matrix requires :math:`O(m^2)`. No
+:math:`r\times r` Hessian is stored. ``LOCAL_AH_MAX_SUBSPACE`` (default
+20, minimum 2) bounds the subspace. ``LOCAL_AH_MAX_ROTATIONS`` is
+deprecated and accepted for input compatibility only.
+
+A small relative objective change alone does not establish convergence.
+The maximum gradient must also pass its threshold. Boys, PM and IBO
+additionally check the largest pair gain. Once AH is active, a
+stationary point must pass a separate largest-curvature check using
+``LOCAL_SADDLE_TOLERANCE``. An unfinished stability solve restarts
+from its best Ritz vector. A positive curvature above tolerance gives
+a direction for leaving a saddle.
 
 Exporting Orbitals for Visualization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
