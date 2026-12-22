@@ -713,6 +713,16 @@ After transforming the first and third virtual indices, each fixed
 :math:`X_{bJ}`. This gives :math:`T^{abc}` directly and avoids two
 permutations of the full tensor.
 
+**Closed-shell iterative triples.** The occupied Fock terms in Jiang
+Eq. 111 couple triplets differing by one occupied index. Assigning
+:math:`(i,j,k)` to group :math:`(i+j+k) \bmod n_{\rm occ}` separates
+every such pair, since :math:`0 < |l-k| < n_{\rm occ}` for a replacement
+:math:`k \to l`. Here :math:`n_{\rm occ}` counts active occupied orbitals.
+The group is invariant under permutations of the triplet. Threads apply
+Eq. 112 in place within each group, finishing all its updates before
+the next group starts. This fixes the order of coupled updates for
+both memory and disk storage without a second copy of the amplitudes.
+
 The optional domain and density caches use bounded fractions of the
 memory setting and fall back to local construction. Different contraction
 orders can affect the last digits. For comparisons of iterative triples,
