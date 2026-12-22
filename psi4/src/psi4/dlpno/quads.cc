@@ -398,10 +398,10 @@ void DLPNOCCSDT_Q::add_quadruple_permutations(Tensor<double, 4>& result, const T
 void DLPNOCCSDT_Q::quadruples_sparsity(bool prescreening) {
     timer_on("Quadruples Sparsity");
 
-    // Post-CCSD(T) methods collapse T_CUT_PAIRS_MP2 onto T_CUT_PAIRS, so every
+    // By default, post-CCSD(T) methods collapse T_CUT_PAIRS_MP2 onto T_CUT_PAIRS, so every
     // pair retained after MP2 prescreening must be a strong pair. Keep this
     // invariant explicit rather than maintaining an unreachable weak-pair path.
-    if (!ij_to_i_j_weak_.empty()) {
+    if (!schur_ && !ij_to_i_j_weak_.empty()) {
         throw PSIEXCEPTION(
             "Post-CCSD(T) quadruplet construction requires all retained LMO pairs to be strong.");
     }
@@ -416,7 +416,8 @@ void DLPNOCCSDT_Q::quadruples_sparsity(bool prescreening) {
         lmoquadruplet_to_paos_.clear();
         lmoquadruplet_to_ribfs_.clear();
         int ijkl = 0;
-        // Form unique quadruplets from the retained strong-pair connectivity graph.
+        // Count occupied pair positions as in TRIPLES_MAX_WEAK_PAIRS.
+        const int max_weak = options_.get_int("QUADS_MAX_WEAK_PAIRS");
         for (int ij = 0; ij < n_lmo_pairs; ij++) {
             const auto& [i, j] = ij_to_i_j_[ij];
             if (i > j) continue;
@@ -430,6 +431,12 @@ void DLPNOCCSDT_Q::quadruples_sparsity(bool prescreening) {
                     if (i > l || j > l || k > l) continue;
                     if ((i == j && j == l) || (j == k && k == l) || (i == k && k == l)) continue;
 
+                    if (schur_) {
+                        const int weak = (i_j_to_ij_weak_[i][j] >= 0) + (i_j_to_ij_weak_[i][k] >= 0) +
+                                         (i_j_to_ij_weak_[i][l] >= 0) + (i_j_to_ij_weak_[j][k] >= 0) +
+                                         (i_j_to_ij_weak_[j][l] >= 0) + (i_j_to_ij_weak_[k][l] >= 0);
+                        if (weak > max_weak) continue;
+                    }
                     ijkl_to_i_j_k_l_.push_back(std::make_tuple(i, j, k, l));
 
                     std::vector<int> ijkl_list = {i, j, k, l};
@@ -2215,6 +2222,8 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
     einsums::profile::initialize();
     print_header();
 
+    swap_pair_space();
+
     // A standalone CCSDT(Q) calculation can release lower-rank integral
     // intermediates that a subsequent full-CCSDTQ iteration would still need.
     if (algorithm_ == DLPNOMethod::CCSDT_Q) {
@@ -2411,6 +2420,7 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
 
     einsums::profile::finalize();
 
+    swap_pair_space();
     timer_off("DLPNO-CCSDT(Q)");
 
     return e_total;
@@ -5512,6 +5522,11 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
     #pragma omp parallel for schedule(dynamic, 1) reduction(+ : r_curr2)
             for (int ij = 0; ij < n_lmo_pairs; ++ij) {
                 const auto& [i, j] = ij_to_i_j_[ij];
+                // Higher-rank feedback relaxes only the strong small-space doubles.
+                if (schur_ && i_j_to_ij_weak_[i][j] != -1) {
+                    R_iajb[ij]->zero();
+                    continue;
+                }
                 double alpha = (fabs(R_iajb[ij]->rms()) > fabs(R_iajb_rms[ij])) ? quadruples_damping_ratio_ : 0.0;
 
                 for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
@@ -5560,12 +5575,17 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
         std::vector<SharedMatrix> T_lower;
         T_lower.reserve(T_ia_.size() + T_iajb_.size());
         T_lower.insert(T_lower.end(), T_ia_.begin(), T_ia_.end());
-        T_lower.insert(T_lower.end(), T_iajb_.begin(), T_iajb_.end());
+        if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
 
         std::vector<SharedMatrix> R_lower;
         R_lower.reserve(R_ia.size() + R_iajb.size());
         R_lower.insert(R_lower.end(), R_ia.begin(), R_ia.end());
-        R_lower.insert(R_lower.end(), R_iajb.begin(), R_iajb.end());
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto& [i, j] = ij_to_i_j_[ij];
+            if (schur_ && i_j_to_ij_weak_[i][j] != -1) continue;
+            T_lower.push_back(schur_ ? T_iajb_large_[ij] : T_iajb_[ij]);
+            R_lower.push_back(R_iajb[ij]);
+        }
 
         auto T_lower_flat = flatten_mats(T_lower);
         auto R_lower_flat = flatten_mats(R_lower);
@@ -5604,6 +5624,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
         diis.extrapolate_from_list(T_diis_items);
 
         copy_flat_mats(T_lower_flat, T_lower);
+        if (schur_) project_doubles(T_iajb_large_, T_iajb_);
         copy_flat_mats_chunked(T3_chunks, T_iajbkc_);
         if (extrapolate_t4_) copy_rank4_diis_chunks(T4_chunks, T_iajbkcld_);
 
@@ -5621,6 +5642,12 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
             Tt_iajb_[ij]->scale(2.0);
             Tt_iajb_[ij]->subtract(T_iajb_[ij]->transpose());
 
+            if (schur_) {
+                const double e_ij = large_pair_energy(ij, T_iajb_large_[ij], T_ia_[i], T_ia_[j]);
+                e_curr += e_ij;
+                if (i_j_to_ij_weak_[i][j] != -1) e_weak += e_ij;
+                continue;
+            }
             auto tau = T_iajb_[ij]->clone();
             auto S_ij_ii = S_pno_ij_nn_[ij_idx][i];
             auto S_ij_jj = S_pno_ij_nn_[ij_idx][j];
@@ -5754,6 +5781,7 @@ double DLPNOCCSDTQ::compute_full_quadruples_energy() {
                            de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     double e_ccsdtq_total = e_scf + e_ccsdtq_corr;
 
+    if (schur_) set_scalar_variable("DLPNO LMP2 WEAK PAIR ENERGY", de_weak_);
     set_scalar_variable("CCSDTQ CORRELATION ENERGY", e_ccsdtq_corr);
     set_scalar_variable("CURRENT CORRELATION ENERGY", e_ccsdtq_corr);
     set_scalar_variable("CCSDTQ TOTAL ENERGY", e_ccsdtq_total);

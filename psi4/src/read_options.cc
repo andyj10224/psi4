@@ -2789,7 +2789,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_ENERGY", 0.997);
         /*- The tolerance to decide between "Weak Pairs" and "SC-MP2 Pairs" after dipole screening.
             For DLPNO-CCSDT and higher methods, this value is overridden by T_CUT_PAIRS so that
-            no separate weak-pair interval remains. !expert -*/
+            no separate weak-pair interval remains unless DLPNO_SCHUR is enabled. !expert -*/
         options.add_double("T_CUT_PAIRS_MP2", 1e-6);
         /*- Occupation number threshold for removing PNOs (for preceding DLPNO-MP2 computation) !expert -*/
         options.add_double("T_CUT_PNO_MP2", 1e-10);
@@ -2806,6 +2806,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Add the experimental mixed PAO/TNO direct correction to DLPNO-(T0) and (T)
             for RHF and ROHF, including asymmetric triples for RHF. !expert -*/
         options.add_bool("DLPNO_TNO_CORRECTION", false);
+        /*- Experimental one-way dipole and screened pair couplings with
+            MP2-completed doubles in the first-stage PNO space. -*/
+        options.add_bool("DLPNO_SCHUR", false);
+        /*- Maximum number of weak occupied pair positions in a retained
+            quadruplet when DLPNO_SCHUR is enabled. -*/
+        options.add_int("QUADS_MAX_WEAK_PAIRS", 6);
+
         /*- Maximum number of weak pairs in (ij, jk, ik) to consider when forming triplet ijk !expert -*/
         options.add_int("TRIPLES_MAX_WEAK_PAIRS", 1);
         /*- Legacy multiplier that sets the strong-triplet iterative-(T) cutoff relative to
