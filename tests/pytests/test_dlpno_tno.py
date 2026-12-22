@@ -88,3 +88,18 @@ def test_asymmetric_tno(method, lambda1, expected, tno_run):
         assert w.variable("BCCD(AT) TOTAL ENERGY") == pytest.approx(corrected, abs=1.e-10)
         assert w.variable("DLPNO-BCCD(T)_L TOTAL ENERGY") == pytest.approx(corrected, abs=1.e-10)
         assert w.variable("MP2 SINGLES ENERGY") == pytest.approx(-0.0015825005, abs=1.e-8)
+
+
+@pytest.mark.parametrize("reference,geometry,triples,delta", [
+    ("rhf", WATER, -0.00336995708592, -1.94583076207e-4),
+    ("rohf", OH, -0.00223382877086, -7.56610482341e-5),
+])
+def test_tno_pair_span_disk(reference, geometry, triples, delta, tno_run):
+    # Small pair ranks exercise the projected density solve. Reference values
+    # use the full PAO density diagonalization and unpacked three-index integrals.
+    psi4.set_options(dict(t_cut_pno=3.e-4, t_cut_energy=0.0, t_cut_trace=0.0, min_pnos=2, min_tnos=2,
+                          t_cut_tno_weak_scale=10.0,
+                          dlpno_toggle_memory=False, write_triples_intermediates=True, write_triples_amplitudes=True))
+    _, w = tno_run("dlpno-ccsd(t)", 1.e-8, True)
+    assert w.variable("(T) CORRECTION ENERGY") == pytest.approx(triples, abs=1.e-9)
+    assert w.variable("DLPNO TNO TRUNCATION ERROR") == pytest.approx(delta, abs=1.e-10)
