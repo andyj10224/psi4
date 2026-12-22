@@ -105,10 +105,56 @@ def test_tno_pair_span_disk(reference, geometry, triples, delta, tno_run):
     assert w.variable("DLPNO TNO TRUNCATION ERROR") == pytest.approx(delta, abs=1.e-10)
 
 
-@pytest.mark.parametrize("reference,first_monomer", [
+dimers = pytest.mark.parametrize("reference,first_monomer", [
     ("rhf", "0 1\nO 0 0 0\nH 0.96 0 0\nH -0.242 0.93 0"),
     ("rohf", "0 2\nO 0 0 0\nH -0.242 0.93 0"),
 ], ids=["water-water", "oh-water"])
+
+
+@dimers
+def test_ccsd_storage(reference, first_monomer, tmp_path):
+    """Compare the same strong and weak pairs with stored and semi-direct overlaps."""
+    mol = psi4.geometry(first_monomer + """
+        O  2.90  0.20  0.00
+        H  3.25  0.30  0.90
+        H  3.24  0.90 -0.55
+        symmetry c1
+    """)
+    psi4.set_options(dict(basis="6-31g", reference=reference, freeze_core=True, scf_type="df",
+                          t_cut_pairs_mp2=2.e-5, t_cut_pairs=1.e-4, dlpno_toggle_memory=False,
+                          diis_max_vecs=8, dlpno_maxiter=120,
+                          e_convergence=1.e-10, r_convergence=1.e-9, d_convergence=1.e-10))
+    _, ref = psi4.energy("scf", molecule=mol, return_wfn=True)
+    output = tmp_path / "ccsd.out"
+    original = psi4.core.get_output_file()
+    for disk in (False, True):
+        psi4.set_options(dict(low_memory_overlap=disk, write_qia_pno=disk, write_qab_pno=disk))
+        try:
+            psi4.core.set_output_file(str(output), False)
+            energy, wfn = psi4.energy("dlpno-ccsd", molecule=mol, ref_wfn=ref, return_wfn=True)
+        finally:
+            psi4.core.set_output_file(original, True)
+        report = output.read_text().split("DLPNO-CCSD Memory Estimate <==")[-1]
+        assert "Jiang 2024 Eq." in report
+        memory = {line.split(":")[0].strip(): float(line.split()[-2])
+                  for line in report.splitlines() if line.endswith("[GB]")}
+        assert memory["Estimated peak"] == max(memory["Integral build peak"], memory["Overlap build peak"],
+                                               memory["CCSD iteration peak"])
+        # Eight solution/error pairs vs four packing and dot-product buffers, rounded to 1.e-5 GB.
+        assert memory["Iterations / DIIS history (maximum)"] == pytest.approx(
+            4 * memory["Iterations / DIIS packing and dot products"], abs=3.e-5)
+        for block in ("(Q|ma) in RAM", "(Q|ab) in RAM"):
+            assert (memory[block] == 0) == disk
+        if disk:
+            assert memory["Stored PNO overlaps (Eq. 65)"] < stored_overlap
+            assert energy == pytest.approx(stored_energy, abs=1.e-10)
+            assert wfn.variable("CC T1 DIAGNOSTIC") == pytest.approx(stored_t1, abs=1.e-9)
+        else:
+            stored_overlap = memory["Stored PNO overlaps (Eq. 65)"]
+            stored_energy, stored_t1 = energy, wfn.variable("CC T1 DIAGNOSTIC")
+
+
+@dimers
 def test_iterative_triples_threads(reference, first_monomer):
     # Hold the SCF orbitals fixed and disable triplet freezing to isolate the
     # in-place Fock couplings in Jiang Eqs. 111-112.
