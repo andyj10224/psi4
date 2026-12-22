@@ -147,30 +147,22 @@ void DLPNOCCSD_T::print_header(DLPNOCCSDPhase phase) {
     outfile->Printf("\n\n");
 }
 
-SharedMatrix DLPNOCCSD_T::matmul_3d(SharedMatrix A, SharedMatrix X, int dim_old, int dim_new) {
-    /*
-    Performs the operation A'[i,j,k] = A[I,J,K] * X[i,I] * X[j,J] * X[k,K] for cube 3d tensors
-    */
-
+SharedMatrix DLPNOCCSD::matmul_3d(SharedMatrix A, SharedMatrix X, int dim_old, int dim_new) {
+    // Performs the operation A'[i,j,k] = A[I,J,K] * X[i,I] * X[j,J] * X[k,K] for cube 3d tensors
+    // X(new,old); A'[a,b,c] = X(a,I) X(b,J) X(c,K) A[I,J,K].
     SharedMatrix A_new = linalg::doublet(X, A, false, false);
     A_new->reshape(dim_new * dim_old, dim_old);
     A_new = linalg::doublet(A_new, X, false, true);
 
-    SharedMatrix A_T = std::make_shared<Matrix>(dim_new * dim_new, dim_old);
-    for (int ind = 0; ind < dim_new * dim_new * dim_old; ++ind) {
-        int a = ind / (dim_new * dim_old), b = (ind / dim_old) % dim_new, c = ind % dim_old;
-        (*A_T)(a *dim_new + b, c) = (*A_new)(a * dim_old + c, b);
+    // A_new is now (a,J,c). Contract J in fixed-a slices to produce
+    // (a,b,c) directly, avoiding two full-cube permutations and their buffers.
+    SharedMatrix A_ijk = std::make_shared<Matrix>(dim_new, dim_new * dim_new);
+    for (int a = 0; a < dim_new; ++a) {
+        const size_t offset = static_cast<size_t>(a) * dim_new;
+        A_ijk->gemm('N', 'N', dim_new, dim_new, dim_old, 1.0, X, dim_old, A_new, dim_new, 0.0, dim_new,
+                    0, offset * dim_old, offset * dim_new);
     }
-    A_T = linalg::doublet(A_T, X, false, true);
-
-    A_new = std::make_shared<Matrix>(dim_new, dim_new * dim_new);
-
-    for (int ind = 0; ind < dim_new * dim_new * dim_new; ++ind) {
-        int a = ind / (dim_new * dim_new), b = (ind / dim_new) % dim_new, c = ind % dim_new;
-        (*A_new)(a, b *dim_new + c) = (*A_T)(a * dim_new + c, b);
-    }
-
-    return A_new;
+    return A_ijk;
 }
 
 void DLPNOCCSD_T::triples_sparsity(bool prescreening) {
@@ -345,9 +337,7 @@ void DLPNOCCSD_T::sort_triplets(double e_total) {
         ijk_e_pairs[ijk] = std::make_pair(ijk, e_ijk_[ijk]);
     }
 
-    std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(), [&](const std::pair<int, double>& a, const std::pair<int, double>& b) {
-        return (std::fabs(a.second) > std::fabs(b.second));
-    });
+    std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(), compare_pair_energy);
 
     double e_curr = 0.0;
     const bool full_triples_follow = algorithm_ != DLPNOMethod::CCSD_T;
@@ -379,26 +369,23 @@ void DLPNOCCSD_T::sort_triplets(double e_total) {
 }
 
 // The external triplet density lives in the span of the three projected pair spaces.
+SharedMatrix DLPNOCCSD::tno_pair_density(int ij) {
+    // D_ij = (Tt_ij T_ij^T + Tt_ij^T T_ij) / (1 + delta_ij)
+    SharedMatrix D_ij = linalg::doublet(Tt_iajb_[ij], T_iajb_[ij], false, true);
+    D_ij->add(linalg::doublet(Tt_iajb_[ij], T_iajb_[ij], true, false));
+    if (ij_to_i_j_[ij].first == ij_to_i_j_[ij].second) D_ij->scale(0.5);
+    return D_ij;
+}
+
 // Keep the same PAO parent (including S_CUT) for both (T) and the Coulomb correction.
 void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_i_j_k,
                            const SparseMap& lmotriplet_to_paos, const SharedMatrix& F_pao, int nsomo, size_t words,
-                           const std::function<SharedMatrix(int)>& build_pair_density,
-                           const std::function<double(int)>& tno_cutoff, TNOEigenpairs* tno_cache,
+                           const std::vector<double>& tno_cutoff, OrbitalEigenpairs* tno_cache,
                            std::vector<SharedMatrix>& X_tno, std::vector<SharedVector>& e_tno) {
     const int min_tnos = std::max(1, options_.get_int("MIN_TNOS") - nsomo);
     const int n_lmo_triplets = ijk_to_i_j_k.size();
     X_tno.assign(n_lmo_triplets, nullptr);
     e_tno.assign(n_lmo_triplets, nullptr);
-    auto external_paos = [&](int ijk) {
-        const auto& paos_ijk = lmotriplet_to_paos[ijk];
-        return std::vector<int>(paos_ijk.begin(), paos_ijk.end() - std::min<int>(nsomo, paos_ijk.size()));
-    };
-    auto canonicalize_tnos = [&](int ijk, const SharedMatrix& X_tno_ijk) {
-        const auto paos_ijk = external_paos(ijk);
-        auto [tno_canon, e_tno_ijk] = canonicalizer(X_tno_ijk, submatrix_rows_and_cols(*F_pao, paos_ijk, paos_ijk));
-        X_tno[ijk] = linalg::doublet(X_tno_ijk, tno_canon);
-        e_tno[ijk] = e_tno_ijk;
-    };
 
     // The accurate and iterative passes differ only in the occupation cutoff.
     // Keep the leading natural orbitals before the rank-dependent Fock rotation.
@@ -409,22 +396,19 @@ void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_
         words /= 2;
     } else if (tno_cache) {
         const double t_cut_tno_tight = options_.get_double("T_CUT_TNO");
-        int reused = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : reused)
+#pragma omp parallel for schedule(dynamic, 1)
         for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
             const auto& [X_tno_ijk, tno_occ] = (*tno_cache)[ijk];
-            const double t_cut_tno = tno_cutoff(ijk);
+            const double t_cut_tno = tno_cutoff[ijk];
             if (!X_tno_ijk || t_cut_tno < t_cut_tno_tight) continue;
             int ntno_ijk = 0;
             for (int a = 0; a < tno_occ->dim(); ++a)
                 if (a < min_tnos || std::abs(tno_occ->get(a)) >= t_cut_tno) ++ntno_ijk;
             Dimension zero(1), dim_final(1);
             dim_final.fill(ntno_ijk);
-            canonicalize_tnos(ijk, X_tno_ijk->get_block({zero, X_tno_ijk->rowspi()}, {zero, dim_final}));
-            ++reused;
+            X_tno[ijk] = X_tno_ijk->get_block({zero, X_tno_ijk->rowspi()}, {zero, dim_final});
         }
         tno_cache->clear();
-        if (reused == n_lmo_triplets) return;
     }
 
     // Reuse frequently requested pair densities across triplets. Bound this
@@ -438,13 +422,13 @@ void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_
         ++pair_count[i_j_to_ij_[j][k]];
         ++pair_count[i_j_to_ij_[i][k]];
     }
-    std::vector<int> ranked_pairs;
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) if (pair_count[ij] > 1) ranked_pairs.push_back(ij);
-    std::stable_sort(ranked_pairs.begin(), ranked_pairs.end(),
-                     [&](int left, int right) { return pair_count[left] > pair_count[right]; });
+    std::vector<std::pair<int, size_t>> ranked_pairs;
+    for (int ij = 0; ij < n_lmo_pairs; ++ij)
+        if (pair_count[ij] > 1) ranked_pairs.emplace_back(ij, pair_count[ij]);
+    std::ranges::stable_sort(ranked_pairs, std::greater<>{}, &std::pair<int, size_t>::second);
     size_t cache_budget = words / 2;
     std::vector<int> cached_pairs;
-    for (int ij : ranked_pairs) {
+    for (const auto& [ij, count] : ranked_pairs) {
         const size_t words = static_cast<size_t>(n_pno_[ij]) * n_pno_[ij];
         if (words > cache_budget) continue;
         cached_pairs.push_back(ij);
@@ -454,24 +438,33 @@ void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_
 #pragma omp parallel for schedule(dynamic, 1)
     for (int index = 0; index < static_cast<int>(cached_pairs.size()); ++index) {
         const int ij = cached_pairs[index];
-        D_pno[ij] = build_pair_density(ij);
+        D_pno[ij] = tno_pair_density(ij);
     }
 
     // ==> Canonicalize PAOs of triplet ijk <== //
-    auto canonical_paos = [&](int ijk) -> SharedMatrix {
-        auto paos_ijk = external_paos(ijk);
-        if (paos_ijk.empty()) return nullptr;
-        SharedMatrix S_pao_ijk = submatrix_rows_and_cols(*S_pao_, paos_ijk, paos_ijk);
-        return orthocanonicalizer(S_pao_ijk, submatrix_rows_and_cols(*F_pao, paos_ijk, paos_ijk)).first;
-    };
-    auto canonical_pao = domain_cache(lmotriplet_to_paos, words / 2, canonical_paos);
+    const auto repeated = repeated_domains(lmotriplet_to_paos, words / 2, false);
+    std::vector<SharedMatrix> canonical_pao(n_lmo_triplets);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
+        bool needed = false;
+        for (int ijk : repeated[g]) if (!X_tno[ijk]) needed = true;
+        if (!needed) continue;
+        auto paos = lmotriplet_to_paos[repeated[g].front()];
+        if (paos.size() <= nsomo) continue;
+        paos.resize(paos.size() - nsomo);
+        SharedMatrix X_pao = canonical_paos(paos, F_pao).first;
+        for (int ijk : repeated[g]) canonical_pao[ijk] = X_pao;
+    }
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         if (X_tno[ijk]) continue;
-        SharedMatrix X_pao_ijk = canonical_pao[ijk] ? canonical_pao[ijk] : canonical_paos(ijk);
-        if (!X_pao_ijk || !X_pao_ijk->ncol()) continue;
-        const auto paos_ijk = external_paos(ijk);
+        auto paos_ijk = lmotriplet_to_paos[ijk];
+        if (paos_ijk.size() <= nsomo) continue;
+        paos_ijk.resize(paos_ijk.size() - nsomo);
+        SharedMatrix X_pao_ijk = canonical_pao[ijk];
+        if (!X_pao_ijk) X_pao_ijk = canonical_paos(paos_ijk, F_pao).first;
+        if (!X_pao_ijk->ncol()) continue;
         const auto [i, j, k] = ijk_to_i_j_k[ijk];
         const std::array<int, 3> ij_jk_ik = {i_j_to_ij_[i][j], i_j_to_ij_[j][k], i_j_to_ij_[i][k]};
         // ==> Canonical PAOs to Canonical TNOs <== //
@@ -481,7 +474,7 @@ void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_
         int npno_sum = 0;
         for (int p = 0; p < 3; ++p) {
             const int pq = ij_jk_ik[p];
-            D_pq[p] = D_pno[pq] ? D_pno[pq] : build_pair_density(pq);
+            D_pq[p] = D_pno[pq] ? D_pno[pq] : tno_pair_density(pq);
             SharedMatrix S_pao_pq_ijk = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[pq], paos_ijk);
             SharedMatrix S_pno_pao = linalg::doublet(X_pno_[pq], S_pao_pq_ijk, true, false);
             S_pno_ijk[p] = linalg::doublet(S_pno_pao, X_pao_ijk);
@@ -492,7 +485,7 @@ void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_
         // Diagonalize Q^T D_ijk Q when the projected PNO span is smaller.
         // The row-major stack is the column-major transpose required by LAPACK.
         const int npao_can_ijk = X_pao_ijk->ncol();
-        const double t_cut_tno = tno_cutoff(ijk);
+        const double t_cut_tno = tno_cutoff[ijk];
         SharedMatrix Q_t;
         if (npno_sum >= min_tnos && npno_sum < npao_can_ijk && t_cut_tno > 0.0) {
             Q_t = linalg::vertcat({S_pno_ijk[0], S_pno_ijk[1], S_pno_ijk[2]});
@@ -536,13 +529,23 @@ void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_
             SharedMatrix X_tno_ijk = linalg::doublet(X_pao_ijk, U_tno);
             if (save_tnos && paos_ijk.size() * ntno_ijk + nvir_ijk <= tno_words)
                 (*tno_cache)[ijk] = {X_tno_ijk, std::make_shared<Vector>(tno_occ)};
-            canonicalize_tnos(ijk, X_tno_ijk);
+            X_tno[ijk] = X_tno_ijk;
             break;
         }
     }
+    // Diagonalize the Fock matrix at the selected rank, also for cached triplets.
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+        if (!X_tno[ijk]) continue;
+        auto paos_ijk = lmotriplet_to_paos[ijk];
+        paos_ijk.resize(paos_ijk.size() - nsomo);
+        auto [tno_canon, e_tno_ijk] = canonicalizer(X_tno[ijk], submatrix_rows_and_cols(*F_pao, paos_ijk, paos_ijk));
+        X_tno[ijk] = linalg::doublet(X_tno[ijk], tno_canon);
+        e_tno[ijk] = e_tno_ijk;
+    }
 }
 
-void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs, TNOEigenpairs* tno_cache) {
+void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs, OrbitalEigenpairs* tno_cache) {
     // Computes TNOs from converged LCCSD densities of triplets ij, jk, and ik
 
     timer_on("TNO transform");
@@ -553,16 +556,10 @@ void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs, TNOEig
         throw PSIEXCEPTION("Triplet-specific TNO cutoffs were not initialized before the iterative (T) transform.");
     }
 
-    auto pair_density = [&](int ij) {
-        // D_ij = (Tt_ij T_ij^T + Tt_ij^T T_ij) / (1 + delta_ij)
-        SharedMatrix D_ij = linalg::doublet(Tt_iajb_[ij], T_iajb_[ij], false, true);
-        D_ij->add(linalg::doublet(Tt_iajb_[ij], T_iajb_[ij], true, false));
-        if (ij_to_i_j_[ij].first == ij_to_i_j_[ij].second) D_ij->scale(0.5);
-        return D_ij;
-    };
-    auto tno_cutoff = [&](int ijk) { return use_tuple_cutoffs ? tno_cutoff_[ijk] : t_cut_tno; };
-    build_tnos(ijk_to_i_j_k_, lmotriplet_to_paos_, F_pao_, 0, memory_ / (20 * sizeof(double)), pair_density,
-               tno_cutoff, tno_cache, X_tno_, e_tno_);
+    std::vector<double> cutoffs;
+    if (!use_tuple_cutoffs) cutoffs.assign(n_lmo_triplets, t_cut_tno);
+    build_tnos(ijk_to_i_j_k_, lmotriplet_to_paos_, F_pao_, 0, memory_ / (20 * sizeof(double)),
+               use_tuple_cutoffs ? tno_cutoff_ : cutoffs, tno_cache, X_tno_, e_tno_);
     n_tno_.resize(n_lmo_triplets);
 
     if (n_lmo_triplets == 0) {
@@ -716,8 +713,6 @@ SharedMatrix DLPNOCCSD::tno_q_vv(const std::vector<int>& paos_ijk, const std::ve
     const int npao_ijk = X_tno_ijk->nrow(), ntno_ijk = X_tno_ijk->ncol();
     SharedMatrix q_vv = std::make_shared<Matrix>(ribfs_ijk.size(), ntno_ijk * (ntno_ijk + 1) / 2);
     SharedMatrix Q_uv = std::make_shared<Matrix>(npao_ijk, npao_ijk);
-    SharedMatrix Q_ub = std::make_shared<Matrix>(npao_ijk, ntno_ijk);
-    SharedMatrix Q_bc = std::make_shared<Matrix>(ntno_ijk, ntno_ijk);
     for (int q_ijk = 0; q_ijk < ribfs_ijk.size(); ++q_ijk) {
         const auto& pao_pairs = riatom_to_pao_pairs_dense_[ribasis_->function_to_center(ribfs_ijk[q_ijk])];
         for (int u = 0; u < npao_ijk; ++u) {
@@ -729,8 +724,7 @@ SharedMatrix DLPNOCCSD::tno_q_vv(const std::vector<int>& paos_ijk, const std::ve
         }
         // (Q_{ijk} | a_{ijk} b_{ijk}) = sum_{uv} X_{ua}^{ijk} (Q_{ijk}|uv) X_{vb}^{ijk}
         // Leading cost: naux_{ijk} * npao_{ijk}^{2} * ntno_{ijk}
-        Q_ub->gemm(false, false, 1.0, Q_uv, X_tno_ijk, 0.0);
-        Q_bc->gemm(true, false, 1.0, X_tno_ijk, Q_ub, 0.0);
+        SharedMatrix Q_bc = linalg::triplet(X_tno_ijk, Q_uv, X_tno_ijk, true, false, false);
         for (int b = 0; b < ntno_ijk; ++b)
             std::copy_n(Q_bc->pointer()[b], b + 1, q_vv->pointer()[q_ijk] + b * (b + 1) / 2);
     }
@@ -797,12 +791,11 @@ DLPNOCCSD::CoulombTNO DLPNOCCSD::prepare_coulomb_tno(
     return coulomb;
 }
 
-// T2 and K are ordered ij, jk, ki. pair(p,q,l) projects the (p,l) pair
-// with the spins of p and q. Each cyclic term has only one large virtual index.
+// T2 and K are ordered ij, jk, ki. Each cyclic term has only one large virtual index.
 std::pair<double, double> DLPNOCCSD::CoulombTNO::energy(
     double focc, const TripletMatrices& T1, const TripletMatrices& T2, const TripletMatrices& K,
     const TripletMatrices& Fov, const std::array<SharedVector, 3>& eps, const std::array<int, 3>& spin,
-    const std::array<int, 3>& nvir, const std::function<SharedMatrix(int, int, int)>& pair) const {
+    const std::array<int, 3>& nvir) const {
     const int npao_can = X_pao->ncol(), ntno = X_tno->ncol(), nlmo = q_oo[0]->ncol();
     double de_tno = 0.0, de_tno_l = 0.0;
     for (int i = 0; i < 3; ++i) {
@@ -813,31 +806,32 @@ std::pair<double, double> DLPNOCCSD::CoulombTNO::energy(
         K_ivvv->reshape(npao_can * ntno, ntno);
         SharedMatrix K_iajl = linalg::doublet(q_ov_metric[i], q_oo[j], true, false);
         SharedMatrix K_iakl = linalg::doublet(q_ov_metric[i], q_oo[k], true, false);
-        auto compute_W = [&](const SharedMatrix& T_jk, const auto& project_pair) {
-            SharedMatrix W_ijk = linalg::doublet(K_ivvv, T_jk);
+        SharedMatrix W_ijk, L_ijk;
+        const int nmoments = lambda2[j] ? 2 : 1;
+        for (int left = 0; left < nmoments; ++left) {
+            const auto& T_jk = left ? lambda2[j] : T2[j];
+            const auto& T_kl_list = left ? lambda_pl[k] : T_pl[k][spin[j]];
+            const auto& T_jl_list = left ? lambda_pl[j] : T_pl[j][spin[k]];
+            SharedMatrix& W = left ? L_ijk : W_ijk;
+            W = linalg::doublet(K_ivvv, T_jk);
             SharedMatrix W_ikj = linalg::doublet(K_ivvv, T_jk, false, true);
-            W_ijk->reshape(npao_can, ntno * ntno);
+            W->reshape(npao_can, ntno * ntno);
             for (int a = 0; a < npao_can; ++a)
                 for (int b = 0; b < nvir[j]; ++b)
                     for (int c = 0; c < nvir[k]; ++c)
-                        (*W_ijk)(a, b * ntno + c) += (*W_ikj)(a * ntno + c, b);
+                        (*W)(a, b * ntno + c) += (*W_ikj)(a * ntno + c, b);
             W_ikj.reset();
 
             for (int l = 0; l < nlmo; ++l) {
-                SharedMatrix T_kl = project_pair(k, j, l);
-                SharedMatrix T_jl = project_pair(j, k, l);
+                SharedMatrix T_kl = T_kl_list[l];
+                SharedMatrix T_jl = T_jl_list[l];
                 for (int a = 0; a < npao_can; ++a)
                     for (int b = 0; b < nvir[j]; ++b)
                         for (int c = 0; c < nvir[k]; ++c)
-                            (*W_ijk)(a, b * ntno + c) -=
+                            (*W)(a, b * ntno + c) -=
                                 (*K_iajl)(a, l) * (*T_kl)(c, b) + (*K_iakl)(a, l) * (*T_jl)(b, c);
             }
-            return W_ijk;
-        };
-        SharedMatrix W_ijk = compute_W(T2[j], pair);
-        SharedMatrix L_ijk;
-        if (lambda2[j])
-            L_ijk = compute_W(lambda2[j], [&](int p, int, int l) { return lambda_pl[p][l]; });
+        }
         K_ivvv.reset();
 
         SharedMatrix K_ij = linalg::doublet(q_ov_metric[i], q_ov[j], true, false);
@@ -849,21 +843,12 @@ std::pair<double, double> DLPNOCCSD::CoulombTNO::energy(
         //             - sum_{a b c} W_ijk^{abc} V_ijk^{abc} / D_ijk^{abc}
         // A spans the canonical PAOs. a, b and c span the retained TNOs.
         // Project BOTH moments before dividing. S^T (W/D) is not (S^T W)/D_TNO.
-        auto direct_energy = [&](const SharedMatrix& W_abc, const SharedMatrix& V_abc,
-                                 const SharedVector& e_a, int na) {
-            double e_ijk = 0.0;
-            for (int a = 0; a < na; ++a)
-                for (int b = 0; b < nvir[j]; ++b)
-                    for (int c = 0; c < nvir[k]; ++c) {
-                        const double D_ijk_abc = focc - e_a->get(a) - eps[j]->get(b) - eps[k]->get(c);
-                        if (std::fabs(D_ijk_abc) > 1.0e-14)
-                            e_ijk += (*W_abc)(a, b * ntno + c) * (*V_abc)(a, b * ntno + c) / D_ijk_abc;
-                    }
-            return e_ijk;
-        };
         SharedMatrix W_tno = linalg::doublet(S_pao_tno, W_ijk, true, false);
         // Only the energy moment changes for (T)_L. Both contractions use the same right W/D.
-        auto tno_increment = [&](SharedMatrix V_ijk, const TripletMatrices& singles, const TripletMatrices& doubles) {
+        for (int left = nmoments - 1; left >= 0; --left) {
+            SharedMatrix V_ijk = left ? std::move(L_ijk) : W_ijk->clone();
+            const auto& singles = left ? lambda1 : T1;
+            const auto& doubles = left ? lambda2 : T2;
             SharedMatrix T_i = linalg::doublet(S_pao_tno, singles[i]);
             SharedMatrix T_ij = linalg::doublet(S_pao_tno, doubles[i]);
             SharedMatrix T_ik = linalg::doublet(S_pao_tno, doubles[k], false, true);
@@ -875,10 +860,23 @@ std::pair<double, double> DLPNOCCSD::CoulombTNO::energy(
                             (*K[j])(b, c) * (*T_i)(a, 0) + (*F_ia)(0, a) * (*doubles[j])(b, c) +
                             (*F_jb)(0, b) * (*T_ik)(a, c) + (*F_kc)(0, c) * (*T_ij)(a, b);
             SharedMatrix V_tno = linalg::doublet(S_pao_tno, V_ijk, true, false);
-            return direct_energy(W_ijk, V_ijk, e_pao[spin[i]], npao_can) - direct_energy(W_tno, V_tno, eps[i], nvir[i]);
-        };
-        if (L_ijk) de_tno_l += tno_increment(std::move(L_ijk), lambda1, lambda2);
-        de_tno += tno_increment(W_ijk->clone(), T1, T2);
+            double e_pao_tno[2] = {};
+            for (int retained = 0; retained < 2; ++retained) {
+                const auto& W_abc = retained ? W_tno : W_ijk;
+                const auto& V_abc = retained ? V_tno : V_ijk;
+                const auto& e_a = retained ? eps[i] : e_pao[spin[i]];
+                const int na = retained ? nvir[i] : npao_can;
+                for (int a = 0; a < na; ++a)
+                    for (int b = 0; b < nvir[j]; ++b)
+                        for (int c = 0; c < nvir[k]; ++c) {
+                            const double D_ijk_abc = focc - e_a->get(a) - eps[j]->get(b) - eps[k]->get(c);
+                            if (std::fabs(D_ijk_abc) > 1.0e-14)
+                                e_pao_tno[retained] +=
+                                    (*W_abc)(a, b * ntno + c) * (*V_abc)(a, b * ntno + c) / D_ijk_abc;
+                        }
+            }
+            (left ? de_tno_l : de_tno) += e_pao_tno[0] - e_pao_tno[1];
+        }
     }
     return {de_tno, de_tno_l};
 }
@@ -888,20 +886,23 @@ std::pair<double, double> DLPNOCCSD::CoulombTNO::energy(
 static SharedMatrix spin_sum(const SharedMatrix& V_ijk, int i, int j, int k) {
     const int ntno_ijk = V_ijk->nrow();
     SharedMatrix V_ijk_spin = std::make_shared<Matrix>(V_ijk->name(), ntno_ijk, ntno_ijk * ntno_ijk);
-    auto V = [&](int a, int b, int c) { return (*V_ijk)(a, b * ntno_ijk + c); };
+    auto V = V_ijk->pointer();
     for (int a = 0; a < ntno_ijk; ++a) {
         for (int b = 0; b < ntno_ijk; ++b) {
             for (int c = 0; c < ntno_ijk; ++c) {
-                double& V_abc = (*V_ijk_spin)(a, b * ntno_ijk + c);
+                const int ab = a * ntno_ijk + b, ba = b * ntno_ijk + a;
+                const int ac = a * ntno_ijk + c, ca = c * ntno_ijk + a;
+                const int bc = b * ntno_ijk + c, cb = c * ntno_ijk + b;
+                double& V_abc = (*V_ijk_spin)(a, bc);
                 if (i == j && j == k)
                     V_abc = 0.0;
                 else if (i == j)
-                    V_abc = 4 * V(a, b, c) - 2 * (V(b, c, a) + V(a, c, b));
+                    V_abc = 4 * V[a][bc] - 2 * (V[b][ca] + V[a][cb]);
                 else if (j == k)
-                    V_abc = 4 * V(a, b, c) - 2 * (V(c, a, b) + V(b, a, c));
+                    V_abc = 4 * V[a][bc] - 2 * (V[c][ab] + V[b][ac]);
                 else
-                    V_abc = 8 * V(a, b, c) - 4 * (V(c, b, a) + V(a, c, b) + V(b, a, c)) +
-                            2 * (V(b, c, a) + V(c, a, b));
+                    V_abc = 8 * V[a][bc] - 4 * (V[c][ba] + V[a][cb] + V[b][ac]) +
+                            2 * (V[b][ca] + V[c][ab]);
             }
         }
     }
@@ -946,9 +947,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         ijk_cost_tuple[ijk] = std::make_pair(ijk, cost);
     }
 
-    std::sort(ijk_cost_tuple.begin(), ijk_cost_tuple.end(), [&](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
-        return (a.second > b.second);
-    });
+    std::ranges::sort(ijk_cost_tuple, std::greater<>{}, &std::pair<int, size_t>::second);
 
     auto J_mhalf_ijk = metric_cache(lmotriplet_to_ribfs_, false);
     std::vector<int> ijk_sorted_by_cost(n_lmo_triplets);
@@ -1099,9 +1098,8 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
                                                         std::make_tuple(j, i, k), std::make_tuple(j, k, i),
                                                         std::make_tuple(k, i, j), std::make_tuple(k, j, i)};
         std::vector<SharedMatrix> Wperms(perms.size());
-        std::array<std::vector<SharedMatrix>, 3> T_pl;
         if (coulomb.X_pao) {
-            for (auto& block : T_pl) block.reserve(nlmo_ijk);
+            for (auto& block : coulomb.T_pl) block[0].reserve(nlmo_ijk);
         }
         std::vector<SharedMatrix> Lperms;
         if (lambda_requested_) Lperms.resize(perms.size());
@@ -1126,7 +1124,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
                 Wperms[idx] = Wperms[prev_perm];
                 if (lambda_requested_) Lperms[idx] = Lperms[prev_perm];
                 if (coulomb.X_pao && idx % 2 == 0) {
-                    T_pl[idx / 2] = T_pl[prev_perm / 2];
+                    coulomb.T_pl[idx / 2][0] = coulomb.T_pl[prev_perm / 2][0];
                     if (lambda_requested_) coulomb.lambda_pl[idx / 2] = coulomb.lambda_pl[prev_perm / 2];
                 }
                 continue;
@@ -1174,7 +1172,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
                         linalg::doublet(X_pno_[il], submatrix_rows(*S_ijk, il_idx_list), true, false);
                     SharedMatrix T_il = linalg::triplet(S_il_ijk, T_iajb_[il], S_il_ijk, true, false, false);
                     std::copy_n(T_il->get_pointer(), ntno2, T_il_ab->pointer()[l_ijk]);
-                    if (coulomb.X_pao) T_pl[idx / 2].push_back(T_il);
+                    if (coulomb.X_pao) coulomb.T_pl[idx / 2][0].push_back(T_il);
                     if (lambda_requested_) {
                         SharedMatrix lambda_il =
                             linalg::triplet(S_il_ijk, lambda_iajb_[il], S_il_ijk, true, false, false);
@@ -1185,6 +1183,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             }
             // Sum the outer products (a, b) * (c) -> (a, b * c) over l in one contraction.
             // (l, a * b)^T (l, c) -> (a * b, c) -> (a, b * c)
+            // Accumulate directly into W and L to avoid another ntno_ijk^3 work array.
             Wperms[idx]->gemm(true, false, -1.0, T_il_ab, K_ooov_list[idx], 1.0);
             Wperms[idx]->reshape(ntno_ijk, ntno2);
             if (lambda_requested_) {
@@ -1335,7 +1334,9 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
 
         if (coulomb.X_pao) {
             const auto& domain = lmotriplet_to_paos_[ijk];
-            auto fov = [&](int p) { return submatrix_rows_and_cols(*F_lmo_pao_, {p}, domain); };
+            TripletMatrices Fov;
+            const int occ[] = {i, j, k};
+            for (int p = 0; p < 3; ++p) Fov[p] = submatrix_rows_and_cols(*F_lmo_pao_, {occ[p]}, domain);
             const auto& e = e_tno_[ijk];
             const double focc = F_lmo_->get(i, i) + F_lmo_->get(j, j) + F_lmo_->get(k, k);
             if (lambda_requested_) {
@@ -1344,8 +1345,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             }
             const auto [de_tno_ijk, de_tno_l_ijk] = coulomb.energy(
                 focc, {T_i, T_j, T_k}, {T_ij, T_jk, T_ik->transpose()}, {K_ij, K_jk, K_ik->transpose()},
-                {fov(i), fov(j), fov(k)}, {e, e, e}, {0, 0, 0}, {ntno_ijk, ntno_ijk, ntno_ijk},
-                [&](int p, int, int l) { return T_pl[p][l]; });
+                Fov, {e, e, e}, {0, 0, 0}, {ntno_ijk, ntno_ijk, ntno_ijk});
             de_tno += 8.0 * prefactor * de_tno_ijk;
             de_tno_l += 8.0 * prefactor * de_tno_l_ijk;
         }
@@ -1657,9 +1657,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
         ijk_cost_tuple[ijk] = std::make_pair(ijk, cost);
     }
 
-    std::sort(ijk_cost_tuple.begin(), ijk_cost_tuple.end(), [&](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
-        return (a.second > b.second);
-    });
+    std::ranges::sort(ijk_cost_tuple, std::greater<>{}, &std::pair<int, size_t>::second);
 
     std::vector<int> ijk_sorted_by_cost(n_lmo_triplets);
 
@@ -2014,7 +2012,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES"));
     outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", options_.get_double("T_CUT_MKN_TRIPLES"));
 
-    TNOEigenpairs tno_cache;
+    OrbitalEigenpairs tno_cache;
     tno_transform(t_cut_tno, false, options_.get_bool("T0_APPROXIMATION") ? nullptr : &tno_cache);
     // Only the accurate pass uses the mixed space. Leave screening and sorting unchanged.
     const bool full_triples_follow = algorithm_ != DLPNOMethod::CCSD_T;
@@ -2551,7 +2549,10 @@ void DLPNOCCSDT::estimate_memory() {
 
     size_t in_core_disk_eligible_df_memory = disk_ints_ ? 0 : disk_eligible_df_memory;
 
-    auto memory_peaks = [&]() {
+    const double BYTES_TO_GB = 1.0e-9;
+    const char* title = "DLPNO-CCSDT Memory Requirements";
+    size_t required_memory;
+    while (true) {
         const size_t common_memory = ccsd_baseline_memory_doubles_ + tno_basis_memory +
                                      triples_amplitude_memory + perturbative_triples_memory +
                                      inexpensive_df_memory + k_ovov_cache_memory +
@@ -2563,17 +2564,6 @@ void DLPNOCCSDT::estimate_memory() {
         const size_t triples_residual_peak = iteration_resident + rho_intermediate_memory +
                                              nthreads * contraction_workspace_per_thread;
         const size_t iteration_peak = std::max(ccsd_residual_peak, triples_residual_peak);
-        return std::make_pair(integral_peak, iteration_peak);
-    };
-
-    const double DOUBLES_TO_GB = 1.0e-9 * sizeof(double);
-    const double BYTES_TO_GB = 1.0e-9;
-
-    auto print_estimate = [&](const char* title) {
-        const auto [integral_peak, iteration_peak] = memory_peaks();
-        auto print_memory_line = [&](const std::string& label, size_t words) {
-            outfile->Printf("    %-46s : %8.3f [GB]\n", label.c_str(), words * DOUBLES_TO_GB);
-        };
         outfile->Printf("\n  ==> %s <==\n\n", title);
         print_memory_line("Inherited DLPNO-CCSD baseline estimate", ccsd_baseline_memory_doubles_);
         print_memory_line("Inherited CCSD iteration workspace", ccsd_iteration_workspace_doubles_);
@@ -2595,21 +2585,14 @@ void DLPNOCCSDT::estimate_memory() {
                           contraction_workspace_per_thread);
         print_memory_line("Estimated integral-build peak", integral_peak);
         print_memory_line("Estimated CCSDT-iteration peak", iteration_peak);
-        outfile->Printf("    %-46s : %8.3f [GB]\n\n", "Total memory given", memory_ * BYTES_TO_GB);
-    };
-
-    print_estimate("DLPNO-CCSDT Memory Requirements");
-
-    auto [integral_peak, iteration_peak] = memory_peaks();
-    size_t required_memory = std::max(integral_peak, iteration_peak);
-    if (toggle_memory_ && !disk_ints_ && required_memory * sizeof(double) > 0.9 * memory_) {
+        outfile->Printf("    %-52s : %8.3f [GB]\n\n", "Total memory given", memory_ * BYTES_TO_GB);
+        required_memory = std::max(integral_peak, iteration_peak);
+        if (!toggle_memory_ || disk_ints_ || required_memory * sizeof(double) <= 0.9 * memory_) break;
         outfile->Printf("  Total required memory is more than 90%% of available memory.\n");
         outfile->Printf("    Switching (Q_{ijk}|m_{ijk} a_{ijk}) and (Q_{ijk}|a_{ijk} b_{ijk}) to disk...\n");
         disk_ints_ = true;
         in_core_disk_eligible_df_memory = 0;
-        std::tie(integral_peak, iteration_peak) = memory_peaks();
-        required_memory = std::max(integral_peak, iteration_peak);
-        print_estimate("Updated DLPNO-CCSDT Memory Requirements");
+        title = "Updated DLPNO-CCSDT Memory Requirements";
     }
 
     if (toggle_memory_ && required_memory * sizeof(double) > 0.9 * memory_) {
@@ -3052,15 +3035,6 @@ void DLPNOCCSDT::compute_R_iajb_triples(std::vector<SharedMatrix>& R_iajb, std::
         S_ijk = linalg::doublet(X_tno_[ijk], S_ijk, true, false);
 
         std::unordered_map<int, SharedMatrix> tno_to_pno_overlap;
-        auto overlap_for_pair = [&](int pair) -> SharedMatrix {
-            auto found = tno_to_pno_overlap.find(pair);
-            if (found != tno_to_pno_overlap.end()) return found->second;
-            auto S_pair = submatrix_cols(
-                *S_ijk, index_list(triplet_ext_domain, lmopair_to_paos_[pair]));
-            S_pair = linalg::doublet(S_pair, X_pno_[pair], false, false);
-            tno_to_pno_overlap.emplace(pair, S_pair);
-            return S_pair;
-        };
 
         // => F_kc contribution: DLPNO Eq. (87), from canonical Eq. (33) <= //
 
@@ -3118,7 +3092,11 @@ void DLPNOCCSDT::compute_R_iajb_triples(std::vector<SharedMatrix>& R_iajb, std::
                    Indices{index::c}, Fkc);
             ::memcpy(psi_buffer->get_pointer(), R_iajb_cont_a.data(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
 
-            auto S_ijk_ij = overlap_for_pair(ij);
+            SharedMatrix& S_ijk_ij = tno_to_pno_overlap[ij];
+            if (!S_ijk_ij) {
+                const auto paos_ij = index_list(triplet_ext_domain, lmopair_to_paos_[ij]);
+                S_ijk_ij = linalg::doublet(submatrix_cols(*S_ijk, paos_ij), X_pno_[ij]);
+            }
             R_iajb_buffer[thread][ij]->add(linalg::triplet(S_ijk_ij, psi_buffer, S_ijk_ij, true, false, false));
         }
 
@@ -3189,7 +3167,7 @@ void DLPNOCCSDT::compute_R_iajb_triples(std::vector<SharedMatrix>& R_iajb, std::
                        Indices{index::l, index::d}, T_n_ijk_[ijk]);
             }
 
-            auto contract_u3_terms = [&]() {
+            {
                 // The (jl|kc) contraction is a GEMM after explicitly packing
                 // U3 in the requested occupied-column order.
                 einsum(0.0, Indices{index::l, index::a, index::b},
@@ -3231,13 +3209,16 @@ void DLPNOCCSDT::compute_R_iajb_triples(std::vector<SharedMatrix>& R_iajb, std::
                        &R_iajb_cont_a, -prefactor,
                        Indices{index::a, index::l}, U_al,
                        Indices{index::l, index::d}, T_n_ijk_[ijk]);
-            };
-            contract_u3_terms();
+            }
 
             // Copy into a Psi4 Matrix for the subsequent Matrix-based basis transformation.
             ::memcpy(psi_buffer->get_pointer(), R_iajb_cont_a.data(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
 
-            auto S_ijk_ij = overlap_for_pair(ij);
+            SharedMatrix& S_ijk_ij = tno_to_pno_overlap[ij];
+            if (!S_ijk_ij) {
+                const auto paos_ij = index_list(triplet_ext_domain, lmopair_to_paos_[ij]);
+                S_ijk_ij = linalg::doublet(submatrix_cols(*S_ijk, paos_ij), X_pno_[ij]);
+            }
             R_iajb_buffer[thread][ij]->add(linalg::triplet(S_ijk_ij, psi_buffer, S_ijk_ij, true, false, false));
 
             for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
@@ -3246,7 +3227,11 @@ void DLPNOCCSDT::compute_R_iajb_triples(std::vector<SharedMatrix>& R_iajb, std::
                 // Flush il buffer
                 ::memcpy(psi_buffer->get_pointer(), &(R_iajb_cont_b)(l_ijk, 0, 0), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
 
-                auto S_ijk_il = overlap_for_pair(il);
+                SharedMatrix& S_ijk_il = tno_to_pno_overlap[il];
+                if (!S_ijk_il) {
+                    const auto paos_il = index_list(triplet_ext_domain, lmopair_to_paos_[il]);
+                    S_ijk_il = linalg::doublet(submatrix_cols(*S_ijk, paos_il), X_pno_[il]);
+                }
                 R_iajb_buffer[thread][il]->subtract(linalg::triplet(S_ijk_il, psi_buffer, S_ijk_il, true, false, false));
             } // end l_ijk
         } // end perms
@@ -4524,9 +4509,7 @@ double DLPNOCCSDT::compute_full_triples_energy() {
         ijk_tnos[ijk] = std::make_pair(ijk, n_tno_[ijk]);
     }
 
-    std::sort(ijk_tnos.begin(), ijk_tnos.end(), [&](const std::pair<int, int>& a, const std::pair<int, int>& b) {
-        return (a.second > b.second);
-    });
+    std::ranges::sort(ijk_tnos, std::greater<>{}, &std::pair<int, int>::second);
 
     sorted_triplets_.resize(n_lmo_triplets);
 #pragma omp parallel for

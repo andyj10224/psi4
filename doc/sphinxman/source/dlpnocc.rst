@@ -697,6 +697,13 @@ The residual still uses the original numerator. Terminal iterative (T)
 calculations release the fitting blocks after initialization. Higher-rank
 methods retain them.
 
+**Triples transformations.** The closed- and open-shell iterations use the
+same transformation of a neighboring triplet into the current TNO basis.
+After transforming the first and third virtual indices, each fixed
+:math:`a` slice of :math:`T^{aJc}` is multiplied by the overlap
+:math:`X_{bJ}`. This gives :math:`T^{abc}` directly and avoids two
+permutations of the full tensor.
+
 The optional domain and density caches use bounded fractions of the
 memory setting and fall back to local construction. Different contraction
 orders can affect the last digits. For comparisons of iterative triples,

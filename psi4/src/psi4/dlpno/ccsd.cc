@@ -27,6 +27,7 @@
  */
 
 #include "dlpno.h"
+#include <map>
 #include "sparse.h"
 
 #include "psi4/lib3index/3index.h"
@@ -629,12 +630,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         de_pno_.resize(n_lmo_pairs);
     }
 
-    auto canonical_paos = [&](int ij) {
-        const auto& domain = lmopair_to_paos_[ij];
-        return orthocanonicalizer(submatrix_rows_and_cols(*S_pao_, domain, domain),
-                                 submatrix_rows_and_cols(*F_pao_, domain, domain));
-    };
-    auto canonical_pao_ij = domain_cache(lmopair_to_paos_, memory_ / (50 * sizeof(double)), canonical_paos, true);
+    auto canonical_pao_ij = pair_pao_cache();
 
     // Step 1: compute SC-LMP2 pair energies
 #pragma omp parallel for schedule(dynamic, 1)
@@ -672,7 +668,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 
         // ==> Canonicalize PAOs of pair ij <== //
         const auto [X_pao_ij, e_pao_ij] =
-            canonical_pao_ij[ij].first ? canonical_pao_ij[ij] : canonical_paos(ij);
+            canonical_pao_ij[ij].first ? canonical_pao_ij[ij] : canonical_paos(lmopair_to_paos_[ij], F_pao_);
 
         auto K_pao_ij = pair_exchange(i_qa, j_qa, X_pao_ij);
 
@@ -1474,13 +1470,55 @@ void DLPNOCCSD::solve_metric(const SharedMatrix& J_PQ, std::initializer_list<Sha
     }
 }
 
+void DLPNOCCSD::print_memory_line(const std::string& label, size_t words) const {
+    outfile->Printf("    %-52s : %8.3f [GB]\n", label.c_str(), words * sizeof(double) * 1.0e-9);
+}
+
+SparseMap DLPNOCCSD::repeated_domains(const SparseMap& domains, size_t words, bool pairs) const {
+    using Domain = std::vector<int>;
+    std::map<std::reference_wrapper<const Domain>, std::vector<int>, std::less<const Domain>> groups;
+    for (int p = 0; p < domains.size(); ++p) {
+        if (pairs && ij_to_i_j_[p].first > ij_to_i_j_[p].second) continue;
+        groups[domains[p]].push_back(p);
+    }
+    SparseMap repeated;
+    for (auto& [domain, group] : groups) {
+        const size_t n = domain.get().size();
+        if (group.size() < 2 || n * (n + 1) > words) continue;
+        words -= n * (n + 1);
+        repeated.push_back(std::move(group));
+    }
+    return repeated;
+}
+
+std::pair<SharedMatrix, SharedVector> DLPNOCCSD::canonical_paos(const std::vector<int>& paos,
+                                                               const SharedMatrix& F_pao) {
+    return orthocanonicalizer(submatrix_rows_and_cols(*S_pao_, paos, paos),
+                              submatrix_rows_and_cols(*F_pao, paos, paos));
+}
+
+DLPNOCCSD::OrbitalEigenpairs DLPNOCCSD::pair_pao_cache() {
+    const auto repeated = repeated_domains(lmopair_to_paos_, memory_ / (50 * sizeof(double)), true);
+    OrbitalEigenpairs X_pao(lmopair_to_paos_.size());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
+        auto orbitals = canonical_paos(lmopair_to_paos_[repeated[g].front()], F_pao_);
+        for (int ij : repeated[g]) X_pao[ij] = orbitals;
+    }
+    return X_pao;
+}
+
 std::vector<SharedMatrix> DLPNOCCSD::metric_cache(const SparseMap& domains, bool pairs) {
-    auto J_mhalf = [&](int p) {
-        auto J_PQ = submatrix_rows_and_cols(*full_metric_, domains[p], domains[p]);
+    const auto repeated = repeated_domains(domains, memory_ / (50 * sizeof(double)), pairs);
+    std::vector<SharedMatrix> J_mhalf(domains.size());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
+        const auto& ribfs = domains[repeated[g].front()];
+        SharedMatrix J_PQ = submatrix_rows_and_cols(*full_metric_, ribfs, ribfs);
         J_PQ->power(-0.5, 1.0e-14);
-        return J_PQ;
-    };
-    return domain_cache(domains, memory_ / (50 * sizeof(double)), J_mhalf, pairs);
+        for (int p : repeated[g]) J_mhalf[p] = J_PQ;
+    }
+    return J_mhalf;
 }
 
 void DLPNOCCSD::compute_pno_integrals() {
@@ -1569,9 +1607,7 @@ void DLPNOCCSD::compute_pno_integrals() {
         ij_cost_tuple[ij] = std::make_pair(ij, cost);
     }
 
-    std::sort(ij_cost_tuple.begin(), ij_cost_tuple.end(), [&](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
-        return (a.second > b.second);
-    });
+    std::ranges::sort(ij_cost_tuple, std::greater<>{}, &std::pair<int, size_t>::second);
 
     auto J_mhalf_ij = metric_cache(lmopair_to_ribfs_, true);
     std::vector<int> ij_sorted_by_cost(n_lmo_pairs);
@@ -1646,8 +1682,6 @@ void DLPNOCCSD::compute_pno_integrals() {
         SharedMatrix q_vv_partial;
         if (is_strong_pair) q_vv_partial = std::make_shared<Matrix>(naux_ij, npno_ij * npao_v);
         auto Q_uv = std::make_shared<Matrix>(npao_ij, npao_v);
-        auto Q_av = std::make_shared<Matrix>(npno_ij, npao_v);
-        auto Q_ab = std::make_shared<Matrix>(npno_ij, npno_ij);
         std::vector<int> sparse_lmo_list, sparse_pao_list;
         int last_center = -1;
         for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
@@ -1678,16 +1712,14 @@ void DLPNOCCSD::compute_pno_integrals() {
                     (*Q_uv)(u, v) = uv < 0 ? 0.0 : (*qab_[q])(uv, 0);
                 }
             }
-            Q_av->gemm(true, false, 1.0, X_pno_[ij], Q_uv, 0.0);
+            SharedMatrix Q_av = linalg::doublet(X_pno_[ij], Q_uv, true, false);
             if (is_strong_pair)
                 ::memcpy(q_vv_partial->pointer()[q_ij], Q_av->get_pointer(), npno_ij * npao_v * sizeof(double));
             auto Q_av_ij = npao_v == npao_ij ? Q_av : submatrix_cols(*Q_av, pao_ij_idx);
-            Q_ab->gemm(false, false, 1.0, Q_av_ij, X_pno_[ij], 0.0);
+            SharedMatrix Q_ab = linalg::doublet(Q_av_ij, X_pno_[ij]);
             ::memcpy(q_vv->pointer()[q_ij], Q_ab->get_pointer(), npno_ij * npno_ij * sizeof(double));
         }
         Q_uv.reset();
-        Q_av.reset();
-        Q_ab.reset();
 
         auto A_solve = J_mhalf_ij[ij];
         if (!A_solve || is_strong_pair)
@@ -1760,23 +1792,24 @@ void DLPNOCCSD::compute_pno_integrals() {
 
             // Compute (i k_{ij} | a_{ij} b_{kj}) integrals through density-fitting (exchange ordering).
             // K_{ik}^{ab} = (i a_{ij} | k_{ij} b_{kj}), with b transformed from the PAOs to the PNOs of kj.
-            auto K_iakc = [&](int k, int kj, const SharedMatrix& Q_ia) {
-                const auto& paos_kj = lmopair_to_paos_[kj];
-                auto Q_kv = std::make_shared<Matrix>(naux_ij, paos_kj.size());
-                for (int q_ij = 0; q_ij < naux_ij; ++q_ij) {
-                    const int q = lmopair_to_ribfs_[ij][q_ij];
-                    const int centerq = ribasis_->function_to_center(q);
-                    const int k_sparse = riatom_to_lmos_ext_dense_[centerq][k];
-                    const auto& pao_idx = riatom_to_paos_ext_dense_[centerq];
-                    for (int v = 0; v < paos_kj.size(); ++v)
-                        (*Q_kv)(q_ij, v) = (*qia_[q])(k_sparse, pao_idx[paos_kj[v]]);
-                }
-                return linalg::triplet(Q_ia, Q_kv, X_pno_[kj], true, false, false);
-            };
             for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
                 const int k = lmopair_to_lmos_[ij][k_ij];
-                K_iakc_non_proj_[ij][k_ij] = K_iakc(k, i_j_to_ij_[k][j], q_iv_metric);
-                if (i != j) K_iakc_non_proj_[ji][k_ij] = K_iakc(k, i_j_to_ij_[i][k], q_jv_metric);
+                for (int pair : {ij, ji}) {
+                    const int kj = pair == ij ? i_j_to_ij_[k][j] : i_j_to_ij_[i][k];
+                    const auto& Q_ia = pair == ij ? q_iv_metric : q_jv_metric;
+                    const auto& paos_kj = lmopair_to_paos_[kj];
+                    auto Q_kv = std::make_shared<Matrix>(naux_ij, paos_kj.size());
+                    for (int q_ij = 0; q_ij < naux_ij; ++q_ij) {
+                        const int q = lmopair_to_ribfs_[ij][q_ij];
+                        const int centerq = ribasis_->function_to_center(q);
+                        const int k_sparse = riatom_to_lmos_ext_dense_[centerq][k];
+                        const auto& pao_idx = riatom_to_paos_ext_dense_[centerq];
+                        for (int v = 0; v < paos_kj.size(); ++v)
+                            (*Q_kv)(q_ij, v) = (*qia_[q])(k_sparse, pao_idx[paos_kj[v]]);
+                    }
+                    K_iakc_non_proj_[pair][k_ij] = linalg::triplet(Q_ia, Q_kv, X_pno_[kj], true, false, false);
+                    if (i == j) break;
+                }
             }
 
             if (thread == 0) timer_off("DLPNO-CCSD: K_iakc integrals");
@@ -2548,9 +2581,7 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
         ij_cost_tuple[ij] = std::make_pair(ij, cost);
     }
 
-    std::sort(ij_cost_tuple.begin(), ij_cost_tuple.end(), [&](const std::pair<int, size_t>& a, const std::pair<int, size_t>& b) {
-        return (a.second > b.second);
-    });
+    std::ranges::sort(ij_cost_tuple, std::greater<>{}, &std::pair<int, size_t>::second);
 
     std::vector<int> ij_sorted_by_cost(n_lmo_pairs);
 
@@ -3330,19 +3361,6 @@ double DLPNOCCSD::compute_energy() {
             outfile->Printf("    Maximum accepted orbital-rotation step: %7.4f\n", BRUECKNER_MAX_STEP);
         }
 
-        auto publish_brueckner_energy = [&]() {
-            const double bccd_corr = scalar_variable(reference_label + " CORRELATION ENERGY");
-            const double bccd_total = scalar_variable(reference_label + " TOTAL ENERGY");
-
-            set_scalar_variable(brueckner_label + " CORRELATION ENERGY", bccd_corr);
-            set_scalar_variable(brueckner_label + " TOTAL ENERGY", bccd_total);
-            set_scalar_variable("DLPNO-" + brueckner_label + " CORRELATION ENERGY", bccd_corr);
-            set_scalar_variable("DLPNO-" + brueckner_label + " TOTAL ENERGY", bccd_total);
-            set_scalar_variable("CURRENT CORRELATION ENERGY", bccd_corr);
-            set_scalar_variable("CURRENT ENERGY", bccd_total);
-
-        };
-
         while (!brueckner_converged_) {
             outfile->Printf("\n  ==> Brueckner Orbital Optimization Iteration %d <==\n\n", iteration);
 
@@ -3415,7 +3433,15 @@ double DLPNOCCSD::compute_energy() {
 
                 set_scalar_variable("BRUECKNER ITERATIONS", iteration);
                 set_scalar_variable("BRUECKNER REFERENCE RANK", brueckner_reference_rank_);
-                publish_brueckner_energy();
+                const double bccd_corr = scalar_variable(reference_label + " CORRELATION ENERGY");
+                const double bccd_total = scalar_variable(reference_label + " TOTAL ENERGY");
+
+                set_scalar_variable(brueckner_label + " CORRELATION ENERGY", bccd_corr);
+                set_scalar_variable(brueckner_label + " TOTAL ENERGY", bccd_total);
+                set_scalar_variable("DLPNO-" + brueckner_label + " CORRELATION ENERGY", bccd_corr);
+                set_scalar_variable("DLPNO-" + brueckner_label + " TOTAL ENERGY", bccd_total);
+                set_scalar_variable("CURRENT CORRELATION ENERGY", bccd_corr);
+                set_scalar_variable("CURRENT ENERGY", bccd_total);
                 // Continue from the converged reference amplitudes. The
                 // derived hooks run only the remaining higher-rank stages;
                 // none of these stages may rotate the optimized orbitals.
@@ -4047,40 +4073,26 @@ void RO_DLPNOCCSD::estimate_memory() {
         2 * static_cast<size_t>(diis_max_vecs) * diis_vector_words;
     const size_t flattened_diis_buffers = 2 * diis_vector_words;
 
-    auto spatial_pno_memory = [&]() {
-        return spatial_ov + spatial_vv + spatial_vv_non_proj + spatial_vvv +
-               spatial_qo + spatial_qv + spatial_qov + spatial_qvv;
-    };
-    auto overlap_memory = [&]() {
-        return low_memory_overlap_ ? low_overlap_memory : high_overlap_memory;
-    };
-    auto iteration_thread_buffer = [&]() {
-        return q_iteration_thread_buffer +
-               (low_memory_overlap_ ? low_overlap_thread_buffer
-                                    : high_overlap_thread_buffer);
-    };
-    auto transient_iteration_memory = [&]() {
-        const size_t fock_peak =
-            ro_fock_intermediates + q_iteration_thread_buffer * nthreads;
-        const size_t residual_peak =
-            ro_residual_intermediates + iteration_thread_buffer() * nthreads;
-        return std::max({fock_peak, residual_peak, flattened_diis_buffers});
-    };
-    auto memory_integrals = [&]() {
-        // The SROLMP2 cache already exists while the augmented PNO integrals
-        // are transformed; count it conservatively at the augmented rank.
-        return total_df_memory + spatial_pno_memory() + srolmp2_cache +
-               eri_thread_buffer * nthreads;
-    };
-    auto memory_ccsd = [&]() {
-        return total_df_memory + spatial_pno_memory() + overlap_memory() +
-               ro_fixed_storage + diis_history + transient_iteration_memory();
-    };
-
     constexpr double doubles_to_gb = 1.0e-9 * sizeof(double);
     constexpr double bytes_to_gb = 1.0e-9;
 
-    auto print_estimate = [&](bool updated) {
+    const size_t fock_peak = ro_fock_intermediates + q_iteration_thread_buffer * nthreads;
+    const size_t max_words = static_cast<size_t>(0.9 * memory_ / sizeof(double));
+    bool updated = false;
+    while (true) {
+        const size_t spatial_pno_memory = spatial_ov + spatial_vv + spatial_vv_non_proj + spatial_vvv +
+                                          spatial_qo + spatial_qv + spatial_qov + spatial_qvv;
+        const size_t overlap_memory = low_memory_overlap_ ? low_overlap_memory : high_overlap_memory;
+        const size_t iteration_thread_buffer = q_iteration_thread_buffer +
+            (low_memory_overlap_ ? low_overlap_thread_buffer : high_overlap_thread_buffer);
+        const size_t residual_peak = ro_residual_intermediates + iteration_thread_buffer * nthreads;
+        const size_t iteration_peak = std::max({fock_peak, residual_peak, flattened_diis_buffers});
+        // The SROLMP2 cache already exists while the augmented PNO integrals
+        // are transformed; count it conservatively at the augmented rank.
+        const size_t memory_integrals = total_df_memory + spatial_pno_memory + srolmp2_cache +
+                                        eri_thread_buffer * nthreads;
+        const size_t memory_ccsd = total_df_memory + spatial_pno_memory + overlap_memory +
+                                   ro_fixed_storage + diis_history + iteration_peak;
         outfile->Printf("  ==> %sROHF-DLPNO-CCSD Memory Requirements <== \n\n",
                         updated ? "(Updated) " : "");
         outfile->Printf("    *** Spin-Independent Spatial Quantities ***\n");
@@ -4116,69 +4128,54 @@ void RO_DLPNOCCSD::estimate_memory() {
         outfile->Printf("    T1-transformed spin DF blocks : %8.3f [GB]\n",
                         ro_transformed_df * doubles_to_gb);
         outfile->Printf("    PNO overlaps                  : %8.3f [GB]\n",
-                        overlap_memory() * doubles_to_gb);
+                        overlap_memory * doubles_to_gb);
         outfile->Printf("    DIIS history (maximum)        : %8.3f [GB]\n\n",
                         diis_history * doubles_to_gb);
 
         outfile->Printf("    Maximum ERI buffer per thread : %8.3f [GB]\n",
                         eri_thread_buffer * doubles_to_gb);
         outfile->Printf("    Maximum CC buffer per thread  : %8.3f [GB]\n",
-                        iteration_thread_buffer() * doubles_to_gb);
+                        iteration_thread_buffer * doubles_to_gb);
         outfile->Printf("    Total Memory Required (ERIs)  : %8.3f [GB]\n",
-                        memory_integrals() * doubles_to_gb);
+                        memory_integrals * doubles_to_gb);
         outfile->Printf("    Total Memory Required (RCCSD) : %8.3f [GB]\n",
-                        memory_ccsd() * doubles_to_gb);
+                        memory_ccsd * doubles_to_gb);
         outfile->Printf("    Total Memory Given            : %8.3f [GB]\n\n",
                         memory_ * bytes_to_gb);
-    };
 
-    print_estimate(false);
-
-    auto memory_exceeded = [&]() {
-        return std::max(memory_ccsd(), memory_integrals()) * sizeof(double) >
-               0.9 * memory_;
-    };
-    bool memory_changed = false;
-
-    if (toggle_memory_ && !low_memory_overlap_ && memory_exceeded()) {
-        const size_t high_memory_requirement =
-            std::max(memory_ccsd(), memory_integrals());
-        low_memory_overlap_ = true;
-        const size_t low_memory_requirement =
-            std::max(memory_ccsd(), memory_integrals());
-        if (low_memory_requirement < high_memory_requirement) {
-            outfile->Printf("  Required memory exceeds 90%% of available memory.\n");
-            outfile->Printf(
-                "    Switching to semi-direct low-memory PNO overlaps...\n\n");
-            memory_changed = true;
-        } else {
+        const size_t required_memory = std::max(memory_ccsd, memory_integrals);
+        if (!toggle_memory_ || required_memory <= max_words) break;
+        if (!low_memory_overlap_) {
             // For very small pair spaces, the semi-direct per-thread buffer
             // can exceed the stored general-overlap blocks.
-            low_memory_overlap_ = false;
+            const size_t low_residual_peak = ro_residual_intermediates +
+                (q_iteration_thread_buffer + low_overlap_thread_buffer) * nthreads;
+            const size_t low_memory_ccsd = memory_ccsd - overlap_memory - iteration_peak + low_overlap_memory +
+                std::max({fock_peak, low_residual_peak, flattened_diis_buffers});
+            if (std::max(low_memory_ccsd, memory_integrals) < required_memory) {
+                outfile->Printf("  Required memory exceeds 90%% of available memory.\n");
+                outfile->Printf(
+                    "    Switching to semi-direct low-memory PNO overlaps...\n\n");
+                low_memory_overlap_ = true;
+                updated = true;
+                continue;
+            }
         }
-    }
-
-    if (toggle_memory_ && !write_qia_pno_ && memory_exceeded()) {
-        outfile->Printf("  Required memory still exceeds 90%% of available memory.\n");
-        outfile->Printf("    Writing (Q_{ij}|m_{ij} a_{ij}) tensors to disk...\n\n");
-        write_qia_pno_ = true;
-        spatial_qov = 0;
-        memory_changed = true;
-    }
-
-    if (toggle_memory_ && !write_qab_pno_ && memory_exceeded()) {
-        outfile->Printf("  Required memory still exceeds 90%% of available memory.\n");
-        outfile->Printf("    Writing (Q_{ij}|a_{ij} b_{ij}) tensors to disk...\n\n");
-        write_qab_pno_ = true;
-        spatial_qvv = 0;
-        memory_changed = true;
-    }
-
-    if (memory_changed) print_estimate(true);
-
-    if (toggle_memory_ && memory_exceeded()) {
-        throw PSIEXCEPTION(
-            "Too little memory given for the spin-resolved ROHF-DLPNO-CCSD algorithm!");
+        if (!write_qia_pno_) {
+            outfile->Printf("  Required memory still exceeds 90%% of available memory.\n");
+            outfile->Printf("    Writing (Q_{ij}|m_{ij} a_{ij}) tensors to disk...\n\n");
+            write_qia_pno_ = true;
+            spatial_qov = 0;
+        } else if (!write_qab_pno_) {
+            outfile->Printf("  Required memory still exceeds 90%% of available memory.\n");
+            outfile->Printf("    Writing (Q_{ij}|a_{ij} b_{ij}) tensors to disk...\n\n");
+            write_qab_pno_ = true;
+            spatial_qvv = 0;
+        } else {
+            throw PSIEXCEPTION(
+                "Too little memory given for the spin-resolved ROHF-DLPNO-CCSD algorithm!");
+        }
+        updated = true;
     }
 
     outfile->Printf("    Using %s-memory PNO overlap algorithm...\n\n",
@@ -4222,12 +4219,7 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
     }
 
     for (auto& block : sromp2_pair_energies_) block.assign(n_lmo_pairs, 0.0);
-    auto canonical_paos = [&](int ij) {
-        const auto& domain = lmopair_to_paos_[ij];
-        return orthocanonicalizer(submatrix_rows_and_cols(*S_pao_, domain, domain),
-                                 submatrix_rows_and_cols(*F_pao_, domain, domain));
-    };
-    auto canonical_pao_ij = domain_cache(lmopair_to_paos_, memory_ / (50 * sizeof(double)), canonical_paos, true);
+    auto canonical_pao_ij = pair_pao_cache();
 
     std::vector<double> e_ijs(n_lmo_pairs, 0.0);
 
@@ -4261,7 +4253,7 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
         C_DGESV_wrapper(A_solve, i_qa);
         // ==> Canonicalize PAOs of pair ij <== //
         const auto [X_pao_ij, e_pao_ij] =
-            canonical_pao_ij[ij].first ? canonical_pao_ij[ij] : canonical_paos(ij);
+            canonical_pao_ij[ij].first ? canonical_pao_ij[ij] : canonical_paos(lmopair_to_paos_[ij], F_pao_);
 
         auto K_pao_ij = pair_exchange(i_qa, j_qa, X_pao_ij);
 
@@ -4274,8 +4266,10 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
             }
         }
 
-        auto set_ordered_components = [&](int pair, int occ1, int occ2,
-                                          const SharedMatrix& K, const SharedMatrix& T) {
+        for (int pair : {ij, ji}) {
+            const auto& [occ1, occ2] = ij_to_i_j_[pair];
+            SharedMatrix K = pair == ij ? K_pao_ij : K_pao_ij->transpose();
+            SharedMatrix T = pair == ij ? T_pao_ij : T_pao_ij->transpose();
             double e_aa = 0.0;
             if (occ1 != occ2) {
                 auto L = K->clone();
@@ -4291,12 +4285,9 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
             sromp2_pair_energies_[static_cast<int>(DoubleSpinCase::AB)][pair] = e_ab;
             sromp2_pair_energies_[static_cast<int>(DoubleSpinCase::BB)][pair] = e_bb;
             e_ijs[pair] = e_aa + e_ab + e_bb;
-        };
-
-        set_ordered_components(ij, i, j, K_pao_ij, T_pao_ij);
-        if (i < j) {
-            set_ordered_components(ji, j, i, K_pao_ij->transpose(), T_pao_ij->transpose());
-        } else {
+            if (i == j) break;
+        }
+        if (i == j) {
             // ROHF Brillouin conditions apply to the spin-adapted orbital
             // rotations, not necessarily to Fa(ia) and Fb(ia) separately.
             // Assign their second-order f(ia)t(i,a) contribution to the
@@ -4430,9 +4421,10 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
     const int n_lmo_pairs = ij_to_i_j_.size();
     const double threshold = crude ? T_CUT_PAIRS_MP2_ : T_CUT_PAIRS_;
 
-    auto spatial_pair_survives = [&](int ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
-        if (i == j || (!crude && brueckner_orbs_)) return true;
+    std::vector<bool> keep_pair(n_lmo_pairs);
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        keep_pair[ij] = i == j || (!crude && brueckner_orbs_);
         const int ji = ij_to_ji_[ij];
         // A spatial pair is discarded if and only if AA, AB/BA, and BB all
         // fail.  Inspecting both ordered orientations makes the decision
@@ -4443,11 +4435,11 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
             const int ds = static_cast<int>(spin);
             if (std::fabs(sromp2_pair_energies_[ds][ij]) >= threshold ||
                 std::fabs(sromp2_pair_energies_[ds][ji]) >= threshold) {
-                return true;
+                keep_pair[ij] = true;
+                break;
             }
         }
-        return false;
-    };
+    }
 
     if constexpr (crude) {
         std::vector<std::vector<int>> i_j_to_ij_new(naocc, std::vector<int>(naocc, -1));
@@ -4457,7 +4449,7 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
 
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             auto &[i, j] = ij_to_i_j_[ij];
-            if (spatial_pair_survives(ij)) {
+            if (keep_pair[ij]) {
                 i_j_to_ij_new[i][j] = ij_to_i_j_new.size();
                 ij_to_i_j_new.emplace_back(i, j);
             } else {
@@ -4480,7 +4472,7 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
 
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             auto &[i, j] = ij_to_i_j_[ij];
-            if (spatial_pair_survives(ij)) {
+            if (keep_pair[ij]) {
                 i_j_to_ij_strong_[i][j] = ij_to_i_j_strong_.size();
                 ij_to_i_j_strong_.emplace_back(i, j);
             } else {
@@ -5915,7 +5907,7 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
             for (SpinCase sigma : singles_spin_cases) {
                 const int s = static_cast<int>(sigma);
                 Qab_t1[s] = qab_ij[q_ij]->clone();
-                Qab_t1[s]->gemm(true, false, -1.0, T_n_ij_spin_[s][ij], qma_ij[q_ij], 1.0);
+                Qab_t1[s]->subtract(linalg::doublet(T_n_ij_spin_[s][ij], qma_ij[q_ij], true, false));
                 matrix_spin_enforcer_vv(Qab_t1[s], sigma);
             }
             for (DoubleSpinCase double_sigma : doubles_spin_cases) {

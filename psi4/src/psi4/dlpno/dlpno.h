@@ -42,7 +42,7 @@
 #include <cstddef>
 #include <functional>
 #include <limits>
-#include <map>
+#include <cmath>
 #include <array>
 #include <string>
 #include <tuple>
@@ -63,6 +63,10 @@ class Localizer;
 namespace dlpno {
 
 enum class DLPNOMethod { MP2, CCSD, CCSD_T, CCSDT, CCSDT_Q, CCSDTQ };
+
+inline bool compare_pair_energy(const std::pair<int, double>& a, const std::pair<int, double>& b) {
+    return std::fabs(a.second) > std::fabs(b.second);
+}
 
 /// Flatten an occupied-orbital triplet into a dense, size-safe lookup key.
 /// Shared by the triples and quadruples implementations so unity builds do not
@@ -491,13 +495,16 @@ class DLPNOMP2 : public DLPNO {
 class PSI_API DLPNOCCSD : public DLPNO {
    protected:
     using TripletMatrices = std::array<SharedMatrix, 3>;
-    /// TNO coefficients before the Fock rotation and the corresponding density eigenvalues.
-    using TNOEigenpairs = std::vector<std::pair<SharedMatrix, SharedVector>>;
+    /// PAO coefficients and energies, or TNO coefficients before Fock rotation and density eigenvalues.
+    using OrbitalEigenpairs = std::vector<std::pair<SharedMatrix, SharedVector>>;
+    /// Transform each of the three virtual indices with the same orbital overlap.
+    SharedMatrix matmul_3d(SharedMatrix A, SharedMatrix X, int dim_old, int dim_new);
+    virtual SharedMatrix tno_pair_density(int ij);
     void build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_i_j_k, const SparseMap& lmotriplet_to_paos,
                      const SharedMatrix& F_pao, int nsomo, size_t words,
-                     const std::function<SharedMatrix(int)>& build_pair_density,
-                     const std::function<double(int)>& tno_cutoff, TNOEigenpairs* tno_cache,
+                     const std::vector<double>& tno_cutoff, OrbitalEigenpairs* tno_cache,
                      std::vector<SharedMatrix>& X_tno, std::vector<SharedVector>& e_tno);
+    void print_memory_line(const std::string& label, size_t words) const;
     void release_df_integrals();
     void solve_metric(const SharedMatrix& metric, std::initializer_list<SharedMatrix*> blocks);
     std::vector<SharedMatrix> metric_cache(const SparseMap& domains, bool pairs);
@@ -511,10 +518,12 @@ class PSI_API DLPNOCCSD : public DLPNO {
         // Projected left amplitudes are supplied only for asymmetric triples.
         TripletMatrices lambda1, lambda2;
         std::array<std::vector<SharedMatrix>, 3> lambda_pl;
+        // T_pl[p][spin_q][l] carries the spins of p and q for the (jl|ka) contraction.
+        std::array<std::array<std::vector<SharedMatrix>, 2>, 3> T_pl;
         std::pair<double, double> energy(
             double focc, const TripletMatrices& T1, const TripletMatrices& T2, const TripletMatrices& K,
             const TripletMatrices& Fov, const std::array<SharedVector, 3>& eps, const std::array<int, 3>& spin,
-            const std::array<int, 3>& nvir, const std::function<SharedMatrix(int, int, int)>& pair) const;
+            const std::array<int, 3>& nvir) const;
     };
     CoulombTNO prepare_coulomb_tno(const std::vector<int>& domain, const SharedMatrix& X_tno, const SharedMatrix& metric,
                                    const TripletMatrices& q_pao, const TripletMatrices& q_oo, const SharedMatrix& q_vv,
@@ -643,31 +652,10 @@ class PSI_API DLPNOCCSD : public DLPNO {
     SharedMatrix S_PNO(const int ij, const int mn);
     void project_pno_row(int ij, const std::vector<std::pair<int, SharedMatrix*>>& overlaps) const;
 
-    // Cache only repeated ordered domains. The caller supplies the uncached fallback.
-    template <typename Build>
-    auto domain_cache(const SparseMap& domains, size_t words, Build build, bool pairs = false) const {
-        std::vector<decltype(build(0))> cache(domains.size());
-        auto less = [&](int a, int b) { return domains[a] < domains[b]; };
-        std::map<int, std::vector<int>, decltype(less)> groups(less);
-        for (int p = 0; p < domains.size(); ++p) {
-            if (pairs && ij_to_i_j_[p].first > ij_to_i_j_[p].second) continue;
-            groups[p].push_back(p);
-        }
-        std::vector<const std::vector<int>*> repeated;
-        for (const auto& [p, group] : groups) {
-            const size_t n = domains[p].size();
-            if (group.size() < 2 || n * (n + 1) > words) continue;
-            words -= n * (n + 1);
-            repeated.push_back(&group);
-        }
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
-            const auto& group = *repeated[g];
-            auto block = build(group.front());
-            for (int p : group) cache[p] = block;
-        }
-        return cache;
-    }
+    /// Cache only repeated ordered domains within the memory budget. The caller builds uncached blocks.
+    SparseMap repeated_domains(const SparseMap& domains, size_t words, bool pairs) const;
+    std::pair<SharedMatrix, SharedVector> canonical_paos(const std::vector<int>& paos, const SharedMatrix& F_pao);
+    OrbitalEigenpairs pair_pao_cache();
     /// Encapsulates the reading in of (Q_{ij}|m_{ij} a_{ij}) integrals (regardless of core or disk)
     std::vector<SharedMatrix> QIA_PNO(const int ij);
     /// Encapsulates the reading in of (Q_{ij}|a_{ij} b_{ij}) integrals (regardless of core or disk)
@@ -773,6 +761,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
 class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
    protected:
+    SharedMatrix tno_pair_density(int ij) override;
     using SpinPairMatrixBlocks = std::array<std::array<std::vector<SharedMatrix>, 2>, 2>;
     using SpinPairEnergies = std::array<std::vector<double>, 3>;
 
@@ -937,12 +926,10 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     /// Create sparsity maps for triples
     void triples_sparsity(bool prescreening);
     /// Create TNOs (Triplet Natural Orbitals) for DLPNO-(T)
-    void tno_transform(double tno_tolerance, bool use_tuple_cutoffs = false, TNOEigenpairs* tno_cache = nullptr);
+    void tno_transform(double tno_tolerance, bool use_tuple_cutoffs = false, OrbitalEigenpairs* tno_cache = nullptr);
     /// Sort triplets to split between "strong" and "weak" triplets (for (T) iterations)
     void sort_triplets(double e_total);
 
-    /// A helper function to transform triples-like tensor
-    SharedMatrix matmul_3d(SharedMatrix A, SharedMatrix X, int dim_old, int dim_new);
     /// Returns a symmetrized version of a triples-like tensor (in i <= j <= k ordering)
     SharedMatrix triples_permuter(const SharedMatrix& X, int i, int j, int k, bool reverse=false);
     /// compute (T) iteration energy (Jiang Eq. 53)
@@ -1018,9 +1005,11 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     double e_lccsd_t_ro_ = 0.0;
     double E_T_ro_ = 0.0;
 
+    SharedMatrix project_T2(int ijk, int p, int q, SpinCase spin_p, SpinCase spin_q,
+                            std::unordered_map<size_t, SharedMatrix>& T2_tno);
     void ro_triples_sparsity(bool prescreening);
     void ro_sort_triplets(double E_T0);
-    void ro_tno_transform(double tno_tolerance, TNOEigenpairs* tno_cache = nullptr);
+    void ro_tno_transform(double tno_tolerance, OrbitalEigenpairs* tno_cache = nullptr);
     void ro_estimate_memory();
     size_t ro_triples_fixed_memory() const;
     size_t ro_triples_init_workspace(bool correct_tno = false) const;
@@ -1031,7 +1020,6 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     double compute_ro_t_iteration_energy();
     double ro_lccsd_t_iterations();
 
-    SharedMatrix ro_matmul_3d(SharedMatrix A, SharedMatrix X, int dim_old, int dim_new);
     SharedMatrix ro_triples_permuter(const SharedMatrix& X, TripleSpinCase spin, int i, int j, int k);
     void triples_spin_enforcer(SharedMatrix& X, TripleSpinCase spin, int i, int j, int k);
 
