@@ -417,6 +417,8 @@ class DLPNO : public Wavefunction {
     /// and LMO sparsity are used to construct domains of PAOs, RI basis functions, and orbital
     /// basis functions for each LMO. These domains are necessary for efficient evaluation of
     /// three-index integrals.
+    SharedMatrix lmo_populations_;  ///< Rebuilt with each new set of localized orbitals
+    SharedMatrix lmo_populations(bool ro_triples = false) const;
     void prep_sparsity(bool initial, bool final);
 
     /// Compute the auxiliary metric
@@ -622,6 +624,33 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     /// Returns the appropriate overlap matrix given two LMO pairs
     SharedMatrix S_PNO(const int ij, const int mn);
+    void project_pno_row(int ij, const std::vector<std::pair<int, SharedMatrix*>>& targets) const;
+
+    // Cache only repeated ordered domains. The caller supplies the uncached fallback.
+    template <typename Build>
+    auto domain_cache(const SparseMap& domains, size_t words, Build build, bool pairs = false) const {
+        std::vector<decltype(build(0))> cache(domains.size());
+        auto less = [&](int a, int b) { return domains[a] < domains[b]; };
+        std::map<int, std::vector<int>, decltype(less)> groups(less);
+        for (int p = 0; p < domains.size(); ++p) {
+            if (pairs && ij_to_i_j_[p].first > ij_to_i_j_[p].second) continue;
+            groups[p].push_back(p);
+        }
+        std::vector<const std::vector<int>*> repeated;
+        for (const auto& [p, group] : groups) {
+            const size_t n = domains[p].size();
+            if (group.size() < 2 || n * (n + 1) > words) continue;
+            words -= n * (n + 1);
+            repeated.push_back(&group);
+        }
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
+            const auto& group = *repeated[g];
+            auto block = build(group.front());
+            for (int p : group) cache[p] = block;
+        }
+        return cache;
+    }
     /// Encapsulates the reading in of (Q_{ij}|m_{ij} a_{ij}) integrals (regardless of core or disk)
     std::vector<SharedMatrix> QIA_PNO(const int ij);
     /// Encapsulates the reading in of (Q_{ij}|a_{ij} b_{ij}) integrals (regardless of core or disk)

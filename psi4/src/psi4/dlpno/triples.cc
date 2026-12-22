@@ -260,46 +260,15 @@ void DLPNOCCSD_T::triples_sparsity(bool prescreening) {
     // => Local density fitting domains <= //
 
     SparseMap lmo_to_ribfs(naocc);
-    SparseMap lmo_to_riatoms(naocc);
+
 
     double t_cut_mkn_triples = (prescreening) ? options_.get_double("T_CUT_MKN_TRIPLES_PRE") : options_.get_double("T_CUT_MKN_TRIPLES");
 
-    for (size_t i = 0; i < naocc; ++i) {
-        // atomic mulliken populations for this orbital
-        std::vector<double> mkn_pop(natom, 0.0);
-
-        auto P_i = reference_wavefunction_->S()->clone();
-
-        for (size_t u = 0; u < nbf; u++) {
-            P_i->scale_row(0, u, C_lmo_->get(u, i));
-            P_i->scale_column(0, u, C_lmo_->get(u, i));
-        }
-
-        for (size_t u = 0; u < nbf; u++) {
-            int centerU = basisset_->function_to_center(u);
-            double p_uu = P_i->get(u, u);
-
-            for (size_t v = 0; v < nbf; v++) {
-                int centerV = basisset_->function_to_center(v);
-                double p_vv = P_i->get(v, v);
-
-                // off-diag pops (p_uv) split between u and v prop to diag pops
-                double p_uv = P_i->get(u, v);
-                double p_diag_sum = p_uu + p_vv;
-                // Symmetry-exact orbitals can have C_ui = C_vi = 0. In that
-                // case p_uv is also zero and the limiting contribution is
-                // zero; avoid contaminating the atomic population with 0/0.
-                if (p_diag_sum == 0.0) continue;
-                mkn_pop[centerU] += p_uv * (p_uu / p_diag_sum);
-                mkn_pop[centerV] += p_uv * (p_vv / p_diag_sum);
-            }
-        }
-
+    for (int i = 0; i < naocc; ++i) {
+        const double* mkn_pop = lmo_populations_->pointer()[i];
         // if non-zero mulliken pop on atom, include atom in the LMO's fitting domain
         for (size_t a = 0; a < natom; a++) {
             if (fabs(mkn_pop[a]) > t_cut_mkn_triples) {
-                lmo_to_riatoms[i].push_back(a);
-
                 // each atom's aux orbitals are all-or-nothing for each LMO
                 for (int u : atom_to_ribf_[a]) {
                     lmo_to_ribfs[i].push_back(u);
@@ -343,9 +312,8 @@ void DLPNOCCSD_T::triples_sparsity(bool prescreening) {
         std::tie(i, j, k) = ijk_to_i_j_k_[ijk];
 
         lmotriplet_to_ribfs_[ijk] = merge_lists(lmo_to_ribfs[i], merge_lists(lmo_to_ribfs[j], lmo_to_ribfs[k]));
-        for (int l = 0; l < naocc; ++l) {
-            int il = i_j_to_ij_[i][l], jl = i_j_to_ij_[j][l], kl = i_j_to_ij_[k][l];
-            if (il != -1 && jl != -1 && kl != -1) lmotriplet_to_lmos_[ijk].push_back(l);
+        for (int l : lmopair_to_lmos_[i_j_to_ij_[i][j]]) {
+            if (i_j_to_ij_[k][l] != -1) lmotriplet_to_lmos_[ijk].push_back(l);
         }
         lmotriplet_to_paos_[ijk] = merge_lists(lmo_to_paos[i], merge_lists(lmo_to_paos[j], lmo_to_paos[k]));
     }
@@ -1565,6 +1533,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
     std::vector<double> e_ijk_old(n_lmo_triplets, 0.0);
 
     // Sort Triplets by the approximate number of operations (for maximal parallel efficiency)
+    SparseMap neighbors(n_lmo_triplets);
     std::vector<std::pair<int, size_t>> ijk_cost_tuple(n_lmo_triplets);
 
 #pragma omp parallel for
@@ -1574,31 +1543,35 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
 
         size_t cost = 0;
 
+        // A replacement must complete at least one of the three pairs.
+        neighbors[ijk] = merge_lists(lmopair_to_lmos_[i_j_to_ij_[i][j]],
+                                    merge_lists(lmopair_to_lmos_[i_j_to_ij_[i][k]],
+                                                lmopair_to_lmos_[i_j_to_ij_[j][k]]));
         // Compute the cost of the TNO projections per triple
-        for (int l = 0; l < naocc; ++l) {
+        for (int l : neighbors[ijk]) {
             const size_t ijl_dense = triplet_key(i, j, l, naocc);
             const size_t ilk_dense = triplet_key(i, l, k, naocc);
             const size_t ljk_dense = triplet_key(l, j, k, naocc);
 
             if (l != k && i_j_k_to_ijk_.count(ijl_dense) && std::fabs((*F_lmo_)(l, k)) >= F_CUT) {
                 int ijl = i_j_k_to_ijk_[ijl_dense];
-                cost += n_tno_[ijk] * n_tno_[ijk] * n_tno_[ijk] * n_tno_[ijl];
-                cost += n_tno_[ijk] * n_tno_[ijk] * n_tno_[ijl] * n_tno_[ijl];
-                cost += n_tno_[ijk] * n_tno_[ijl] * n_tno_[ijl] * n_tno_[ijl];
+                cost += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ijk] * n_tno_[ijk] * n_tno_[ijl];
+                cost += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ijk] * n_tno_[ijl] * n_tno_[ijl];
+                cost += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ijl] * n_tno_[ijl] * n_tno_[ijl];
             }
 
             if (l != j && i_j_k_to_ijk_.count(ilk_dense) && std::fabs((*F_lmo_)(l, j)) >= F_CUT) {
                 int ilk = i_j_k_to_ijk_[ilk_dense];
-                cost += n_tno_[ijk] * n_tno_[ijk] * n_tno_[ijk] * n_tno_[ilk];
-                cost += n_tno_[ijk] * n_tno_[ijk] * n_tno_[ilk] * n_tno_[ilk];
-                cost += n_tno_[ijk] * n_tno_[ilk] * n_tno_[ilk] * n_tno_[ilk];
+                cost += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ijk] * n_tno_[ijk] * n_tno_[ilk];
+                cost += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ijk] * n_tno_[ilk] * n_tno_[ilk];
+                cost += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ilk] * n_tno_[ilk] * n_tno_[ilk];
             }
 
             if (l != i && i_j_k_to_ijk_.count(ljk_dense) && std::fabs((*F_lmo_)(l, i)) >= F_CUT) {
                 int ljk = i_j_k_to_ijk_[ljk_dense];
-                cost += n_tno_[ijk] * n_tno_[ijk] * n_tno_[ijk] * n_tno_[ljk];
-                cost += n_tno_[ijk] * n_tno_[ijk] * n_tno_[ljk] * n_tno_[ljk];
-                cost += n_tno_[ijk] * n_tno_[ljk] * n_tno_[ljk] * n_tno_[ljk];
+                cost += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ijk] * n_tno_[ijk] * n_tno_[ljk];
+                cost += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ijk] * n_tno_[ljk] * n_tno_[ljk];
+                cost += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ljk] * n_tno_[ljk] * n_tno_[ljk];
             }
         }
 
@@ -1637,7 +1610,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
 
             // S integrals
             std::vector<int> triplet_ext_domain;
-            for (int l = 0; l < naocc; ++l) {
+            for (int l : neighbors[ijk]) {
                 const size_t ijl_dense = triplet_key(i, j, l, naocc);
                 const size_t ilk_dense = triplet_key(i, l, k, naocc);
                 const size_t ljk_dense = triplet_key(l, j, k, naocc);
@@ -1707,7 +1680,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
 
             // This inner loop performs the operation
             // R_{ijk}^{abc} += - f_{il} t_{ljk}^{abc} - f_{jl} t_{ilk}^{abc} - f_{kl} t_{ijl}^{abc}
-            for (int l = 0; l < naocc; l++) {
+            for (int l : neighbors[ijk]) {
                 const size_t ijl_dense = triplet_key(i, j, l, naocc);
                 if (l != k && i_j_k_to_ijk_.count(ijl_dense) && std::fabs((*F_lmo_)(l, k)) >= F_CUT) {
                     int ijl = i_j_k_to_ijk_[ijl_dense];

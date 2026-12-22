@@ -168,6 +168,19 @@ std::vector<SharedMatrix> DLPNOCCSD::QAB_PNO(const int ij) {
     }
 }
 
+// Jiang Eq. 65. Transform the common side once over the union of the requested columns.
+void DLPNOCCSD::project_pno_row(int ij, const std::vector<std::pair<int, SharedMatrix*>>& targets) const {
+    if (targets.empty()) return;
+    std::vector<int> domain;
+    for (const auto& [mn, block] : targets) domain = merge_lists(domain, lmopair_to_paos_[mn]);
+    auto S = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], domain);
+    auto S_ij = linalg::doublet(X_pno_[ij], S, true, false);
+    for (const auto& [mn, block] : targets) {
+        auto S_mn = submatrix_cols(*S_ij, index_list(domain, lmopair_to_paos_[mn]));
+        *block = linalg::doublet(S_mn, X_pno_[mn]);
+    }
+}
+
 void DLPNOCCSD::compute_pno_overlaps() {
 
     const int naocc = i_j_to_ij_.size();
@@ -188,7 +201,7 @@ void DLPNOCCSD::compute_pno_overlaps() {
 
         S_pno_ij_kj_[ij].resize(naocc);
 
-        const int npno_ij = n_pno_[ij];
+        std::vector<std::pair<int, SharedMatrix*>> targets;
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
 
         for (int k = 0; k < naocc; ++k) {
@@ -196,11 +209,13 @@ void DLPNOCCSD::compute_pno_overlaps() {
 
             if (kj == -1) continue;
 
-            S_pno_ij_kj_[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kj]);
-            S_pno_ij_kj_[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_kj_[ij][k], X_pno_[kj], true, false, false);
+            targets.emplace_back(kj, &S_pno_ij_kj_[ij][k]);
         }
 
-        if (i > j) continue;
+        if (i > j) {
+            project_pno_row(ij, targets);
+            continue;
+        }
 
         S_pno_ij_nn_[ij].resize(naocc);
 
@@ -208,8 +223,7 @@ void DLPNOCCSD::compute_pno_overlaps() {
             int k = lmopair_to_lmos_[ij][k_ij];
             int kk = i_j_to_ij_[k][k];
 
-            S_pno_ij_nn_[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kk]);
-            S_pno_ij_nn_[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_nn_[ij][k], X_pno_[kk], true, false, false);
+            targets.emplace_back(kk, &S_pno_ij_nn_[ij][k]);
         }
 
         if (!low_memory_overlap_) {
@@ -224,10 +238,10 @@ void DLPNOCCSD::compute_pno_overlaps() {
                 if (i == m || i == n || j == m || j == n || m == n) continue;
                 if (mn == -1 || m_ij > n_ij) continue;
 
-                S_pno_ij_mn_[ij][mn_ij] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[mn]);
-                S_pno_ij_mn_[ij][mn_ij] = linalg::triplet(X_pno_[ij], S_pno_ij_mn_[ij][mn_ij], X_pno_[mn], true, false, false);
+                targets.emplace_back(mn, &S_pno_ij_mn_[ij][mn_ij]);
             }
         }
+        project_pno_row(ij, targets);
     }
 }
 
@@ -542,6 +556,24 @@ double DLPNOCCSD::compute_mp2_singles_energy(int i, const SharedMatrix& X_virtua
     return energy;
 }
 
+// Only the selected rows and columns enter the pair energy test (Jiang Eq. 61).
+// Grow the transformed prefix geometrically and add each new row and column once.
+static double pno_energy_increment(int a, const std::vector<int>& previous, const SharedMatrix& X,
+                                   const SharedMatrix& K, const SharedMatrix& U, SharedMatrix& K_pno,
+                                   SharedMatrix& U_pno) {
+    if (!K_pno || a >= K_pno->ncol()) {
+        Dimension zero(1), end(1);
+        end.fill(std::min<int>(X->ncol(), std::max(16, 2 * (a + 1))));
+        auto selected = X->get_block({zero, X->rowspi()}, {zero, end});
+        K_pno = linalg::triplet(selected, K, selected, true, false, false);
+        U_pno = linalg::triplet(selected, U, selected, true, false, false);
+    }
+    double energy = (*K_pno)(a, a) * (*U_pno)(a, a);
+    for (int b : previous)
+        energy += (*K_pno)(a, b) * (*U_pno)(a, b) + (*K_pno)(b, a) * (*U_pno)(b, a);
+    return energy;
+}
+
 template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     /*
         If crude, runs semicanonical (non-iterative) MP2
@@ -577,6 +609,13 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         de_pno_.resize(n_lmo_pairs);
     }
 
+    auto canonical_paos = [&](int ij) {
+        const auto& domain = lmopair_to_paos_[ij];
+        return orthocanonicalizer(submatrix_rows_and_cols(*S_pao_, domain, domain),
+                                 submatrix_rows_and_cols(*F_pao_, domain, domain));
+    };
+    auto frames = domain_cache(lmopair_to_paos_, memory_ / (50 * sizeof(double)), canonical_paos, true);
+
     // Step 1: compute SC-LMP2 pair energies
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -611,22 +650,17 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         auto A_solve = submatrix_rows_and_cols(*full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
         C_DGESV_wrapper(A_solve, i_qa);
 
-        auto K_pao_ij = linalg::doublet(i_qa, j_qa, true, false);
+        const auto [X_pao_ij, e_pao_ij] = frames[ij].first ? frames[ij] : canonical_paos(ij);
 
-        //                                      //
-        // ==> Canonicalize PAOs of pair ij <== //
-        //                                      //
-
-        auto S_pao_ij = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-        auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-
-        SharedMatrix X_pao_ij;  // canonical transformation of this domain's PAOs to
-        SharedVector e_pao_ij;  // energies of the canonical PAOs
-        std::tie(X_pao_ij, e_pao_ij) = orthocanonicalizer(S_pao_ij, F_pao_ij);
-
-        S_pao_ij = linalg::triplet(X_pao_ij, S_pao_ij, X_pao_ij, true, false, false);
-        F_pao_ij = linalg::triplet(X_pao_ij, F_pao_ij, X_pao_ij, true, false, false);
-        K_pao_ij = linalg::triplet(X_pao_ij, K_pao_ij, X_pao_ij, true, false, false);
+        // Form X^T (i_qa^T j_qa) X in the lower-cost order.
+        const size_t m = npao_ij, q = naux_ij, d = X_pao_ij->ncol();
+        SharedMatrix K_pao_ij;
+        if (q * d * (2 * m + d) < m * (q * m + m * d + d * d)) {
+            K_pao_ij = linalg::doublet(linalg::doublet(i_qa, X_pao_ij), linalg::doublet(j_qa, X_pao_ij), true, false);
+        } else {
+            auto K_ij = linalg::doublet(i_qa, j_qa, true, false);
+            K_pao_ij = linalg::triplet(X_pao_ij, K_ij, X_pao_ij, true, false, false);
+        }
 
         // number of PAOs in the domain after removing linear dependencies
         int npao_can_ij = X_pao_ij->ncol();
@@ -690,14 +724,15 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 
             int nvir_ij_final = 0;
             std::vector<int> a_curr;
-            auto K_pno_init = linalg::triplet(X_pno_ij, K_pao_ij, X_pno_ij, true, false, false);
-            auto Tt_pno_init = linalg::triplet(X_pno_ij, Tt_pao_ij, X_pno_ij, true, false, false);
+            SharedMatrix K_pno_init, Tt_pno_init;
+            double pending = 0.0;
 
             for (size_t a = 0; a < nvir_ij; ++a) {
                 if (fabs(pno_occ.get(a)) >= t_cut_scale * T_CUT_PNO_MP2_ || occ_pno / occ_total < T_CUT_TRACE_MP2_ ||
                         std::fabs(e_pno) < T_CUT_ENERGY_MP2_ * std::fabs(e_ij_doubles_initial) || a < MIN_PNOS) {
-                    // Energy criteria
-                    e_pno = submatrix_rows_and_cols(*K_pno_init, a_curr, a_curr)->vector_dot(submatrix_rows_and_cols(*Tt_pno_init, a_curr, a_curr));
+                    // The initial selector tests the energy one retained orbital behind.
+                    e_pno += pending;
+                    pending = pno_energy_increment(a, a_curr, X_pno_ij, K_pao_ij, Tt_pao_ij, K_pno_init, Tt_pno_init);
 
                     // Trace criteria
                     occ_pno += pno_occ.get(a);
@@ -721,6 +756,8 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 
             SharedMatrix pno_canon;
             SharedVector e_pno_ij;
+            auto F_pao_ij = std::make_shared<Matrix>(nvir_ij, nvir_ij);
+            F_pao_ij->set_diagonal(e_pao_ij);
             std::tie(pno_canon, e_pno_ij) = canonicalizer(X_pno_ij, F_pao_ij);
 
             // This transformation gives orbitals that are orthonormal and canonical
@@ -900,19 +937,20 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
         S_pno_ij_ik[ij].resize(naocc);
         S_pno_ij_kj[ij].resize(naocc);
 
+        std::vector<std::pair<int, SharedMatrix*>> targets;
         for (int k = 0; k < naocc; ++k) {
             int kj = i_j_to_ij_[k][j];
             int ik = i_j_to_ij_[i][k];
 
             if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT_MP2) {
-                S_pno_ij_kj[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kj]);
-                S_pno_ij_kj[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_kj[ij][k], X_pno_[kj], true, false, false);
+                targets.emplace_back(kj, &S_pno_ij_kj[ij][k]);
             }
-            if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT_MP2) {
-                S_pno_ij_ik[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ik]);
-                S_pno_ij_ik[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_ik[ij][k], X_pno_[ik], true, false, false);
+            if (i != j && ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT_MP2) {
+                targets.emplace_back(ik, &S_pno_ij_ik[ij][k]);
             }
         } // end k
+        project_pno_row(ij, targets);
+        if (i == j) S_pno_ij_ik[ij] = S_pno_ij_kj[ij];
     } // end ij
 
     // Store the energy for each pair (used to filter out strong and weak pairs later)
@@ -1092,14 +1130,7 @@ void DLPNOCCSD::recompute_pnos() {
 
         if (i > j) continue;
 
-        auto S_pao_ij = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
         auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-
-        SharedMatrix X_pao_ij;  // canonical transformation of this domain's PAOs to
-        SharedVector e_pao_ij;  // energies of the canonical PAOs
-        std::tie(X_pao_ij, e_pao_ij) = orthocanonicalizer(S_pao_ij, F_pao_ij);
-
-        S_pao_ij = linalg::triplet(X_pao_ij, S_pao_ij, X_pao_ij, true, false, false);
         auto F_pno_ij_init = linalg::triplet(X_pno_[ij], F_pao_ij, X_pno_[ij], true, false, false);
 
         // Construct pair density from amplitudes
@@ -1131,16 +1162,13 @@ void DLPNOCCSD::recompute_pnos() {
 
         int nvir_ij_final = 0;
         std::vector<int> a_curr;
-        auto K_pno_init = linalg::triplet(X_pno_ij, K_iajb_[ij], X_pno_ij, true, false, false);
-        auto Tt_pno_init = linalg::triplet(X_pno_ij, Tt_iajb_[ij], X_pno_ij, true, false, false);
+        SharedMatrix K_pno_init, Tt_pno_init;
 
         for (size_t a = 0; a < nvir_ij; ++a) {
             if (fabs(pno_occ.get(a)) >= t_cut_scale * T_CUT_PNO_ || occ_pno / occ_total < T_CUT_TRACE_ ||
                     std::fabs(e_pno) < T_CUT_ENERGY_ * std::fabs(e_ij_doubles_total) || a < MIN_PNOS) {
+                e_pno += pno_energy_increment(a, a_curr, X_pno_ij, K_iajb_[ij], Tt_iajb_[ij], K_pno_init, Tt_pno_init);
                 a_curr.push_back(a);
-
-                // Energy criteria
-                e_pno = submatrix_rows_and_cols(*K_pno_init, a_curr, a_curr)->vector_dot(submatrix_rows_and_cols(*Tt_pno_init, a_curr, a_curr));
 
                 // Trace criteria
                 occ_pno += pno_occ.get(a);
@@ -1471,7 +1499,7 @@ void DLPNOCCSD::compute_pno_integrals() {
         auto &[i, j] = ij_to_i_j_[ij];
 
         const int npao_ij = lmopair_to_paos_[ij].size();
-        const int naux_ij = lmopair_to_ribfs_[ij].size();
+        const size_t naux_ij = lmopair_to_ribfs_[ij].size();
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
 
         size_t cost = 0;
@@ -1568,53 +1596,55 @@ void DLPNOCCSD::compute_pno_integrals() {
 
         if (thread == 0) timer_on("DLPNO-CCSD: Setup Integrals");
 
+        // The strong-pair half transform also supplies the pair's own (Q|ab).
+        const auto pair_columns = index_list(extended_pao_domain, lmopair_to_paos_[ij]);
+        const int width = is_strong_pair ? npao_ext_ij : npao_ij;
+        const auto& columns = is_strong_pair ? extended_pao_domain : lmopair_to_paos_[ij];
+        SharedMatrix q_vv_partial;
+        if (is_strong_pair) q_vv_partial = std::make_shared<Matrix>(naux_ij, npno_ij * width);
+        auto Q_uv = std::make_shared<Matrix>(npao_ij, width);
+        auto Q_av = std::make_shared<Matrix>(npno_ij, width);
+        auto Q_ab = std::make_shared<Matrix>(npno_ij, npno_ij);
+        std::vector<int> sparse_lmo_list, sparse_pao_list;
+        int last_center = -1;
         for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
             const int q = lmopair_to_ribfs_[ij][q_ij];
             const int centerq = ribasis_->function_to_center(q);
 
             const int i_sparse = riatom_to_lmos_ext_dense_[centerq][i];
             const int j_sparse = riatom_to_lmos_ext_dense_[centerq][j];
-            const std::vector<int> i_slice(1, i_sparse);
-            const std::vector<int> j_slice(1, j_sparse);
+            if (centerq != last_center) {
+                sparse_lmo_list = index_list(riatom_to_lmos_ext_[centerq], lmopair_to_lmos_[ij]);
+                sparse_pao_list = index_list(riatom_to_paos_ext_[centerq], lmopair_to_paos_[ij]);
+                last_center = centerq;
+            }
+            (*q_pair)(q_ij, 0) = (*qij_[q])(i_sparse, j_sparse);
+            for (int k = 0; k < nlmo_ij; ++k) {
+                (*q_io)(q_ij, k) = (*qij_[q])(i_sparse, sparse_lmo_list[k]);
+                (*q_jo)(q_ij, k) = (*qij_[q])(j_sparse, sparse_lmo_list[k]);
+            }
+            auto Q_ma = linalg::doublet(submatrix_rows_and_cols(*qia_[q], sparse_lmo_list, sparse_pao_list), X_pno_[ij]);
+            ::memcpy(q_ov->pointer()[q_ij], Q_ma->get_pointer(), nlmo_ij * npno_ij * sizeof(double));
+            ::memcpy(q_iv->pointer()[q_ij], Q_ma->pointer()[lmopair_to_lmos_dense_[ij][i]], npno_ij * sizeof(double));
+            ::memcpy(q_jv->pointer()[q_ij], Q_ma->pointer()[lmopair_to_lmos_dense_[ij][j]], npno_ij * sizeof(double));
 
-            const auto sparse_lmo_list = index_list(riatom_to_lmos_ext_[centerq], lmopair_to_lmos_[ij]);
-            const auto sparse_pao_list = index_list(riatom_to_paos_ext_[centerq], lmopair_to_paos_[ij]);
-
-            q_pair->set(q_ij, 0, (*qij_[q])(i_sparse, j_sparse));
-
-            auto q_io_tmp = submatrix_rows_and_cols(*qij_[q], i_slice, sparse_lmo_list);
-            ::memcpy(&(*q_io)(q_ij, 0), &(*q_io_tmp)(0,0), nlmo_ij * sizeof(double));
-
-            auto q_jo_tmp = submatrix_rows_and_cols(*qij_[q], j_slice, sparse_lmo_list);
-            ::memcpy(&(*q_jo)(q_ij, 0), &(*q_jo_tmp)(0,0), nlmo_ij * sizeof(double));
-
-            auto q_iv_tmp = submatrix_rows_and_cols(*qia_[q], i_slice, sparse_pao_list);
-            q_iv_tmp = linalg::doublet(q_iv_tmp, X_pno_[ij], false, false);
-            ::memcpy(&(*q_iv)(q_ij, 0), &(*q_iv_tmp)(0,0), npno_ij * sizeof(double));
-
-            auto q_jv_tmp = submatrix_rows_and_cols(*qia_[q], j_slice, sparse_pao_list);
-            q_jv_tmp = linalg::doublet(q_jv_tmp, X_pno_[ij], false, false);
-            ::memcpy(&(*q_jv)(q_ij, 0), &(*q_jv_tmp)(0,0), npno_ij * sizeof(double));
-
-            auto q_ov_tmp = submatrix_rows_and_cols(*qia_[q], sparse_lmo_list, sparse_pao_list);
-            q_ov_tmp = linalg::doublet(q_ov_tmp, X_pno_[ij], false, false);
-            ::memcpy(&(*q_ov)(q_ij, 0), &(*q_ov_tmp)(0,0), nlmo_ij * npno_ij * sizeof(double));
-
-            SharedMatrix q_vv_tmp = std::make_shared<Matrix>(npao_ij, npao_ij);
-
-            for (int u_ij = 0; u_ij < npao_ij; ++u_ij) {
-                int u = lmopair_to_paos_[ij][u_ij];
-                for (int v_ij = 0; v_ij < npao_ij; ++v_ij) {
-                    int v = lmopair_to_paos_[ij][v_ij];
-                    int uv_idx = riatom_to_pao_pairs_dense_[centerq][u][v];
-                    if (uv_idx == -1) continue;
-                    q_vv_tmp->set(u_ij, v_ij, qab_[q]->get(uv_idx, 0));
+            for (int u = 0; u < npao_ij; ++u) {
+                const auto& row = riatom_to_pao_pairs_dense_[centerq][lmopair_to_paos_[ij][u]];
+                for (int v = 0; v < width; ++v) {
+                    const int uv = row[columns[v]];
+                    (*Q_uv)(u, v) = uv < 0 ? 0.0 : (*qab_[q])(uv, 0);
                 }
             }
-
-            q_vv_tmp = linalg::triplet(X_pno_[ij], q_vv_tmp, X_pno_[ij], true, false, false);
-            ::memcpy(&(*q_vv)(q_ij, 0), &(*q_vv_tmp)(0,0), npno_ij * npno_ij * sizeof(double));
+            Q_av->gemm(true, false, 1.0, X_pno_[ij], Q_uv, 0.0);
+            if (is_strong_pair)
+                ::memcpy(q_vv_partial->pointer()[q_ij], Q_av->get_pointer(), npno_ij * width * sizeof(double));
+            auto Q_pair = width == npao_ij ? Q_av : submatrix_cols(*Q_av, pair_columns);
+            Q_ab->gemm(false, false, 1.0, Q_pair, X_pno_[ij], 0.0);
+            ::memcpy(q_vv->pointer()[q_ij], Q_ab->get_pointer(), npno_ij * npno_ij * sizeof(double));
         }
+        Q_uv.reset();
+        Q_av.reset();
+        Q_ab.reset();
 
         auto A_solve = submatrix_rows_and_cols(*full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
         SharedMatrix q_io_clone;
@@ -1655,36 +1685,13 @@ void DLPNOCCSD::compute_pno_integrals() {
 
             if (thread == 0) timer_on("DLPNO-CCSD: J_ikac integrals");
 
-            // Partially transformed q_vv with first index transformed into PNO virtual space,
-            // second in extended PAO space
-            SharedMatrix q_vv_partial = std::make_shared<Matrix>("q_vv_partial", naux_ij, npno_ij * npao_ext_ij);
-
-            // Compute (i k_{ij} | a_{ij} b_{kj}) integrals through density-fitting
-            for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
-                const int q = lmopair_to_ribfs_[ij][q_ij];
-                const int centerq = ribasis_->function_to_center(q);
-
-                auto q_cd_temp = std::make_shared<Matrix>(npao_ij, npao_ext_ij);
-                q_cd_temp->zero();
-                for (int u_ij = 0; u_ij < npao_ij; ++u_ij) {
-                    int u = lmopair_to_paos_[ij][u_ij];
-                    for (int v_ij = 0; v_ij < npao_ext_ij; ++v_ij) {
-                        int v = extended_pao_domain[v_ij];
-                        int uv_idx = riatom_to_pao_pairs_dense_[centerq][u][v];
-                        if (uv_idx == -1) continue;
-                        q_cd_temp->set(u_ij, v_ij, qab_[q]->get(uv_idx, 0));
-                    }
-                }
-                q_cd_temp = linalg::doublet(X_pno_[ij], q_cd_temp, true, false);
-                ::memcpy(&(*q_vv_partial)(q_ij, 0), q_cd_temp->get_pointer(), npno_ij * npao_ext_ij * sizeof(double));
-            }
-
             SharedMatrix K_iovv_partial = linalg::doublet(q_io_clone, q_vv_partial, true, false);
             SharedMatrix K_jovv_partial;
 
             if (i != j) {
                 K_jovv_partial = linalg::doublet(q_jo_clone, q_vv_partial, true, false);
             }
+            q_vv_partial.reset();
 
             for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
                 int k = lmopair_to_lmos_[ij][k_ij];
@@ -1707,48 +1714,23 @@ void DLPNOCCSD::compute_pno_integrals() {
 
             if (thread == 0) timer_on("DLPNO-CCSD: K_iakc integrals");
 
-            // Global q_ov_ext containing lmos in ij and paos in extended domain of ij
-            SharedMatrix q_ov_ext = std::make_shared<Matrix>("q_ov_ext", naux_ij, nlmo_ij * npao_ext_ij);
-
-            // Compute (i k_{ij} | a_{ij} b_{kj}) integrals through density-fitting
-
-            for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
-                const int q = lmopair_to_ribfs_[ij][q_ij];
-                const int centerq = ribasis_->function_to_center(q);
-
-                const auto sparse_lmo_list = index_list(riatom_to_lmos_ext_[centerq], lmopair_to_lmos_[ij]);
-                const auto sparse_pao_list = index_list(riatom_to_paos_ext_[centerq], extended_pao_domain);
-
-                auto q_ov_ext_tmp = submatrix_rows_and_cols(*qia_[q], sparse_lmo_list, sparse_pao_list);
-                ::memcpy(&(*q_ov_ext)(q_ij, 0), q_ov_ext_tmp->get_pointer(), nlmo_ij * npao_ext_ij * sizeof(double));
-            }
-
-            SharedMatrix K_oviv = linalg::doublet(q_ov_ext, q_iv_clone, true, false);
-            K_oviv->reshape(nlmo_ij, npao_ext_ij * npno_ij);
-            SharedMatrix K_ovjv;
-
-            if (i != j) {
-                K_ovjv = linalg::doublet(q_ov_ext, q_jv_clone, true, false);
-                K_ovjv->reshape(nlmo_ij, npao_ext_ij * npno_ij);
-            }
-
+            // Fit (ia|kb) on the PAOs of kj only, instead of the full extended domain.
+            auto K_iakc = [&](int k, int kj, const SharedMatrix& Q_ia) {
+                const auto& domain = lmopair_to_paos_[kj];
+                auto Q_kv = std::make_shared<Matrix>(naux_ij, domain.size());
+                for (int q_ij = 0; q_ij < naux_ij; ++q_ij) {
+                    const int q = lmopair_to_ribfs_[ij][q_ij];
+                    const int center = ribasis_->function_to_center(q);
+                    const int row = riatom_to_lmos_ext_dense_[center][k];
+                    const auto& cols = riatom_to_paos_ext_dense_[center];
+                    for (int v = 0; v < domain.size(); ++v) (*Q_kv)(q_ij, v) = (*qia_[q])(row, cols[domain[v]]);
+                }
+                return linalg::triplet(Q_ia, Q_kv, X_pno_[kj], true, false, false);
+            };
             for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                int k = lmopair_to_lmos_[ij][k_ij];
-                int ik = i_j_to_ij_[i][k], kj = i_j_to_ij_[k][j];
-
-                auto K_oviv_slice = submatrix_rows(*K_oviv, std::vector<int>(1, k_ij));
-                K_oviv_slice->reshape(npao_ext_ij, npno_ij);
-                K_oviv_slice = submatrix_rows(*K_oviv_slice, index_list(extended_pao_domain, lmopair_to_paos_[kj]));
-                K_oviv_slice = linalg::doublet(X_pno_[kj], K_oviv_slice, true, false);
-                K_iakc_non_proj_[ij][k_ij] = K_oviv_slice->transpose();
-
-                if (i != j) {
-                    auto K_ovjv_slice = submatrix_rows(*K_ovjv, std::vector<int>(1, k_ij));
-                    K_ovjv_slice->reshape(npao_ext_ij, npno_ij);
-                    K_ovjv_slice = submatrix_rows(*K_ovjv_slice, index_list(extended_pao_domain, lmopair_to_paos_[ik]));
-                    K_ovjv_slice = linalg::doublet(X_pno_[ik], K_ovjv_slice, true, false);
-                    K_iakc_non_proj_[ji][k_ij] = K_ovjv_slice->transpose();
-                } // end if
+                const int k = lmopair_to_lmos_[ij][k_ij];
+                K_iakc_non_proj_[ij][k_ij] = K_iakc(k, i_j_to_ij_[k][j], q_iv_clone);
+                if (i != j) K_iakc_non_proj_[ji][k_ij] = K_iakc(k, i_j_to_ij_[i][k], q_jv_clone);
             }
 
             if (thread == 0) timer_off("DLPNO-CCSD: K_iakc integrals");
@@ -2021,6 +2003,15 @@ void DLPNOCCSD::t1_fock() {
     Fai_.clear();
     Fab_.clear();
 
+    // Jiang Eq. 95. Only the final projection of L_ik T_k depends on j.
+    std::vector<SharedMatrix> L_T(n_lmo_pairs);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ik = 0; ik < n_lmo_pairs; ++ik) {
+        const int k = ij_to_i_j_[ik].second;
+        auto T_k = linalg::doublet(S_PNO(ik, i_j_to_ij_[k][k]), T_ia_[k]);
+        L_T[ik] = linalg::doublet(L_iajb_[ik], T_k);
+    }
+
     Fkc_.resize(n_lmo_pairs);
     Fai_.resize(naocc);
     Fab_.resize(n_lmo_pairs);
@@ -2052,11 +2043,8 @@ void DLPNOCCSD::t1_fock() {
 
         for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
             int k = lmopair_to_lmos_[ij][k_ij];
-            int ik = i_j_to_ij_[i][k], kk = i_j_to_ij_[k][k];
-
-            // Fkc contributions (projection used to convert from domain of ik to ij)
-            auto T_k = linalg::doublet(S_PNO(ik, kk), T_ia_[k]);
-            Fkc_[ij]->add(linalg::triplet(S_PNO(ij, ik), L_iajb_[ik], T_k)); // (a, c) (c, 1) -> (a, 1)
+            int ik = i_j_to_ij_[i][k];
+            Fkc_[ij]->add(linalg::doublet(S_PNO(ij, ik), L_T[ik]));
         }
 
         // The rest of these quantities need only to be computed over strong pairs
@@ -2106,6 +2094,7 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_beta() {
 
         // This only needs to be computed over strong pairs
         if (i_j_to_ij_strong_[i][j] == -1) continue;
+        if (i > j && !lambda_requested_) continue;  // Eq. 77 reads only i <= j. Lambda needs both.
 
         int naux_ij = lmopair_to_ribfs_[ij].size();
         int nlmo_ij = lmopair_to_lmos_[ij].size();
@@ -2479,7 +2468,7 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
         auto &[i, j] = ij_to_i_j_[ij];
 
         const int npao_ij = lmopair_to_paos_[ij].size();
-        const int naux_ij = lmopair_to_ribfs_[ij].size();
+        const size_t naux_ij = lmopair_to_ribfs_[ij].size();
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
 
         size_t cost = 0;
@@ -2880,12 +2869,17 @@ void DLPNOCCSD::lccsd_iterations() {
         std::vector<SharedMatrix> T_vecs;
         T_vecs.reserve(T_ia_.size() + T_iajb_.size());
         T_vecs.insert(T_vecs.end(), T_ia_.begin(), T_ia_.end());
-        T_vecs.insert(T_vecs.end(), T_iajb_.begin(), T_iajb_.end());
 
         std::vector<SharedMatrix> R_vecs;
         R_vecs.reserve(R_ia.size() + R_iajb.size());
         R_vecs.insert(R_vecs.end(), R_ia.begin(), R_ia.end());
-        R_vecs.insert(R_vecs.end(), R_iajb.begin(), R_iajb.end());
+        // Weak-pair amplitudes stay at LMP2 and have zero residual.
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto [i, j] = ij_to_i_j_[ij];
+            if (i_j_to_ij_strong_[i][j] == -1) continue;
+            T_vecs.push_back(T_iajb_[ij]);
+            R_vecs.push_back(R_iajb[ij]);
+        }
 
         auto T_vecs_flat = flatten_mats(T_vecs);
         auto R_vecs_flat = flatten_mats(R_vecs);
@@ -4154,6 +4148,13 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
     }
 
     for (auto& block : sromp2_pair_energies_) block.assign(n_lmo_pairs, 0.0);
+    auto canonical_paos = [&](int ij) {
+        const auto& domain = lmopair_to_paos_[ij];
+        return orthocanonicalizer(submatrix_rows_and_cols(*S_pao_, domain, domain),
+                                 submatrix_rows_and_cols(*F_pao_, domain, domain));
+    };
+    auto frames = domain_cache(lmopair_to_paos_, memory_ / (50 * sizeof(double)), canonical_paos, true);
+
     std::vector<double> e_ijs(n_lmo_pairs, 0.0);
 
 #pragma omp parallel for schedule(dynamic, 1)
@@ -4184,16 +4185,17 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
         auto A_solve = submatrix_rows_and_cols(*full_metric_, lmopair_to_ribfs_[ij],
                                                 lmopair_to_ribfs_[ij]);
         C_DGESV_wrapper(A_solve, i_qa);
-        auto K_pao_ij = linalg::doublet(i_qa, j_qa, true, false);
+        const auto [X_pao_ij, e_pao_ij] = frames[ij].first ? frames[ij] : canonical_paos(ij);
 
-        auto S_pao_ij = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij],
-                                                lmopair_to_paos_[ij]);
-        auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, lmopair_to_paos_[ij],
-                                                lmopair_to_paos_[ij]);
-        SharedMatrix X_pao_ij;
-        SharedVector e_pao_ij;
-        std::tie(X_pao_ij, e_pao_ij) = orthocanonicalizer(S_pao_ij, F_pao_ij);
-        K_pao_ij = linalg::triplet(X_pao_ij, K_pao_ij, X_pao_ij, true, false, false);
+        // Form X^T (i_qa^T j_qa) X in the lower-cost order.
+        const size_t m = npao_ij, q = naux_ij, d = X_pao_ij->ncol();
+        SharedMatrix K_pao_ij;
+        if (q * d * (2 * m + d) < m * (q * m + m * d + d * d)) {
+            K_pao_ij = linalg::doublet(linalg::doublet(i_qa, X_pao_ij), linalg::doublet(j_qa, X_pao_ij), true, false);
+        } else {
+            auto K_ij = linalg::doublet(i_qa, j_qa, true, false);
+            K_pao_ij = linalg::triplet(X_pao_ij, K_ij, X_pao_ij, true, false, false);
+        }
 
         auto T_pao_ij = K_pao_ij->clone();
         for (int a = 0; a < T_pao_ij->nrow(); ++a) {
@@ -6382,18 +6384,20 @@ void RO_DLPNOCCSD::lccsd_iterations() {
                        T_iajb_spin_[0].size() + T_iajb_spin_[1].size() + T_iajb_spin_[2].size());
         T_vecs.insert(T_vecs.end(), T_ia_spin_[0].begin(), T_ia_spin_[0].end());
         T_vecs.insert(T_vecs.end(), T_ia_spin_[1].begin(), T_ia_spin_[1].end());
-        T_vecs.insert(T_vecs.end(), T_iajb_spin_[0].begin(), T_iajb_spin_[0].end());
-        T_vecs.insert(T_vecs.end(), T_iajb_spin_[1].begin(), T_iajb_spin_[1].end());
-        T_vecs.insert(T_vecs.end(), T_iajb_spin_[2].begin(), T_iajb_spin_[2].end());
 
         std::vector<SharedMatrix> R_vecs;
         R_vecs.reserve(R_ia_spin[0].size() + R_ia_spin[1].size() +
                        R_iajb_spin[0].size() + R_iajb_spin[1].size() + R_iajb_spin[2].size());
         R_vecs.insert(R_vecs.end(), R_ia_spin[0].begin(), R_ia_spin[0].end());
         R_vecs.insert(R_vecs.end(), R_ia_spin[1].begin(), R_ia_spin[1].end());
-        R_vecs.insert(R_vecs.end(), R_iajb_spin[0].begin(), R_iajb_spin[0].end());
-        R_vecs.insert(R_vecs.end(), R_iajb_spin[1].begin(), R_iajb_spin[1].end());
-        R_vecs.insert(R_vecs.end(), R_iajb_spin[2].begin(), R_iajb_spin[2].end());
+        for (int ds = 0; ds < 3; ++ds) {
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                const auto [i, j] = ij_to_i_j_[ij];
+                if (i_j_to_ij_strong_[i][j] == -1) continue;
+                T_vecs.push_back(T_iajb_spin_[ds][ij]);
+                R_vecs.push_back(R_iajb_spin[ds][ij]);
+            }
+        }
 
         auto T_vecs_flat = flatten_mats(T_vecs);
         auto R_vecs_flat = flatten_mats(R_vecs);
