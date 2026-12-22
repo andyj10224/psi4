@@ -645,7 +645,7 @@ void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance) {
     timer_off("RO TNO Transform");
 }
 
-double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory) {
+double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 4>* correction) {
     timer_on("RO LCCSD(T0)");
 
     const int naocc = nalpha_ - nfrzc();
@@ -663,6 +663,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory) {
         }
     }
     e_ijk_ro_.assign(ntriplets, 0.0);
+    std::vector<std::array<double, 4>> delta(correction ? ntriplets : 0);
 
     const std::array<SharedMatrix, 2> F_lmo_spin = {F_lmo_a_, F_lmo_b_};
     const std::array<SharedMatrix, 2> F_lmo_pao_spin = {
@@ -698,7 +699,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory) {
             }
         }
         const size_t budget = static_cast<size_t>(0.9 * memory_ / sizeof(double));
-        const size_t workspace = ro_triples_init_workspace();
+        const size_t workspace = ro_triples_init_workspace(correction != nullptr);
         if (workspace > 0) {
             if (resident >= budget || workspace > budget - resident)
                 throw PSIEXCEPTION("Too little memory for one RO-DLPNO-(T0) initialization worker");
@@ -770,9 +771,16 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory) {
         }
 
         q_vv_pao.reset();
-        for (int p = 0; p < 3; ++p) q_ov[p] = linalg::doublet(q_ov[p], X_tno_ro_[ijk]);
         auto metric =
             submatrix_rows_and_cols(*full_metric_, lmotriplet_to_ribfs_ro_[ijk], lmotriplet_to_ribfs_ro_[ijk]);
+        CoulombTNO coulomb;
+        if (correction)
+            coulomb = prepare_coulomb_tno(lmotriplet_to_paos_ro_[ijk], X_tno_ro_[ijk], metric, q_ov, q_oo, q_vv, true);
+        for (int p = 0; p < 3; ++p) q_ov[p] = linalg::doublet(q_ov[p], X_tno_ro_[ijk]);
+
+        if (coulomb.X) {
+            for (int p = 0; p < 3; ++p) coulomb.q_ov[p] = q_ov[p]->clone();
+        }
 
         // Factor the Coulomb metric once for all three occupied rows instead
         // of repeating the same DGESV factorization for each right-hand side.
@@ -846,8 +854,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory) {
         K_ovov[1][2] = linalg::doublet(q_ov[1], q_ov[2], true, false);
         K_ovov[2][1] = K_ovov[1][2]->transpose();
 
-        // These auxiliary buffers need not coexist with the spin moments,
-        // projected pair cache, and packed occupied-contraction workspace.
+        // Only the optional mixed-space correction still needs the raw q_vv block.
         q_vv.reset();
         for (int p = 0; p < 3; ++p) {
             q_ov[p].reset();
@@ -1131,6 +1138,36 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory) {
             if (!active_ijk_spin_[ts][ijk]) continue;
             const auto spins = get_spin_triple(spin);
 
+            if (coulomb.X) {
+                // In the closed-shell limit AB is the spatial T2. AA and BB
+                // already contain exchange and would spoil the RHF direct term.
+                auto direct_pair = [&](int p, int q, int l) {
+                    if (!nsomo) return project_pair(occupied[p], l, SpinCase::Alpha, SpinCase::Beta);
+                    return project_pair(occupied[p], l, spins[p], spins[q]);
+                };
+                TripletMatrices T1, T2, Fov;
+                std::array<SharedVector, 3> eps;
+                std::array<int, 3> s, nvir;
+                double focc = 0.0;
+                for (int p = 0; p < 3; ++p) {
+                    const int q = (p + 1) % 3;
+                    s[p] = static_cast<int>(spins[p]);
+                    nvir[p] = spins[p] == SpinCase::Alpha ? ntno - nsomo : ntno;
+                    focc += F_lmo_spin[s[p]]->get(occupied[p], occupied[p]);
+                    eps[p] = std::make_shared<Vector>(ntno);
+                    for (int a = 0; a < ntno; ++a) eps[p]->set(a, F_tno_spin_[s[p]][ijk]->get(a, a));
+                    Fov[p] = submatrix_rows_and_cols(*F_lmo_pao_spin[s[p]], {occupied[p]}, lmotriplet_to_paos_ro_[ijk]);
+                    T1[p] = project_single(occupied[p], spins[p]);
+                    T2[p] = direct_pair(p, q, occupied[q]);
+                }
+                // One direct term per active spin assignment. For a closed-shell
+                // repeated triplet only AAB and BBA survive, sharing 8 p_ijk = 4.
+                const double weight = !nsomo && (i == k || j == k) ? 2.0 : 1.0;
+                delta[ijk][ts] = weight * coulomb.energy(
+                    focc, T1, T2, {K_ovov[0][1], K_ovov[1][2], K_ovov[2][0]}, Fov, eps, s, nvir,
+                    [&](int p, int q, int l) { return direct_pair(p, q, lmotriplet_to_lmos_ro_[ijk][l]); });
+            }
+
             SharedMatrix W;
             SharedMatrix V;
             if (spin == TripleSpinCase::AAA) {
@@ -1210,6 +1247,10 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory) {
         outfile->Printf("    RO semicanonical (T0) completed in %d s\n\n",
                         static_cast<int>(std::time(nullptr) - start_time));
     }
+    if (correction) {
+        for (const auto& triplet : delta)
+            for (int ts = 0; ts < 4; ++ts) (*correction)[ts] += triplet[ts];
+    }
     timer_off("RO LCCSD(T0)");
     return total_energy;
 }
@@ -1240,7 +1281,7 @@ size_t RO_DLPNOCCSD_T::ro_triples_fixed_memory() const {
     return words;
 }
 
-size_t RO_DLPNOCCSD_T::ro_triples_init_workspace() const {
+size_t RO_DLPNOCCSD_T::ro_triples_init_workspace(bool correct_tno) const {
     size_t maximum = 0;
     for (int ijk = 0; ijk < static_cast<int>(n_tno_ro_.size()); ++ijk) {
         const size_t n = n_tno_ro_[ijk];
@@ -1257,7 +1298,9 @@ size_t RO_DLPNOCCSD_T::ro_triples_init_workspace() const {
         // bound also covers pair-projection and singles/Fia work arrays.
         const size_t moments = 10 * n * n * n + (13 * l + 36) * n * n +
                                3 * p * p + 6 * p * n + 12 * l * n;
-        maximum = std::max(maximum, std::max(integrals, moments));
+        // The optional correction keeps the raw fitting blocks through the spin loop.
+        const size_t extra = correct_tno ? q * (2 * n * n + 12 * p + 3 * l) + 6 * p * p + 2 * p * n * n : 0;
+        maximum = std::max(maximum, std::max(integrals, moments) + extra);
     }
     return maximum;
 }
@@ -1681,7 +1724,9 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
     ro_triples_sparsity(false);
     outfile->Printf("    Screened RO triplet contribution: %.12f\n\n", de_lccsd_t_screened_ro_);
     ro_tno_transform(tno_cutoff);
-    const double accurate_t0 = compute_ro_lccsd_t0();
+    const bool correct_tno = options_.get_bool("DLPNO_TNO_CORRECTION");
+    std::array<double, 4> delta{};
+    const double accurate_t0 = compute_ro_lccsd_t0(false, correct_tno ? &delta : nullptr);
 
     auto sum_current_spin_energies = [&]() {
         std::array<double, 4> sums{};
@@ -1724,6 +1769,16 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
         outfile->Printf("    Net iterative triples increment:    %16.12f\n\n", iterative_increment);
     }
 
+    // Add the accurate-space increment once, after the iterative energy difference.
+    if (correct_tno) {
+        double total = 0.0;
+        for (int ts = 0; ts < 4; ++ts) {
+            final_spin_energy[ts] += delta[ts];
+            total += delta[ts];
+        }
+        e_lccsd_t_ro_ += total;
+        set_scalar_variable("DLPNO TNO TRUNCATION ERROR", total);
+    }
     const double triples_energy = e_lccsd_t_ro_ - e_lccsd_;
     const double correlation_energy = e_lccsd_t_ro_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     const double total_energy = reference_energy_ + correlation_energy;
@@ -1759,6 +1814,8 @@ void RO_DLPNOCCSD_T::ro_print_results() {
     outfile->Printf("\n  Total RO-DLPNO-CCSD(T) Correlation Energy: %16.12f\n", total_correlation);
     outfile->Printf("    RO-DLPNO-CCSD contribution:              %16.12f\n", ccsd_correlation);
     outfile->Printf("    RO-DLPNO-(T) contribution:               %16.12f\n", triples);
+    if (options_.get_bool("DLPNO_TNO_CORRECTION"))
+        outfile->Printf("      TNO Truncation Error (included):       %16.12f\n", scalar_variable("DLPNO TNO TRUNCATION ERROR"));
     outfile->Printf("      AAA: %16.12f\n", scalar_variable("AAA (T) CORRECTION ENERGY"));
     outfile->Printf("      AAB: %16.12f\n", scalar_variable("AAB (T) CORRECTION ENERGY"));
     outfile->Printf("      ABB: %16.12f\n", scalar_variable("ABB (T) CORRECTION ENERGY"));

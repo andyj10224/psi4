@@ -40,6 +40,7 @@
 #include "psi4/psifiles.h"
 
 #include <cstddef>
+#include <functional>
 #include <limits>
 #include <map>
 #include <array>
@@ -483,6 +484,19 @@ class DLPNOMP2 : public DLPNO {
 // (JCTC 22, 7667-7681, 2026; DOI: 10.1021/acs.jctc.6c00758).
 class PSI_API DLPNOCCSD : public DLPNO {
    protected:
+    using TripletMatrices = std::array<SharedMatrix, 3>;
+    struct CoulombTNO {
+        SharedMatrix X, X_tno, S, q_vv;
+        TripletMatrices B, q_ov, q_oo;
+        std::array<SharedVector, 2> e;
+        double energy(double focc, const TripletMatrices& T1, const TripletMatrices& T2, const TripletMatrices& K,
+                      const TripletMatrices& Fov, const std::array<SharedVector, 3>& eps, const std::array<int, 3>& spin,
+                      const std::array<int, 3>& nvir, const std::function<SharedMatrix(int, int, int)>& pair) const;
+    };
+    CoulombTNO prepare_coulomb_tno(const std::vector<int>& domain, const SharedMatrix& X_tno, const SharedMatrix& metric,
+                                   const TripletMatrices& q_pao, const TripletMatrices& q_oo, const SharedMatrix& q_vv,
+                                   bool ro);
+
     /// Solve the left-hand CCSD equations for an explicitly requested Lambda-dependent result.
     bool lambda_requested_ = false;
     /// Build the correlated one-particle density needed by the properties driver.
@@ -884,7 +898,7 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     double compute_t_l_iteration_energy();
 
     /// Form right and left triples moments and their semicanonical (T0)/(T0)_L energies.
-    std::pair<double, double> compute_lccsd_t0(bool save_memory=false);
+    std::pair<double, double> compute_lccsd_t0(bool save_memory = false, double* correction = nullptr);
     /// A function to estimate (T) memory costs
     void estimate_triples_memory();
     /// L_CCSD(T) iterations (Jiang Eq. 111-112)
@@ -956,10 +970,10 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     void ro_tno_transform(double tno_tolerance);
     void ro_estimate_memory();
     size_t ro_triples_fixed_memory() const;
-    size_t ro_triples_init_workspace() const;
+    size_t ro_triples_init_workspace(bool correct_tno = false) const;
     std::string ro_t_amplitude_name(TripleSpinCase spin, int index, bool next = false) const;
 
-    double compute_ro_lccsd_t0(bool save_memory = false);
+    double compute_ro_lccsd_t0(bool save_memory = false, std::array<double, 4>* correction = nullptr);
     double compute_ro_t_iteration_energy();
     double ro_lccsd_t_iterations();
 
