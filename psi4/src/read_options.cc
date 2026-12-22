@@ -2713,6 +2713,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("DLPNO_T1_DAMPING", 0.0);
         /*- How much to damp T2 updates in DLPNO-CCSD -*/
         options.add_double("DLPNO_T2_DAMPING", 0.0);
+        /*- Include Lambda1 in closed-shell Brueckner Lambda calculations.
+            Set false for the Lambda2-only approximation. !expert -*/
+        options.add_bool("DLPNO_BRUECKNER_LAMBDA1", true);
         /*- How much to damp the lambda updates, recommend 0.3 for hard to converge cases !expert -*/
         options.add_double("DLPNO_LAMBDA_DAMPING", 0.0);
         /*- Legacy switch for BCCD orbitals. Prefer |dlpno__dlpno_reference_orbitals|. -*/

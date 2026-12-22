@@ -1068,31 +1068,16 @@ void DLPNOCCSD::compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::v
         }
     }
 
+    // Fkc already contains the bare f_ia and the contraction of L_ik with T_k (Jiang Eq. 95).
     // \lambda_i^{e_ii}\widetilde{\widetilde{F}}_{e_ii a_ii} (Toth Eq. 58c)
 #pragma omp parallel for schedule(dynamic, 1)
     for (int i = 0; i < naocc; ++i) {
         int ii = i_j_to_ij_[i][i];
 
-        L_ia[i] = linalg::doublet(F_vv_double_tilde_[ii], lambda_ia_[i], true, false); // (e, a) x (e, 1) -> (a, 1)
+        L_ia[i] = Fkc_[ii]->clone();
+        L_ia[i]->scale(2.0);
+        L_ia[i]->add(linalg::doublet(F_vv_double_tilde_[ii], lambda_ia_[i], true, false)); // (e, a) x (e, 1) -> (a, 1)
     } // end for
-
-    // + 2.0 * (S^{a_{ii}}_{a_{in}} L_{in}^{a_{in}f_{in}} S^{f_{in}}_{f_{nn}}) T_{n}^{f_{nn}}
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int in = 0; in < n_lmo_pairs; ++in) {
-        auto &[i, n] = ij_to_i_j_[in];
-        int ii = i_j_to_ij_[i][i], nn = i_j_to_ij_[n][n];
-
-        int thread = 0;
-#ifdef _OPENMP
-        thread = omp_get_thread_num();
-#endif
-
-        auto L1_temp = linalg::triplet(L_iajb_[in], S_PNO(in, nn), T_ia_[n]);
-        L1_temp = linalg::doublet(S_PNO(ii, in), L1_temp);
-        L1_temp->scale(2.0);
-
-        L_ia_buffer[thread][i]->add(L1_temp);
-    } // end in
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int im = 0; im < n_lmo_pairs; ++im) {
@@ -1610,10 +1595,7 @@ void DLPNOCCSD::reset_lambda_state() {
 void DLPNOCCSD::solve_lambda(bool include_singles) {
 
     // Solve dL_CCSD/dT = 0 for the left amplitudes after the right-hand CCSD
-    // amplitudes have converged. For converged Brueckner orbitals, Lambda1 is
-    // omitted because the orbital stationarity condition replaces the singles
-    // equation; canonical/reference-orbital and property calculations include it.
-
+    // amplitudes have converged. Lambda1 stays zero in the Lambda2-only variant.
     reset_lambda_state();
     estimate_lambda_memory();
     compute_lambda_intermediates();
@@ -1628,6 +1610,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 #endif
 
     outfile->Printf("\n  ==> Lambda DLPNO-CCSD <==\n\n");
+    outfile->Printf("    Left amplitudes: %s\n", include_singles ? "Lambda1 + Lambda2" : "Lambda2 only");
     outfile->Printf("    E_CONVERGENCE = %.2e\n", options_.get_double("E_CONVERGENCE"));
     outfile->Printf("    R_CONVERGENCE = %.2e\n\n", options_.get_double("R_CONVERGENCE"));
     outfile->Printf("                            Corr. Energy    Delta E     Max L1     Max L2     Time (s)\n");
@@ -1787,7 +1770,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         // Rebuild the spin-adapted Lambda2 combination (Toth Eq. 55) and use
         // its conventional pseudoenergy as an inexpensive iteration diagnostic;
         // this value is not reported as a physical correlation energy.
-        e_curr = 0.0;
+        e_curr = include_singles ? singles_fock_energy(lambda_ia_) : 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : e_curr)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             lambda_iajb_bar_[ij] = lambda_iajb_[ij]->clone();

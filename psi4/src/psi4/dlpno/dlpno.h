@@ -681,7 +681,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     void require_converged_brueckner_reference(int stage_rank, const std::string& stage) const;
     /// Spin-adapted, antisymmetric singles generator in the common optimizer frame.
     virtual SharedMatrix brueckner_singles_generator(const SharedMatrix& C_optimizer);
-    double singles_fock_energy() const;
+    double singles_fock_energy(const std::vector<SharedMatrix>& singles) const;
+    double singles_fock_energy() const { return 2.0 * singles_fock_energy(T_ia_); }
 
     // => Optional Lambda-CCSD calculation <= //
 

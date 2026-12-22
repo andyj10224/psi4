@@ -523,7 +523,7 @@ double DLPNOCCSD::compute_mp2_singles_energy(int i, const SharedMatrix& X_virtua
                                              const SharedVector& epsilon_virtual) const {
     // At a non-Brillouin reference, the first-order singles amplitudes are
     // t_i^a = F_ia / (F_ii - epsilon_a). Their contribution is therefore
-    // sum_a |F_ia|^2 / (F_ii - epsilon_a), manuscript Eq. 20. X_virtual maps
+    // 2 sum_a |F_ia|^2 / (F_ii - epsilon_a) for a closed shell. X_virtual maps
     // the PAOs of diagonal pair ii into the orthonormal virtual subspace in
     // which epsilon_virtual is diagonal.
     const int ii = i_j_to_ij_[i][i];
@@ -536,7 +536,7 @@ double DLPNOCCSD::compute_mp2_singles_energy(int i, const SharedMatrix& X_virtua
         const double denominator = F_lmo_->get(i, i) - epsilon_virtual->get(a);
         if (std::fabs(denominator) > 1.0e-12) {
             const double fia = Fia->get(0, a);
-            energy += fia * fia / denominator;
+            energy += 2.0 * fia * fia / denominator;
         }
     }
     return energy;
@@ -2710,7 +2710,7 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
     timer_off("DLPNO-CCSD: Compute R2");
 }
 
-double DLPNOCCSD::singles_fock_energy() const {
+double DLPNOCCSD::singles_fock_energy(const std::vector<SharedMatrix>& singles) const {
     // E_corr = 2 f_ia t_i^a + (2(ia|jb)-(ib|ja))(t_ij^ab+t_i^a t_j^b).
     // This term survives at a mixed-rank reference, and is needed throughout
     // every Brueckner macroiteration, even though the optimized singles vanish.
@@ -2719,7 +2719,7 @@ double DLPNOCCSD::singles_fock_energy() const {
         const int ii = i_j_to_ij_[i][i];
         auto F = submatrix_rows_and_cols(*F_lmo_pao_, std::vector<int>{i}, lmopair_to_paos_[ii]);
         auto F_pno = linalg::doublet(F, X_pno_[ii])->transpose();
-        energy += 2.0 * F_pno->vector_dot(T_ia_[i]);
+        energy += F_pno->vector_dot(singles[i]);
     }
     return energy;
 }
@@ -3115,8 +3115,8 @@ void DLPNOCCSD::post_ccsd_correction(DLPNOCCSDPhase phase) {
     // Solve the left-hand equations only for a requested final result.
     if (!lambda_requested_) return;
 
-    // The selected BCCD Lambda ansatz omits Lambda1; ordinary CCSD retains it.
-    solve_lambda(phase != DLPNOCCSDPhase::FinalBrueckner);
+    // The Lambda2-only Brueckner approximation is selectable independently of (T).
+    solve_lambda(phase != DLPNOCCSDPhase::FinalBrueckner || options_.get_bool("DLPNO_BRUECKNER_LAMBDA1"));
     if (onepdm_requested_) compute_ao_opdm();
 }
 
