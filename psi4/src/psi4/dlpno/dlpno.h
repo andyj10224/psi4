@@ -490,6 +490,10 @@ class PSI_API DLPNOCCSD : public DLPNO {
     void build_tnos(const std::vector<std::tuple<int, int, int>>& triplets, const SparseMap& domains,
                      const SharedMatrix& F, int nsomo, size_t words, const std::function<SharedMatrix(int)>& build_pair_density,
                      const std::function<double(int)>& cutoff, std::vector<SharedMatrix>& X, std::vector<SharedVector>& eps);
+    void solve_metric(const SharedMatrix& metric, std::initializer_list<SharedMatrix*> blocks);
+    std::vector<SharedMatrix> metric_cache(const SparseMap& domains, bool pairs);
+    SharedMatrix tno_q_vv(const std::vector<int>& domain, const std::vector<int>& aux, const SharedMatrix& X);
+    static SharedMatrix contract_vv(const SharedMatrix& q_ov, const SharedMatrix& q_vv, int n);
     struct CoulombTNO {
         SharedMatrix X_pao, X_tno, S_pao_tno, q_vv;
         TripletMatrices q_ov_metric, q_ov, q_oo;

@@ -1443,6 +1443,32 @@ template<bool crude> void DLPNOCCSD::pair_prescreening() {
     }
 }
 
+// Factor the unmodified local metric once for all right-hand sides. Replace the
+// shared pointers so callers may retain the bare three-index integrals.
+void DLPNOCCSD::solve_metric(const SharedMatrix& metric, std::initializer_list<SharedMatrix*> blocks) {
+    std::vector<SharedMatrix> columns;
+    for (auto block : blocks) columns.push_back(*block);
+    auto rhs = linalg::horzcat(columns);
+    C_DGESV_wrapper(metric->clone(), rhs);
+    Dimension zero(1), begin(1), end(1);
+    int offset = 0;
+    for (auto block : blocks) {
+        begin.fill(offset);
+        offset += (*block)->ncol();
+        end.fill(offset);
+        *block = rhs->get_block({zero, rhs->rowspi()}, {begin, end});
+    }
+}
+
+std::vector<SharedMatrix> DLPNOCCSD::metric_cache(const SparseMap& domains, bool pairs) {
+    auto inverse_sqrt = [&](int p) {
+        auto metric = submatrix_rows_and_cols(*full_metric_, domains[p], domains[p]);
+        metric->power(-0.5, 1.0e-14);
+        return metric;
+    };
+    return domain_cache(domains, memory_ / (50 * sizeof(double)), inverse_sqrt, pairs);
+}
+
 void DLPNOCCSD::compute_pno_integrals() {
     outfile->Printf("    Computing integrals in the PNO basis from PAO integrals...\n\n");
 
@@ -1533,6 +1559,7 @@ void DLPNOCCSD::compute_pno_integrals() {
         return (a.second > b.second);
     });
 
+    auto metrics = metric_cache(lmopair_to_ribfs_, true);
     std::vector<int> ij_sorted_by_cost(n_lmo_pairs);
 
 #pragma omp parallel for
@@ -1646,30 +1673,28 @@ void DLPNOCCSD::compute_pno_integrals() {
         Q_av.reset();
         Q_ab.reset();
 
-        auto A_solve = submatrix_rows_and_cols(*full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
-        SharedMatrix q_io_clone;
-        SharedMatrix q_jo_clone;
-        SharedMatrix q_iv_clone;
-        SharedMatrix q_jv_clone;
+        auto A_solve = metrics[ij];
+        if (!A_solve || is_strong_pair)
+            A_solve = submatrix_rows_and_cols(*full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
 
-        // (P_{ij}|Q_{ij})^{-1} (Q_{ij}|m_{ij}i)
-        q_io_clone = q_io->clone();
-        C_DGESV_wrapper(A_solve->clone(), q_io_clone);
-        if (i != j) {
-            q_jo_clone = q_jo->clone();
-            C_DGESV_wrapper(A_solve->clone(), q_jo_clone);
+        // Only strong pairs need the full inverse for the non-projected integrals.
+        SharedMatrix q_io_clone, q_jo_clone, q_iv_clone, q_jv_clone;
+        if (is_strong_pair) {
+            q_io_clone = q_io;
+            q_iv_clone = q_iv;
+            if (i == j) {
+                solve_metric(A_solve, {&q_io_clone, &q_iv_clone});
+            } else {
+                q_jo_clone = q_jo;
+                q_jv_clone = q_jv;
+                solve_metric(A_solve, {&q_io_clone, &q_iv_clone, &q_jo_clone, &q_jv_clone});
+            }
         }
 
-        // (P_{ij}|Q_{ij})^{-1} (Q_{ij}|a_{ij}i)
-        q_iv_clone = q_iv->clone();
-        C_DGESV_wrapper(A_solve->clone(), q_iv_clone);
-        if (i != j) {
-            q_jv_clone = q_jv->clone();
-            C_DGESV_wrapper(A_solve->clone(), q_jv_clone);
-        }
-
-        // (P_{ij}|Q_{ij})^{-1/2} (Q_{ij}|p q)
-        A_solve->power(-0.5, 1.0e-14);
+        if (metrics[ij])
+            A_solve = metrics[ij];
+        else
+            A_solve->power(-0.5, 1.0e-14);
         q_pair = linalg::doublet(A_solve, q_pair);
         q_io = linalg::doublet(A_solve, q_io);
         q_jo = linalg::doublet(A_solve, q_jo);
