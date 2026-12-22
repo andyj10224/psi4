@@ -75,6 +75,12 @@ inline size_t triplet_key(int i, int j, int k, size_t nocc) {
     return (static_cast<size_t>(i) * nocc + j) * nocc + k;
 }
 
+/// Read the triplet or quadruplet index without inserting screened domains in a shared map.
+inline int domain_index(const std::unordered_map<size_t, int>& domains, size_t key) {
+    const auto it = domains.find(key);
+    return it == domains.end() ? -1 : it->second;
+}
+
 /// Maximum number of doubles in one Psi4 Vector used as a DLPNO DIIS item.
 /// Keeping chunks at 1 GiB avoids the signed-int Vector dimension limit and
 /// prevents PyDIIS from loading multi-gigabyte logical vectors contiguously.
@@ -420,6 +426,8 @@ class DLPNO : public Wavefunction {
 
     SharedMatrix lmo_populations_;  ///< Rebuilt with each new set of localized orbitals
     SharedMatrix lmo_populations(bool ro_triples = false) const;
+    /// LMO fitting and PAO domains for triples and quadruples.
+    std::pair<SparseMap, SparseMap> lmo_domains(double t_cut_mkn, double t_cut_do) const;
 
     /// Use dipole and overlap integrals to assess sparsity relationships between LMOs and estimate
     /// energy contribution of weakly interacting LMO pairs. Additionally, the overlap integrals
@@ -970,7 +978,7 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     SparseMap lmotriplet_to_lmos_ro_;
     SparseMap lmotriplet_to_paos_ro_;
     std::vector<std::tuple<int, int, int>> ijk_to_i_j_k_ro_;
-    std::array<std::unordered_map<int, int>, 4> i_j_k_to_ijk_spin_;
+    std::array<std::unordered_map<size_t, int>, 4> i_j_k_to_ijk_spin_;
     std::array<std::vector<bool>, 4> active_ijk_spin_;
 
     // Triples intermediates and amplitudes over AAA, AAB, BBA, and BBB.
