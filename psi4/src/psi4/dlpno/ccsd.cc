@@ -151,6 +151,25 @@ std::vector<SharedMatrix> DLPNOCCSD::QAB_PNO(const int ij) {
     }
 }
 
+// Semi-direct Jiang Eq. 65. The rows span the extended PAO domain of ij
+// and the columns are transformed to the PNO space of ij. Since PAO(kl)
+// is PAO(k) union PAO(l), each LMO domain need only be merged once.
+SharedMatrix DLPNOCCSD::half_transform_overlap(int ij, std::vector<int>& paos) const {
+    if (!low_memory_overlap_) return nullptr;
+    for (const int k : lmopair_to_lmos_[ij]) paos = merge_lists(paos, lmo_to_paos_[k]);
+    const auto S_uv = submatrix_rows_and_cols(*S_pao_, paos, lmopair_to_paos_[ij]);
+    return linalg::doublet(S_uv, X_pno_[ij]);
+}
+
+SharedMatrix DLPNOCCSD::S_PNO(int ij, int kl, const SharedMatrix& S_ij, const std::vector<int>& paos) {
+    const auto& [i, j] = ij_to_i_j_[ij];
+    const auto& [k, l] = ij_to_i_j_[kl];
+    // S(ij,kj) and S(ij,kk) are resident in both storage modes.
+    if (!S_ij || i == k || i == l || j == k || j == l || k == l) return S_PNO(ij, kl);
+    const auto S_kl = submatrix_rows(*S_ij, index_list(paos, lmopair_to_paos_[kl]));
+    return linalg::doublet(S_kl, X_pno_[kl], true, false);
+}
+
 // Jiang Eq. 65. Transform the common side once over the union of the requested columns.
 void DLPNOCCSD::project_pno_row(int ij, const std::vector<std::pair<int, SharedMatrix*>>& overlaps) const {
     if (overlaps.empty()) return;
@@ -183,7 +202,7 @@ void DLPNOCCSD::compute_pno_overlaps() {
 
     S_pno_ij_kj_.clear();
     S_pno_ij_nn_.clear();
-    if (!low_memory_overlap_) S_pno_ij_mn_.clear();
+    S_pno_ij_mn_.clear();
 
     S_pno_ij_kj_.resize(n_lmo_pairs);
     S_pno_ij_nn_.resize(n_lmo_pairs);
@@ -1871,6 +1890,33 @@ void DLPNOCCSD::compute_pno_integrals() {
     outfile->Printf("    Integral Computation Complete!!! Time Elapsed: %4d seconds\n\n", time_elapsed);
 }
 
+void DLPNOCCSD::project_t1() {
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    // Step 1: Create T_n intermediate (Jiang Eq. 70)
+    // T_{n_{ij}}^{a_{ij}} = S(a_{ij}, a_{nn}) T_{n}^{a_{nn}}
+    // n_{ij} is all n such that in and jn form valid pairs
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+
+        const int nlmo_ij = lmopair_to_lmos_[ij].size();
+        const int npno_ij = n_pno_[ij];
+
+        T_n_ij_[ij] = std::make_shared<Matrix>(nlmo_ij, npno_ij);
+
+        for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
+            const int n = lmopair_to_lmos_[ij][n_ij];
+            const int nn = i_j_to_ij_[n][n];
+
+            // (a_{ij}, a_{nn}) (a_{nn}, 1) -> (a_{ij}, 1)
+            const auto T_n_ij = linalg::doublet(S_PNO(ij, nn), T_ia_[n], false, false);
+
+            for (int a_ij = 0; a_ij < npno_ij; ++a_ij) {
+                (*T_n_ij_[ij])(n_ij, a_ij) = (*T_n_ij)(a_ij, 0);
+            } // end a_ij
+        } // end n_ij
+    } // end ij
+}
+
 void DLPNOCCSD::t1_ints() {
 
     timer_on("DLPNO-CCSD: T1 Ints");
@@ -2524,22 +2570,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
             R_iajb[ij]->add(A_ij);
             if (i != j) R_iajb[ji]->add(A_ij->transpose());
 
-            // This intermediate is computed if the "semi-direct" algorithm is used for the PNO overlap matrices
-            // The rows of this intermediate contains an extended PAO domain of ij, while the columns are transformed
-            // to the PNO space of ij
-            SharedMatrix S_ij;
             std::vector<int> pair_ext_domain;
-            if (low_memory_overlap_) {
-                for (const int k : lmopair_to_lmos_[ij]) {
-                    for (const int l : lmopair_to_lmos_[ij]) {
-                        int kl = i_j_to_ij_[k][l];
-                        if (kl == -1 || n_pno_[kl] == 0) continue;
-                        pair_ext_domain = merge_lists(pair_ext_domain, lmopair_to_paos_[kl]);
-                    } // end k
-                } // end l
-                S_ij = submatrix_rows_and_cols(*S_pao_, pair_ext_domain, lmopair_to_paos_[ij]);
-                S_ij = linalg::doublet(S_ij, X_pno_[ij], false, false);
-            } // end if
+            const auto S_ij = half_transform_overlap(ij, pair_ext_domain);
 
             // => These two intermediates involve the expensive S(a_{kl}, a_{ij}) PNO projection matrices
 
@@ -2557,12 +2589,11 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
                     int kl = i_j_to_ij_[k][l];
                     if (kl == -1 || n_pno_[kl] == 0) continue;
 
-                    SharedMatrix S_kl_ij = (low_memory_overlap_) ?
-                            linalg::doublet(X_pno_[kl], submatrix_rows(*S_ij, index_list(pair_ext_domain, lmopair_to_paos_[kl])), true, false) : S_PNO(kl, ij);
+                    const auto S_ij_kl = S_PNO(ij, kl, S_ij, pair_ext_domain);
 
                     // B contributions
                     // (a_{kl}, b_{kl}) -> (a_{ij}, b_{ij})
-                    auto T_kl = linalg::triplet(S_kl_ij, T_iajb_[kl], S_kl_ij, true, false, false);
+                    auto T_kl = linalg::triplet(S_ij_kl, T_iajb_[kl], S_ij_kl, false, false, true);
                     // \beta_{ij}^{kl} T_{kl}^{ab}
                     T_kl->scale((*beta[ij])(k_ij, l_ij));
                     B_ij->add(T_kl);
@@ -2571,7 +2602,7 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
                     auto E_temp = linalg::doublet(Tt_iajb_[kl], K_iajb_[kl], false, true); // (b, d) (c, d) -> (b, c)
 
                     // (b_{kl}, c_{kl}) -> (b_{ij}, c_{ij})
-                    F_bc_double_tilde->subtract(linalg::triplet(S_kl_ij, E_temp, S_kl_ij, true, false, false));
+                    F_bc_double_tilde->subtract(linalg::triplet(S_ij_kl, E_temp, S_ij_kl, false, false, true));
                 } // end l_ij
             } // end k_ij
             R_iajb[ij]->add(B_ij);
@@ -2759,29 +2790,7 @@ void DLPNOCCSD::lccsd_iterations() {
 
         std::time_t time_start = std::time(nullptr);
 
-        // Step 1: Create T_n intermediate (Jiang Eq. 70)
-        // T_{n_{ij}}^{a_{ij}} = S(a_{ij}, a_{nn}) T_{n}^{a_{nn}}
-        // n_{ij} is all n such that in and jn form valid pairs
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-
-            const int nlmo_ij = lmopair_to_lmos_[ij].size();
-            const int npno_ij = n_pno_[ij];
-
-            T_n_ij_[ij] = std::make_shared<Matrix>(nlmo_ij, npno_ij);
-
-            for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
-                int n = lmopair_to_lmos_[ij][n_ij];
-                int nn = i_j_to_ij_[n][n];
-
-                // (a_{ij}, a_{nn}) (a_{nn}, 1) -> (a_{ij}, 1)
-                auto T_n_temp = linalg::doublet(S_PNO(ij, nn), T_ia_[n], false, false);
-
-                for (int a_ij = 0; a_ij < npno_ij; ++a_ij) {
-                    (*T_n_ij_[ij])(n_ij, a_ij) = (*T_n_temp)(a_ij, 0);
-                } // end a_ij
-            } // end n_ij
-        } // end ij
+        project_t1();
 
         // Step 2: T1-dress integrals and Fock matrices
         t1_ints();
@@ -3045,14 +3054,14 @@ double DLPNOCCSD::compute_dlpno_ccsd_energy() {
     lccsd_iterations();
     timer_off("LCCSD");
 
-    // CCSDT consumes disk-backed PNO integrals built in this stage. Preserve
-    // each file only when a higher-order method follows and that storage path
-    // is active; the last consumer deletes it.
+    // Lambda and CCSDT consume disk-backed PNO integrals built in this stage.
+    // Preserve only the requested files. The last consumer deletes them.
     const bool ccsdt_follows = algorithm_ == DLPNOMethod::CCSDT ||
                                algorithm_ == DLPNOMethod::CCSDT_Q ||
                                algorithm_ == DLPNOMethod::CCSDTQ;
-    psio_->close(PSIF_DLPNO_QIA_PNO, ccsdt_follows && write_qia_pno_ ? 1 : 0);
-    psio_->close(PSIF_DLPNO_QAB_PNO, ccsdt_follows && write_qab_pno_ ? 1 : 0);
+    const bool keep_pno_integrals = ccsdt_follows || lambda_requested_;
+    psio_->close(PSIF_DLPNO_QIA_PNO, keep_pno_integrals && write_qia_pno_);
+    psio_->close(PSIF_DLPNO_QAB_PNO, keep_pno_integrals && write_qab_pno_);
 
     print_results();
 
@@ -3079,8 +3088,13 @@ void DLPNOCCSD::post_ccsd_correction(DLPNOCCSDPhase phase) {
     // Solve the left-hand equations only for a requested final result.
     if (!lambda_requested_) return;
 
+    if (write_qia_pno_) psio_->open(PSIF_DLPNO_QIA_PNO, PSIO_OPEN_OLD);
+    if (write_qab_pno_) psio_->open(PSIF_DLPNO_QAB_PNO, PSIO_OPEN_OLD);
+
     // The Lambda2-only Brueckner approximation is selectable independently of (T).
     solve_lambda(phase != DLPNOCCSDPhase::FinalBrueckner || options_.get_bool("DLPNO_BRUECKNER_LAMBDA1"));
+    if (write_qia_pno_) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
+    if (write_qab_pno_) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
     if (onepdm_requested_) compute_ao_opdm();
 }
 

@@ -631,14 +631,12 @@ class PSI_API DLPNOCCSD : public DLPNO {
     SharedMatrix F_im_double_tilde_;              ///< Jiang Eq. 86
     std::vector<SharedMatrix> F_vv_double_tilde_; ///< Jiang Eq. 85
     std::vector<SharedMatrix> beta_;              ///< Jiang Eq. 82
-    std::vector<SharedMatrix> gamma_;             ///< Jiang Eq. 83
-    std::vector<SharedMatrix> delta_;             ///< Jiang Eq. 84
-    std::vector<std::vector<SharedMatrix>> gamma_double_tilde_; ///< Toth Eq. 103
-    std::vector<std::vector<SharedMatrix>> delta_double_tilde_; ///< Toth Eq. 105
+    std::vector<std::vector<SharedMatrix>> gamma_ij_n_; ///< Toth Eq. 88 (Jiang Eq. 83 and Toth Eq. 103)
+    std::vector<std::vector<SharedMatrix>> delta_ij_n_; ///< Toth Eq. 89 (Jiang Eq. 84 and Toth Eq. 105)
     SharedMatrix rho_oo_;                         ///< Toth Eq. 53
     std::vector<SharedMatrix> rho_vv_;             ///< Toth Eq. 54
-    std::vector<std::vector<SharedMatrix>> F_fcia_hat_; ///< Toth Eq. 33 (currently not formed)
-    std::vector<std::vector<SharedMatrix>> F_knia_hat_; ///< Toth Eq. 34
+    std::vector<std::vector<SharedMatrix>> F_fcia_hat_; ///< Toth Eq. 65 (formerly 33, contracted directly)
+    std::vector<std::vector<SharedMatrix>> F_knia_hat_; ///< Toth Eq. 66 (formerly 34)
     std::vector<SharedMatrix> K_maef_dt_;          ///< Toth Eq. 59
     std::vector<SharedMatrix> K_eimn_dt_;          ///< Toth Eq. 60
     std::vector<SharedMatrix> M_kace_bar_;         ///< Toth Eq. 61
@@ -656,6 +654,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     /// Returns the appropriate overlap matrix given two LMO pairs
     SharedMatrix S_PNO(const int ij, const int mn);
+    /// Half-transform the PAO overlap once per target pair for Jiang Eqs. 77, 85 and the Lambda equations.
+    SharedMatrix half_transform_overlap(int ij, std::vector<int>& paos) const;
+    SharedMatrix S_PNO(int ij, int kl, const SharedMatrix& S_ij, const std::vector<int>& paos);
     void project_pno_row(int ij, const std::vector<std::pair<int, SharedMatrix*>>& overlaps) const;
 
     /// Cache only repeated ordered domains within the memory budget. The caller builds uncached blocks.
@@ -705,6 +706,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     /// Jiang Equation 86
     SharedMatrix compute_Fkj_double_tilde();
 
+    /// Project singles into each pair domain (Jiang Eq. 70).
+    void project_t1();
     /// compute T1-dressed DF integrals (Jiang Eq. 91-92)
     void t1_ints();
     /// compute T1-dressed Fock matrix intermediates (Jiang Eq. 94-101)
@@ -733,17 +736,17 @@ class PSI_API DLPNOCCSD : public DLPNO {
     /// Clear Lambda quantities that became stale after an orbital update.
     void reset_lambda_state();
     /// Estimate the incremental memory required by the Lambda equations.
-    void estimate_lambda_memory();
+    void estimate_lambda_memory(bool include_singles, int nthreads) const;
     /// Compute occupied-occupied and virtual-virtual Lambda density intermediates (Toth Eqs. 53--54).
     void form_goo();
     /// Compute intermediates required by the Lambda equations.
-    void compute_lambda_intermediates();
+    void compute_lambda_intermediates(bool include_singles);
+    void compute_lambda1_intermediates();
+    void clear_lambda_intermediates();
     /// Compute the Lambda singles residual (Toth Eq. 58, 67--72).
     void compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::vector<SharedMatrix>>& L_ia_buffer);
     /// Compute the Lambda doubles residual (Toth Eq. 75, 86--91).
-    void compute_L_iajb(std::vector<SharedMatrix>& L_iajb, std::vector<SharedMatrix>& Ln_iajb);
-    /// Compute the occupied-space Lambda contraction (Toth Eq. 81).
-    std::vector<SharedMatrix> compute_alpha_ijkl();
+    void compute_L_iajb(std::vector<SharedMatrix>& L_iajb, std::vector<SharedMatrix>& Ln_iajb, bool include_singles);
     /// Solve the Lambda equations for the current converged right-hand CCSD state.
     void solve_lambda(bool include_singles);
     /// Form local blocks of the unrelaxed correlated one-particle density matrix (Toth Eqs. A2--A5).
