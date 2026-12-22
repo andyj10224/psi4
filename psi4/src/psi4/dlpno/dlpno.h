@@ -489,9 +489,13 @@ class PSI_API DLPNOCCSD : public DLPNO {
         SharedMatrix X_pao, X_tno, S_pao_tno, q_vv;
         TripletMatrices q_ov_metric, q_ov, q_oo;
         std::array<SharedVector, 2> e_pao;
-        double energy(double focc, const TripletMatrices& T1, const TripletMatrices& T2, const TripletMatrices& K,
-                      const TripletMatrices& Fov, const std::array<SharedVector, 3>& eps, const std::array<int, 3>& spin,
-                      const std::array<int, 3>& nvir, const std::function<SharedMatrix(int, int, int)>& pair) const;
+        // Projected left amplitudes are supplied only for asymmetric triples.
+        TripletMatrices lambda1, lambda2;
+        std::array<std::vector<SharedMatrix>, 3> lambda_pl;
+        std::pair<double, double> energy(
+            double focc, const TripletMatrices& T1, const TripletMatrices& T2, const TripletMatrices& K,
+            const TripletMatrices& Fov, const std::array<SharedVector, 3>& eps, const std::array<int, 3>& spin,
+            const std::array<int, 3>& nvir, const std::function<SharedMatrix(int, int, int)>& pair) const;
     };
     CoulombTNO prepare_coulomb_tno(const std::vector<int>& domain, const SharedMatrix& X_tno, const SharedMatrix& metric,
                                    const TripletMatrices& q_pao, const TripletMatrices& q_oo, const SharedMatrix& q_vv,
@@ -881,6 +885,7 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     double e_lccsd_t_l_ = 0.0; ///< local (T)_Lambda correlation energy
     double E_T_L_ = 0.0; ///< raw iterative (T)_Lambda energy at weaker triples cutoffs
     double de_tno_ = 0.0; ///< semicanonical TNO truncation correction
+    double de_tno_l_ = 0.0; ///< asymmetric TNO truncation correction
 
     /// Create sparsity maps for triples
     void triples_sparsity(bool prescreening);
@@ -899,7 +904,7 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     double compute_t_l_iteration_energy();
 
     /// Form right and left triples moments and their semicanonical (T0)/(T0)_L energies.
-    std::pair<double, double> compute_lccsd_t0(bool save_memory = false, double* correction = nullptr);
+    std::pair<double, double> compute_lccsd_t0(bool save_memory = false, bool correct_tno = false);
     /// A function to estimate (T) memory costs
     void estimate_triples_memory();
     /// L_CCSD(T) iterations (Jiang Eq. 111-112)

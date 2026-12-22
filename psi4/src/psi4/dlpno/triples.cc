@@ -729,57 +729,52 @@ DLPNOCCSD::CoulombTNO DLPNOCCSD::prepare_coulomb_tno(
 
 // T2 and K are ordered ij, jk, ki. pair(p,q,l) projects the (p,l) pair
 // with the spins of p and q. Each cyclic term has only one large virtual index.
-double DLPNOCCSD::CoulombTNO::energy(
+std::pair<double, double> DLPNOCCSD::CoulombTNO::energy(
     double focc, const TripletMatrices& T1, const TripletMatrices& T2, const TripletMatrices& K,
     const TripletMatrices& Fov, const std::array<SharedVector, 3>& eps, const std::array<int, 3>& spin,
     const std::array<int, 3>& nvir, const std::function<SharedMatrix(int, int, int)>& pair) const {
     const int m = X_pao->ncol(), n = X_tno->ncol(), nl = q_oo[0]->ncol();
-    double delta = 0.0;
+    double delta = 0.0, delta_l = 0.0;
     for (int i = 0; i < 3; ++i) {
         const int j = (i + 1) % 3, k = (i + 2) % 3;
 
-        // Jiang Eq. 109a with a in the parent PAO space and b,c,d in the TNO space.
-        // (ia|bd) t_jk(dc) + (ia|cd) t_jk(bd)
+        // Jiang Eq. 109 with a in the PAO space. Share the integrals between W(T2) and W(Lambda2).
         SharedMatrix K_ivvv = linalg::doublet(q_ov_metric[i], q_vv, true, false);
         K_ivvv->reshape(m * n, n);
-        SharedMatrix W_ijk = linalg::doublet(K_ivvv, T2[j]);
-        SharedMatrix W_ikj = linalg::doublet(K_ivvv, T2[j], false, true);
-        K_ivvv.reset();
-        W_ijk->reshape(m, n * n);
-        for (int a = 0; a < m; ++a)
-            for (int b = 0; b < nvir[j]; ++b)
-                for (int c = 0; c < nvir[k]; ++c)
-                    (*W_ijk)(a, b * n + c) += (*W_ikj)(a * n + c, b);
-        W_ikj.reset();
-
-        // Jiang Eq. 109b, - (ia|jl) t_kl(cb) - (ia|kl) t_jl(bc).
         SharedMatrix K_iajl = linalg::doublet(q_ov_metric[i], q_oo[j], true, false);
         SharedMatrix K_iakl = linalg::doublet(q_ov_metric[i], q_oo[k], true, false);
-        for (int l = 0; l < nl; ++l) {
-            SharedMatrix T_kl = pair(k, j, l);
-            SharedMatrix T_jl = pair(j, k, l);
+        auto connected = [&](const SharedMatrix& T_jk, const auto& project_pair) {
+            SharedMatrix W_ijk = linalg::doublet(K_ivvv, T_jk);
+            SharedMatrix W_ikj = linalg::doublet(K_ivvv, T_jk, false, true);
+            W_ijk->reshape(m, n * n);
             for (int a = 0; a < m; ++a)
                 for (int b = 0; b < nvir[j]; ++b)
                     for (int c = 0; c < nvir[k]; ++c)
-                        (*W_ijk)(a, b * n + c) -= (*K_iajl)(a, l) * (*T_kl)(c, b) + (*K_iakl)(a, l) * (*T_jl)(b, c);
-        }
+                        (*W_ijk)(a, b * n + c) += (*W_ikj)(a * n + c, b);
+            W_ikj.reset();
 
-        SharedMatrix V_ijk = W_ijk->clone();
+            for (int l = 0; l < nl; ++l) {
+                SharedMatrix T_kl = project_pair(k, j, l);
+                SharedMatrix T_jl = project_pair(j, k, l);
+                for (int a = 0; a < m; ++a)
+                    for (int b = 0; b < nvir[j]; ++b)
+                        for (int c = 0; c < nvir[k]; ++c)
+                            (*W_ijk)(a, b * n + c) -=
+                                (*K_iajl)(a, l) * (*T_kl)(c, b) + (*K_iakl)(a, l) * (*T_jl)(b, c);
+            }
+            return W_ijk;
+        };
+        SharedMatrix W_ijk = connected(T2[j], pair);
+        SharedMatrix L_ijk;
+        if (lambda2[j])
+            L_ijk = connected(lambda2[j], [&](int p, int, int l) { return lambda_pl[p][l]; });
+        K_ivvv.reset();
+
         SharedMatrix K_ij = linalg::doublet(q_ov_metric[i], q_ov[j], true, false);
         SharedMatrix K_ik = linalg::doublet(q_ov_metric[i], q_ov[k], true, false);
-        SharedMatrix T_i = linalg::doublet(S_pao_tno, T1[i]);
-        SharedMatrix T_ij = linalg::doublet(S_pao_tno, T2[i]);
-        SharedMatrix T_ik = linalg::doublet(S_pao_tno, T2[k], false, true);
         SharedMatrix F_ia = linalg::doublet(Fov[i], X_pao);
         SharedMatrix F_jb = linalg::doublet(Fov[j], X_tno);
         SharedMatrix F_kc = linalg::doublet(Fov[k], X_tno);
-        for (int a = 0; a < m; ++a)
-            for (int b = 0; b < nvir[j]; ++b)
-                for (int c = 0; c < nvir[k]; ++c)
-                    (*V_ijk)(a, b * n + c) +=
-                        (*K_ij)(a, b) * (*T1[k])(c, 0) + (*K_ik)(a, c) * (*T1[j])(b, 0) + (*K[j])(b, c) * (*T_i)(a, 0) +
-                        (*F_ia)(0, a) * (*T2[j])(b, c) + (*F_jb)(0, b) * (*T_ik)(a, c) + (*F_kc)(0, c) * (*T_ij)(a, b);
-
         // Project BOTH moments before dividing. S^T (W/D) is not (S^T W)/D_TNO.
         auto direct = [&](const SharedMatrix& w, const SharedMatrix& v, const SharedVector& ea, int na) {
             double energy = 0.0;
@@ -792,22 +787,34 @@ double DLPNOCCSD::CoulombTNO::energy(
             return energy;
         };
         SharedMatrix W_tno = linalg::doublet(S_pao_tno, W_ijk, true, false);
-        SharedMatrix V_tno = linalg::doublet(S_pao_tno, V_ijk, true, false);
-        delta += direct(W_ijk, V_ijk, e_pao[spin[i]], m) - direct(W_tno, V_tno, eps[i], nvir[i]);
+        // Only the energy moment changes for (T)_L. Both contractions use the same right W/D.
+        auto increment = [&](SharedMatrix V, const TripletMatrices& singles, const TripletMatrices& doubles) {
+            SharedMatrix T_i = linalg::doublet(S_pao_tno, singles[i]);
+            SharedMatrix T_ij = linalg::doublet(S_pao_tno, doubles[i]);
+            SharedMatrix T_ik = linalg::doublet(S_pao_tno, doubles[k], false, true);
+            for (int a = 0; a < m; ++a)
+                for (int b = 0; b < nvir[j]; ++b)
+                    for (int c = 0; c < nvir[k]; ++c)
+                        (*V)(a, b * n + c) +=
+                            (*K_ij)(a, b) * (*singles[k])(c, 0) + (*K_ik)(a, c) * (*singles[j])(b, 0) +
+                            (*K[j])(b, c) * (*T_i)(a, 0) + (*F_ia)(0, a) * (*doubles[j])(b, c) +
+                            (*F_jb)(0, b) * (*T_ik)(a, c) + (*F_kc)(0, c) * (*T_ij)(a, b);
+            SharedMatrix V_tno = linalg::doublet(S_pao_tno, V, true, false);
+            return direct(W_ijk, V, e_pao[spin[i]], m) - direct(W_tno, V_tno, eps[i], nvir[i]);
+        };
+        if (L_ijk) delta_l += increment(std::move(L_ijk), lambda1, lambda2);
+        delta += increment(W_ijk->clone(), T1, T2);
     }
-    return delta;
+    return {delta, delta_l};
 }
 
-std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, double* correction) {
-    // Form the semicanonical right triples numerator W, the ordinary energy
-    // moment V, and, when requested, the left triples moment L. The Toth et al.
-    // asymmetric correction contracts L with the same right-hand T3 amplitudes
-    // used by the ordinary Jiang et al. correction.
+std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool correct_tno) {
+    // The asymmetric correction contracts L with the same right-hand T3 as ordinary (T).
     timer_on("LCCSD(T0)");
 
     int n_lmo_triplets = ijk_to_i_j_k_.size();
 
-    double E_T0 = 0.0, E_T_L0 = 0, delta = 0.0;
+    double E_T0 = 0.0, E_T_L0 = 0.0, delta = 0.0, delta_l = 0.0;
 
     if (save_memory) {
         W_iajbkc_.resize(n_lmo_triplets);
@@ -850,7 +857,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, double
         ijk_sorted_by_cost[ijk_idx] = ijk_cost_tuple[ijk_idx].first;
     }
 
-#pragma omp parallel for schedule(dynamic) reduction(+ : E_T0, E_T_L0, delta)
+#pragma omp parallel for schedule(dynamic) reduction(+ : E_T0, E_T_L0, delta, delta_l)
     for (int ijk_idx = 0; ijk_idx < n_lmo_triplets; ++ijk_idx) {
         // Triplets assigned to threads dynamically, sorted in descending order of cost
         // This maximizes parallel efficiency
@@ -932,7 +939,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, double
 
         auto A_solve = submatrix_rows_and_cols(*full_metric_, lmotriplet_to_ribfs_[ijk], lmotriplet_to_ribfs_[ijk]);
         CoulombTNO coulomb;
-        if (correction)
+        if (correct_tno)
             coulomb = prepare_coulomb_tno(lmotriplet_to_paos_[ijk], X_tno_[ijk], A_solve, {q_iv, q_jv, q_kv},
                                           {q_io, q_jo, q_ko}, q_vv, false);
 
@@ -1086,16 +1093,17 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, double
                 // (a_{il}, b_{il}) -> (a_{ijk}, b_{ijk})
                 auto T_il = linalg::triplet(S_il_ijk, T_iajb_[il], S_il_ijk, true, false, false);
 
-                // Consecutive permutations share the first occupied index.
-                if (coulomb.X_pao && idx % 2 == 0) T_pl[idx / 2].push_back(T_il);
-
                 SharedMatrix lambda_il;
                 if (lambda_requested_) {
                     // Left analogue of Jiang Eq. 109b uses the projected
                     // Lambda2 pair in place of T2.
                     lambda_il = linalg::triplet(S_il_ijk, lambda_iajb_[il], S_il_ijk, true, false, false);
                 }
-
+                // Consecutive permutations share the first occupied index.
+                if (coulomb.X_pao && idx % 2 == 0) {
+                    T_pl[idx / 2].push_back(T_il);
+                    if (lambda_requested_) coulomb.lambda_pl[idx / 2].push_back(lambda_il);
+                }
 
                 // Jiang Eq. 109b
                 // W_{ijk}^{abc} -= t_{il}^{ab}(jl|kc)
@@ -1263,10 +1271,16 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, double
             auto fov = [&](int p) { return submatrix_rows_and_cols(*F_lmo_pao_, {p}, domain); };
             const auto& e = e_tno_[ijk];
             const double focc = F_lmo_->get(i, i) + F_lmo_->get(j, j) + F_lmo_->get(k, k);
-            delta += 8.0 * prefactor * coulomb.energy(
+            if (lambda_requested_) {
+                coulomb.lambda1 = {lambda_i, lambda_j, lambda_k};
+                coulomb.lambda2 = {lambda_ij, lambda_jk, lambda_ik->transpose()};
+            }
+            const auto [right, left] = coulomb.energy(
                 focc, {T_i, T_j, T_k}, {T_ij, T_jk, T_ik->transpose()}, {K_ij, K_jk, K_ik->transpose()},
                 {fov(i), fov(j), fov(k)}, {e, e, e}, {0, 0, 0}, {ntno_ijk, ntno_ijk, ntno_ijk},
                 [&](int p, int, int l) { return T_pl[p][l]; });
+            delta += 8.0 * prefactor * right;
+            delta_l += 8.0 * prefactor * left;
         }
 
         double e_t0_ijk = 8.0 * prefactor * V_ijk->vector_dot(T_ijk);
@@ -1336,7 +1350,10 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, double
         "    (Relevant) Semicanonical LCCSD(T0) Computation Complete!!! Time Elapsed: %4d seconds\n\n",
         time_elapsed);
 
-    if (correction) *correction = delta;
+    if (correct_tno) {
+        de_tno_ = delta;
+        de_tno_l_ = delta_l;
+    }
     return std::make_pair(E_T0, E_T_L0);
 }
 
@@ -1948,8 +1965,8 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     tno_transform(t_cut_tno);
     // Only the accurate pass uses the mixed space. Leave screening and sorting unchanged.
     const bool full_triples_follow = algorithm_ != DLPNOMethod::CCSD_T;
-    const bool correct_tno = !full_triples_follow && !lambda_requested_ && options_.get_bool("DLPNO_TNO_CORRECTION");
-    auto [E_T0, E_T_L0] = compute_lccsd_t0(false, correct_tno ? &de_tno_ : nullptr);
+    const bool correct_tno = !full_triples_follow && options_.get_bool("DLPNO_TNO_CORRECTION");
+    auto [E_T0, E_T_L0] = compute_lccsd_t0(false, correct_tno);
     e_lccsd_t_ = e_lccsd_ + E_T0 + de_lccsd_t_screened_;
     if (lambda_requested_) e_lccsd_t_l_ = e_lccsd_ + E_T_L0 + de_lccsd_t_l_screened_;
 
@@ -2029,7 +2046,10 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         }
     }
 
-    if (correct_tno) e_lccsd_t_ += de_tno_;
+    if (correct_tno) {
+        e_lccsd_t_ += de_tno_;
+        if (lambda_requested_) e_lccsd_t_l_ += de_tno_l_;
+    }
     const double e_scf = reference_energy_;
     const double right_corr = e_lccsd_t_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     const double right_total = e_scf + right_corr;
@@ -2058,6 +2078,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     if (full_triples_follow || correct_tno) set_scalar_variable("DLPNO TNO TRUNCATION ERROR", de_tno_);
     if (lambda_requested_) {
         set_scalar_variable("DLPNO ASYMMETRIC SCREENED TRIPLETS ENERGY", de_lccsd_t_l_screened_);
+        if (correct_tno) set_scalar_variable("DLPNO ASYMMETRIC TNO TRUNCATION ERROR", de_tno_l_);
     }
 
     // Iterative CCSDT needs the converged T3 amplitudes in memory. If the
@@ -2122,7 +2143,7 @@ double DLPNOCCSD_T::compute_energy() {
 }
 
 void DLPNOCCSD_T::print_results(DLPNOCCSDPhase phase) {
-    const bool correct_tno = algorithm_ == DLPNOMethod::CCSD_T && !lambda_requested_ && options_.get_bool("DLPNO_TNO_CORRECTION");
+    const bool correct_tno = algorithm_ == DLPNOMethod::CCSD_T && options_.get_bool("DLPNO_TNO_CORRECTION");
     const double delta = correct_tno ? de_tno_ : 0.0;
     const bool bccd_result = brueckner_orbs_ && phase == DLPNOCCSDPhase::FinalBrueckner;
     const std::string reference_method = bccd_result ? "BCCD" : "CCSD";
@@ -2151,7 +2172,8 @@ void DLPNOCCSD_T::print_results(DLPNOCCSDPhase phase) {
         outfile->Printf("  Total %s Correlation Energy: %16.12f \n", left_method.c_str(), left_corr);
         outfile->Printf("    DLPNO-%s Contribution:         %16.12f \n", reference_method.c_str(), reference_corr);
         outfile->Printf("    DLPNO-(T)_L Contribution:      %16.12f \n",
-                        e_lccsd_t_l_ - e_lccsd_ - de_lccsd_t_l_screened_);
+                        e_lccsd_t_l_ - e_lccsd_ - de_lccsd_t_l_screened_ - (correct_tno ? de_tno_l_ : 0.0));
+        if (correct_tno) outfile->Printf("    TNO Truncation Error (Lambda): %16.12f \n", de_tno_l_);
         outfile->Printf("    Screened Triplets Contribution:%16.12f \n", de_lccsd_t_l_screened_);
         outfile->Printf("\n\n  @Total %s Energy: %16.12f \n", left_method.c_str(), left_total);
         outfile->Printf("    *** Oh yeah... it's all coming together -Zizi\n\n");
