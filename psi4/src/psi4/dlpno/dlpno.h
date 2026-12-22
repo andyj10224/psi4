@@ -1001,6 +1001,7 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
 
     std::array<double, 4> de_lccsd_t_screened_spin_ro_{};
     double de_lccsd_t_screened_ro_ = 0.0;
+    double de_tno_ro_ = 0.0;
     double e_lccsd_t_ro_ = 0.0;
     double E_T_ro_ = 0.0;
 
@@ -1093,9 +1094,9 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     void load_qab_tno(int ijk);
 
     /// Helper function for transforming amplitudes from one TNO space to another
-    einsums::Tensor<double, 3> matmul_3d_einsums(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new);
+    static einsums::Tensor<double, 3> matmul_3d_einsums(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new);
     /// Transform all three virtual indices and apply P_(i,j,k)
-    einsums::Tensor<double, 3> matmul_3d_permuted(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new, int i, int j, int k);
+    static einsums::Tensor<double, 3> matmul_3d_permuted(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new, int i, int j, int k);
     /// Return the source-axis label ordering ("abc", ..., "cba") for P_(i,j,k)
     static const char* triples_perm_order(int i, int j, int k);
     /// Apply the direct or conjugate triples permutation operators, manuscript Eqs. (81)-(86) or (91)-(96)
@@ -1123,6 +1124,95 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
    public:
     DLPNOCCSDT(SharedWavefunction ref_wfn, Options& options);
     ~DLPNOCCSDT() override;
+
+    double compute_energy() override;
+
+    /// Shared Einsums 2.0 3D virtual-space transformation utilities reused by RO_DLPNOCCSDT.
+    static einsums::Tensor<double, 3> transform_3d_tno(const einsums::Tensor<double, 3> &A, const SharedMatrix &X,
+                                                       int dim_old, int dim_new) {
+        return matmul_3d_einsums(A, X, dim_old, dim_new);
+    }
+    static einsums::Tensor<double, 3> transform_3d_tno_permuted(const einsums::Tensor<double, 3> &A,
+                                                                const SharedMatrix &X, int dim_old, int dim_new,
+                                                                int i, int j, int k) {
+        return matmul_3d_permuted(A, X, dim_old, dim_new, i, j, k);
+    }
+};
+
+// Spin-integrated open-shell ROHF DLPNO-CCSDT using the same T1-dressed
+// factorization as closed-shell DLPNOCCSDT (Jiang et al., JCTC 21, 2386, 2025)
+// over SOMO-augmented common spatial PNO/TNO bases, supporting general
+// non-Brillouin references (ROHF DLPNO-BCCDT and future ROHF DLPNO-BCCDT(Q)).
+class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
+   protected:
+    double compute_orbital_reference_energy() override;
+    void post_ccsd_correction(DLPNOCCSDPhase phase) override;
+    double compute_ro_full_triples_energy();
+
+    // Shared spin-independent spatial DF integrals in the common RO TNO domain of triplet ijk
+    std::vector<einsums::Tensor<double, 2>> q_io_ro_;
+    std::vector<einsums::Tensor<double, 2>> q_jo_ro_;
+    std::vector<einsums::Tensor<double, 2>> q_ko_ro_;
+
+    std::vector<einsums::Tensor<double, 2>> q_iv_ro_;
+    std::vector<einsums::Tensor<double, 2>> q_jv_ro_;
+    std::vector<einsums::Tensor<double, 2>> q_kv_ro_;
+
+    std::vector<einsums::Tensor<double, 3>> q_ov_ro_;
+    std::vector<einsums::Tensor<double, 3>> q_vv_ro_;
+
+    // Cached spatial (ia|jb), (ia|kb), and (ja|kb) TNO exchange matrices reused by T3 -> R1 and T3 -> R2
+    std::vector<std::array<einsums::Tensor<double, 2>, 3>> K_ovov_tno_cache_ro_;
+
+    // Spin-resolved projected singles amplitudes T_n_ijk[sigma][ijk](l_ijk, a_ijk)
+    std::array<std::vector<einsums::Tensor<double, 2>>, 2> T_n_ijk_spin_;
+    // Einsums 2.0 clones of active T3 amplitudes T_iajbkc_clone_spin_[ts][ijk](a, b, c)
+    std::array<std::vector<einsums::Tensor<double, 3>>, 4> T_iajbkc_clone_spin_;
+
+    // Write large (Q_{ijk}|m_{ijk} a_{ijk}) and (Q_{ijk}|a_{ijk} b_{ijk}) TNO integrals to disk?
+    bool disk_ints_ro_ = false;
+    // Damping ratio applied when a residual RMS increases during microiterations
+    double damping_ratio_ro_ = 0.0;
+    // Triplet indices sorted in descending order of TNO count for OpenMP load balance
+    std::vector<int> sorted_triplets_ro_;
+    int nthread_ro_ = 1;
+    // Raw iterative strong-pair RO-LCCSDT correlation energy in the T_CUT_TNO_FULL space
+    double e_lccsdt_ro_ = 0.0;
+
+    // Persistent resident memory and peak workspace estimates (in doubles) for future RO_DLPNOCCSDT_Q
+    size_t ro_ccsdt_resident_memory_doubles_ = 0;
+    size_t ro_ccsdt_iteration_workspace_doubles_ = 0;
+
+    /// Load disk-backed (Q_{ijk}|m_{ijk} a_{ijk}) integrals into q_ov_ro_[ijk].
+    void load_qia_tno_ro(int ijk);
+    /// Load disk-backed (Q_{ijk}|a_{ijk} b_{ijk}) integrals into q_vv_ro_[ijk].
+    void load_qab_tno_ro(int ijk);
+
+    /// Transform a stored neighbor T3 cube into target TNO space and permute to (p, q, r) order.
+    einsums::Tensor<double, 3> transform_ro_t3_neighbor(TripleSpinCase spin, int lmn, const SharedMatrix& S_target_lmn,
+                                                        int dim_target, int p, int q, int r) const;
+
+    /// Factorized cross-domain T3 contribution to rho_dbck[s1][s2][k](d, b, c) in diagonal PNO space.
+    std::array<std::array<std::vector<einsums::Tensor<double, 3>>, 2>, 2> ro_ccsdt_rho_dbck_contribution();
+    /// Add spin-integrated T3 contributions to the alpha/beta singles residuals R_ia[0..1].
+    void ro_ccsdt_compute_R_ia(std::array<std::vector<SharedMatrix>, 2>& R_ia,
+                               std::array<std::vector<std::vector<SharedMatrix>>, 2>& R_ia_buffer);
+    /// Add spin-integrated T3 contributions to the AA/AB/BB doubles residuals R_iajb[0..2].
+    void ro_ccsdt_compute_R_iajb(std::array<std::vector<SharedMatrix>, 3>& R_iajb,
+                                 std::array<std::vector<SharedMatrix>, 3>& Rn_iajb,
+                                 std::array<std::vector<std::vector<SharedMatrix>>, 3>& R_iajb_buffer);
+    /// Form spin-integrated T3 residuals R_iajbkc[AAA/AAB/BBA/BBB] for all active triplets.
+    void ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatrix>, 4>& R_iajbkc);
+
+    void ro_ccsdt_print_header();
+    void ro_ccsdt_estimate_memory();
+    void ro_ccsdt_compute_integrals();
+    void ro_lccsdt_iterations();
+    void ro_ccsdt_print_results();
+
+   public:
+    RO_DLPNOCCSDT(SharedWavefunction ref_wfn, Options& options);
+    ~RO_DLPNOCCSDT() override;
 
     double compute_energy() override;
 };
