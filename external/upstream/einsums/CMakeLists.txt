@@ -1,5 +1,5 @@
 if(${ENABLE_Einsums})
-    find_package(Einsums 1.1.3 CONFIG)  # edit in codedeps
+    find_package(Einsums 2.0.0 CONFIG)  # edit in codedeps
 
     if(TARGET Einsums::Einsums)
         get_property(_loc TARGET Einsums::Einsums PROPERTY LOCATION)
@@ -32,7 +32,7 @@ if(${ENABLE_Einsums})
         ExternalProject_Add(einsums_external
             DEPENDS lapack_external
                     hdf5_external
-            URL https://github.com/Einsums/Einsums/archive/v1.1.3.tar.gz  # edit in codedeps
+            URL https://github.com/Einsums/Einsums/archive/2607434361b1042c71e5fe7b12d86bae514aaecf.tar.gz  # edit in codedeps
             UPDATE_COMMAND ""
             CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${STAGED_INSTALL_PREFIX}
                        -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}
@@ -40,22 +40,15 @@ if(${ENABLE_Einsums})
                        -DCMAKE_CXX_COMPILER=${CMAKE_CXX_COMPILER}
                        -DCMAKE_INSTALL_LIBDIR=${CMAKE_INSTALL_LIBDIR}
                        -DCMAKE_INSTALL_INCLUDEDIR=${CMAKE_INSTALL_INCLUDEDIR}
-                       -DEINSUMS_STATIC_BUILD=${_a_only}
-                       -DEXTRA_C_FLAGS=${CMAKE_C_FLAGS}
-                       -DEXTRA_CXX_FLAGS=${CMAKE_CXX_FLAGS}
+                       -DBUILD_SHARED_LIBS=${BUILD_SHARED_LIBS}
                        -DEINSUMS_INSTALL_CMAKEDIR=${_einsums_dir}
-#                       -DENABLE_XHOST=${ENABLE_XHOST}
-                       -DEINSUMS_ENABLE_TESTING=OFF
-                       -DEINSUMS_USE_HPTT=ON
-#                       -DOpenMP_LIBRARY_DIRS=${OpenMP_LIBRARY_DIRS}
                        -DTargetLAPACK_DIR=${TargetLAPACK_DIR}
                        -DTargetHDF5_DIR=${TargetHDF5_DIR}
                        -DCMAKE_OSX_DEPLOYMENT_TARGET=${CMAKE_OSX_DEPLOYMENT_TARGET}
                        -DCMAKE_OSX_SYSROOT=${CMAKE_OSX_SYSROOT}
                        -DEINSUMS_WITH_TESTS=OFF
                        -DEINSUMS_WITH_DOCUMENTATION=OFF
-                       -DEINSUMS_BUILD_PYTHON=ON
-                       -DEINSUMS_INSTALL_PYMODDIR=${CMAKE_INSTALL_LIBDIR}${PYMOD_INSTALL_LIBDIR}
+                       -DEINSUMS_BUILD_PYTHON=OFF
                        -DEINSUMS_WITH_EXAMPLES=OFF
             CMAKE_CACHE_ARGS -DCMAKE_C_FLAGS:STRING=${CMAKE_C_FLAGS}
                              -DCMAKE_CXX_FLAGS:STRING=${CMAKE_CXX_FLAGS}

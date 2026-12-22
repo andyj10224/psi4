@@ -62,12 +62,10 @@ namespace dlpno {
 
 #ifdef USING_Einsums
 using einsums::All;
-using einsums::Indices;
+using einsums::Dim;
 using einsums::Tensor;
 using einsums::TensorView;
-using einsums::tensor_algebra::einsum;
-using einsums::tensor_algebra::permute;
-namespace index = einsums::index;
+namespace cg = einsums::compute_graph;
 namespace linear_algebra = einsums::linear_algebra;
 #endif
 
@@ -247,7 +245,9 @@ void DLPNOCCSD_T::triples_sparsity(bool prescreening) {
     const int n_lmo_triplets = ijk_to_i_j_k_.size();
     const double t_cut_mkn = options_.get_double(prescreening ? "T_CUT_MKN_TRIPLES_PRE" : "T_CUT_MKN_TRIPLES");
     const double t_cut_do = options_.get_double(prescreening ? "T_CUT_DO_TRIPLES_PRE" : "T_CUT_DO_TRIPLES");
-    const auto [lmo_to_ribfs, lmo_to_paos] = lmo_domains(t_cut_mkn, t_cut_do);
+    const auto lmo_doms = lmo_domains(t_cut_mkn, t_cut_do);
+    const SparseMap& lmo_to_ribfs = lmo_doms.first;
+    const SparseMap& lmo_to_paos = lmo_doms.second;
 
     if (!prescreening) {
         lmotriplet_to_ribfs_.clear();
@@ -2180,148 +2180,77 @@ DLPNOCCSDT::DLPNOCCSDT(SharedWavefunction ref_wfn, Options& options)
     : DLPNOCCSD_T(ref_wfn, options), disk_ints_(options.get_bool("DLPNO_CCSDT_DISK_INTS")) {}
 DLPNOCCSDT::~DLPNOCCSDT() {}
 
-Tensor<double, 3> DLPNOCCSDT::matmul_3d_einsums(const Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new) {
-    /* Transform all three indices of a rank-3 tensor: A'[i,j,k] = A[I,J,K] X[i,I] X[j,J] X[k,K]. */
-
-    // TODO: Change this into a TensorView
-    Tensor<double, 2> Xview("Xview", dim_new, dim_old);
-    ::memcpy(Xview.data(), X->get_pointer(), dim_new * dim_old * sizeof(double));
-
-    // Move each next contracted old index to the contiguous final axis.  The
-    // three contractions are therefore GEMMs, and nested lifetimes keep no
-    // more than the current and next rank-3 work buffers alive.
-    Tensor<double, 3> work("rank3_transform_1", dim_old, dim_old, dim_new);
-    einsum(0.0, Indices{index::I, index::J, index::k}, &work, 1.0,
-           Indices{index::I, index::J, index::K}, A,
-           Indices{index::k, index::K}, Xview);
-
-    {
-        Tensor<double, 3> contiguous("rank3_transform_perm_2", dim_old,
-                                      dim_new, dim_old);
-        permute(Indices{index::I, index::k, index::J}, &contiguous,
-                Indices{index::I, index::J, index::k}, work);
-        work = Tensor<double, 3>("released", 0, 0, 0);
-        Tensor<double, 3> next("rank3_transform_2", dim_old, dim_new, dim_new);
-        einsum(0.0, Indices{index::I, index::k, index::j}, &next, 1.0,
-               Indices{index::I, index::k, index::J}, contiguous,
-               Indices{index::j, index::J}, Xview);
-        work = std::move(next);
-    }
-
-    Tensor<double, 3> transformed("rank3_transform_3", dim_new, dim_new,
-                                   dim_new);
-    einsum(0.0, Indices{index::i, index::k, index::j}, &transformed, 1.0,
-           Indices{index::i, index::I}, Xview,
-           Indices{index::I, index::k, index::j}, work);
-    work = Tensor<double, 3>("released", 0, 0, 0);
-
-    Tensor<double, 3> result("rank3_transform_result", dim_new, dim_new,
-                              dim_new);
-    permute(Indices{index::i, index::j, index::k}, &result,
-            Indices{index::i, index::k, index::j}, transformed);
-    return result;
+const char* DLPNOCCSDT::triples_perm_order(int i, int j, int k) {
+    if (i <= k && k <= j) return "acb";
+    if (j <= i && i <= k) return "bac";
+    if (j <= k && k <= i) return "bca";
+    if (k <= i && i <= j) return "cab";
+    if (k <= j && j <= i) return "cba";
+    return "abc";
 }
 
-Tensor<double, 3> DLPNOCCSDT::matmul_3d_index(const Tensor<double, 3> &A, const SharedMatrix &X, int index) {
-    /* Transform one selected index of a rank-3 tensor: A'[i,j,k] = A[I,j,k] X[i,I]. */
-
-    // TODO: Change this into a TensorView
-    int dim_new = X->rowspi(0);
-    int dim_old = X->colspi(0);
-    Tensor<double, 2> Xview("Xview", dim_new, dim_old);
-    ::memcpy(Xview.data(), X->get_pointer(), dim_new * dim_old * sizeof(double));
-
-    Tensor<double, 3> A_new;
-
-    if (index == 0) {
-        A_new = Tensor<double, 3>("A_new", dim_new, A.dim(1), A.dim(2));
-        einsum(0.0, Indices{index::i, index::J, index::K}, &A_new, 1.0, Indices{index::I, index::J, index::K}, A, Indices{index::i, index::I}, Xview);
-    } else if (index == 1) {
-        Tensor<double, 3> A_temp("A_temp", A.dim(1), A.dim(0), A.dim(2));
-        permute(Indices{index::J, index::I, index::K}, &A_temp, Indices{index::I, index::J, index::K}, A);
-
-        Tensor<double, 3> A_temp2("A_temp2", dim_new, A.dim(0), A.dim(2));
-        einsum(0.0, Indices{index::j, index::I, index::K}, &A_temp2, 1.0, Indices{index::J, index::I, index::K}, A_temp, Indices{index::j, index::J}, Xview);
-
-        A_new = Tensor<double, 3>("A_new", A.dim(0), dim_new, A.dim(2));
-        permute(Indices{index::I, index::j, index::K}, &A_new, Indices{index::j, index::I, index::K}, A_temp2);
-    } else if (index == 2) {
-        A_new = Tensor<double, 3>("A_new", A.dim(0), A.dim(1), dim_new);
-        einsum(0.0, Indices{index::I, index::J, index::k}, &A_new, 1.0, Indices{index::I, index::J, index::K}, A, Indices{index::k, index::K}, Xview);
-    } else {
-        throw PSIEXCEPTION("Index out of bounds for 3D Tensor");
-    }
-
-    return A_new;
+Tensor<double, 3> DLPNOCCSDT::matmul_3d_einsums(const Tensor<double, 3>& A, const SharedMatrix& X, int dim_old, int dim_new) {
+    return matmul_3d_permuted(A, X, dim_old, dim_new, 0, 1, 2);
 }
 
-Tensor<double, 3> DLPNOCCSDT::triples_permuter_einsums(const Tensor<double, 3> &X, int i, int j, int k, bool reverse) {
+Tensor<double, 3> DLPNOCCSDT::matmul_3d_permuted(const Tensor<double, 3>& A, const SharedMatrix& X, int dim_old,
+                                                 int dim_new, int i, int j, int k) {
+    // Transform A'[a,b,c] = A[I,J,K] X[a,I] X[b,J] X[c,K] via cyclic left-shifts so every
+    // contraction dispatches to a single contiguous BLAS DGEMM (X * T^T), then apply P_(i,j,k).
+    TensorView<double, 2> Xview(X->get_pointer(), Dim<2>{dim_new, dim_old});
+
+    Tensor<double, 3> t1("rank3_transform_1", dim_new, dim_old, dim_old);
+    cg::einsum("cIJ <- cK ; IJK", &t1, Xview, A);
+
+    Tensor<double, 3> t2("rank3_transform_2", dim_new, dim_new, dim_old);
+    cg::einsum("bcI <- bJ ; cIJ", &t2, Xview, t1);
+    t1 = Tensor<double, 3>("released", 0, 0, 0);
+
+    Tensor<double, 3> result("rank3_transform_result", dim_new, dim_new, dim_new);
+    cg::einsum("abc <- aI ; bcI", &result, Xview, t2);
+    t2 = Tensor<double, 3>("released", 0, 0, 0);
+
+    const char* src = triples_perm_order(i, j, k);
+    if (src[0] == 'a' && src[1] == 'b' && src[2] == 'c') return result;
+    Tensor<double, 3> permuted("rank3_transform_perm", dim_new, dim_new, dim_new);
+    cg::permute(cg::PermuteFormatString(std::string("abc <- ") + src), &permuted, result);
+    return permuted;
+}
+
+Tensor<double, 3> DLPNOCCSDT::triples_permuter_einsums(const Tensor<double, 3>& X, int i, int j, int k, bool reverse) {
     // Generate an occupied/virtual-column permutation from the stored i <= j <= k tensor.
     // The direct permutation operator is defined by manuscript Eqs. (81)-(86); reverse=true
     // applies the conjugate operator of Eqs. (91)-(96).
-    Tensor<double, 3> Xperm = X;
+    const char* order = triples_perm_order(i, j, k);
+    if (order[0] == 'a' && order[1] == 'b' && order[2] == 'c') return X;
 
-    if (!reverse) {
-        if (i <= k && k <= j && i <= j) {
-            permute(Indices{index::a, index::b, index::c}, &Xperm, Indices{index::a, index::c, index::b}, X);
-        } else if (j <= i && i <= k && j <= k) {
-            permute(Indices{index::a, index::b, index::c}, &Xperm, Indices{index::b, index::a, index::c}, X);
-        } else if (j <= k && k <= i && j <= i) {
-            permute(Indices{index::a, index::b, index::c}, &Xperm, Indices{index::b, index::c, index::a}, X);
-        } else if (k <= i && i <= j && k <= j) {
-            permute(Indices{index::a, index::b, index::c}, &Xperm, Indices{index::c, index::a, index::b}, X);
-        } else if (k <= j && j <= i && k <= i) {
-            permute(Indices{index::a, index::b, index::c}, &Xperm, Indices{index::c, index::b, index::a}, X);
-        }
-    } else {
-        if (i <= k && k <= j && i <= j) {
-            permute(Indices{index::a, index::c, index::b}, &Xperm, Indices{index::a, index::b, index::c}, X);
-        } else if (j <= i && i <= k && j <= k) {
-            permute(Indices{index::b, index::a, index::c}, &Xperm, Indices{index::a, index::b, index::c}, X);
-        } else if (j <= k && k <= i && j <= i) {
-            permute(Indices{index::b, index::c, index::a}, &Xperm, Indices{index::a, index::b, index::c}, X);
-        } else if (k <= i && i <= j && k <= j) {
-            permute(Indices{index::c, index::a, index::b}, &Xperm, Indices{index::a, index::b, index::c}, X);
-        } else if (k <= j && j <= i && k <= i) {
-            permute(Indices{index::c, index::b, index::a}, &Xperm, Indices{index::a, index::b, index::c}, X);
-        }
-    }
-
+    Tensor<double, 3> Xperm("Xperm", X.dim(0), X.dim(1), X.dim(2));
+    const std::string spec = reverse ? (std::string(order) + " <- abc") : (std::string("abc <- ") + order);
+    cg::permute(cg::PermuteFormatString(spec), &Xperm, X);
     return Xperm;
 }
 
-Tensor<double, 3> DLPNOCCSDT::triples_spin_summation(const Tensor<double, 3> &X) {
-
+Tensor<double, 3> DLPNOCCSDT::triples_spin_summation(const Tensor<double, 3>& X) {
     // Successive spin summation of an orbital triples tensor. This is the six-permutation
     // specialization of the procedure described by Matthews and Stanton immediately before
     // their Eqs. (23)-(25), J. Chem. Phys. 142, 064108 (2015), DOI: 10.1063/1.4907278.
-
-    Tensor<double, 3> Xnew = X;
-    Xnew *= 4.0;
-    Tensor<double, 3> Xtemp = triples_permuter_einsums(X, 0, 2, 1);
-    Xtemp += triples_permuter_einsums(X, 2, 1, 0);
-    Xtemp += triples_permuter_einsums(X, 1, 0, 2);
-    Xtemp *= 2.0;
-    Xnew -= Xtemp;
-    Xnew += triples_permuter_einsums(X, 2, 0, 1);
-    Xnew += triples_permuter_einsums(X, 1, 2, 0);
-
+    Tensor<double, 3> Xnew("X_spin_sum", X.dim(0), X.dim(1), X.dim(2));
+    cg::permute("abc <- abc", 0.0, &Xnew,  4.0, X);
+    cg::permute("abc <- acb", 1.0, &Xnew, -2.0, X);
+    cg::permute("abc <- cba", 1.0, &Xnew, -2.0, X);
+    cg::permute("abc <- bac", 1.0, &Xnew, -2.0, X);
+    cg::permute("abc <- bca", 1.0, &Xnew,  1.0, X);
+    cg::permute("abc <- cab", 1.0, &Xnew,  1.0, X);
     return Xnew;
 }
 
-Tensor<double, 3> DLPNOCCSDT::triples_spin_desummation(const Tensor<double, 3> &X) {
-
+Tensor<double, 3> DLPNOCCSDT::triples_spin_desummation(const Tensor<double, 3>& X) {
     // Matthews and Stanton Eq. (27), using their fully spin-summed three-body form:
-    // t = (1/4) X - (1/12) P_(jki) X - (1/12) P_(kij) X. The inverse is not unique
-    // because the spin-summation transformation is singular; this sparse pseudoinverse
-    // recovers an equivalent orbital tensor without retaining a second amplitude copy.
-
-    Tensor<double, 3> Xnew = X;
-    Xnew *= 3.0;
-    Xnew -= triples_permuter_einsums(X, 2, 0, 1);
-    Xnew -= triples_permuter_einsums(X, 1, 2, 0);
-    Xnew *= 1.0 / 12.0;
-
+    // t = (1/4) X - (1/12) P_(jki) X - (1/12) P_(kij) X.
+    Tensor<double, 3> Xnew("X_spin_desum", X.dim(0), X.dim(1), X.dim(2));
+    cg::permute("abc <- abc", 0.0, &Xnew,  3.0 / 12.0, X);
+    cg::permute("abc <- bca", 1.0, &Xnew, -1.0 / 12.0, X);
+    cg::permute("abc <- cab", 1.0, &Xnew, -1.0 / 12.0, X);
     return Xnew;
 }
 
@@ -2710,15 +2639,9 @@ void DLPNOCCSDT::compute_integrals() {
         K_cache[0] = Tensor<double, 2>("K_ivjv", ntno_ijk, ntno_ijk);
         K_cache[1] = Tensor<double, 2>("K_ivkv", ntno_ijk, ntno_ijk);
         K_cache[2] = Tensor<double, 2>("K_jvkv", ntno_ijk, ntno_ijk);
-        einsum(0.0, Indices{index::a, index::b}, &K_cache[0], 1.0,
-               Indices{index::Q, index::a}, q_iv_[ijk],
-               Indices{index::Q, index::b}, q_jv_[ijk]);
-        einsum(0.0, Indices{index::a, index::b}, &K_cache[1], 1.0,
-               Indices{index::Q, index::a}, q_iv_[ijk],
-               Indices{index::Q, index::b}, q_kv_[ijk]);
-        einsum(0.0, Indices{index::a, index::b}, &K_cache[2], 1.0,
-               Indices{index::Q, index::a}, q_jv_[ijk],
-               Indices{index::Q, index::b}, q_kv_[ijk]);
+        cg::einsum("ab <- Qa ; Qb", &K_cache[0], q_iv_[ijk], q_jv_[ijk]);
+        cg::einsum("ab <- Qa ; Qb", &K_cache[1], q_iv_[ijk], q_kv_[ijk]);
+        cg::einsum("ab <- Qa ; Qb", &K_cache[2], q_jv_[ijk], q_kv_[ijk]);
 
         if (disk_ints_) {
 #pragma omp critical
@@ -2803,56 +2726,26 @@ void DLPNOCCSDT::compute_R_ia_triples(std::vector<SharedMatrix>& R_ia, std::vect
             prefactor = 0.5;
         }
 
-        std::vector<std::tuple<int, int, int>> P_S = {std::make_tuple(i, j, k), std::make_tuple(j, i, k), std::make_tuple(k, i, j)};
         const auto& K_cache = K_ovov_tno_cache_[ijk];
-        std::array<const Tensor<double, 2>*, 3> K_ovov_list = {
-            &K_cache[2], &K_cache[1], &K_cache[0]};
-
-        // Each diagonal-pair overlap is independent of the T3 column
-        // permutation. Cache the three transforms locally instead of rebuilding
-        // them in every contribution.
-        std::array<SharedMatrix, 3> S_ijk_diag;
         const std::array<int, 3> output_lmos = {i, j, k};
-        for (int output_idx = 0; output_idx < 3; ++output_idx) {
-            const int ii = i_j_to_ij_[output_lmos[output_idx]][output_lmos[output_idx]];
-            auto S = submatrix_rows_and_cols(*S_pao_, lmotriplet_to_paos_[ijk],
-                                             lmopair_to_paos_[ii]);
-            S_ijk_diag[output_idx] =
-                linalg::triplet(X_tno_[ijk], S, X_pno_[ii], true, false, false);
+
+        std::array<Tensor<double, 1>, 3> R_ia_cont;
+        for (int p = 0; p < 3; ++p) {
+            R_ia_cont[p] = Tensor<double, 1>("R_ia_cont", ntno_ijk);
         }
+        cg::einsum("a <- abc ; bc", 0.0, &R_ia_cont[0], prefactor, U_iajbkc_[ijk], K_cache[2]);
+        cg::einsum("b <- abc ; ac", 0.0, &R_ia_cont[1], prefactor, U_iajbkc_[ijk], K_cache[1]);
+        cg::einsum("c <- abc ; ab", 0.0, &R_ia_cont[2], prefactor, U_iajbkc_[ijk], K_cache[0]);
 
-        for (int perm_idx = 0; perm_idx < P_S.size(); ++perm_idx) {
-            auto &[i, j, k] = P_S[perm_idx];
-            const Tensor<double, 3>* U_ijk = &U_iajbkc_[ijk];
-            Tensor<double, 3> U_ijk_permuted;
-            if (perm_idx == 1) {
-                U_ijk_permuted = Tensor<double, 3>(
-                    "U_ijk R1 permutation", ntno_ijk, ntno_ijk, ntno_ijk);
-                permute(Indices{index::b, index::a, index::c},
-                        &U_ijk_permuted,
-                        Indices{index::a, index::b, index::c},
-                        U_iajbkc_[ijk]);
-                U_ijk = &U_ijk_permuted;
-            } else if (perm_idx == 2) {
-                U_ijk_permuted = Tensor<double, 3>(
-                    "U_ijk R1 permutation", ntno_ijk, ntno_ijk, ntno_ijk);
-                permute(Indices{index::c, index::a, index::b},
-                        &U_ijk_permuted,
-                        Indices{index::a, index::b, index::c},
-                        U_iajbkc_[ijk]);
-                U_ijk = &U_ijk_permuted;
-            }
+        for (int perm_idx = 0; perm_idx < 3; ++perm_idx) {
+            const int out_i = output_lmos[perm_idx];
+            const int ii = i_j_to_ij_[out_i][out_i];
+            auto S = submatrix_rows_and_cols(*S_pao_, lmotriplet_to_paos_[ijk], lmopair_to_paos_[ii]);
+            auto S_ijk_ii = linalg::triplet(X_tno_[ijk], S, X_pno_[ii], true, false, false);
 
-            Tensor<double, 1> R_ia_cont("R_ia_cont", n_tno_[ijk]);
-            einsum(0.0, Indices{index::a}, &R_ia_cont, prefactor,
-                   Indices{index::a, index::b, index::c}, *U_ijk,
-                   Indices{index::b, index::c}, *K_ovov_list[perm_idx]);
-
-            auto R_ia_psi = std::make_shared<Matrix>(n_tno_[ijk], 1);
-            ::memcpy(R_ia_psi->get_pointer(), &(R_ia_cont)(0), n_tno_[ijk] * sizeof(double));
-
-            R_ia_buffer[thread][i]->add(
-                linalg::doublet(S_ijk_diag[perm_idx], R_ia_psi, true, false));
+            auto R_ia_psi = std::make_shared<Matrix>(ntno_ijk, 1);
+            ::memcpy(R_ia_psi->get_pointer(), R_ia_cont[perm_idx].data(), ntno_ijk * sizeof(double));
+            R_ia_buffer[thread][out_i]->add(linalg::doublet(S_ijk_ii, R_ia_psi, true, false));
         }
 
     } // end ijk
@@ -2916,40 +2809,29 @@ void DLPNOCCSDT::compute_R_iajb_triples(std::vector<SharedMatrix>& R_iajb, std::
             load_qab_tno(ijk);
         }
 
-        // => (i l_{ijk} | j b_{ijk}) integrals <= //
-
-        Tensor<double, 2> K_iojv = Tensor<double, 2>("K_iojv", nlmo_ijk, ntno_ijk);
-        Tensor<double, 2> K_joiv = Tensor<double, 2>("K_joiv", nlmo_ijk, ntno_ijk);
-        Tensor<double, 2> K_jokv = Tensor<double, 2>("K_jokv", nlmo_ijk, ntno_ijk);
-        Tensor<double, 2> K_kojv = Tensor<double, 2>("K_kojv", nlmo_ijk, ntno_ijk);
-        Tensor<double, 2> K_iokv = Tensor<double, 2>("K_iokv", nlmo_ijk, ntno_ijk);
-        Tensor<double, 2> K_koiv = Tensor<double, 2>("K_koiv", nlmo_ijk, ntno_ijk);
-
-        einsum(0.0, Indices{index::l, index::a}, &K_iojv, 1.0, Indices{index::Q, index::l}, q_io_[ijk], Indices{index::Q, index::a}, q_jv_[ijk]);
-        einsum(0.0, Indices{index::l, index::a}, &K_joiv, 1.0, Indices{index::Q, index::l}, q_jo_[ijk], Indices{index::Q, index::a}, q_iv_[ijk]);
-        einsum(0.0, Indices{index::l, index::a}, &K_jokv, 1.0, Indices{index::Q, index::l}, q_jo_[ijk], Indices{index::Q, index::a}, q_kv_[ijk]);
-        einsum(0.0, Indices{index::l, index::a}, &K_kojv, 1.0, Indices{index::Q, index::l}, q_ko_[ijk], Indices{index::Q, index::a}, q_jv_[ijk]);
-        einsum(0.0, Indices{index::l, index::a}, &K_iokv, 1.0, Indices{index::Q, index::l}, q_io_[ijk], Indices{index::Q, index::a}, q_kv_[ijk]);
-        einsum(0.0, Indices{index::l, index::a}, &K_koiv, 1.0, Indices{index::Q, index::l}, q_ko_[ijk], Indices{index::Q, index::a}, q_iv_[ijk]);
+        // => (i l_{ijk} | j b_{ijk}) and (i a_{ijk} | l_{ijk} d_{ijk}) integrals <= //
+        Tensor<double, 2> K_iojv("K_iojv", nlmo_ijk, ntno_ijk);
+        Tensor<double, 2> K_joiv("K_joiv", nlmo_ijk, ntno_ijk);
+        Tensor<double, 2> K_jokv("K_jokv", nlmo_ijk, ntno_ijk);
+        Tensor<double, 2> K_kojv("K_kojv", nlmo_ijk, ntno_ijk);
+        Tensor<double, 2> K_iokv("K_iokv", nlmo_ijk, ntno_ijk);
+        Tensor<double, 2> K_koiv("K_koiv", nlmo_ijk, ntno_ijk);
+        Tensor<double, 3> K_ivov("K_ivov", nlmo_ijk, ntno_ijk, ntno_ijk);
+        Tensor<double, 3> K_jvov("K_jvov", nlmo_ijk, ntno_ijk, ntno_ijk);
+        Tensor<double, 3> K_kvov("K_kvov", nlmo_ijk, ntno_ijk, ntno_ijk);
+        cg::einsum("la <- Ql ; Qa", &K_iojv, q_io_[ijk], q_jv_[ijk]);
+        cg::einsum("la <- Ql ; Qa", &K_joiv, q_jo_[ijk], q_iv_[ijk]);
+        cg::einsum("la <- Ql ; Qa", &K_jokv, q_jo_[ijk], q_kv_[ijk]);
+        cg::einsum("la <- Ql ; Qa", &K_kojv, q_ko_[ijk], q_jv_[ijk]);
+        cg::einsum("la <- Ql ; Qa", &K_iokv, q_io_[ijk], q_kv_[ijk]);
+        cg::einsum("la <- Ql ; Qa", &K_koiv, q_ko_[ijk], q_iv_[ijk]);
+        cg::einsum("mab <- Qma ; Qb", &K_ivov, q_ov_[ijk], q_iv_[ijk]);
+        cg::einsum("mab <- Qma ; Qb", &K_jvov, q_ov_[ijk], q_jv_[ijk]);
+        cg::einsum("mab <- Qma ; Qb", &K_kvov, q_ov_[ijk], q_kv_[ijk]);
 
         // => (i a_{ijk} | j b_{ijk}) integrals <= //
         // Reuse the iteration-invariant cache shared with the T3 -> R1 pass.
-        // Reversed orientations are expressed by index labels below, avoiding
-        // three full ntno x ntno transpose copies.
         const auto& K_cache = K_ovov_tno_cache_[ijk];
-
-        // => (i a_{ijk} | l_{ijk} d_{ijk}) integrals <= //
-
-        Tensor<double, 3> K_ivov = Tensor<double, 3>("K_ivov", nlmo_ijk, ntno_ijk, ntno_ijk);
-        Tensor<double, 3> K_jvov = Tensor<double, 3>("K_jvov", nlmo_ijk, ntno_ijk, ntno_ijk);
-        Tensor<double, 3> K_kvov = Tensor<double, 3>("K_kvov", nlmo_ijk, ntno_ijk, ntno_ijk);
-
-        einsum(0.0, Indices{index::m, index::a, index::b}, &K_ivov, 1.0, Indices{index::Q, index::m, index::a}, q_ov_[ijk],
-                    Indices{index::Q, index::b}, q_iv_[ijk]);
-        einsum(0.0, Indices{index::m, index::a, index::b}, &K_jvov, 1.0, Indices{index::Q, index::m, index::a}, q_ov_[ijk],
-                    Indices{index::Q, index::b}, q_jv_[ijk]);
-        einsum(0.0, Indices{index::m, index::a, index::b}, &K_kvov, 1.0, Indices{index::Q, index::m, index::a}, q_ov_[ijk],
-                    Indices{index::Q, index::b}, q_kv_[ijk]);
 
         // The (ia|bc), (ja|bc), and (ka|bc) contributions are consumed in
         // streamed DF form below.  Avoid three resident ntno^3 integral cubes.
@@ -2973,57 +2855,23 @@ void DLPNOCCSDT::compute_R_iajb_triples(std::vector<SharedMatrix>& R_iajb, std::
         // => F_kc contribution: DLPNO Eq. (87), from canonical Eq. (33) <= //
 
         std::vector<std::tuple<int, int, int>> P_S = {std::make_tuple(i, j, k), std::make_tuple(i, k, j), std::make_tuple(j, k, i)};
-        std::array<const Tensor<double, 3>*, 3> K_kvov_fock = {
-            &K_kvov, &K_jvov, &K_ivov};
+        std::array<const Tensor<double, 3>*, 3> K_kvov_fock = {&K_kvov, &K_jvov, &K_ivov};
+        constexpr std::array<const char*, 3> fock_u_specs = {"ab <- abc ; c", "ab <- acb ; c", "ab <- cab ; c"};
 
         for (int idx = 0; idx < P_S.size(); ++idx) {
             auto &[i, j, k] = P_S[idx];
             int ij = i_j_to_ij_[i][j];
 
-            const Tensor<double, 3>* U_ijk = &U_iajbkc_[ijk];
-            Tensor<double, 3> U_ijk_permuted;
-            if (idx != 0) {
-                U_ijk_permuted = Tensor<double, 3>(
-                    "U_ijk R2 Fock permutation", ntno_ijk, ntno_ijk,
-                    ntno_ijk);
-                // The destination labels encode the physical occupied-column
-                // order stored in this fresh contiguous tensor. The following
-                // contraction then assigns its physical axes the canonical
-                // (a,b,c) labels. This direction matters for the three-cycle:
-                // P(j,k,i) and its inverse are distinct.
-                if (idx == 1) {
-                    permute(Indices{index::a, index::c, index::b},
-                            &U_ijk_permuted,
-                            Indices{index::a, index::b, index::c},
-                            U_iajbkc_[ijk]);
-                } else {
-                    permute(Indices{index::b, index::c, index::a},
-                            &U_ijk_permuted,
-                            Indices{index::a, index::b, index::c},
-                            U_iajbkc_[ijk]);
-                }
-                U_ijk = &U_ijk_permuted;
-            }
-
             // F_kc = f_kc + [2(kc|ld) - (kd|lc)] t_l^d, including the bare
             // occupied-virtual term required away from Hartree-Fock orbitals.
             Tensor<double, 1> Fkc("Fkc", ntno_ijk);
-            Tensor<double, 3> K_lckd("K_lckd", nlmo_ijk, ntno_ijk,
-                                      ntno_ijk);
-            permute(Indices{index::l, index::c, index::d}, &K_lckd,
-                    Indices{index::l, index::d, index::c},
-                    *K_kvov_fock[idx]);
             auto F_bare = linalg::doublet(submatrix_rows_and_cols(
                 *F_lmo_pao_, std::vector<int>{k}, lmotriplet_to_paos_[ijk]), X_tno_[ijk]);
             ::memcpy(Fkc.data(), F_bare->get_pointer(), static_cast<size_t>(ntno_ijk) * sizeof(double));
-            einsum(1.0, Indices{index::c}, &Fkc, 2.0, Indices{index::l, index::d, index::c}, *K_kvov_fock[idx], Indices{index::l, index::d}, T_n_ijk_[ijk]);
-            einsum(1.0, Indices{index::c}, &Fkc, -1.0,
-                   Indices{index::l, index::d, index::c}, K_lckd,
-                   Indices{index::l, index::d}, T_n_ijk_[ijk]);
+            cg::einsum("c <- ldc ; ld", 1.0, &Fkc,  2.0, *K_kvov_fock[idx], T_n_ijk_[ijk]);
+            cg::einsum("c <- lcd ; ld", 1.0, &Fkc, -1.0, *K_kvov_fock[idx], T_n_ijk_[ijk]);
 
-            einsum(0.0, Indices{index::a, index::b}, &R_iajb_cont_a,
-                   prefactor, Indices{index::a, index::b, index::c}, *U_ijk,
-                   Indices{index::c}, Fkc);
+            cg::einsum(cg::EinsumFormatString(fock_u_specs[idx]), 0.0, &R_iajb_cont_a, prefactor, U_iajbkc_[ijk], Fkc);
             ::memcpy(psi_buffer->get_pointer(), R_iajb_cont_a.data(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
 
             SharedMatrix& S_ijk_ij = tno_to_pno_overlap[ij];
@@ -3043,107 +2891,53 @@ void DLPNOCCSDT::compute_R_iajb_triples(std::vector<SharedMatrix>& R_iajb, std::
             &K_jokv, &K_kojv, &K_iokv, &K_koiv, &K_iojv, &K_joiv};
         constexpr std::array<int, 6> K_cache_component = {2, 2, 1, 1, 0, 0};
         constexpr std::array<bool, 6> K_cache_transposed = {false, true, false, true, false, true};
-        std::array<const Tensor<double, 2>*, 6> q_kv_list = {
-            &q_kv_[ijk], &q_jv_[ijk], &q_kv_[ijk],
-            &q_iv_[ijk], &q_jv_[ijk], &q_iv_[ijk]};
         std::array<const Tensor<double, 3>*, 6> K_kvov_list = {
             &K_kvov, &K_jvov, &K_kvov, &K_ivov, &K_jvov, &K_ivov};
+        constexpr std::array<const char*, 6> U_perm_labels = {"abc", "acb", "bac", "cab", "bca", "cba"};
+        constexpr std::array<int, 6> U_q_component = {2, 1, 2, 0, 1, 0};
+        constexpr std::array<bool, 6> U_q_transposed = {false, false, true, false, true, true};
+
+        // Pre-contract U_iajbkc_[ijk] with q_iv/q_jv/q_kv once so U3 is streamed
+        // once for all 6 permutations instead of 6 separate auxiliary loops.
+        std::array<Tensor<double, 3>, 3> U_q = {
+            Tensor<double, 3>("U_q_i", naux_ijk, ntno_ijk, ntno_ijk),
+            Tensor<double, 3>("U_q_j", naux_ijk, ntno_ijk, ntno_ijk),
+            Tensor<double, 3>("U_q_k", naux_ijk, ntno_ijk, ntno_ijk),
+        };
+        cg::einsum("Qab <- cab ; Qc", &U_q[0], U_iajbkc_[ijk], q_iv_[ijk]);
+        cg::einsum("Qab <- acb ; Qc", &U_q[1], U_iajbkc_[ijk], q_jv_[ijk]);
+        cg::einsum("Qab <- abc ; Qc", &U_q[2], U_iajbkc_[ijk], q_kv_[ijk]);
 
         for (int idx = 0; idx < perms.size(); ++idx) {
             auto &[i, j, k] = perms[idx];
             int ij = i_j_to_ij_[i][j];
+            const char* u_lbl = U_perm_labels[idx];
 
-            const Tensor<double, 3>* U_ijk = &U_iajbkc_[ijk];
-            Tensor<double, 3> U_ijk_permuted;
-            if (idx != 0) {
-                U_ijk_permuted = Tensor<double, 3>(
-                    "U_ijk R2 permutation", ntno_ijk, ntno_ijk, ntno_ijk);
-                if (idx == 1) {
-                    permute(Indices{index::a, index::c, index::b},
-                            &U_ijk_permuted,
-                            Indices{index::a, index::b, index::c},
-                            U_iajbkc_[ijk]);
-                } else if (idx == 2) {
-                    permute(Indices{index::b, index::a, index::c},
-                            &U_ijk_permuted,
-                            Indices{index::a, index::b, index::c},
-                            U_iajbkc_[ijk]);
-                } else if (idx == 3) {
-                    permute(Indices{index::b, index::c, index::a},
-                            &U_ijk_permuted,
-                            Indices{index::a, index::b, index::c},
-                            U_iajbkc_[ijk]);
-                } else if (idx == 4) {
-                    permute(Indices{index::c, index::a, index::b},
-                            &U_ijk_permuted,
-                            Indices{index::a, index::b, index::c},
-                            U_iajbkc_[ijk]);
-                } else {
-                    permute(Indices{index::c, index::b, index::a},
-                            &U_ijk_permuted,
-                            Indices{index::a, index::b, index::c},
-                            U_iajbkc_[ijk]);
-                }
-                U_ijk = &U_ijk_permuted;
-            }
-
-            // (T1-dressed integral g_jlkc)
-            // (jl|kc)_t1 = (jl|kc) + (jd|kc)t_{l}^{d}
+            // (T1-dressed integral g_jlkc): (jl|kc)_t1 = (jl|kc) + (jd|kc)t_{l}^{d}
             Tensor<double, 2> g_jlkc = *K_jokv_list[idx];
             const auto& K_ovov = K_cache[K_cache_component[idx]];
-            if (K_cache_transposed[idx]) {
-                einsum(1.0, Indices{index::l, index::c}, &g_jlkc, 1.0,
-                       Indices{index::c, index::d}, K_ovov,
-                       Indices{index::l, index::d}, T_n_ijk_[ijk]);
-            } else {
-                einsum(1.0, Indices{index::l, index::c}, &g_jlkc, 1.0,
-                       Indices{index::d, index::c}, K_ovov,
-                       Indices{index::l, index::d}, T_n_ijk_[ijk]);
-            }
+            cg::einsum(K_cache_transposed[idx] ? cg::EinsumFormatString("lc <- cd ; ld")
+                                               : cg::EinsumFormatString("lc <- dc ; ld"),
+                       1.0, &g_jlkc, 1.0, K_ovov, T_n_ijk_[ijk]);
 
-            {
-                // The (jl|kc) contraction is a GEMM after explicitly packing
-                // U3 in the requested occupied-column order.
-                einsum(0.0, Indices{index::l, index::a, index::b},
-                       &R_iajb_cont_b, prefactor,
-                       Indices{index::a, index::b, index::c}, *U_ijk,
-                       Indices{index::l, index::c}, g_jlkc);
+            // (jl|kc) contribution directly from unpermuted U_iajbkc_[ijk]
+            cg::einsum(cg::EinsumFormatString(std::string("lab <- ") + u_lbl + " ; lc"),
+                       0.0, &R_iajb_cont_b, prefactor, U_iajbkc_[ijk], g_jlkc);
 
-                // Direct DF form of U_3^{abc}(db|kc): for each auxiliary
-                // function, contract c first (GEMV), then b (GEMM).  This
-                // replaces both a resident v^3 integral and the equally large
-                // T1-dressed g_dbkc work tensor with one v^2 matrix.
-                R_iajb_cont_a.zero();
-                for (int q = 0; q < naux_ijk; ++q) {
-                    Tensor<double, 1> q_kc("q_kc", ntno_ijk);
-                    q_kc = (*q_kv_list[idx])(q, All);
-                    Tensor<double, 2> U_ab("U_ab", ntno_ijk, ntno_ijk);
-                    einsum(0.0, Indices{index::a, index::b}, &U_ab, 1.0,
-                           Indices{index::a, index::b, index::c}, *U_ijk,
-                           Indices{index::c}, q_kc);
-                    auto q_db = q_vv_[ijk](q, All, All);
-                    einsum(1.0, Indices{index::a, index::d},
-                           &R_iajb_cont_a, prefactor,
-                           Indices{index::a, index::b}, U_ab,
-                           Indices{index::d, index::b}, q_db);
-                }
+            // Bare DF (db|kc) contribution from pre-contracted U_q
+            cg::einsum(U_q_transposed[idx] ? cg::EinsumFormatString("ad <- Qba ; Qdb")
+                                           : cg::EinsumFormatString("ad <- Qab ; Qdb"),
+                       0.0, &R_iajb_cont_a, prefactor, U_q[U_q_component[idx]], q_vv_[ijk]);
 
-                // T1 dressing of the first virtual integral index, as in
-                // manuscript Eq. (26) and DLPNO Algorithm 2:
-                // (db|kc)_t1 = (db|kc) - (lb|kc)t_l^d. This is intentionally
-                // different from the second-index q_vv_t1 convention used
-                // later in the R3 implementation. Contract (b,c) first and
-                // finish with one GEMM over l.
-                Tensor<double, 2> U_al("U_al", ntno_ijk, nlmo_ijk);
-                einsum(0.0, Indices{index::a, index::l}, &U_al, 1.0,
-                       Indices{index::a, index::b, index::c}, *U_ijk,
-                       Indices{index::l, index::b, index::c},
-                       *K_kvov_list[idx]);
-                einsum(1.0, Indices{index::a, index::d},
-                       &R_iajb_cont_a, -prefactor,
-                       Indices{index::a, index::l}, U_al,
-                       Indices{index::l, index::d}, T_n_ijk_[ijk]);
-            }
+            // T1 dressing of the first virtual integral index, as in manuscript
+            // Eq. (26) and DLPNO Algorithm 2: (db|kc)_t1 = (db|kc) - (lb|kc)t_l^d.
+            // This is intentionally different from the second-index q_vv_t1
+            // convention used later in the R3 implementation. Contract (b,c) first
+            // and finish with one GEMM over l.
+            Tensor<double, 2> U_al("U_al", ntno_ijk, nlmo_ijk);
+            cg::einsum(cg::EinsumFormatString(std::string("al <- ") + u_lbl + " ; lbc"),
+                       &U_al, U_iajbkc_[ijk], *K_kvov_list[idx]);
+            cg::einsum("ad <- al ; ld", 1.0, &R_iajb_cont_a, -prefactor, U_al, T_n_ijk_[ijk]);
 
             // Copy into a Psi4 Matrix for the subsequent Matrix-based basis transformation.
             ::memcpy(psi_buffer->get_pointer(), R_iajb_cont_a.data(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
@@ -3251,23 +3045,18 @@ std::vector<Tensor<double, 3>> DLPNOCCSDT::rho_dbck_contribution() {
                 auto S_mlk_k = submatrix_rows_and_cols(*S_pao_, lmotriplet_to_paos_[mlk], lmopair_to_paos_[kk]);
                 S_mlk_k = linalg::triplet(X_tno_[mlk], S_mlk_k, X_pno_[kk], true, false, false);
 
-                Tensor<double, 3> T_mlk = matmul_3d_einsums(triples_permuter_einsums(
-                                            T_iajbkc_clone_[mlk], m, l, k), S_mlk_k->transpose(), n_tno_[mlk], n_pno_[kk]);
-                Tensor<double, 3> Z_mlk = T_mlk;
-                Z_mlk *= 2.0;
-                Z_mlk -= triples_permuter_einsums(T_mlk, 1, 0, 2);
-                Z_mlk -= triples_permuter_einsums(T_mlk, 2, 1, 0);
+                Tensor<double, 3> T_mlk = matmul_3d_permuted(
+                    T_iajbkc_clone_[mlk], S_mlk_k->transpose(), n_tno_[mlk], n_pno_[kk], m, l, k);
+                Tensor<double, 3> Z_mlk("Z_mlk", npno_k, npno_k, npno_k);
+                cg::permute("abc <- abc", 0.0, &Z_mlk,  2.0, T_mlk);
+                cg::permute("abc <- bac", 1.0, &Z_mlk, -1.0, T_mlk);
+                cg::permute("abc <- cba", 1.0, &Z_mlk, -1.0, T_mlk);
 
                 Tensor<double, 2> g_ed("(me|ld)", npno_k, npno_k);
                 TensorView<double, 2> q_m = q_mqe(m_k, All, All);
                 TensorView<double, 2> q_l = q_mqe(l_k, All, All);
-                einsum(0.0, Indices{index::e, index::d}, &g_ed, 1.0,
-                       Indices{index::Q, index::e}, q_m,
-                       Indices{index::Q, index::d}, q_l);
-                einsum(1.0, Indices{index::d, index::b, index::c},
-                       &rho_dbck_cont[k], -1.0,
-                       Indices{index::e, index::d}, g_ed,
-                       Indices{index::e, index::b, index::c}, Z_mlk);
+                cg::einsum("ed <- Qe ; Qd", &g_ed, q_m, q_l);
+                cg::einsum("dbc <- ed ; ebc", 1.0, &rho_dbck_cont[k], -1.0, g_ed, Z_mlk);
             } // end m_ijk
         } // end l_ijk
     } // end k
@@ -3359,114 +3148,87 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
         auto S_ijk = submatrix_rows_and_cols(*S_pao_, lmotriplet_to_paos_[ijk], triplet_ext_domain);
         S_ijk = linalg::doublet(X_tno_[ijk], S_ijk, true, false);
 
-        std::vector<int> ijk_idx = {i, j, k};
+        std::array<int, 3> ijk_idx = {i, j, k};
+        std::array<const Tensor<double, 2>*, 3> q_io_list = {&q_io_[ijk], &q_jo_[ijk], &q_ko_[ijk]};
+        std::array<const Tensor<double, 2>*, 3> q_iv_list = {&q_iv_[ijk], &q_jv_[ijk], &q_kv_[ijk]};
 
-        std::vector<Tensor<double, 2>> q_io_list = {q_io_[ijk], q_jo_[ijk], q_ko_[ijk]};
-        std::vector<Tensor<double, 2>> q_iv_list = {q_iv_[ijk], q_jv_[ijk], q_kv_[ijk]};
+        std::vector<Tensor<double, 1>> T_i_list(3);
+        std::vector<Tensor<double, 2>> q_io_t1_list(3);
+        std::vector<Tensor<double, 2>> q_iv_t1_list(3);
+        std::vector<Tensor<double, 1>> F_li_list(3); // F_li, F_lj, F_lk
 
-        std::vector<Tensor<double, 1>> T_i_list(ijk_idx.size());
-        std::vector<Tensor<double, 2>> q_io_t1_list(ijk_idx.size());
-        std::vector<Tensor<double, 2>> q_iv_t1_list(ijk_idx.size());
+        for (int idx = 0; idx < 3; ++idx) {
+            int o = ijk_idx[idx];
+            auto o_ijk = std::find(lmotriplet_to_lmos_[ijk].begin(), lmotriplet_to_lmos_[ijk].end(), o) - lmotriplet_to_lmos_[ijk].begin();
+            T_i_list[idx] = Tensor<double, 1>("T_i", ntno_ijk);
+            ::memcpy(T_i_list[idx].data(), &(T_n_ijk_[ijk])(o_ijk, 0), ntno_ijk * sizeof(double));
+            q_iv_t1_list[idx] = *q_iv_list[idx];
+            q_io_t1_list[idx] = *q_io_list[idx];
 
-        // => DF factorization and T1-dressed three-index integrals: manuscript Eqs. (20)-(26),
-        //    SI Eq. (S1) and Algorithm S1 <= //
+            F_li_list[idx] = Tensor<double, 1>("F_li", nlmo_ijk);
+            for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
+                F_li_list[idx](l_ijk) = (*F_lmo_)(lmotriplet_to_lmos_[ijk][l_ijk], o);
+            }
+        }
 
-        for (int i_idx = 0; i_idx < ijk_idx.size(); ++i_idx) {
-            int i = ijk_idx[i_idx];
-            auto i_ijk = std::find(lmotriplet_to_lmos_[ijk].begin(), lmotriplet_to_lmos_[ijk].end(), i) - lmotriplet_to_lmos_[ijk].begin();
-
-            // T_{i}^{a_{ijk}}
-            Tensor<double, 1> T_i("T_i", ntno_ijk);
-            ::memcpy(T_i.data(), &(T_n_ijk_[ijk])(i_ijk, 0), ntno_ijk * sizeof(double));
-            T_i_list[i_idx] = T_i;
-
-            // T1-dressing of q_iv
-            q_iv_t1_list[i_idx] = q_iv_list[i_idx];
-            einsum(1.0, Indices{index::Q, index::a}, &q_iv_t1_list[i_idx], -1.0, Indices{index::Q, index::l}, q_io_list[i_idx], Indices{index::l, index::a}, T_n_ijk_[ijk]);
-            einsum(1.0, Indices{index::Q, index::a}, &q_iv_t1_list[i_idx], 1.0, Indices{index::Q, index::a, index::b}, q_vv_[ijk], Indices{index::b}, T_i);
-
-            Tensor<double, 2> q_iv_t1_temp("q_iv_t1_temp", naux_ijk, nlmo_ijk);
-            einsum(0.0, Indices{index::Q, index::l}, &q_iv_t1_temp, 1.0, Indices{index::Q, index::l, index::b}, q_ov_[ijk], Indices{index::b}, T_i);
-            einsum(1.0, Indices{index::Q, index::a}, &q_iv_t1_list[i_idx], -1.0, Indices{index::Q, index::l}, q_iv_t1_temp, Indices{index::l, index::a}, T_n_ijk_[ijk]);
-
-            // T1-dressing of q_io
-            q_io_t1_list[i_idx] = q_io_list[i_idx];
-            einsum(1.0, Indices{index::Q, index::l}, &q_io_t1_list[i_idx], 1.0, Indices{index::Q, index::l, index::a}, q_ov_[ijk], Indices{index::a}, T_i);
-        } // end i_idx
-
-        // This one is special... the second index is dressed instead of the first (per convention), to increase computational efficiency
+        // Bare F_ld and F_ad before T1-dressing
         Tensor<double, 3> q_vv_t1 = q_vv_[ijk];
-        Tensor<double, 3> q_vo("q_vo", naux_ijk, ntno_ijk, nlmo_ijk);
-        permute(Indices{index::Q, index::a, index::l}, &q_vo, Indices{index::Q, index::l, index::a}, q_ov_[ijk]);
-        einsum(1.0, Indices{index::Q, index::a, index::b}, &q_vv_t1, -1.0, Indices{index::Q, index::a, index::l}, q_vo, Indices{index::l, index::b}, T_n_ijk_[ijk]);
-
-        // => Form dressed Fock intermediates: manuscript Eqs. (27)-(31), SI Eqs. (S2)-(S4)
-        //    and Algorithm S2 <= //
-
-        // Gamma_Q is used universally for J-like contractions
         Tensor<double, 1> gamma_Q("gamma_Q", naux_ijk);
-        einsum(0.0, Indices{index::Q}, &gamma_Q, 1.0, Indices{index::Q, index::m, index::e}, q_ov_[ijk], Indices{index::m, index::e}, T_n_ijk_[ijk]);
-
-        // => F_ld (this is scoped to ensure that the intermediate tensors are not persistent in memory <= //
-        Tensor<double, 2> F_ld("F_ld", nlmo_ijk, ntno_ijk); {
+        Tensor<double, 2> F_ld("F_ld", nlmo_ijk, ntno_ijk);
+        {
             auto F_bare = linalg::doublet(submatrix_rows_and_cols(
                 *F_lmo_pao_, lmotriplet_to_lmos_[ijk], lmotriplet_to_paos_[ijk]), X_tno_[ijk]);
             ::memcpy(F_ld.data(), F_bare->get_pointer(), static_cast<size_t>(nlmo_ijk) * ntno_ijk * sizeof(double));
-            // Bare f_ld plus the Coulomb/exchange singles dressing.
-            einsum(1.0, Indices{index::l, index::d}, &F_ld, 2.0, Indices{index::Q, index::l, index::d}, q_ov_[ijk], Indices{index::Q}, gamma_Q);
-
-            // K contractions
-            Tensor<double, 3> F_ld_K_temp("F_ld_K_temp", naux_ijk, nlmo_ijk, nlmo_ijk);
-            einsum(0.0, Indices{index::Q, index::l, index::m}, &F_ld_K_temp, 1.0, Indices{index::Q, index::l, index::e}, q_ov_[ijk], Indices{index::m, index::e}, T_n_ijk_[ijk]);
-            Tensor<double, 3> F_ld_K_temp2("F_ld_K_temp2", naux_ijk, nlmo_ijk, nlmo_ijk);
-            permute(Indices{index::Q, index::m, index::l}, &F_ld_K_temp2, Indices{index::Q, index::l, index::m}, F_ld_K_temp);
-            einsum(1.0, Indices{index::l, index::d}, &F_ld, -1.0, Indices{index::Q, index::m, index::l}, F_ld_K_temp2, Indices{index::Q, index::m, index::d}, q_ov_[ijk]);
+        }
+        Tensor<double, 2> F_ad("F_ad", ntno_ijk, ntno_ijk);
+        F_ad.zero();
+        for (int a_ijk = 0; a_ijk < ntno_ijk; ++a_ijk) {
+            F_ad(a_ijk, a_ijk) = (*e_tno_[ijk])(a_ijk);
         }
 
-        // => F_li <= //
-        std::vector<Tensor<double, 1>> F_li_list(ijk_idx.size()); // F_li, F_lj, F_lk
+        // => DF T1-dressing (Eqs. (20)-(26), Alg. S1) and dressed Fock build (Eqs. (27)-(31), Alg. S2) <= //
+        {
+            cg::Graph fock_graph;
+            {
+                cg::CaptureGuard guard(fock_graph);
+                for (int idx = 0; idx < 3; ++idx) {
+                    cg::einsum("Qa <- Ql ; la", 1.0, &q_iv_t1_list[idx], -1.0, *q_io_list[idx], T_n_ijk_[ijk]);
+                    cg::einsum("Qa <- Qab ; b", 1.0, &q_iv_t1_list[idx],  1.0, q_vv_[ijk], T_i_list[idx]);
+                    auto& q_iv_t1_temp = fock_graph.create_tensor<double, 2>("q_iv_t1_temp", naux_ijk, nlmo_ijk);
+                    cg::einsum("Ql <- Qlb ; b", &q_iv_t1_temp, q_ov_[ijk], T_i_list[idx]);
+                    cg::einsum("Qa <- Ql ; la", 1.0, &q_iv_t1_list[idx], -1.0, q_iv_t1_temp, T_n_ijk_[ijk]);
+                    cg::einsum("Ql <- Qla ; a", 1.0, &q_io_t1_list[idx],  1.0, q_ov_[ijk], T_i_list[idx]);
+                }
+                // Second virtual index dressed (per convention) directly from q_ov_[ijk]
+                cg::einsum("Qab <- Qla ; lb", 1.0, &q_vv_t1, -1.0, q_ov_[ijk], T_n_ijk_[ijk]);
 
-        for (int idx = 0; idx < ijk_idx.size(); ++idx) {
-            int i = ijk_idx[idx];
+                // Gamma_Q for Coulomb contractions
+                cg::einsum("Q <- Qme ; me", &gamma_Q, q_ov_[ijk], T_n_ijk_[ijk]);
 
-            // F_lmo (non-T1 contribution)
-            F_li_list[idx] = Tensor<double, 1>("F_li", nlmo_ijk);
-            for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
-                int l = lmotriplet_to_lmos_[ijk][l_ijk];
-                F_li_list[idx](l_ijk) = (*F_lmo_)(l, i);
+                // F_ld
+                cg::einsum("ld <- Qld ; Q", 1.0, &F_ld, 2.0, q_ov_[ijk], gamma_Q);
+                auto& F_ld_K_temp = fock_graph.create_tensor<double, 3>("F_ld_K_temp", naux_ijk, nlmo_ijk, nlmo_ijk);
+                cg::einsum("Qlm <- Qle ; me", &F_ld_K_temp, q_ov_[ijk], T_n_ijk_[ijk]);
+                cg::einsum("ld <- Qlm ; Qmd", 1.0, &F_ld, -1.0, F_ld_K_temp, q_ov_[ijk]);
+
+                // F_li, F_lj, F_lk
+                for (int idx = 0; idx < 3; ++idx) {
+                    cg::einsum("l <- Ql ; Q", 1.0, &F_li_list[idx], 2.0, *q_io_list[idx], gamma_Q);
+                    auto& F_li_K_temp = fock_graph.create_tensor<double, 2>("F_li_K_temp", naux_ijk, ntno_ijk);
+                    cg::einsum("Qa <- Qm ; ma", &F_li_K_temp, *q_io_list[idx], T_n_ijk_[ijk]);
+                    cg::einsum("l <- Qla ; Qa", 1.0, &F_li_list[idx], -1.0, q_ov_[ijk], F_li_K_temp);
+                    cg::einsum("l <- ld ; d", 1.0, &F_li_list[idx], 1.0, F_ld, T_i_list[idx]);
+                }
+
+                // F_ad
+                cg::einsum("ad <- Qad ; Q", 1.0, &F_ad, 2.0, q_vv_[ijk], gamma_Q);
+                auto& F_ad_K_temp = fock_graph.create_tensor<double, 3>("F_ad_K_temp", naux_ijk, ntno_ijk, nlmo_ijk);
+                cg::einsum("Qam <- Qae ; me", &F_ad_K_temp, q_vv_[ijk], T_n_ijk_[ijk]);
+                cg::einsum("ad <- Qam ; Qmd", 1.0, &F_ad, -1.0, F_ad_K_temp, q_ov_[ijk]);
+                cg::einsum("ad <- ma ; md", 1.0, &F_ad, -1.0, T_n_ijk_[ijk], F_ld);
             }
-
-            // J Contractions
-            einsum(1.0, Indices{index::l}, &F_li_list[idx], 2.0, Indices{index::Q, index::l}, q_io_list[idx], Indices{index::Q}, gamma_Q);
-
-            // K contractions
-            Tensor<double, 2> F_li_K_temp("F_li_K_temp", naux_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::Q, index::a}, &F_li_K_temp, 1.0, Indices{index::Q, index::m}, q_io_list[idx], Indices{index::m, index::a}, T_n_ijk_[ijk]);
-            einsum(1.0, Indices{index::l}, &F_li_list[idx], -1.0, Indices{index::Q, index::a, index::l}, q_vo, Indices{index::Q, index::a}, F_li_K_temp);
-
-            // Add F_ld contribution
-            einsum(1.0, Indices{index::l}, &F_li_list[idx], 1.0, Indices{index::l, index::d}, F_ld, Indices{index::d}, T_i_list[idx]);
-        }
-
-        // => F_ad <= //
-        Tensor<double, 2> F_ad("F_ad", ntno_ijk, ntno_ijk); {
-            F_ad.zero();
-            // e_tno (non-t1 contribution)
-            for (int a_ijk = 0; a_ijk < ntno_ijk; ++a_ijk) {
-                F_ad(a_ijk, a_ijk) = (*e_tno_[ijk])(a_ijk);
-            }
-
-            // J contribution
-            einsum(1.0, Indices{index::a, index::d}, &F_ad, 2.0, Indices{index::Q, index::a, index::d}, q_vv_[ijk], Indices{index::Q}, gamma_Q);
-            // K contribution
-            Tensor<double, 3> F_ad_K_temp("F_ad_K_temp", naux_ijk, ntno_ijk, nlmo_ijk);
-            einsum(0.0, Indices{index::Q, index::a, index::m}, &F_ad_K_temp, 1.0, Indices{index::Q, index::a, index::e}, q_vv_[ijk], Indices{index::m, index::e}, T_n_ijk_[ijk]);
-            Tensor<double, 3> F_ad_K_temp2("F_ad_K_temp2", naux_ijk, nlmo_ijk, ntno_ijk);
-            permute(Indices{index::Q, index::m, index::a}, &F_ad_K_temp2, Indices{index::Q, index::a, index::m}, F_ad_K_temp);
-            einsum(1.0, Indices{index::a, index::d}, &F_ad, -1.0, Indices{index::Q, index::m, index::a}, F_ad_K_temp2, Indices{index::Q, index::m, index::d}, q_ov_[ijk]);
-
-            // Add the F_ld contribution to F_ad
-            einsum(1.0, Indices{index::a, index::d}, &F_ad, -1.0, Indices{index::m, index::a}, T_n_ijk_[ijk], Indices{index::m, index::d}, F_ld);
+            fock_graph.optimize();
+            fock_graph.execute();
         }
 
         // rho_i/rho_j/rho_k(d,b,c): manuscript Eq. (101), canonical Eqs. (41)-(42),
@@ -3496,36 +3258,20 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
 
         // Factorize the contractions below to avoid storing four-index K_dble intermediates.
 
-        // Reuse contraction buffers to avoid allocations inside the innermost loops.
+        // Reuse contraction buffer across auxiliary slices.
         Tensor<double, 3> contraction_buffer_a("contraction_buffer_a", ntno_ijk, ntno_ijk, ntno_ijk);
-        Tensor<double, 3> contraction_buffer_b("contraction_buffer_b", ntno_ijk, ntno_ijk, ntno_ijk);
 
-        // Build the natural (l,d,m,e) density-fitting product first: grouping
-        // (l,d) and (m,e) makes this call one GEMM.  Then pack the downstream
-        // (l,m,d,e) order explicitly.  The temporary is scoped so only two
-        // rank-four K tensors coexist, rather than the legacy three-bank set.
-        Tensor<double, 4> K_lmde("K_lmde", nlmo_ijk, nlmo_ijk, ntno_ijk,
-                                  ntno_ijk);
-        {
-            Tensor<double, 4> K_ldme_gemm("K_ldme GEMM", nlmo_ijk, ntno_ijk,
-                                           nlmo_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::l, index::d, index::m, index::e},
-                   &K_ldme_gemm, 1.0,
-                   Indices{index::Q, index::l, index::d}, q_ov_[ijk],
-                   Indices{index::Q, index::m, index::e}, q_ov_[ijk]);
-            permute(Indices{index::l, index::m, index::d, index::e}, &K_lmde,
-                    Indices{index::l, index::d, index::m, index::e},
-                    K_ldme_gemm);
-        }
-
-        // Load overlap integrals from disk.
+        // Single (l,d,m,e) density-fitting integral tensor reused directly across all
+        // downstream contractions without permuted copies.
+        Tensor<double, 4> K_ldme("K_ldme", nlmo_ijk, ntno_ijk, nlmo_ijk, ntno_ijk);
+        cg::einsum("ldme <- Qld ; Qme", &K_ldme, q_ov_[ijk], q_ov_[ijk]);
 
         for (int idx = 0; idx < ijk_idx.size(); ++idx) {
             int i = ijk_idx[idx];
             int ii = i_j_to_ij_[i][i];
 
             rho_dbck_list[idx] = Tensor<double, 3>("rho_dbck_list", ntno_ijk, ntno_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::d, index::b, index::c}, &rho_dbck_list[idx], 1.0, Indices{index::Q, index::d, index::b}, q_vv_t1, Indices{index::Q, index::c}, q_iv_t1_list[idx]);
+            cg::einsum("dbc <- Qdb ; Qc", &rho_dbck_list[idx], q_vv_t1, q_iv_t1_list[idx]);
 
             Tensor<double, 3> T_li("T_li", nlmo_ijk, ntno_ijk, ntno_ijk);
             Tensor<double, 3> U_li("U_li", nlmo_ijk, ntno_ijk, ntno_ijk);
@@ -3544,46 +3290,27 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
                 ::memcpy(&U_li(l_ijk, 0, 0), U_li_ijk->get_pointer(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
             } // end l_ijk
 
-            einsum(1.0, Indices{index::d, index::b, index::c}, &rho_dbck_list[idx], -1.0, Indices{index::l, index::d}, F_ld, Indices{index::l, index::b, index::c}, T_li);
+            cg::einsum("dbc <- ld ; lbc", 1.0, &rho_dbck_list[idx], -1.0, F_ld, T_li);
 
             Tensor<double, 3> K_limd("K_limd", nlmo_ijk, nlmo_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::l, index::m, index::d}, &K_limd, 1.0, Indices{index::Q, index::l}, q_io_t1_list[idx], Indices{index::Q, index::m, index::d}, q_ov_[ijk]);
-            Tensor<double, 3> K_limd_T("K_limd_T", nlmo_ijk, nlmo_ijk, ntno_ijk);
-            permute(Indices{index::m, index::l, index::d}, &K_limd_T, Indices{index::l, index::m, index::d}, K_limd);
-            einsum(1.0, Indices{index::d, index::b, index::c}, &rho_dbck_list[idx], 1.0, Indices{index::m, index::l, index::d}, K_limd_T, Indices{index::m, index::l, index::b, index::c}, T_lm);
+            cg::einsum("lmd <- Ql ; Qmd", &K_limd, q_io_t1_list[idx], q_ov_[ijk]);
+            cg::einsum("dbc <- lmd ; mlbc", 1.0, &rho_dbck_list[idx], 1.0, K_limd, T_lm);
 
-            // Factorized evaluation of the direct term:
-            // (d, b, c) <- (Q, d, b) (q_vv_t1) * (Q, l, e) (q_ov) * (l, e, c) (U_li)
-            // (Q, c) (q_c_intermediate) <- (Q, l, e) (q_ov) * (l, e, c) (U_li)
+            // Factorized direct term: (d,b,c) <- (Q,d,b) * [(Q,l,e) * (l,e,c)]
             Tensor<double, 2> q_c_intermediate("q_c_intermediate", naux_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::Q, index::c}, &q_c_intermediate, 1.0, Indices{index::Q, index::l, index::e}, q_ov_[ijk], Indices{index::l, index::e, index::c}, U_li);
-            // (d, b, c) <- (Q, d, b) (q_vv_t1) * (Q, c) (q_c_intermediate)
-            einsum(1.0, Indices{index::d, index::b, index::c}, &rho_dbck_list[idx], 1.0, Indices{index::Q, index::d, index::b}, q_vv_t1, Indices{index::Q, index::c}, q_c_intermediate);
+            cg::einsum("Qc <- Qle ; lec", &q_c_intermediate, q_ov_[ijk], U_li);
+            cg::einsum("dbc <- Qdb ; Qc", 1.0, &rho_dbck_list[idx], 1.0, q_vv_t1, q_c_intermediate);
 
-            // Factorized evaluation of the exchange-like term over auxiliary-function slices:
-            // (d, b, c) <- -1.0 (Q, e, b) (q_vv_t1) * (Q, l, d) (q_ov_[ijk]) * (l, e, c) (T_li)
+            // Factorized exchange-like terms over auxiliary slices, without intermediate permutes.
             for (int q_ijk = 0; q_ijk < naux_ijk; ++q_ijk) {
-                TensorView<double, 2> q_vv_t1_slice = q_vv_t1(q_ijk, All, All); // (e, b)
-                TensorView<double, 2> q_ov_slice = q_ov_[ijk](q_ijk, All, All); // (l, d)
+                TensorView<double, 2> q_vv_t1_slice = q_vv_t1(q_ijk, All, All);
+                TensorView<double, 2> q_ov_slice = q_ov_[ijk](q_ijk, All, All);
 
-                // For fixed Q: (d, b, c) <- -1.0 (e, b) (q_vv_t1_slice) * (l, d) (q_ov_slice) * (l, e, c) (T_li)
-                // First step: (d, e, c) (contraction_buffer_a) <- (l, d) (q_ov_slice) * (l, e, c) (T_li)
-                einsum(0.0, Indices{index::d, index::e, index::c}, &contraction_buffer_a, 1.0, Indices{index::l, index::d}, q_ov_slice, Indices{index::l, index::e, index::c}, T_li);
-                // Second step: (e, d, c) (contraction_buffer_b) <- (d, e, c) contraction_buffer_a
-                permute(Indices{index::e, index::d, index::c}, &contraction_buffer_b, Indices{index::d, index::e, index::c}, contraction_buffer_a);
-                // Third step: (b, d, c) (contraction_buffer_a) <- -1.0 * (e, d, c) (contraction_buffer_b) * (e, b) (q_vv_t1_slice)
-                einsum(0.0, Indices{index::b, index::d, index::c}, &contraction_buffer_a, -1.0, Indices{index::e, index::d, index::c}, contraction_buffer_b, Indices{index::e, index::b}, q_vv_t1_slice);
-                // Final step (d, b, c) contraction_buffer_b <- (b, d, c) (contraction_buffer_a)
-                permute(Indices{index::d, index::b, index::c}, &contraction_buffer_b, Indices{index::b, index::d, index::c}, contraction_buffer_a);
+                cg::einsum("dec <- ld ; lec", &contraction_buffer_a, q_ov_slice, T_li);
+                cg::einsum("dbc <- dec ; eb", 1.0, &rho_dbck_list[idx], -1.0, contraction_buffer_a, q_vv_t1_slice);
 
-                rho_dbck_list[idx] += contraction_buffer_b;
-
-                // (d, b, c) (rho_dbck_list) <- -1.0 * (Q, e, c) (q_vv_t1) * (Q, l, d) (q_ov) * (l, b, e) (T_li)
-                // For fixed Q: (d, b, c) (rho_dbck_list) <- -1.0 * (e, c) (q_vv_slice) * (l, d) (q_ov_slice) * (l, b, e) (T_li)
-                // (d, b, e) (contraction_buffer_a) <- (l, d) (q_ov_slice) * (l, b, e) (T_li)
-                einsum(0.0, Indices{index::d, index::b, index::e}, &contraction_buffer_a, 1.0, Indices{index::l, index::b, index::e}, T_li, Indices{index::l, index::d}, q_ov_slice);
-                // (d, b, c) (rho_dbck_list) <- -1.0 * (d, b, e) * (e, c) (q_vv_t1)
-                einsum(1.0, Indices{index::d, index::b, index::c}, &rho_dbck_list[idx], -1.0, Indices{index::d, index::b, index::e}, contraction_buffer_a, Indices{index::e, index::c}, q_vv_t1_slice);
+                cg::einsum("dbe <- lbe ; ld", &contraction_buffer_a, T_li, q_ov_slice);
+                cg::einsum("dbc <- dbe ; ec", 1.0, &rho_dbck_list[idx], -1.0, contraction_buffer_a, q_vv_t1_slice);
             }
 
             // Remaining triples contributions
@@ -3610,7 +3337,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
             int jk = i_j_to_ij_[j][k];
 
             rho_ljck_list[idx] = Tensor<double, 2>("rho_ljck", nlmo_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::l, index::c}, &rho_ljck_list[idx], 1.0, Indices{index::Q, index::l}, q_io_t1_list[j_idx], Indices{index::Q, index::c}, q_iv_t1_list[k_idx]);
+            cg::einsum("lc <- Ql ; Qc", &rho_ljck_list[idx], q_io_t1_list[j_idx], q_iv_t1_list[k_idx]);
 
             Tensor<double, 3> T_jm("T_jm", nlmo_ijk, ntno_ijk, ntno_ijk);
             Tensor<double, 3> T_mk("T_mk", nlmo_ijk, ntno_ijk, ntno_ijk);
@@ -3620,60 +3347,40 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
                 int m = lmotriplet_to_lmos_[ijk][m_ijk];
                 int mk = i_j_to_ij_[m][k], jm = i_j_to_ij_[j][m];
 
-                // jm
                 auto S_ijk_jm = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmopair_to_paos_[jm]));
                 S_ijk_jm = linalg::doublet(S_ijk_jm, X_pno_[jm], false, false);
-
                 auto T_jm_ijk = linalg::triplet(S_ijk_jm, T_iajb_[jm], S_ijk_jm, false, false, true);
                 ::memcpy(&T_jm(m_ijk, 0, 0), T_jm_ijk->get_pointer(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
 
-                // mk
                 auto S_ijk_mk = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmopair_to_paos_[mk]));
                 S_ijk_mk = linalg::doublet(S_ijk_mk, X_pno_[mk], false, false);
-
                 auto T_mk_ijk = linalg::triplet(S_ijk_mk, T_iajb_[mk], S_ijk_mk, false, false, true);
                 auto U_mk_ijk = linalg::triplet(S_ijk_mk, Tt_iajb_[mk], S_ijk_mk, false, false, true);
-
                 ::memcpy(&T_mk(m_ijk, 0, 0), T_mk_ijk->get_pointer(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
                 ::memcpy(&U_mk(m_ijk, 0, 0), U_mk_ijk->get_pointer(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
             }
 
             Tensor<double, 3> K_mdlj("K_mdlj", nlmo_ijk, ntno_ijk, nlmo_ijk);
-            einsum(0.0, Indices{index::m, index::d, index::l}, &K_mdlj, 1.0, Indices{index::Q, index::m, index::d}, q_ov_[ijk], Indices{index::Q, index::l}, q_io_t1_list[j_idx]);
-
-            einsum(1.0, Indices{index::l, index::c}, &rho_ljck_list[idx], 1.0, Indices{index::m, index::d, index::l}, K_mdlj, Indices{index::m, index::d, index::c}, U_mk);
-
-            Tensor<double, 3> K_mdlj_T("K_mdlj_T", nlmo_ijk, nlmo_ijk, ntno_ijk);
-            permute(Indices{index::l, index::m, index::d}, &K_mdlj_T, Indices{index::l, index::d, index::m}, K_mdlj);
-            einsum(1.0, Indices{index::l, index::c}, &rho_ljck_list[idx], -1.0, Indices{index::l, index::m, index::d}, K_mdlj_T, Indices{index::m, index::d, index::c}, T_mk);
+            cg::einsum("mdl <- Qmd ; Ql", &K_mdlj, q_ov_[ijk], q_io_t1_list[j_idx]);
+            cg::einsum("lc <- mdl ; mdc", 1.0, &rho_ljck_list[idx],  1.0, K_mdlj, U_mk);
+            cg::einsum("lc <- ldm ; mdc", 1.0, &rho_ljck_list[idx], -1.0, K_mdlj, T_mk);
 
             Tensor<double, 3> K_ldmk("K_ldmk", nlmo_ijk, ntno_ijk, nlmo_ijk);
-            einsum(0.0, Indices{index::l, index::d, index::m}, &K_ldmk, 1.0, Indices{index::Q, index::l, index::d}, q_ov_[ijk], Indices{index::Q, index::m}, q_io_t1_list[k_idx]);
-
-            Tensor<double, 3> K_ldmk_T("K_ldmk_T", nlmo_ijk, nlmo_ijk, ntno_ijk);
-            permute(Indices{index::l, index::m, index::d}, &K_ldmk_T, Indices{index::l, index::d, index::m}, K_ldmk);
-
-            einsum(1.0, Indices{index::l, index::c}, &rho_ljck_list[idx], -1.0, Indices{index::l, index::m, index::d}, K_ldmk_T, Indices{index::m, index::d, index::c}, T_jm);
-
-            Tensor<double, 2> T_jk("T_jk", ntno_ijk, ntno_ijk);
+            cg::einsum("ldm <- Qld ; Qm", &K_ldmk, q_ov_[ijk], q_io_t1_list[k_idx]);
+            cg::einsum("lc <- ldm ; mdc", 1.0, &rho_ljck_list[idx], -1.0, K_ldmk, T_jm);
 
             auto S_ijk_jk = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmopair_to_paos_[jk]));
             S_ijk_jk = linalg::doublet(S_ijk_jk, X_pno_[jk], false, false);
-
             auto T_jk_ijk = linalg::triplet(S_ijk_jk, T_iajb_[jk], S_ijk_jk, false, false, true);
-            ::memcpy(T_jk.data(), T_jk_ijk->get_pointer(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
+            TensorView<double, 2> T_jk(T_jk_ijk->get_pointer(), Dim<2>{ntno_ijk, ntno_ijk});
 
             // (l, c) [rho_ljck] <- (Q, d, c) [q_vv_t1] * (Q, l, e) [q_ov] * (e, d) [T_jk]
+            Tensor<double, 2> ld_intermediate("ld_intermediate", nlmo_ijk, ntno_ijk);
             for (int q_ijk = 0; q_ijk < naux_ijk; ++q_ijk) {
-                TensorView<double, 2> q_vv_t1_slice = q_vv_t1(q_ijk, All, All); // (d, c)
-                TensorView<double, 2> q_ov_slice = q_ov_[ijk](q_ijk, All, All); // (l, e)
-
-                // (l, c) [rho_ljck] <- (d, c) [q_vv_t1_slice] * (l, e) [q_ov_slice] * (e, d) [T_jk]
-                // (l, d) [ld_intermediate] <- (l, e) [q_ov_slice] * (e, d) [T_jk]
-                Tensor<double, 2> ld_intermediate("ld_intermediate", nlmo_ijk, ntno_ijk);
-                einsum(0.0, Indices{index::l, index::d}, &ld_intermediate, 1.0, Indices{index::l, index::e}, q_ov_slice, Indices{index::e, index::d}, T_jk);
-                // (l, c) <- (l, d) [ld_intermediate] * (d, c) [q_vv_t1_slice]
-                einsum(1.0, Indices{index::l, index::c}, &rho_ljck_list[idx], 1.0, Indices{index::l, index::d}, ld_intermediate, Indices{index::d, index::c}, q_vv_t1_slice);
+                TensorView<double, 2> q_vv_t1_slice = q_vv_t1(q_ijk, All, All);
+                TensorView<double, 2> q_ov_slice = q_ov_[ijk](q_ijk, All, All);
+                cg::einsum("ld <- le ; ed", &ld_intermediate, q_ov_slice, T_jk);
+                cg::einsum("lc <- ld ; dc", 1.0, &rho_ljck_list[idx], 1.0, ld_intermediate, q_vv_t1_slice);
             }
 
             for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
@@ -3685,79 +3392,50 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
                 S_ijk_mjk = linalg::doublet(S_ijk_mjk, X_tno_[mjk], false, false);
 
                 // (2 t_{mjk}^{edc} - t_{mjk}^{cde} - t_{mjk}^{dec})
-                Tensor<double, 3> T_mjk = matmul_3d_einsums(
-                    triples_permuter_einsums(T_iajbkc_clone_[mjk], m, j, k), S_ijk_mjk, n_tno_[mjk], n_tno_[ijk]);
+                Tensor<double, 3> T_mjk = matmul_3d_permuted(
+                    T_iajbkc_clone_[mjk], S_ijk_mjk, n_tno_[mjk], n_tno_[ijk], m, j, k);
+                Tensor<double, 3> Z_mjk("Z_mjk", ntno_ijk, ntno_ijk, ntno_ijk);
+                cg::permute("abc <- abc", 0.0, &Z_mjk,  2.0, T_mjk);
+                cg::permute("abc <- cba", 1.0, &Z_mjk, -1.0, T_mjk);
+                cg::permute("abc <- bac", 1.0, &Z_mjk, -1.0, T_mjk);
 
-                Tensor<double, 3> T_kjm("T_kjm", ntno_ijk, ntno_ijk, ntno_ijk);
-                permute(Indices{index::c, index::b, index::a}, &T_kjm, Indices{index::a, index::b, index::c}, T_mjk);
-
-                Tensor<double, 3> T_jmk("T_jmk", ntno_ijk, ntno_ijk, ntno_ijk);
-                permute(Indices{index::b, index::a, index::c}, &T_jmk, Indices{index::a, index::b, index::c}, T_mjk);
-
-                T_mjk *= 2.0;
-                T_mjk -= T_kjm;
-                T_mjk -= T_jmk;
-
-                // (l, c) [rho_ljck_list] <- (Q, l, d) [q_ov] * (Q, m, e) [q_ov] * (e, d, c) [T_mjk]
-                TensorView<double, 3> K_mled_slice =
-                    K_lmde(m_ijk, All, All, All);  // physical axes (l,e,d)
-                einsum(1.0, Indices{index::l, index::c},
-                       &rho_ljck_list[idx], 1.0,
-                       Indices{index::l, index::e, index::d}, K_mled_slice,
-                       Indices{index::e, index::d, index::c}, T_mjk);
+                TensorView<double, 3> K_meld_slice = K_ldme(m_ijk, All, All, All);
+                cg::einsum("lc <- eld ; edc", 1.0, &rho_ljck_list[idx], 1.0, K_meld_slice, Z_mjk);
             }
         }
 
         // Long-permutation W contribution: manuscript Eq. (100), canonical Eqs. (38)-(42),
-        // and Algorithm 3. The sign is absorbed into the local rho contraction below.
-        std::vector<Tensor<double, 3>> Wperms(long_perms.size());
+        // and Algorithm 3. Accumulate directly into R_ijk_view without 6 intermediate cubes.
+        TensorView<double, 3> R_ijk_view(R_ijk->get_pointer(), Dim<3>{ntno_ijk, ntno_ijk, ntno_ijk});
+        constexpr std::array<const char*, 6> W_target_labels = {"abc", "acb", "bac", "cab", "bca", "cba"};
 
         for (int idx = 0; idx < long_perms.size(); ++idx) {
             auto &[i, j, k] = long_perms[idx];
             auto &[i_idx, j_idx, k_idx] = long_perms_idx[idx];
             int ij = i_j_to_ij_[i][j];
+            const char* w_lbl = W_target_labels[idx];
 
-            Wperms[idx] = Tensor("Wperm", n_tno_[ijk], n_tno_[ijk], n_tno_[ijk]);
-
-            /// => rho_dbck contribution <= ///
-
-            // Compute overlap between TNOs of triplet ijk and PNOs of pair ij
+            // rho_dbck contribution
             auto S_ijk_ij = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmopair_to_paos_[ij]));
             S_ijk_ij = linalg::doublet(S_ijk_ij, X_pno_[ij], false, false);
-
             auto T_ij = linalg::triplet(S_ijk_ij, T_iajb_[ij], S_ijk_ij, false, false, true);
-            Tensor<double, 2> T_ij_einsums("T_ij", n_tno_[ijk], n_tno_[ijk]);
-            ::memcpy(T_ij_einsums.data(), T_ij->get_pointer(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
+            TensorView<double, 2> T_ij_view(T_ij->get_pointer(), Dim<2>{ntno_ijk, ntno_ijk});
+            cg::einsum(cg::EinsumFormatString(std::string(w_lbl) + " <- ad ; dbc"),
+                       1.0, &R_ijk_view, 1.0, T_ij_view, rho_dbck_list[k_idx]);
 
-            einsum(0.0, Indices{index::a, index::b, index::c}, &Wperms[idx], 1.0, Indices{index::a, index::d}, T_ij_einsums,
-                    Indices{index::d, index::b, index::c}, rho_dbck_list[k_idx]);
-
-            /// => rho_ljck contribution <= //
+            // rho_ljck contribution
             Tensor<double, 3> T_il_einsums("T_il", nlmo_ijk, n_tno_[ijk], n_tno_[ijk]);
-
             for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
                 int l = lmotriplet_to_lmos_[ijk][l_ijk];
                 int il = i_j_to_ij_[i][l];
 
                 auto S_ijk_il = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmopair_to_paos_[il]));
                 S_ijk_il = linalg::doublet(S_ijk_il, X_pno_[il], false, false);
-
                 auto T_il = linalg::triplet(S_ijk_il, T_iajb_[il], S_ijk_il, false, false, true);
                 ::memcpy(&T_il_einsums(l_ijk, 0, 0), T_il->get_pointer(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
-            } // end l_ijk
-
-            einsum(1.0, Indices{index::a, index::b, index::c}, &Wperms[idx], -1.0, Indices{index::l, index::a, index::b}, T_il_einsums,
-                    Indices{index::l, index::c}, rho_ljck_list[idx]);
-        }
-
-        for (int a_ijk = 0; a_ijk < ntno_ijk; a_ijk++) {
-            for (int b_ijk = 0; b_ijk < ntno_ijk; b_ijk++) {
-                for (int c_ijk = 0; c_ijk < ntno_ijk; c_ijk++) {
-                    (*R_ijk)(a_ijk, b_ijk * ntno_ijk + c_ijk) +=
-                        (Wperms[0])(a_ijk, b_ijk, c_ijk) + (Wperms[1])(a_ijk, c_ijk, b_ijk) + (Wperms[2])(b_ijk, a_ijk, c_ijk) +
-                        (Wperms[3])(b_ijk, c_ijk, a_ijk) + (Wperms[4])(c_ijk, a_ijk, b_ijk) + (Wperms[5])(c_ijk, b_ijk, a_ijk);
-                }
             }
+            cg::einsum(cg::EinsumFormatString(std::string(w_lbl) + " <- lab ; lc"),
+                       1.0, &R_ijk_view, -1.0, T_il_einsums, rho_ljck_list[idx]);
         }
 
         // => Short-permutation V contribution: manuscript Eq. (103), canonical Eqs. (43)-(50),
@@ -3771,7 +3449,6 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
 
         for (int idx = 0; idx < ijk_idx.size(); ++idx) {
             int i = ijk_idx[idx];
-
             chi_li_list[idx] = F_li_list[idx];
 
             Tensor<double, 3> U_mi("U_mi", nlmo_ijk, ntno_ijk, ntno_ijk);
@@ -3781,29 +3458,19 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
 
                 auto S_ijk_mi = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmopair_to_paos_[mi]));
                 S_ijk_mi = linalg::doublet(S_ijk_mi, X_pno_[mi], false, false);
-
                 auto U_mi_ijk = linalg::triplet(S_ijk_mi, Tt_iajb_[mi], S_ijk_mi, false, false, true);
                 ::memcpy(&U_mi(m_ijk, 0, 0), U_mi_ijk->get_pointer(), ntno_ijk * ntno_ijk * sizeof(double));
             }
 
             Tensor<double, 2> chi_li_temp("chi_li_temp", naux_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::Q, index::d}, &chi_li_temp, 1.0, Indices{index::Q, index::m, index::e}, q_ov_[ijk], Indices{index::m, index::e, index::d}, U_mi);
-            einsum(1.0, Indices{index::l}, &chi_li_list[idx], 1.0, Indices{index::Q, index::d, index::l}, q_vo, Indices{index::Q, index::d}, chi_li_temp);
+            cg::einsum("Qd <- Qme ; med", &chi_li_temp, q_ov_[ijk], U_mi);
+            cg::einsum("l <- Qld ; Qd", 1.0, &chi_li_list[idx], 1.0, q_ov_[ijk], chi_li_temp);
         }
 
         // chi(a,d): manuscript Eq. (104), canonical Eq. (46), SI Eq. (S10) and Algorithm S5.
-        Tensor<double, 2> chi_ad("chi_ad", ntno_ijk, ntno_ijk); {
-            chi_ad = F_ad;
-
-            Tensor<double, 4> U_lm = T_lm;
-            Tensor<double, 4> T_lm_T("T_lm_T", nlmo_ijk, nlmo_ijk, ntno_ijk, ntno_ijk);
-            permute(Indices{index::l, index::m, index::e, index::d}, &T_lm_T, Indices{index::l, index::m, index::d, index::e}, T_lm);
-            U_lm *= 2.0;
-            U_lm -= T_lm_T;
-            einsum(1.0, Indices{index::a, index::d}, &chi_ad, -1.0,
-                   Indices{index::m, index::l, index::e, index::a}, U_lm,
-                   Indices{index::m, index::l, index::e, index::d}, K_lmde);
-        }
+        Tensor<double, 2> chi_ad = F_ad;
+        cg::einsum("ad <- mlea ; meld", 1.0, &chi_ad, -2.0, T_lm, K_ldme);
+        cg::einsum("ad <- mlae ; meld", 1.0, &chi_ad,  1.0, T_lm, K_ldme);
 
         // chi_jk(l,m), chi_ik(l,m), chi_ji(l,m): manuscript Eq. (109), canonical Eq. (47),
         // SI Eq. (S15) and Algorithm S10.
@@ -3815,68 +3482,31 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
             int jk = i_j_to_ij_[j][k];
 
             chi_jk_list[idx] = Tensor<double, 2>("chi_jk", nlmo_ijk, nlmo_ijk);
-            einsum(0.0, Indices{index::l, index::m}, &chi_jk_list[idx], 1.0, Indices{index::Q, index::l}, q_io_t1_list[j_idx], Indices{index::Q, index::m}, q_io_t1_list[k_idx]);
+            cg::einsum("lm <- Ql ; Qm", &chi_jk_list[idx], q_io_t1_list[j_idx], q_io_t1_list[k_idx]);
 
             auto S_ijk_jk = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmopair_to_paos_[jk]));
             S_ijk_jk = linalg::doublet(S_ijk_jk, X_pno_[jk], false, false);
-
             auto T_jk_psi = linalg::triplet(S_ijk_jk, T_iajb_[jk], S_ijk_jk, false, false, true);
-
-            Tensor<double, 2> T_jk("T_jk", ntno_ijk, ntno_ijk);
-            ::memcpy(T_jk.data(), T_jk_psi->get_pointer(), ntno_ijk * ntno_ijk * sizeof(double));
+            TensorView<double, 2> T_jk(T_jk_psi->get_pointer(), Dim<2>{ntno_ijk, ntno_ijk});
 
             Tensor<double, 3> chi_jk_temp("chi_jk_temp", naux_ijk, nlmo_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::Q, index::l, index::e}, &chi_jk_temp, 1.0, Indices{index::Q, index::l, index::d}, q_ov_[ijk], Indices{index::d, index::e}, T_jk);
-
-            Tensor<double, 3> chi_jk_temp_T("chi_jk_temp_T", naux_ijk, ntno_ijk, nlmo_ijk);
-            permute(Indices{index::Q, index::e, index::l}, &chi_jk_temp_T, Indices{index::Q, index::l, index::e}, chi_jk_temp);
-
-            einsum(1.0, Indices{index::l, index::m}, &chi_jk_list[idx], 1.0, Indices{index::Q, index::e, index::l}, chi_jk_temp_T, Indices{index::Q, index::e, index::m}, q_vo);
+            cg::einsum("Qle <- Qld ; de", &chi_jk_temp, q_ov_[ijk], T_jk);
+            cg::einsum("lm <- Qle ; Qme", 1.0, &chi_jk_list[idx], 1.0, chi_jk_temp, q_ov_[ijk]);
         }
 
         // chi(d,e,b,c): manuscript Eq. (105), canonical Eq. (48), SI Eq. (S11) and Algorithm S6.
-        // The in-memory index order follows the T1-dressing convention used above.
-        Tensor<double, 4> chi_dbec("chi_dbec", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk); {
-            einsum(0.0, Indices{index::d, index::b, index::e, index::c}, &chi_dbec, 1.0, Indices{index::Q, index::d, index::b}, q_vv_t1, Indices{index::Q, index::e, index::c}, q_vv_t1);
-
-            Tensor<double, 4> chi_dbec_temp("chi_dbec_temp", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::d, index::e, index::b, index::c},
-                   &chi_dbec_temp, 1.0,
-                   Indices{index::l, index::m, index::d, index::e}, K_lmde,
-                   Indices{index::l, index::m, index::b, index::c}, T_lm);
-
-            Tensor<double, 4> chi_dbec_temp_T("chi_dbec_temp_T", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
-            permute(Indices{index::d, index::b, index::e, index::c}, &chi_dbec_temp_T, Indices{index::d, index::e, index::b, index::c}, chi_dbec_temp);
-            chi_dbec += chi_dbec_temp_T;
-
-            // Rearrange chi_dbec
-            permute(Indices{index::d, index::e, index::b, index::c}, &chi_dbec_temp, Indices{index::d, index::b, index::e, index::c}, chi_dbec);
-            chi_dbec = chi_dbec_temp;
-        }
-
-        // The remaining chi contractions need (l,e,m,d). Build that one
-        // alternate order only for their shared lexical scope; at most two
-        // rank-four K tensors coexist, and both contractions expose contiguous
-        // GEMM dimensions.
-        Tensor<double, 4> K_lemd("K_lemd", nlmo_ijk, ntno_ijk, nlmo_ijk,
-                                  ntno_ijk);
-        permute(Indices{index::l, index::e, index::m, index::d}, &K_lemd,
-                Indices{index::l, index::m, index::d, index::e}, K_lmde);
-        K_lmde = Tensor<double, 4>("released", 0, 0, 0, 0);
-        Tensor<double, 4> K_ldme("K_ldme", nlmo_ijk, ntno_ijk, nlmo_ijk,
-                                  ntno_ijk);
-        permute(Indices{index::l, index::d, index::m, index::e}, &K_ldme,
-                Indices{index::l, index::e, index::m, index::d}, K_lemd);
+        Tensor<double, 4> chi_dbec("chi_dbec", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
+        cg::einsum("debc <- Qdb ; Qec", &chi_dbec, q_vv_t1, q_vv_t1);
+        cg::einsum("debc <- ldme ; lmbc", 1.0, &chi_dbec, 1.0, K_ldme, T_lm);
 
         // chi_i(l,d,a), chi_j(l,d,a), chi_k(l,d,a): manuscript Eq. (107), canonical Eq. (49),
         // SI Eq. (S13) and Algorithm S8.
         std::vector<Tensor<double, 3>> chi_lida_list(short_perms.size());
-
         for (int idx = 0; idx < ijk_idx.size(); ++idx) {
             int i = ijk_idx[idx];
 
             chi_lida_list[idx] = Tensor<double, 3>("chi_lida", nlmo_ijk, ntno_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::l, index::d, index::a}, &chi_lida_list[idx], 1.0, Indices{index::Q, index::l}, q_io_t1_list[idx], Indices{index::Q, index::d, index::a}, q_vv_t1);
+            cg::einsum("lda <- Ql ; Qda", &chi_lida_list[idx], q_io_t1_list[idx], q_vv_t1);
 
             Tensor<double, 3> T_im("T_im", nlmo_ijk, ntno_ijk, ntno_ijk);
             for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
@@ -3885,15 +3515,10 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
 
                 auto S_ijk_im = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmopair_to_paos_[im]));
                 S_ijk_im = linalg::doublet(S_ijk_im, X_pno_[im], false, false);
-
                 auto T_im_ijk = linalg::triplet(S_ijk_im, T_iajb_[im], S_ijk_im, false, false, true);
                 ::memcpy(&T_im(m_ijk, 0, 0), T_im_ijk->get_pointer(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
             }
-
-            einsum(1.0, Indices{index::l, index::d, index::a},
-                   &chi_lida_list[idx], -1.0,
-                   Indices{index::m, index::e, index::l, index::d}, K_lemd,
-                   Indices{index::m, index::e, index::a}, T_im);
+            cg::einsum("lda <- mdle ; mea", 1.0, &chi_lida_list[idx], -1.0, K_ldme, T_im);
         }
 
         // tilde-chi_i(l,d,a), tilde-chi_j(l,d,a), tilde-chi_k(l,d,a): manuscript Eq. (108),
@@ -3903,7 +3528,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
             int i = ijk_idx[idx];
 
             chi_ldai_list[idx] = Tensor<double, 3>("chi_ldai", nlmo_ijk, ntno_ijk, ntno_ijk);
-            einsum(0.0, Indices{index::l, index::d, index::a}, &chi_ldai_list[idx], 1.0, Indices{index::Q, index::l, index::d}, q_ov_[ijk], Indices{index::Q, index::a}, q_iv_t1_list[idx]);
+            cg::einsum("lda <- Qld ; Qa", &chi_ldai_list[idx], q_ov_[ijk], q_iv_t1_list[idx]);
 
             Tensor<double, 3> T_mi("T_mi", nlmo_ijk, ntno_ijk, ntno_ijk);
             Tensor<double, 3> U_mi("U_mi", nlmo_ijk, ntno_ijk, ntno_ijk);
@@ -3913,38 +3538,27 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
 
                 auto S_ijk_mi = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmopair_to_paos_[mi]));
                 S_ijk_mi = linalg::doublet(S_ijk_mi, X_pno_[mi], false, false);
-
                 auto T_mi_ijk = linalg::triplet(S_ijk_mi, T_iajb_[mi], S_ijk_mi, false, false, true);
                 auto U_mi_ijk = linalg::triplet(S_ijk_mi, Tt_iajb_[mi], S_ijk_mi, false, false, true);
                 ::memcpy(&T_mi(m_ijk, 0, 0), T_mi_ijk->get_pointer(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
                 ::memcpy(&U_mi(m_ijk, 0, 0), U_mi_ijk->get_pointer(), n_tno_[ijk] * n_tno_[ijk] * sizeof(double));
             }
-
-            // (l, e, m, d) (m, a, e) => (a, d, l)
-            einsum(1.0, Indices{index::l, index::d, index::a},
-                   &chi_ldai_list[idx], -1.0,
-                   Indices{index::l, index::d, index::m, index::e}, K_lemd,
-                   Indices{index::m, index::e, index::a}, T_mi);
-            // (l, d, m, e) (m, a, e) => (a, d, l)
-            einsum(1.0, Indices{index::l, index::d, index::a},
-                   &chi_ldai_list[idx], 1.0,
-                   Indices{index::l, index::d, index::m, index::e}, K_ldme,
-                   Indices{index::m, index::e, index::a}, U_mi);
+            cg::einsum("lda <- lemd ; mea", 1.0, &chi_ldai_list[idx], -1.0, K_ldme, T_mi);
+            cg::einsum("lda <- ldme ; mea", 1.0, &chi_ldai_list[idx],  1.0, K_ldme, U_mi);
         }
 
-        std::vector<Tensor<double, 3>> Vperms(short_perms.size());
+        constexpr std::array<const char*, 3> V_chi_ad_specs = {"abc <- ad ; dbc", "abc <- ad ; bdc", "abc <- ad ; cbd"};
+        constexpr std::array<const char*, 3> V_chi_dbec_specs = {"abc <- ade ; debc", "abc <- dae ; debc", "abc <- eda ; debc"};
+        constexpr std::array<const char*, 3> V_flush_specs = {"abc <- abc", "abc <- bac", "abc <- cba"};
+        Tensor<double, 3> Vperm("V_iajbkc", ntno_ijk, ntno_ijk, ntno_ijk);
 
         for (int idx = 0; idx < short_perms.size(); ++idx) {
             auto &[i, j, k] = short_perms[idx];
             auto &[i_idx, j_idx, k_idx] = short_perms_idx[idx];
 
-            Vperms[idx] = Tensor<double, 3>("V_iajbkc", ntno_ijk, ntno_ijk, ntno_ijk);
-
-            // T_ijk contributions
-            Tensor<double, 3> T_ijk = triples_permuter_einsums(T_iajbkc_clone_[ijk], i, j, k);
-            einsum(0.0, Indices{index::a, index::b, index::c}, &Vperms[idx], 1.0, Indices{index::a, index::d}, chi_ad, Indices{index::d, index::b, index::c}, T_ijk);
-
-            einsum(1.0, Indices{index::a, index::b, index::c}, &Vperms[idx], 1.0, Indices{index::a, index::d, index::e}, T_ijk, Indices{index::d, index::e, index::b, index::c}, chi_dbec);
+            // T_ijk contributions directly from unpermuted T_iajbkc_clone_[ijk]
+            cg::einsum(cg::EinsumFormatString(V_chi_ad_specs[idx]), &Vperm, chi_ad, T_iajbkc_clone_[ijk]);
+            cg::einsum(cg::EinsumFormatString(V_chi_dbec_specs[idx]), 1.0, &Vperm, 1.0, T_iajbkc_clone_[ijk], chi_dbec);
 
             // T_ljk contributions
             for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
@@ -3955,37 +3569,23 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
                 auto S_ijk_ljk = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ljk]));
                 S_ijk_ljk = linalg::doublet(S_ijk_ljk, X_tno_[ljk], false, false);
 
-                Tensor<double, 3> T_ljk = matmul_3d_einsums(
-                    triples_permuter_einsums(T_iajbkc_clone_[ljk], l, j, k), S_ijk_ljk, n_tno_[ljk], n_tno_[ijk]);
+                Tensor<double, 3> T_ljk = matmul_3d_permuted(
+                    T_iajbkc_clone_[ljk], S_ijk_ljk, n_tno_[ljk], n_tno_[ijk], l, j, k);
+                cg::permute("abc <- abc", 1.0, &Vperm, -(chi_li_list[i_idx])(l_ijk), T_ljk);
 
-                Tensor<double, 3> T_ljk_clone = T_ljk;
-                T_ljk_clone *= -(chi_li_list[i_idx])(l_ijk);
-                Vperms[idx] += T_ljk_clone;
+                // chi_lida contributions directly without permuting T_ljk
+                TensorView<double, 2> chi_lida_slice = chi_lida_list[i_idx](l_ijk, All, All);
+                cg::einsum("abc <- da ; dbc", 1.0, &Vperm, -1.0, chi_lida_slice, T_ljk);
+                cg::einsum("abc <- db ; adc", 1.0, &Vperm, -1.0, chi_lida_slice, T_ljk);
+                cg::einsum("abc <- dc ; abd", 1.0, &Vperm, -1.0, chi_lida_slice, T_ljk);
 
-                // chi_lida contributions
-                Tensor<double, 2> chi_lida_temp = chi_lida_list[i_idx](l_ijk, All, All);
-                einsum(1.0, Indices{index::a, index::b, index::c}, &Vperms[idx], -1.0, Indices{index::d, index::a}, chi_lida_temp, Indices{index::d, index::b, index::c}, T_ljk);
-                Tensor<double, 3> Vperm_temp("Vperm_temp", ntno_ijk, ntno_ijk, ntno_ijk);
-                permute(Indices{index::b, index::a, index::c}, &Vperm_temp, Indices{index::a, index::b, index::c}, T_ljk);
-                Tensor<double, 3> Vperm_temp2("Vperm_temp2", ntno_ijk, ntno_ijk, ntno_ijk);
-                einsum(0.0, Indices{index::b, index::a, index::c}, &Vperm_temp2, 1.0, Indices{index::d, index::b}, chi_lida_temp, Indices{index::d, index::a, index::c}, Vperm_temp);
-                permute(Indices{index::a, index::b, index::c}, &Vperm_temp, Indices{index::b, index::a, index::c}, Vperm_temp2);
-                Vperms[idx] -= Vperm_temp;
-                einsum(1.0, Indices{index::a, index::b, index::c}, &Vperms[idx], -1.0, Indices{index::d, index::c}, chi_lida_temp, Indices{index::a, index::b, index::d}, T_ljk);
-
-                // chi_ldai contributions
-                Tensor<double, 3> T_jlk("T_jlk", ntno_ijk, ntno_ijk, ntno_ijk);
-                permute(Indices{index::b, index::a, index::c}, &T_jlk, Indices{index::a, index::b, index::c}, T_ljk);
-
-                Tensor<double, 3> T_kjl("T_kjl", ntno_ijk, ntno_ijk, ntno_ijk);
-                permute(Indices{index::c, index::b, index::a}, &T_kjl, Indices{index::a, index::b, index::c}, T_ljk);
-
-                T_ljk *= 2.0;
-                T_ljk -= T_jlk;
-                T_ljk -= T_kjl;
-
-                Tensor<double, 2> chi_ldai_temp = chi_ldai_list[i_idx](l_ijk, All, All);
-                einsum(1.0, Indices{index::a, index::b, index::c}, &Vperms[idx], 1.0, Indices{index::d, index::a}, chi_ldai_temp, Indices{index::d, index::b, index::c}, T_ljk);
+                // chi_ldai contribution
+                Tensor<double, 3> Z_ljk("Z_ljk", ntno_ijk, ntno_ijk, ntno_ijk);
+                cg::permute("abc <- abc", 0.0, &Z_ljk,  2.0, T_ljk);
+                cg::permute("abc <- bac", 1.0, &Z_ljk, -1.0, T_ljk);
+                cg::permute("abc <- cba", 1.0, &Z_ljk, -1.0, T_ljk);
+                TensorView<double, 2> chi_ldai_slice = chi_ldai_list[i_idx](l_ijk, All, All);
+                cg::einsum("abc <- da ; dbc", 1.0, &Vperm, 1.0, chi_ldai_slice, Z_ljk);
             }
 
             // T_ilm contributions
@@ -4000,29 +3600,19 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc) {
                     auto S_ijk_ilm = submatrix_cols(*S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ilm]));
                     S_ijk_ilm = linalg::doublet(S_ijk_ilm, X_tno_[ilm], false, false);
 
-                    Tensor<double, 3> T_ilm = matmul_3d_einsums(
-                        triples_permuter_einsums(T_iajbkc_clone_[ilm], i, l, m), S_ijk_ilm, n_tno_[ilm], n_tno_[ijk]);
-
-                    T_ilm *= (chi_jk_list[idx])(l_ijk, m_ijk);
-                    Vperms[idx] += T_ilm;
+                    Tensor<double, 3> T_ilm = matmul_3d_permuted(
+                        T_iajbkc_clone_[ilm], S_ijk_ilm, n_tno_[ilm], n_tno_[ijk], i, l, m);
+                    cg::permute("abc <- abc", 1.0, &Vperm, (chi_jk_list[idx])(l_ijk, m_ijk), T_ilm);
                 } // end m_ijk
             } // end l_ijk
+
+            cg::permute(cg::PermuteFormatString(V_flush_specs[idx]), 1.0, &R_ijk_view, 1.0, Vperm);
         } // end idx
 
         if (disk_ints_) {
             q_ov_[ijk] = Tensor<double, 3>(q_ov_[ijk].name(), 0, 0, 0);
             q_vv_[ijk] = Tensor<double, 3>(q_vv_[ijk].name(), 0, 0, 0);
         }
-
-        // Flush Vperms
-        for (int a_ijk = 0; a_ijk < ntno_ijk; a_ijk++) {
-            for (int b_ijk = 0; b_ijk < ntno_ijk; b_ijk++) {
-                for (int c_ijk = 0; c_ijk < ntno_ijk; c_ijk++) {
-                    (*R_ijk)(a_ijk, b_ijk * ntno_ijk + c_ijk) +=
-                        (Vperms[0])(a_ijk, b_ijk, c_ijk) + (Vperms[1])(b_ijk, a_ijk, c_ijk) + (Vperms[2])(c_ijk, b_ijk, a_ijk);
-                } // end c_ijk
-            } // end b_ijk
-        } // end a_ijk
 
     } // end ijk
 }
@@ -4398,8 +3988,6 @@ double DLPNOCCSDT::compute_full_triples_energy() {
     require_converged_brueckner_reference(3, "CCSDT");
     timer_on("DLPNO-CCSDT");
 
-    einsums::profile::initialize();
-
     print_header();
 
     if (write_qia_pno_) {
@@ -4483,8 +4071,6 @@ double DLPNOCCSDT::compute_full_triples_energy() {
             psio_->close(PSIF_DLPNO_QAB_TNO, 1);
         }
     }
-
-    einsums::profile::finalize();
 
     timer_off("DLPNO-CCSDT");
 

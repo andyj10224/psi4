@@ -35,6 +35,11 @@
 
 #include <libint2/engine.h>
 
+#ifdef USING_Einsums
+#include <Einsums/ComputeGraph/Options.hpp>
+#include <Einsums/TensorBase/Options.hpp>
+#endif
+
 #include "psi4/psi4-dec.h"
 #include "psi4/psifiles.h"
 #include "psi4/pybind11.h"
@@ -1123,6 +1128,13 @@ bool psi4_python_module_initialize() {
 #  error "unknown value of macro psi4_SHGSHELL_ORDERING"
 #endif
     libint2::initialize();
+
+#ifdef USING_Einsums
+    // Einsums 2.0 defaults to column-major storage, whereas Psi4 matrices and I/O buffers are row-major.
+    einsums::config::set(einsums::option::RowMajor, true);
+    // Einsums 2.0's GEMMBatching pass assumes column-major leading dimensions.
+    einsums::config::set(einsums::option::PassDisable, std::string("GEMMBatching"));
+#endif
 
 #ifdef INTEL_Fortran_ENABLED
     static int argc = 1;

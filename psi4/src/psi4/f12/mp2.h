@@ -38,7 +38,8 @@
 #include "psi4/libmints/wavefunction.h"
 #include "psi4/liboptions/liboptions.h"
 
-#include <Einsums/Tensor/Tensor.hpp>
+#include <Einsums/Tensor.hpp>
+#include <hdf5.h>
 
 namespace psi {
 namespace f12 {
@@ -120,7 +121,7 @@ class MP2F12 : public Wavefunction {
     double E_mp2f12_ = 0.0;
 
     /* Integrals data that formerly was einsums::state::data */
-    h5::fd_t ein_state_data_;
+    hid_t ein_state_data_{-1};
 
     void common_init();
 
@@ -273,15 +274,15 @@ class DiskMP2F12 : public MP2F12 {
 
     /* Form the $T^{ij}_{ij}\Tilde{V}^{ij}_{ij}$ contirbution to the energy */
     std::pair<double, double> V_Tilde(einsums::Tensor<double, 2> &V_ij, einsums::DiskTensor<double, 4> *C,
-                                      einsums::DiskView<double, 2, 4> &G_ij, einsums::DiskView<double, 2, 4> &D_ij,
+                                      einsums::DiskView<double, 2> &G_ij, einsums::DiskView<double, 2> &D_ij,
                                       const int &i, const int &j);
 
     /* Form the $T^{ij}_{ij}\Tilde{B}^{ij}_{ij}T^{ij}_{ij}$ contirbution to the energy */
     std::pair<double, double> B_Tilde(einsums::Tensor<double, 4> &B_ij, einsums::DiskTensor<double, 4> *C,
-                                      einsums::DiskView<double, 2, 4> &D_ij, const int &i, const int &j);
+                                      einsums::DiskView<double, 2> &D_ij, const int &i, const int &j);
 
     /* Places the computed integral in the einsum::DiskTensor */
-    void set_ERI(einsums::DiskView<double, 2, 4> &ERI_Slice, einsums::TensorView<double, 2> &Slice);
+    void set_ERI(einsums::DiskView<double, 2> &ERI_Slice, einsums::TensorView<double, 2> &Slice);
 };
 
 }  // namespace f12

@@ -51,11 +51,9 @@
 #include <vector>
 
 #ifdef USING_Einsums
+#include "Einsums/ComputeGraph.hpp"
 #include "Einsums/Tensor.hpp"
-#include "Einsums/TensorAlgebra.hpp"
 #include "Einsums/LinearAlgebra.hpp"
-#include "Einsums/Profile.hpp"
-#include "Einsums/TensorUtilities/RMSD.hpp"
 #endif
 
 namespace psi {
@@ -1096,8 +1094,10 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
 
     /// Helper function for transforming amplitudes from one TNO space to another
     einsums::Tensor<double, 3> matmul_3d_einsums(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new);
-    /// Helper function for transforming amplitudes from one TNO space to another (one index only)
-    einsums::Tensor<double, 3> matmul_3d_index(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int index);
+    /// Transform all three virtual indices and apply P_(i,j,k)
+    einsums::Tensor<double, 3> matmul_3d_permuted(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new, int i, int j, int k);
+    /// Return the source-axis label ordering ("abc", ..., "cba") for P_(i,j,k)
+    static const char* triples_perm_order(int i, int j, int k);
     /// Apply the direct or conjugate triples permutation operators, manuscript Eqs. (81)-(86) or (91)-(96)
     einsums::Tensor<double, 3> triples_permuter_einsums(const einsums::Tensor<double, 3> &X, int i, int j, int k, bool reverse=false);
     /// Spin-sum a triples orbital tensor following Matthews and Stanton, JCP 142, 064108 (2015)
@@ -1145,7 +1145,7 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
         std::array<einsums::Tensor<double, 2>, 10> U_iajb;
     };
 
-    // All 24 permutations of four occupied-orbital positions.
+    // All 24 permutations of four occupied-orbital positions and their Einsums 2.0 index labels.
     constexpr static std::array<std::tuple<int, int, int, int>, 24> quadruple_permutations_ = {std::make_tuple(0, 1, 2, 3), std::make_tuple(0, 1, 3, 2), 
         std::make_tuple(0, 2, 1, 3), std::make_tuple(0, 2, 3, 1), std::make_tuple(0, 3, 1, 2), std::make_tuple(0, 3, 2, 1), 
         std::make_tuple(1, 0, 2, 3), std::make_tuple(1, 0, 3, 2), std::make_tuple(1, 2, 0, 3), std::make_tuple(1, 2, 3, 0), 
@@ -1153,6 +1153,11 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
         std::make_tuple(2, 1, 0, 3), std::make_tuple(2, 1, 3, 0), std::make_tuple(2, 3, 0, 1), std::make_tuple(2, 3, 1, 0), 
         std::make_tuple(3, 0, 1, 2), std::make_tuple(3, 0, 2, 1), std::make_tuple(3, 1, 0, 2), std::make_tuple(3, 1, 2, 0), 
         std::make_tuple(3, 2, 0, 1), std::make_tuple(3, 2, 1, 0)};
+    constexpr static std::array<const char*, 24> quadruple_perm_labels_ = {
+        "abcd", "abdc", "acbd", "acdb", "adbc", "adcb",
+        "bacd", "badc", "bcad", "bcda", "bdac", "bdca",
+        "cabd", "cadb", "cbad", "cbda", "cdab", "cdba",
+        "dabc", "dacb", "dbac", "dbca", "dcab", "dcba"};
 
     // Packed upper triangle of the four occupied positions. Pair tensors use
     // X_ij(a,b) = X_ji(b,a), so ten components replace the former 4 x 4 arrays.
@@ -1208,6 +1213,8 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     einsums::Tensor<double, 4> matmul_4d_permuted(
         const einsums::Tensor<double, 4>& A, const SharedMatrix& X, int dim_old,
         int dim_new, int i, int j, int k, int l);
+    /// Return the source-axis label ordering ("abcd", ..., "dcba") for P_(i,j,k,l).
+    static const char* quadruples_perm_order(int i, int j, int k, int l);
     /// Apply the occupied/QNO permutation maps of Eqs. (51)-(55).
     einsums::Tensor<double, 4> quadruples_permuter(const einsums::Tensor<double, 4>& X, int i, int j, int k, int l);
 
@@ -1219,8 +1226,7 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
 
     /// Accumulate the adjoint permutations for a family of Eq. (19) or the J contribution to R4.
     void add_quadruple_permutations(einsums::Tensor<double, 4>& result, const einsums::Tensor<double, 4>& X,
-                                    einsums::Tensor<double, 4>& Xperm, const std::vector<int>& ijkl_list,
-                                    size_t occupied_key, int term);
+                                    const std::array<int, 4>& ijkl_list, size_t occupied_key, int term);
 
     /// Form Gamma and semicanonical T4 (canonical Eqs. (19)-(20), DLPNO Algorithms 1-2)
     /// and return the semicanonical (Q0) energy of Eqs. (25)-(26).
