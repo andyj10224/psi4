@@ -59,16 +59,16 @@ DLPNOMP2::DLPNOMP2(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_wfn
 DLPNOMP2::~DLPNOMP2() {}
 
 void DLPNOMP2::compute_pno_overlaps() {
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int naocc = nalpha_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = nalpha_ - nfrzc();
+    const double F_CUT = options_.get_double("F_CUT");
 
     S_pno_ij_kj_.resize(n_lmo_pairs);
     S_pno_ij_ik_.resize(n_lmo_pairs);
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        int i, j;
-        std::tie(i, j) = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
 
         if (n_pno_[ij] == 0) continue;
@@ -79,13 +79,13 @@ void DLPNOMP2::compute_pno_overlaps() {
 
         for (int k = 0; k < naocc; ++k) {
             int kj = i_j_to_ij_[k][j];
-            if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > options_.get_double("F_CUT") && n_pno_[kj] > 0) {
+            if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT && n_pno_[kj] > 0) {
                 S_pno_ij_kj_[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kj]);
                 S_pno_ij_kj_[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_kj_[ij][k], X_pno_[kj], true, false, false);
             }
 
             int ik = i_j_to_ij_[i][k];
-            if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > options_.get_double("F_CUT") && n_pno_[ik] > 0) {
+            if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT && n_pno_[ik] > 0) {
                 S_pno_ij_ik_[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ik]);
                 S_pno_ij_ik_[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_ik_[ij][k], X_pno_[ik], true, false, false);
             }
@@ -99,8 +99,9 @@ void DLPNOMP2::compute_pno_overlaps() {
 }
 
 void DLPNOMP2::lmp2_iterations() {
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int naocc = nalpha_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = nalpha_ - nfrzc();
+    const double F_CUT = options_.get_double("F_CUT");
 
     outfile->Printf("\n  ==> Local MP2 <==\n\n");
     outfile->Printf("    E_CONVERGENCE = %.2e\n", options_.get_double("E_CONVERGENCE"));
@@ -121,8 +122,7 @@ void DLPNOMP2::lmp2_iterations() {
         // Calculate residuals from current amplitudes
 #pragma omp parallel for schedule(static, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            int i, j;
-            std::tie(i, j) = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
 
             R_iajb[ij] = std::make_shared<Matrix>("Residual", n_pno_[ij], n_pno_[ij]);
 
@@ -141,17 +141,15 @@ void DLPNOMP2::lmp2_iterations() {
                 int kj = i_j_to_ij_[k][j];
                 int ik = i_j_to_ij_[i][k];
 
-                if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > options_.get_double("F_CUT") && n_pno_[kj] > 0) {
-                    auto temp =
-                        linalg::triplet(S_pno_ij_kj_[ij][k], T_iajb_[kj], S_pno_ij_kj_[ij][k], false, false, true);
-                    temp->scale(-1.0 * F_lmo_->get(i, k));
-                    R_iajb[ij]->add(temp);
+                if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT && n_pno_[kj] > 0) {
+                    const auto& S_ij_kj = S_pno_ij_kj_[ij][k];
+                    R_iajb[ij]->axpy(-F_lmo_->get(i, k),
+                                     linalg::triplet(S_ij_kj, T_iajb_[kj], S_ij_kj, false, false, true));
                 }
-                if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > options_.get_double("F_CUT") && n_pno_[ik] > 0) {
-                    auto temp =
-                        linalg::triplet(S_pno_ij_ik_[ij][k], T_iajb_[ik], S_pno_ij_ik_[ij][k], false, false, true);
-                    temp->scale(-1.0 * F_lmo_->get(k, j));
-                    R_iajb[ij]->add(temp);
+                if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT && n_pno_[ik] > 0) {
+                    const auto& S_ij_ik = S_pno_ij_ik_[ij][k];
+                    R_iajb[ij]->axpy(-F_lmo_->get(k, j),
+                                     linalg::triplet(S_ij_ik, T_iajb_[ik], S_ij_ik, false, false, true));
                 }
             }
 
@@ -166,11 +164,10 @@ void DLPNOMP2::lmp2_iterations() {
         r_converged = (fabs(r_curr) < options_.get_double("R_CONVERGENCE"));
         e_converged = (fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE"));
 
-// use residuals to get next amplitudes
+        // use residuals to get next amplitudes
 #pragma omp parallel for schedule(static, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            int i, j;
-            std::tie(i, j) = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             for (int a = 0; a < n_pno_[ij]; ++a) {
                 for (int b = 0; b < n_pno_[ij]; ++b) {
                     T_iajb_[ij]->add(a, b, -R_iajb[ij]->get(a, b) / ((e_pno_[ij]->get(a) + e_pno_[ij]->get(b)) -
@@ -335,10 +332,10 @@ void DLPNOMP2::print_results() {
 void DLPNOMP2::print_integral_sparsity() {
     // statistics for number of (MN|K) shell triplets we need to compute
 
-    int nbf = basisset_->nbf();
-    int nshell = basisset_->nshell();
-    int naux = ribasis_->nbf();
-    int naocc = nalpha_ - nfrzc();
+    const int nbf = basisset_->nbf();
+    const int nshell = basisset_->nshell();
+    const int naux = ribasis_->nbf();
+    const int naocc = nalpha_ - nfrzc();
 
     size_t triplets = 0;       // computed (MN|K) triplets with no screening
     size_t triplets_lmo = 0;   // computed (MN|K) triplets with only LMO screening
