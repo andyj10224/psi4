@@ -562,14 +562,14 @@ void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs, TNOPar
 
     int tno_count_total = 0, tno_count_min = C_pao_->ncol(), tno_count_max = 0;
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-        n_tno_[ijk] = X_tno_[ijk]->ncol();
+        n_tno_[ijk] = X_tno_[ijk] ? X_tno_[ijk]->ncol() : 0;
         tno_count_total += n_tno_[ijk];
         tno_count_min = std::min(tno_count_min, n_tno_[ijk]);
         tno_count_max = std::max(tno_count_max, n_tno_[ijk]);
     }
 
     // (n + 3 choose 3) minus triples from the same orbital (iii)
-    size_t n_total_possible = (naocc + 2) * (naocc + 1) * (naocc) / 6 - naocc;
+    size_t n_total_possible = static_cast<size_t>(naocc + 2) * (naocc + 1) * naocc / 6 - naocc;
 
     outfile->Printf("  \n");
     outfile->Printf("    Number of (Unique) Local MO triplets: %d\n", n_lmo_triplets);
@@ -687,6 +687,15 @@ void DLPNOCCSD_T::estimate_triples_memory() {
     if (!write_intermediates_ && !write_amplitudes_) {
         outfile->Printf("    Storing all X_{ijk}^{abc} quantities in RAM...\n\n");
     }
+}
+
+// The iterative energy uses stored moments. Higher-rank methods still need the DF blocks.
+void DLPNOCCSD::release_df_integrals() {
+    qij_.clear();
+    qia_.clear();
+    qab_.clear();
+    riatom_to_pao_pairs_dense_.clear();
+    full_metric_.reset();
 }
 
 // (Q|bc) is symmetric even when the other leg (Q|ia) uses the larger PAO space.
@@ -1084,6 +1093,10 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
 
         if (thread == 0) timer_on("LCCSD(T0): Form W");
 
+        const int nn = ntno_ijk * ntno_ijk;
+        auto T_il_stack = std::make_shared<Matrix>(nlmo_ijk, nn);
+        SharedMatrix lambda_il_stack;
+        if (lambda_requested_) lambda_il_stack = std::make_shared<Matrix>(nlmo_ijk, nn);
         for (int idx = 0; idx < perms.size(); ++idx) {
             int i, j, k;
             std::tie(i, j, k) = perms[idx];
@@ -1119,51 +1132,32 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             auto K_ovvv = K_ovvv_list[idx];
             K_ovvv->reshape(ntno_ijk * ntno_ijk, ntno_ijk);
             Wperms[idx] = linalg::doublet(K_ovvv, T_kj, false, true);
-            Wperms[idx]->reshape(ntno_ijk, ntno_ijk * ntno_ijk);
-            if (lambda_requested_) {
-                Lperms[idx] = linalg::doublet(K_ovvv, lambda_kj, false, true);
-                Lperms[idx]->reshape(ntno_ijk, ntno_ijk * ntno_ijk);
-            }
-            K_ovvv->reshape(ntno_ijk, ntno_ijk * ntno_ijk);
+            if (lambda_requested_) Lperms[idx] = linalg::doublet(K_ovvv, lambda_kj, false, true);
+            K_ovvv->reshape(ntno_ijk, nn);
 
-            for (int l_ijk = 0; l_ijk < lmotriplet_to_lmos_[ijk].size(); ++l_ijk) {
-                int l = lmotriplet_to_lmos_[ijk][l_ijk];
-                int il = i_j_to_ij_[i][l];
-
-                // Compute overlap between TNOs of triplet ijk and PNOs of pair il
-                std::vector<int> il_idx_list = index_list(triples_ext_domain, lmopair_to_paos_[il]);
-                auto S_il_ijk = linalg::doublet(X_pno_[il], submatrix_rows(*S_ijk, il_idx_list), true, false);
-                // (a_{il}, b_{il}) -> (a_{ijk}, b_{ijk})
-                auto T_il = linalg::triplet(S_il_ijk, T_iajb_[il], S_il_ijk, true, false, false);
-
-                SharedMatrix lambda_il;
-                if (lambda_requested_) {
-                    // Left analogue of Jiang Eq. 109b uses the projected
-                    // Lambda2 pair in place of T2.
-                    lambda_il = linalg::triplet(S_il_ijk, lambda_iajb_[il], S_il_ijk, true, false, false);
-                }
-                // Consecutive permutations share the first occupied index.
-                if (coulomb.X_pao && idx % 2 == 0) {
-                    T_pl[idx / 2].push_back(T_il);
-                    if (lambda_requested_) coulomb.lambda_pl[idx / 2].push_back(lambda_il);
-                }
-
-                // Jiang Eq. 109b
-                // W_{ijk}^{abc} -= t_{il}^{ab}(jl|kc)
-                for (int a_ijk = 0; a_ijk < ntno_ijk; a_ijk++) {
-                    for (int b_ijk = 0; b_ijk < ntno_ijk; b_ijk++) {
-                        for (int c_ijk = 0; c_ijk < ntno_ijk; c_ijk++) {
-                            (*Wperms[idx])(a_ijk, b_ijk * ntno_ijk + c_ijk) -=
-                                (*T_il)(a_ijk, b_ijk) * (*K_ooov_list[idx])(l_ijk, c_ijk); // (a, b) * (c) -> (a, b * c)
-                            if (lambda_requested_) {
-                                (*Lperms[idx])(a_ijk, b_ijk * ntno_ijk + c_ijk) -=
-                                    (*lambda_il)(a_ijk, b_ijk) *
-                                    (*K_ooov_list[idx])(l_ijk, c_ijk); // (a, b) * (c) -> (a, b * c)
-                            }
-                        }
+            // Jiang Eq. 109b. Consecutive permutations share i, hence the same
+            // projected (l,ab) rows. Contract all l at once against (jl|kc).
+            if (idx % 2 == 0) {
+                for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
+                    int il = i_j_to_ij_[i][lmotriplet_to_lmos_[ijk][l_ijk]];
+                    auto indices = index_list(triples_ext_domain, lmopair_to_paos_[il]);
+                    auto S_il_ijk = linalg::doublet(X_pno_[il], submatrix_rows(*S_ijk, indices), true, false);
+                    auto T_il = linalg::triplet(S_il_ijk, T_iajb_[il], S_il_ijk, true, false, false);
+                    std::copy_n(T_il->get_pointer(), nn, T_il_stack->pointer()[l_ijk]);
+                    if (coulomb.X_pao) T_pl[idx / 2].push_back(T_il);
+                    if (lambda_requested_) {
+                        auto lambda_il = linalg::triplet(S_il_ijk, lambda_iajb_[il], S_il_ijk, true, false, false);
+                        std::copy_n(lambda_il->get_pointer(), nn, lambda_il_stack->pointer()[l_ijk]);
+                        if (coulomb.X_pao) coulomb.lambda_pl[idx / 2].push_back(lambda_il);
                     }
-                }  // end a_ijk
-            }      // end l_ijk
+                }
+            }
+            Wperms[idx]->gemm(true, false, -1.0, T_il_stack, K_ooov_list[idx], 1.0);
+            Wperms[idx]->reshape(ntno_ijk, nn);
+            if (lambda_requested_) {
+                Lperms[idx]->gemm(true, false, -1.0, lambda_il_stack, K_ooov_list[idx], 1.0);
+                Lperms[idx]->reshape(ntno_ijk, nn);
+            }
         }
 
         // Apply P_{ijk}^{abc} to both the right numerator W and, when present,
@@ -2027,6 +2021,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         estimate_triples_memory();
 
         auto [E_T0_crude, E_T_L0_crude] = compute_lccsd_t0(true);
+        if (!full_triples_follow) release_df_integrals();
         auto [E_T, E_T_L] = lccsd_t_iterations();
         E_T_ = E_T;
         E_T_L_ = E_T_L;

@@ -81,12 +81,14 @@ inline void cube_add(const SharedMatrix& X, int n, int a, int b, int c, double v
     X->add(0, a, b * n + c, value);
 }
 
-// K(a,b,d) T(d,c), or K(a,b,d) T(c,d).  The contiguous cube can be
-// viewed as (a*b,d) without copying or changing a shared Matrix's shape.
+// The K and work cubes are local to the current triplet.
 void ro_contract_vvv_t2(const SharedMatrix& K, const SharedMatrix& T, const SharedMatrix& result,
-                       int n, bool transpose_t) {
-    C_DGEMM('N', transpose_t ? 'T' : 'N', n * n, n, n, 1.0, K->get_pointer(), n,
-            T->get_pointer(), n, 0.0, result->get_pointer(), n);
+                        int n, bool transpose_t) {
+    K->reshape(n * n, n);
+    result->reshape(n * n, n);
+    result->gemm(false, transpose_t, 1.0, K, T, 0.0);
+    result->reshape(n, n * n);
+    K->reshape(n, n * n);
 }
 
 // Only the O(n^3) index permutation remains outside BLAS.  Reuse one work
@@ -768,8 +770,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
                                            : project_pair(fixed, l, first_spin, second_spin);
                 ::memcpy(pair_stack->get_pointer() + l_local * nn, T->get_pointer(), nn * sizeof(double));
             }
-            C_DGEMM('T', 'N', ntno, ntno * ntno, nlmo, 1.0, K->get_pointer(), ntno,
-                    pair_stack->get_pointer(), ntno * ntno, 0.0, contraction_work->get_pointer(), ntno * ntno);
+            contraction_work->gemm(true, false, 1.0, K, pair_stack, 0.0);
             ro_add_permuted_cube(result, contraction_work, ntno, axes, scale);
         };
 
@@ -1575,6 +1576,7 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
         for (int ts = 0; ts < 4; ++ts)
             for (double energy : e_ijk_spin_[ts]) loose_t0_spin[ts] += energy;
 
+        release_df_integrals();
         E_T_ro_ = ro_lccsd_t_iterations();
         std::array<double, 4> iterative_spin{};
         for (int ts = 0; ts < 4; ++ts)
