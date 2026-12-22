@@ -1081,6 +1081,12 @@ Practical Advice
   the available allocation. Expert users can force this behavior with
   |dlpno__write_quadruples_intermediates|.
 
+* During construction of the DLPNO-CCSDTQ residual, the two contributions
+  related by :math:`j \leftrightarrow k` in :math:`K_{ijk}^{amn}` and by
+  :math:`i \leftrightarrow j` in :math:`L_{ijk}^{abm}` are formed together.
+  Only the current pair of unsymmetrized tensors is needed at a time.
+  When the exchanged occupied indices coincide, one tensor supplies both terms.
+
 * DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require a |PSIfour| build with the optional
   Einsums tensor library enabled (``ENABLE_Einsums=ON``). DLPNO-MP2, DLPNO-CCSD,
   and DLPNO-CCSD(T) remain available when Einsums support is disabled.
