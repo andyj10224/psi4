@@ -551,7 +551,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
         std::array<SharedVector, 2> e_pao;
         // Projected left amplitudes are supplied only for asymmetric triples.
         TripletMatrices lambda1, lambda2;
-        std::array<std::vector<SharedMatrix>, 3> lambda_pl;
+        std::array<std::array<std::vector<SharedMatrix>, 2>, 3> lambda_pl;
         // T_pl[p][spin_q][l] carries the spins of p and q for the (jl|ka) contraction.
         std::array<std::array<std::vector<SharedMatrix>, 2>, 3> T_pl;
         std::pair<double, double> energy(
@@ -785,7 +785,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     /// Solve the Lambda equations for the current converged right-hand CCSD state.
     void schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<SharedMatrix>& L_iajb);
     void solve_mp2_adjoint(const std::vector<SharedMatrix>& dL_dT);
-    void solve_lambda(bool include_singles);
+    virtual void solve_lambda(bool include_singles);
     /// Form local blocks of the unrelaxed correlated one-particle density matrix (Toth Eqs. A2--A5).
     void compute_opdm();
     /// Assemble and publish the spin-summed AO one-particle density for OEProp.
@@ -820,6 +820,10 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     std::array<std::vector<SharedMatrix>, 2> T_n_ij_spin_;
     // T2 amplitudes over AA, AB, BB
     std::array<std::vector<SharedMatrix>, 3> T_iajb_spin_;
+    // Ordered-pair left amplitudes in the same spatial blocks as T.
+    std::array<std::vector<SharedMatrix>, 2> lambda_ia_spin_;
+    std::array<std::vector<SharedMatrix>, 3> lambda_iajb_spin_;
+    void solve_lambda(bool include_singles) override;
     // Fixed spin-adapted SROLMP2 amplitudes.  These initialize every RCCSD
     // pair and remain fixed for weak pairs, so that weak pairs can couple to
     // strong-pair RCCSD amplitudes (and are available to a future ROHF (T)).
@@ -890,7 +894,9 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     /// Form spin-resolved T1-transformed DF integrals
     void t1_ints_spin();
     /// Form spin-resolved T1-transformed Fock intermediates
-    void t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spin);
+    void t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spin,
+                      std::array<SharedMatrix, 2>* Fki_lambda = nullptr,
+                      std::array<std::vector<SharedMatrix>, 2>* Fkc_lambda = nullptr);
     /// computes singles residuals in RO LCCSD equations
     void compute_R_ia(std::array<std::vector<SharedMatrix>, 2>& R_ia, std::array<std::vector<std::vector<SharedMatrix>>, 2>& R_ia_buffer);
     /// computes doubles residuals in RO LCCSD equations
@@ -1023,7 +1029,9 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
 
     // Triples intermediates and amplitudes over AAA, AAB, BBA, and BBB.
     std::array<std::vector<SharedMatrix>, 4> W_iajbkc_spin_;
-    std::array<std::vector<SharedMatrix>, 4> V_iajbkc_spin_;
+    std::array<std::vector<SharedMatrix>, 4> V_iajbkc_spin_, L_iajbkc_spin_;
+    std::vector<double> e_ijk_lambda_;
+    double de_screened_lambda_ = 0.0, de_tno_lambda_ = 0.0;
     std::array<std::vector<SharedMatrix>, 4> T_iajbkc_spin_;
 
     // A common spatial TNO basis is used for all spin cases; only its Fock
@@ -1047,7 +1055,7 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     double E_T_ro_ = 0.0;
 
     SharedMatrix project_T2(int ijk, int p, int q, SpinCase spin_p, SpinCase spin_q,
-                            std::unordered_map<size_t, SharedMatrix>& T2_tno);
+                            std::unordered_map<size_t, SharedMatrix>& T2_tno, bool left = false);
     void ro_triples_sparsity(bool prescreening);
     void ro_sort_triplets(double E_T0);
     void ro_tno_transform(double tno_tolerance, OrbitalEigenpairs* tno_cache = nullptr);

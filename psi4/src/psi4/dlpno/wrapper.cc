@@ -47,8 +47,10 @@ SharedWavefunction dlpno(SharedWavefunction ref_wfn, Options& options) {
     if (orbital_rank > energy_rank)
         throw PSIEXCEPTION("DLPNO_REFERENCE_ORBITALS cannot exceed the final iterative CC rank.");
     const bool lambda = options.get_bool("DLPNO_DO_LAMBDA") || options.get_bool("DLPNO_DO_ONEPDM");
-    if (lambda && (reference != "RHF" || energy_rank != 2))
-        throw PSIEXCEPTION("DLPNO Lambda/OPDM is available only for RHF CCSD and CCSD(T).");
+    if (options.get_bool("DLPNO_DO_ONEPDM") && reference != "RHF")
+        throw PSIEXCEPTION("DLPNO OPDM requires RHF.");
+    if (lambda && ((reference != "RHF" && reference != "ROHF") || energy_rank != 2))
+        throw PSIEXCEPTION("DLPNO Lambda requires RHF or ROHF CCSD or CCSD(T).");
     if (reference == "ROHF" && (orbital_rank > 2 || energy_rank != 2))
         throw PSIEXCEPTION("ROHF DLPNO supports CCSD/CCSD(T) with HF or BCCD orbitals; BCCDT/BCCDTQ require RHF.");
     if (reference == "UHF" && orbital_rank)

@@ -754,7 +754,7 @@ To allow every retained pair position to be weak, set
 The usual tuple screens still apply. The ROHF implementation ends at (T).
 
 **Stationarity of the closed-shell pair amplitudes.**
-With |dlpno__dlpno_schur| and Lambda enabled, the CC adjoint transposes
+With |dlpno__dlpno_schur| and Lambda enabled, the RHF CC adjoint transposes
 the actual residual contractions of [Jiang:2024:082502]_, Eqs. 70--102,
 using the spin convention of [Toth:2026:7667]_. The transpose retains
 every intermediate pair projection. In a truncated space,
@@ -954,12 +954,46 @@ calculation shares the Lambda-compatible pair space and the union of ordinary
 and asymmetric triplet screens, so it need not be bit-for-bit identical to a
 standalone ordinary calculation.
 
-For closed-shell Brueckner calculations, |dlpno__dlpno_brueckner_lambda1|
+For high-spin ROHF use the same spellings or ``energy('dlpno-bccd(t)_l')``
+and ``energy('dlpno-bccd(at)')`` for optimized orbitals. To solve just the
+left equations alongside CCSD or BCCD, set |dlpno__dlpno_do_lambda| to true.
+``DLPNO LAMBDA1 MAX RMS`` and ``DLPNO LAMBDA2 MAX RMS`` give the final RO
+residuals. The unrelaxed density remains limited to RHF.
+
+The RO equations use the spatial spin blocks and singly occupied orbital
+restrictions of the right solver. They conserve spin projection without
+imposing a separate total-spin eigenfunction constraint. With ordered pairs
+the stationary functional at fixed domains is
+
+.. math::
+
+   \mathcal L = E + \sum_{\sigma i} \lambda_i^\sigma \cdot R_i^\sigma
+      + \sum_{ij}\left[\lambda_{ij}^{\alpha\beta}:R_{ij}^{\alpha\beta}
+        + \tfrac14\sum_{\sigma}\lambda_{ij}^{\sigma\sigma}:R_{ij}^{\sigma\sigma}\right].
+
+The transpose follows the original projection order, including the
+semi-direct :math:`S(ij,kl)` path, and includes the derivative of the
+occupied--virtual Fock energy. The two triples corrections use the same
+right amplitudes and spatial permutations. For ``A-(T) CORRECTION ENERGY``
+the energy moment uses :math:`\Lambda_1,\Lambda_2`, including the
+:math:`F_{ia}\Lambda_2` terms. The iterative solver retains one extra left
+moment per active spin triplet, which follows |dlpno__write_triples_intermediates|.
+The Coulomb correction is reported separately as
+``DLPNO ASYMMETRIC TNO TRUNCATION ERROR`` when requested.
+
+Without |dlpno__dlpno_schur|, Lambda promotes surviving weak pairs to strong
+pairs. With the option enabled the RO solver freezes the Level I MP2 inputs.
+The triples step uses the first-order spin amplitudes for weak pairs and the
+external MP2 complement. Only the retained strong-pair correction to the
+left doubles is lifted. The RHF MP2 adjoint and screened-source diagnostics
+above do not apply to ROHF.
+
+For RHF and ROHF Brueckner calculations, |dlpno__dlpno_brueckner_lambda1|
 defaults to true. Set it to false to reproduce the Lambda2-only ansatz.
 The output identifies the left amplitudes used in the solve. The Lambda2-only
 path omits the Lambda1 intermediates and excludes the zero singles from DIIS.
 
-The Lambda intermediate table gives wall times and equation numbers from
+The RHF Lambda intermediate table gives wall times and equation numbers from
 [Toth:2026:7667]_. The Jiang column identifies the corresponding right-hand
 CCSD intermediates. The iteration table reports the Lambda pseudoenergy and
 the largest residual RMS over occupied orbitals and ordered pairs, respectively.
@@ -1134,7 +1168,7 @@ are published as ``BRUECKNER MAX SPIN-SUM SINGLES``,
 ``BRUECKNER MAX DOCC-SOMO SINGLES``, and
 ``BRUECKNER MAX SOMO-VIRTUAL SINGLES``. The spin difference is retained;
 individual alpha and beta singles need not vanish. ROHF full triples,
-quadruples, BCCDT/BCCDTQ references, and Lambda corrections are rejected.
+quadruples, and BCCDT/BCCDTQ references are rejected.
 The UHF-to-QRO route remains limited to CCSD with ``HF`` reference orbitals.
 
 Orbital Localization

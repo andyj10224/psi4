@@ -1972,6 +1972,648 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     lambda_solved_ = true;
 }
 
+
+// Spatial ROHF analogue of schur_cc_adjoint. Reverse Jiang's projections
+// in their original order, including S(ij,kl) in the particle and hole
+// ladders. The ordered-pair metric is 1 for AB and 1/4 for AA and BB.
+// BA is the transpose of AB on the reversed occupied pair.
+static void add_spin_adjoint(std::array<std::vector<SharedMatrix>, 3>& L, int ij, int ji,
+                             SpinCase s, SpinCase t, const SharedMatrix& term, double scale = 1.0) {
+    const int ds = static_cast<int>(to_double_spin(s, t));
+    if (s <= t)
+        add_adjoint(L[ds][ij], term, scale);
+    else
+        add_adjoint(L[ds][ji], term->transpose(), scale);
+}
+
+void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
+    using linalg::doublet;
+    using linalg::triplet;
+    constexpr auto alpha = SpinCase::Alpha, beta = SpinCase::Beta;
+    constexpr std::array spins = {alpha, beta};
+    constexpr std::array pairs = {DoubleSpinCase::AA, DoubleSpinCase::AB, DoubleSpinCase::BB};
+    const int naocc = nalpha_ - nfrzc(), nbocc = nbeta_ - nfrzc(), nsomo = naocc - nbocc;
+    const int npair = ij_to_i_j_.size();
+    const std::array F_lmo = {F_lmo_a_, F_lmo_b_};
+    const std::array F_lmo_pao = {triplet(C_lmo_, F_reference_a_, C_pao_, true, false, false),
+                                  triplet(C_lmo_, F_reference_b_, C_pao_, true, false, false)};
+    lambda_solved_ = false;
+    lambda_ia_spin_ = {};
+    outfile->Printf("\n  ==> RO-DLPNO-CCSD Lambda (%s) <==\n\n", include_singles ? "singles and doubles" : "doubles");
+
+    // Toth, Jiang and Schaefer (2026), doi:10.1021/acs.jctc.6c00758.
+    // Differentiate E + Lambda1.R1 + sum_st w_st Lambda2(st):R2(st)
+    // with the spin blocks and local projectors of the RO right equations.
+    // Refresh all right intermediates at the final DIIS extrapolate.
+    form_projected_singles();
+    t1_ints_spin();
+    std::array<SharedMatrix, 2> Fki_bar, dFki;
+    std::array<std::vector<SharedMatrix>, 2> Fkc_bar, Fab, dE_ia, L_ia;
+    t1_fock_spin(F_lmo_pao, &Fki_bar, &Fkc_bar);
+    const auto beta_ijkl = compute_beta();
+    const auto gamma = compute_gamma();
+    auto [delta, delta_bar] = compute_delta();
+    const auto Fki = compute_Fki_double_tilde();
+    SpinPairMatrixBlocks dGamma, dDelta;
+    std::array<std::vector<SharedMatrix>, 3> L_iajb, dE_iajb;
+    std::vector<SharedMatrix> multipliers, residuals;
+
+    for (const auto s : spins) {
+        const int is = static_cast<int>(s);
+        dFki[is] = std::make_shared<Matrix>(naocc, naocc);
+        Fab[is].resize(npair);
+        for (const auto t : spins) {
+            const int it = static_cast<int>(t);
+            dGamma[is][it].resize(npair);
+            dDelta[is][it].resize(npair);
+            for (int ij = 0; ij < npair; ++ij) {
+                delta[is][it][ij]->add(delta_bar[is][it][ij]);
+                dGamma[is][it][ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
+                dDelta[is][it][ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
+            }
+        }
+        for (int i = 0; i < naocc; ++i) {
+            const int ii = i_j_to_ij_[i][i];
+            const auto Fia = submatrix_rows_and_cols(*F_lmo_pao[is], {i}, lmopair_to_paos_[ii]);
+            dE_ia[is].push_back(doublet(X_pno_[ii], Fia, true, true));
+            L_ia[is].push_back(std::make_shared<Matrix>(n_pno_[ii], 1));
+            lambda_ia_spin_[is].push_back(std::make_shared<Matrix>(n_pno_[ii], 1));
+            if (include_singles && (s == alpha || i < nbocc)) {
+                multipliers.push_back(lambda_ia_spin_[is][i]);
+                residuals.push_back(L_ia[is][i]);
+            }
+        }
+    }
+    delta_bar = {};
+    for (const auto st : pairs) {
+        const int ds = static_cast<int>(st);
+        const auto [s, t] = get_spin_pair(st);
+        dE_iajb[ds].resize(npair);
+        L_iajb[ds].resize(npair);
+        lambda_iajb_spin_[ds].resize(npair);
+        for (int ij = 0; ij < npair; ++ij) {
+            const auto [i, j] = ij_to_i_j_[ij];
+            L_iajb[ds][ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
+            lambda_iajb_spin_[ds][ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
+            if ((s == beta && i >= nbocc) || (t == beta && j >= nbocc) || (s == t && i == j)) continue;
+            if (i_j_to_ij_strong_[i][j] != -1) {
+                multipliers.push_back(lambda_iajb_spin_[ds][ij]);
+                residuals.push_back(L_iajb[ds][ij]);
+            }
+            // Jiang Eq. 102. Differentiate the energy in its own PNO frame.
+            const int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
+            const int is = static_cast<int>(s), it = static_cast<int>(t);
+            auto K = (schur_ ? K_iajb_large_ : K_iajb_)[ij]->clone();
+            if (s == t) K->subtract(K->transpose());
+            const int external = K->nrow() - nsomo;
+            for (int a = external; a < K->nrow(); ++a) {
+                if (s == alpha) K->zero_row(0, a);
+                if (t == alpha) K->zero_column(0, a);
+            }
+            dE_iajb[ds][ij] = schur_ ? triplet(U_ij_[ij], K, U_ij_[ij], true, false, false) : K;
+            if (!include_singles) continue;
+            SharedMatrix Si, Sj;
+            if (schur_) {
+                const auto S_i = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ii]);
+                const auto S_j = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[jj]);
+                Si = triplet(X_pno_large_[ij], S_i, X_pno_[ii], true, false, false);
+                Sj = triplet(X_pno_large_[ij], S_j, X_pno_[jj], true, false, false);
+            } else {
+                Si = spin_pno_overlap(ij, ii, s);
+                Sj = spin_pno_overlap(ij, jj, t);
+            }
+            const auto K_ii_jj = triplet(Si, K, Sj, true, false, false);
+            dE_ia[is][i]->axpy(s == t ? 0.5 : 1.0, doublet(K_ii_jj, T_ia_spin_[it][j]));
+            dE_ia[it][j]->axpy(s == t ? 0.5 : 1.0, doublet(K_ii_jj, T_ia_spin_[is][i], true, false));
+        }
+    }
+
+    const int maxiter = options_.get_int("DLPNO_MAXITER");
+    const double step = 1.0 - options_.get_double("DLPNO_LAMBDA_DAMPING");
+    DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "RO Lambda DIIS",
+                     DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::InCore);
+    outfile->Printf("                      Pseudoenergy    Delta E    Max RMS1   Max RMS2  Time (s)\n");
+    double previous = 0.0;
+    for (int iter = 1; iter <= maxiter; ++iter) {
+        const auto start = std::chrono::steady_clock::now();
+        for (int s = 0; s < 2; ++s) {
+            dFki[s]->zero();
+            for (int i = 0; i < naocc; ++i) L_ia[s][i]->copy(dE_ia[s][i]);
+            for (int t = 0; t < 2; ++t)
+                for (int ij = 0; ij < npair; ++ij) {
+                    dGamma[s][t][ij]->zero();
+                    dDelta[s][t][ij]->zero();
+                }
+        }
+        for (auto& block : L_iajb)
+            for (auto& L : block) L->zero();
+
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int ij = 0; ij < npair; ++ij) {
+            const auto [i, j] = ij_to_i_j_[ij];
+            if (i_j_to_ij_strong_[i][j] == -1) continue;
+            const int ji = ij_to_ji_[ij], v = n_pno_[ij], o = lmopair_to_lmos_[ij].size();
+            const auto Qma = QIA_PNO(ij), Qab = QAB_PNO(ij);
+            std::array<SharedMatrix, 3> lambda, dBeta;
+            std::array<SharedMatrix, 2> dFab, dT_n;
+            for (int s = 0; s < 2; ++s) {
+                if (iter == 1) Fab[s][ij] = Fab_tilde_spin_[s][ij]->clone();
+                dFab[s] = std::make_shared<Matrix>(v, v);
+                dT_n[s] = std::make_shared<Matrix>(o, v);
+            }
+            for (const auto st : pairs) {
+                const int ds = static_cast<int>(st);
+                if (!dE_iajb[ds][ij]) continue;
+                const auto [sigma, tau] = get_spin_pair(st);
+                const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
+                const auto& T = T_iajb_spin_[ds][ij];
+                lambda[ds] = lambda_iajb_spin_[ds][ij]->clone();
+                if (s == t) lambda[ds]->scale(0.25);
+                dBeta[ds] = std::make_shared<Matrix>(o, o);
+                dFab[s]->add(doublet(lambda[ds], T, false, true));
+                dFab[t]->add(doublet(lambda[ds], T, true, false));
+            }
+
+            // Hole ladder and F''_ab (RO Eqs. 21-22). Share the same
+            // half-transformed PAO overlap across all spin contractions.
+            std::vector<int> domain;
+            const auto S_ij = half_transform_overlap(ij, domain);
+            for (int m = 0; m < o; ++m) {
+                const int k = lmopair_to_lmos_[ij][m];
+                for (int n = 0; n < o; ++n) {
+                    const int l = lmopair_to_lmos_[ij][n], kl = i_j_to_ij_[k][l];
+                    if (kl == -1 || !n_pno_[kl]) continue;
+                    const auto S = S_PNO(ij, kl, S_ij, domain);
+                    std::array<SharedMatrix, 2> P = {S->clone(), S};
+                    matrix_spin_enforcer_vv(P[0], alpha);
+                    for (const auto st : pairs) {
+                        const int ds = static_cast<int>(st);
+                        if (!lambda[ds]) continue;
+                        const auto [sigma, tau] = get_spin_pair(st);
+                        const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
+                        auto L = triplet(P[s], lambda[ds], P[t], true, false, false);
+                        (*dBeta[ds])(m, n) = L->vector_dot(T_iajb_spin_[ds][kl]);
+                        add_adjoint(L_iajb[ds][kl], L, beta_ijkl[ds][ij]->get(m, n));
+                    }
+                    for (const auto sigma : spins) {
+                        if (sigma == beta && k >= nbocc) continue;
+                        const int s = static_cast<int>(sigma);
+                        const auto dT = triplet(P[s], dFab[s], P[s], true, false, false);
+                        for (const auto tau : spins) {
+                            if (tau == beta && l >= nbocc) continue;
+                            if (iter == 1) {
+                                const auto T = T_iajb_spin_helper(kl, sigma, tau);
+                                const auto TK = doublet(T, K_iajb_[kl], false, true);
+                                Fab[s][ij]->subtract(triplet(P[s], TK, P[s], false, false, true));
+                            }
+                            add_spin_adjoint(L_iajb, kl, ij_to_ji_[kl], sigma, tau, doublet(dT, K_iajb_[kl]), -1.0);
+                        }
+                    }
+                }
+            }
+
+            // Particle ladder, beta and the T1-dressed driving term.
+            for (const auto st : pairs) {
+                const int ds = static_cast<int>(st);
+                if (!lambda[ds]) continue;
+                const auto [sigma, tau] = get_spin_pair(st);
+                const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
+                const auto& L = lambda[ds];
+                const auto& T = T_iajb_spin_[ds][ij];
+                auto dT = doublet(Fab[s][ij], L, true, false);
+                dT->add(doublet(L, Fab[t][ij]));
+                matrix_spin_enforcer_oo(dBeta[ds], ij, sigma, tau);
+                for (int q = 0; q < Qab.size(); ++q) {
+                    auto A = Qab[q]->clone();
+                    A->subtract(doublet(T_n_ij_spin_[s][ij], Qma[q], true, false));
+                    matrix_spin_enforcer_vv(A, sigma);
+                    auto B = A;
+                    if (s != t) {
+                        B = Qab[q]->clone();
+                        B->subtract(doublet(T_n_ij_spin_[t][ij], Qma[q], true, false));
+                        matrix_spin_enforcer_vv(B, tau);
+                    }
+                    dT->add(triplet(A, L, B, true, false, false));
+                    dT->axpy(s == t ? 0.5 : 1.0, triplet(Qma[q], dBeta[ds], Qma[q], true, false, false));
+                    if (!include_singles) continue;
+                    const auto dA = triplet(L, B, T, false, false, true);
+                    const auto dB = triplet(L, A, T, true, false, false);
+                    dT_n[s]->subtract(doublet(Qma[q], dA, false, true));
+                    dT_n[t]->subtract(doublet(Qma[q], dB, false, true));
+                }
+                add_adjoint(L_iajb[ds][ij], dT);
+                if (include_singles) {
+                    for (const bool reverse : {false, true}) {
+                        const int u = reverse ? t : s, w = reverse ? s : t;
+                        const int pq = reverse ? ji : ij, qp = reverse ? ij : ji;
+                        auto dQa = doublet(i_Qa_t1_spin_[w][qp], L, false, !reverse);
+                        if (s == t) dQa->scale(2.0);
+                        auto dQk = doublet(i_Qk_t1_spin_[w][qp], dBeta[ds], false, !reverse);
+                        dQk->subtract(doublet(dQa, T_n_ij_spin_[u][pq], false, true));
+                        matrix_spin_enforcer_qo(dQk, pq, spins[u]);
+                        dT_n[u]->subtract(doublet(i_Qk_t1_spin_[u][pq], dQa, true, false));
+                        const int p = reverse ? j : i, row = lmopair_to_lmos_dense_[ij][p];
+                        for (int q = 0; q < Qab.size(); ++q) {
+                            const auto dk = submatrix_rows(*dQk, {q});
+                            const auto da = submatrix_rows(*dQa, {q});
+                            auto dt = doublet(dk, Qma[q]);
+                            dt->add(doublet(da, Qab[q]));
+                            for (int a = 0; a < v; ++a) (*dT_n[u])(row, a) += dt->get(0, a);
+                        }
+                    }
+                }
+
+                // Interchange the two occupied and virtual labels together.
+                // C - C^T and 2 D give the same factor against antisymmetric
+                // Lambda; thus delta and delta_bar share one adjoint.
+                for (const bool reverse : {false, true}) {
+                    const int p = reverse ? j : i, r = reverse ? i : j, rp = reverse ? ij : ji;
+                    const auto u = reverse ? tau : sigma, w = reverse ? sigma : tau;
+                    const int a = static_cast<int>(u), b = static_cast<int>(w);
+                    const auto Y = reverse ? L->transpose() : L;
+                    for (int m = 0; m < o; ++m) {
+                        const int k = lmopair_to_lmos_[ij][m];
+                        const int pk = i_j_to_ij_[p][k], rk = i_j_to_ij_[r][k];
+                        if (pk == -1 || rk == -1) continue;
+                        const int kp = ij_to_ji_[pk], kr = ij_to_ji_[rk];
+                        const auto P = spin_pno_overlap(ij, pk, u);
+                        const auto Q = spin_pno_overlap(ij, pk, w);
+                        const auto T_pk = T_iajb_spin_helper(pk, u, w);
+                        const auto X = doublet(P, Y, true, false);
+                        const auto Y_pk = doublet(X, Q);
+                        add_spin_adjoint(L_iajb, pk, kp, u, w, Y_pk, -Fki[b]->get(k, r));
+                        const double dF = Y_pk->vector_dot(T_pk);
+#pragma omp atomic
+                        (*dFki[b])(k, r) -= dF;
+
+                        const auto S = spin_pno_overlap(ij, rk, w);
+                        for (const auto g : spins) {
+                            if (g == beta && k >= nbocc) continue;
+                            const int c = static_cast<int>(g);
+                            const auto H = spin_pno_overlap(pk, rk, g);
+                            const auto T_pg = T_iajb_spin_helper(pk, u, g);
+                            auto D = triplet(S, delta[b][c][rk], H, false, false, true);
+                            D->add(K_iakc_non_proj_[rp][m]);
+                            if (g == w) D->subtract(J_ikac_non_proj_[rp][m]);
+                            const double factor = s == t ? 2.0 : 1.0;
+                            add_spin_adjoint(L_iajb, pk, kp, u, g, doublet(X, D), factor);
+                            const auto dD = triplet(X, T_pg, H, true, false, false);
+                            add_adjoint(dDelta[b][c][rk], doublet(S, dD, true, false), factor);
+                        }
+                        if (s == t || (w == beta && k >= nbocc)) continue;
+                        const auto H = spin_pno_overlap(pk, kr, u);
+                        const auto R = spin_pno_overlap(ij, kr, u);
+                        auto G = triplet(R, gamma[b][a][kr], H, false, false, true);
+                        G->add(J_ikac_non_proj_[rp][m]);
+                        const auto YQ = doublet(Y, Q);
+                        add_spin_adjoint(L_iajb, pk, kp, u, w, doublet(G, YQ, true, false), -1.0);
+                        const auto dG = triplet(R, YQ, T_pk, true, false, true);
+                        add_adjoint(dGamma[b][a][kr], doublet(dG, H), -1.0);
+                    }
+                }
+            }
+
+            if (!include_singles) continue;
+            // Reverse the spin-dependent Fock dressing. The occupied
+            // derivative from F''_ki is added in the next pass.
+            for (int s = 0; s < 2; ++s) {
+                if (i == j) {
+                    dFab[s]->add(doublet(lambda_ia_spin_[s][i], T_ia_spin_[s][i], false, true));
+                    add_adjoint(L_ia[s][i], doublet(Fab_tilde_spin_[s][ij], lambda_ia_spin_[s][i], true, false));
+                }
+                dT_n[s]->subtract(doublet(Fkc_bar[s][ij], dFab[s], false, true));
+                auto dFkc = doublet(T_n_ij_spin_[s][ij], dFab[s]);
+                dFkc->scale(-1.0);
+                if (i == j) {
+                    for (int m = 0; m < o; ++m) {
+                        const int k = lmopair_to_lmos_[ij][m];
+                        for (int a = 0; a < v; ++a)
+                            (*dT_n[s])(m, a) -= Fki_bar[s]->get(k, i) * lambda_ia_spin_[s][i]->get(a, 0);
+                    }
+                }
+                if (s == 1 && std::min(i, j) >= nbocc) continue;
+                for (int q = 0; q < Qma.size(); ++q) {
+                    double rho = Qma[q]->vector_dot(dFkc) + Qab[q]->vector_dot(dFab[s]);
+                    dT_n[s]->subtract(triplet(Qma[q], dFkc, Qma[q], false, true, false));
+                    dT_n[s]->subtract(triplet(Qma[q], dFab[s], Qab[q], false, true, false));
+                    if (i == j) {
+                        const auto dt = doublet(Qab[q], lambda_ia_spin_[s][i], true, false);
+                        for (int a = 0; a < v; ++a) {
+                            rho += i_Qa_ij_[ij]->get(q, a) * lambda_ia_spin_[s][i]->get(a, 0);
+                            for (int m = 0; m < o; ++m)
+                                (*dT_n[s])(m, a) -= i_Qk_ij_[ij]->get(q, m) * dt->get(a, 0);
+                        }
+                    }
+                    for (auto& dN : dT_n) dN->axpy(rho, Qma[q]);
+                }
+            }
+            for (int s = 0; s < 2; ++s)
+                for (int m = 0; m < o; ++m) {
+                    const int k = lmopair_to_lmos_[ij][m];
+                    const auto S = spin_pno_overlap(ij, i_j_to_ij_[k][k], spins[s]);
+                    add_adjoint(L_ia[s][k], doublet(S, submatrix_rows(*dT_n[s], {m}), true, true));
+                }
+        }
+
+        const std::array dFbar = {dFki[0]->clone(), dFki[1]->clone()};
+        // F'_ki = Fbar_ki + Fbar_kc t_i. Only its diagonal pair
+        // supplies Fbar_kc; its derivative is a separate density.
+        if (include_singles) {
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int i = 0; i < naocc; ++i) {
+                const int ii = i_j_to_ij_[i][i];
+                const auto Qma = QIA_PNO(ii);
+                for (int s = 0; s < 2; ++s) {
+                    if (s == 1 && i >= nbocc) continue;
+                    auto dFkc = std::make_shared<Matrix>(lmopair_to_lmos_[ii].size(), n_pno_[ii]);
+                    for (const int k : lmopair_to_lmos_[ii]) {
+                        if (s == 1 && k >= nbocc) continue;
+                        const int m = lmopair_to_lmos_dense_[ii][k];
+                        for (int a = 0; a < n_pno_[ii]; ++a)
+                            (*dFkc)(m, a) = dFki[s]->get(k, i) * T_ia_spin_[s][i]->get(a, 0);
+                        const auto row = submatrix_rows(*Fkc_bar[s][ii], {m});
+                        add_adjoint(L_ia[s][i], row->transpose(), dFki[s]->get(k, i));
+                        dFbar[s]->add(k, i, -submatrix_rows(*T_n_ij_spin_[s][ii], {m})->vector_dot(lambda_ia_spin_[s][i]));
+                    }
+                    auto J = std::make_shared<Matrix>(dFkc->nrow(), dFkc->ncol());
+                    auto K = std::make_shared<Matrix>(dFkc->nrow(), dFkc->ncol());
+                    for (const auto& Q : Qma) {
+                        J->axpy(Q->vector_dot(dFkc), Q);
+                        K->add(triplet(Q, dFkc, Q, false, true, false));
+                    }
+                    for (int t = 0; t < 2; ++t)
+                        for (int m = 0; m < J->nrow(); ++m) {
+                            const int k = lmopair_to_lmos_[ii][m];
+                            const auto S = spin_pno_overlap(ii, i_j_to_ij_[k][k], spins[t]);
+                            auto row = submatrix_rows(*J, {m});
+                            if (s == t) row->subtract(submatrix_rows(*K, {m}));
+                            add_adjoint(L_ia[t][k], doublet(S, row, true, true));
+                        }
+                }
+            }
+        }
+
+        // Transpose gamma_ki and delta_ik (Jiang Eqs. 83-84), the
+        // occupied Fock block and R1. Here ij denotes the local domain ik.
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int ij = 0; ij < npair; ++ij) {
+            const auto [i, k] = ij_to_i_j_[ij];
+            const int ji = ij_to_ji_[ij], ii = i_j_to_ij_[i][i], kk = i_j_to_ij_[k][k];
+            const int v = n_pno_[ij], o = lmopair_to_lmos_[ij].size();
+            std::array<SharedMatrix, 2> dN, lambda_n;
+            SharedMatrix K_kbac, K_iabc;
+            if (include_singles) {
+                K_kbac = K_ivvv_[ji]->clone();
+                K_kbac->reshape(v * v, v);
+                K_iabc = K_ivvv_[ij]->clone();
+                K_iabc->reshape(v * v, v);
+            }
+            for (int s = 0; s < 2; ++s) {
+                dN[s] = std::make_shared<Matrix>(o, v);
+                if (!include_singles) continue;
+                lambda_n[s] = std::make_shared<Matrix>(o, v);
+                for (int m = 0; m < o; ++m) {
+                    const int l = lmopair_to_lmos_[ij][m];
+                    const auto S = spin_pno_overlap(ij, i_j_to_ij_[l][l], spins[s]);
+                    const auto row = doublet(S, lambda_ia_spin_[s][l]);
+                    std::copy_n(row->get_pointer(), v, lambda_n[s]->pointer()[m]);
+                }
+                if (i_j_to_ij_strong_[i][k] != -1) {
+                    dN[s]->axpy(dFbar[0]->get(i, k) + dFbar[1]->get(i, k), J_ijmb_[ij]);
+                    dN[s]->axpy(-dFbar[s]->get(i, k), K_mibj_[ji]);
+                }
+            }
+            for (const auto sigma : spins) {
+                const int s = static_cast<int>(sigma);
+                if (sigma == beta && i >= nbocc) continue;
+                const auto Si = spin_pno_overlap(ij, ii, sigma);
+                for (const auto tau : spins) {
+                    const int t = static_cast<int>(tau);
+                    auto& D = dDelta[s][t][ij];
+                    auto& G = dGamma[s][t][ji];
+                    const bool use_delta = tau == alpha || k < nbocc;
+                    const bool use_gamma = sigma == alpha || k < nbocc;
+                    if (!use_delta && !use_gamma) continue;
+                    if (include_singles) {
+                        dN[s]->subtract(doublet(K_mibj_[ij], D, false, true));
+                        if (s == t) dN[s]->add(doublet(J_ijmb_[ij], D, false, true));
+                        dN[t]->subtract(doublet(J_ijmb_[ji], G, false, true));
+                        auto direct = D->transpose();
+                        direct->reshape(v * v, 1);
+                        auto exchange = G->clone();
+                        if (s == t) exchange->subtract(D);
+                        exchange->reshape(v * v, 1);
+                        auto dt = doublet(K_kbac, direct, true, false);
+                        dt->add(doublet(K_ivvv_[ji], exchange));
+                        add_adjoint(L_ia[s][i], doublet(Si, dt, true, false));
+                    }
+                    for (const int l : lmopair_to_lmos_[ij]) {
+                        const int il = i_j_to_ij_[i][l], lk = i_j_to_ij_[l][k];
+                        if (lk == -1) continue;
+                        const int kl = ij_to_ji_[lk], ll = i_j_to_ij_[l][l];
+                        const auto H = spin_pno_overlap(lk, ij, tau);
+                        auto K = K_iajb_[lk]->clone();
+                        if (s == t) K->subtract(K_iajb_[lk]->transpose());
+                        if (include_singles) {
+                            const auto P = spin_pno_overlap(lk, ii, sigma);
+                            const auto ti = doublet(P, T_ia_spin_[s][i]);
+                            // Delta contains t_i^T (K_lk - delta_st K_kl).
+                            // Gamma instead contains t_i^T K_kl (Eq. 14c).
+                            for (const bool hole : {false, true}) {
+                                const auto u = hole ? tau : sigma;
+                                if ((hole ? !use_gamma : !use_delta) || (u == beta && l >= nbocc)) continue;
+                                const auto& Y = hole ? G : D;
+                                const auto A = hole ? K_iajb_[kl] : K;
+                                const auto S = spin_pno_overlap(ij, ll, u);
+                                const auto tl = doublet(S, T_ia_spin_[static_cast<int>(u)][l]);
+                                const auto B = doublet(A, H);
+                                const auto dti = triplet(B, Y, tl, false, true, false);
+                                const auto dtl = triplet(Y, B, ti, false, true, false);
+                                add_adjoint(L_ia[s][i], doublet(P, dti, true, false), -1.0);
+                                add_adjoint(L_ia[static_cast<int>(u)][l], doublet(S, dtl, true, false), -1.0);
+                            }
+                        }
+                        if (il == -1) continue;
+                        const int li = ij_to_ji_[il];
+                        if (use_gamma && !(tau == beta && l >= nbocc)) {
+                            const auto S = spin_pno_overlap(ij, li, tau);
+                            const auto P = spin_pno_overlap(li, kl, sigma);
+                            const auto dG = triplet(S, G, H, true, false, true);
+                            add_spin_adjoint(L_iajb, li, il, tau, sigma,
+                                             triplet(dG, K_iajb_[kl], P, false, true, true), -0.5);
+                            const auto S_il_kl = spin_pno_overlap(il, kl, tau);
+                            const auto dT = triplet(P, K_iajb_[il], S_il_kl, true, false, false);
+                            add_spin_adjoint(L_iajb, kl, lk, sigma, tau, dT, dFki[s]->get(i, k));
+                        }
+                        if (!use_delta) continue;
+                        const auto S = spin_pno_overlap(ij, il, sigma);
+                        const auto dD = triplet(S, D, H, true, false, true);
+                        for (const auto g : spins) {
+                            if (g == beta && l >= nbocc) continue;
+                            auto A = K_iajb_[lk]->clone();
+                            if (g == tau) A->subtract(K_iajb_[lk]->transpose());
+                            const auto U = spin_pno_overlap(il, lk, g);
+                            add_spin_adjoint(L_iajb, il, li, sigma, g, triplet(dD, A, U, false, true, true), 0.5);
+                        }
+                    }
+                    if (!include_singles || !use_delta) continue;
+                    // R1: A_k, B_l and C_k. On the antisymmetric subspace
+                    // 1/2 (T_ik - T_ki) = T_ik for equal spins.
+                    const auto T = T_iajb_spin_helper(ij, sigma, tau);
+                    const auto Sk = spin_pno_overlap(ij, kk, tau);
+                    const auto lambda_k = doublet(Sk, lambda_ia_spin_[t][k]);
+                    auto dT = doublet(K_iabc, lambda_k);
+                    dT->reshape(v, v);
+                    auto B = K_mibj_[ij]->clone();
+                    B->add(doublet(T_n_ij_spin_[s][ij], K_iajb_[ij]));
+                    dT->subtract(doublet(lambda_n[s], B, true, false));
+                    dN[s]->subtract(triplet(lambda_n[s], T, K_iajb_[ij], false, false, true));
+                    add_spin_adjoint(L_iajb, ji, ij, tau, sigma,
+                                     doublet(lambda_k, Fkc_tilde_spin_[s][ij], false, true));
+                    const auto dF = doublet(T_iajb_spin_helper(ji, tau, sigma), lambda_k, true, false);
+                    for (const int l : lmopair_to_lmos_[ij]) {
+                        const int il = i_j_to_ij_[i][l], ll = i_j_to_ij_[l][l];
+                        if (il == -1) continue;
+                        const auto S = spin_pno_overlap(ij, il, sigma);
+                        if (tau == alpha || l < nbocc) {
+                            const auto H = spin_pno_overlap(ij, il, tau);
+                            const auto K_il = triplet(S, K_iajb_[il], H, false, false, true);
+                            const auto dl = doublet(spin_pno_overlap(kk, ll, tau), lambda_ia_spin_[t][k], true, false);
+                            dT->axpy(-dl->vector_dot(T_ia_spin_[t][l]), K_il);
+                            add_adjoint(L_ia[t][l], dl, -T->vector_dot(K_il));
+                        }
+                        // F'_ic, Jiang Eq. 95, has its own ik -> il -> ll chain.
+                        const auto dF_il = doublet(S, dF, true, false);
+                        for (const auto g : spins) {
+                            if (g == beta && l >= nbocc) continue;
+                            const auto H = spin_pno_overlap(il, ll, g);
+                            auto dt = doublet(K_iajb_[il], dF_il, true, false);
+                            if (sigma == g) dt->subtract(doublet(K_iajb_[il], dF_il));
+                            add_adjoint(L_ia[static_cast<int>(g)][l], doublet(H, dt, true, false));
+                        }
+                    }
+                    add_spin_adjoint(L_iajb, ij, ji, sigma, tau, dT);
+                }
+            }
+            if (include_singles)
+                for (int s = 0; s < 2; ++s)
+                    for (int m = 0; m < o; ++m) {
+                        const int l = lmopair_to_lmos_[ij][m];
+                        const auto S = spin_pno_overlap(ij, i_j_to_ij_[l][l], spins[s]);
+                        add_adjoint(L_ia[s][l], doublet(S, submatrix_rows(*dN[s], {m}), true, true));
+                    }
+        }
+
+        // Apply (1-P_ij)(1-P_ab) to the ordered AA and BB gradients.
+        // The factor of four cancels the Lagrangian metric exactly.
+        double rms1 = 0.0, rms2 = 0.0, energy = 0.0;
+        for (const auto st : pairs) {
+            const int ds = static_cast<int>(st);
+            const auto [sigma, tau] = get_spin_pair(st);
+            const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
+            double_spin_enforcer(L_iajb[ds], st);
+#pragma omp parallel for schedule(dynamic, 1) reduction(max : rms2) reduction(+ : energy)
+            for (int ij = 0; ij < npair; ++ij) {
+                const int ji = ij_to_ji_[ij];
+                if (s == t && ij > ji) continue;
+                auto& L = L_iajb[ds][ij];
+                if (!dE_iajb[ds][ij]) {
+                    L->zero();
+                    continue;
+                }
+                const auto [i, j] = ij_to_i_j_[ij];
+                if (s == t) {
+                    L->subtract(L_iajb[ds][ji]);
+                    L->subtract(L->transpose());
+                }
+                if (i_j_to_ij_strong_[i][j] == -1) continue;
+                L->add(dE_iajb[ds][ij]);
+                if (s == t) L_iajb[ds][ji]->copy(L->transpose());
+                const double rms = L->rms();
+                rms2 = std::isfinite(rms) ? std::max(rms2, rms) : std::numeric_limits<double>::infinity();
+                energy += (s == t ? 0.5 : 1.0) * dE_iajb[ds][ij]->vector_dot(lambda_iajb_spin_[ds][ij]);
+            }
+        }
+        if (include_singles) {
+            for (int s = 0; s < 2; ++s) {
+                spin_enforcer(L_ia[s], spins[s]);
+                for (int i = 0; i < naocc; ++i) {
+                    const double rms = L_ia[s][i]->rms();
+                    if (!std::isfinite(rms)) throw PSIEXCEPTION("Nonfinite RO Lambda singles residual.");
+                    rms1 = std::max(rms1, rms);
+                    energy += lambda_ia_spin_[s][i]->vector_dot(dE_ia[s][i]);
+                }
+            }
+        }
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+        outfile->Printf("  @RO-Lambda %3d: %16.12f %10.3e %10.3e %10.3e %8.3f\n",
+                        iter, energy, energy - previous, rms1, rms2, elapsed.count());
+        if (!std::isfinite(energy) || !std::isfinite(rms1 + rms2))
+            throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSD Lambda iteration.");
+        if (std::max(rms1, rms2) < options_.get_double("R_CONVERGENCE") &&
+            std::abs(energy - previous) < options_.get_double("E_CONVERGENCE")) {
+            set_scalar_variable("DLPNO LAMBDA1 MAX RMS", rms1);
+            set_scalar_variable("DLPNO LAMBDA2 MAX RMS", rms2);
+            lambda_solved_ = true;
+            break;
+        }
+        previous = energy;
+
+        // Use precisely the RO right-hand denominators and allowed SOMO ranges.
+        if (include_singles)
+            for (int s = 0; s < 2; ++s)
+                for (int i = 0; i < (s ? nbocc : naocc); ++i) {
+                    const int ii = i_j_to_ij_[i][i];
+                    for (int a = 0; a < n_pno_[ii] - (s ? 0 : nsomo); ++a) {
+                        const double D = F_pno_spin_[s][ii]->get(a, a) - F_lmo[s]->get(i, i);
+                        (*lambda_ia_spin_[s][i])(a, 0) -= step * L_ia[s][i]->get(a, 0) / D;
+                    }
+                }
+        for (const auto st : pairs) {
+            const int ds = static_cast<int>(st);
+            const auto [sigma, tau] = get_spin_pair(st);
+            const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int ij = 0; ij < npair; ++ij) {
+                const auto [i, j] = ij_to_i_j_[ij];
+                if (!dE_iajb[ds][ij] || i_j_to_ij_strong_[i][j] == -1) continue;
+                for (int a = 0; a < n_pno_[ij] - (s ? 0 : nsomo); ++a)
+                    for (int b = 0; b < n_pno_[ij] - (t ? 0 : nsomo); ++b) {
+                        const double D = F_pno_spin_[s][ij]->get(a, a) + F_pno_spin_[t][ij]->get(b, b) -
+                                         F_lmo[s]->get(i, i) - F_lmo[t]->get(j, j);
+                        (*lambda_iajb_spin_[ds][ij])(a, b) -= step * L_iajb[ds][ij]->get(a, b) / D;
+                    }
+            }
+        }
+        auto amplitudes = flatten_mats(multipliers);
+        auto errors = flatten_mats(residuals);
+        if (iter == 1) {
+            diis.set_error_vector_size(errors);
+            diis.set_vector_size(amplitudes);
+        }
+        diis.add_entry(errors.get(), amplitudes.get());
+        diis.extrapolate(amplitudes.get());
+        copy_flat_mats(amplitudes, multipliers);
+    }
+    if (!lambda_solved_) throw PSIEXCEPTION("Maximum RO-DLPNO-CCSD Lambda iterations exceeded.");
+
+    diis.reset_subspace();
+    // Schur Level I. Frozen weak pairs and the external MP2 complement
+    // use their spin-resolved first-order left amplitudes.
+    if (schur_) {
+        for (int ds = 0; ds < 3; ++ds) {
+            for (const auto& [i, j] : ij_to_i_j_weak_) {
+                const int ij = i_j_to_ij_[i][j];
+                lambda_iajb_spin_[ds][ij]->copy(T_iajb_spin_[ds][ij]);
+            }
+            std::vector<SharedMatrix> large;
+            lift_doubles(lambda_iajb_spin_[ds], large, ds);
+            lambda_iajb_spin_[ds] = std::move(large);
+        }
+    }
+}
+
+
 void DLPNOCCSD::compute_opdm() {
 
     // Form the local blocks of the unrelaxed, spin-summed CCSD one-particle

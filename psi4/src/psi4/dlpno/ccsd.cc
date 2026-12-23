@@ -420,6 +420,12 @@ void DLPNOCCSD::estimate_memory() {
     // beta_{ij}^{kl}, gamma_{ki}^{ac}, delta_{ik}^{ac} and Fkj'' coexist in R2.
     // RO has four gamma, four delta and four barred delta blocks.
     const size_t residual_temp = beta + (ro ? 12 : 2) * doubles + occupied;
+    // Relative to the RO right solve, Lambda additionally retains dE2,
+    // two F''_ab, four gamma and four delta adjoints (delta_bar merged),
+    // Fbar_kc, dFki, dFbar_ki and the left singles. Allow for a second
+    // reshaped K_ivvv and live projections on each worker.
+    const size_t ro_lambda = ro && lambda_requested_
+        ? 13 * doubles + projected + 3 * occupied + 6 * singles + nthreads * contraction : 0;
     const size_t amplitudes = 2 * selector + (ro ? 3 * selector : 0);
     // T1, R1 and per-thread R1 buffers, R2 and Rn2, plus the RO T2 spin blocks.
     const size_t iteration = projected + (2 + nthreads) * spins * singles + 2 * spin_pairs * doubles +
@@ -466,7 +472,8 @@ void DLPNOCCSD::estimate_memory() {
         const size_t workspace = std::max(fock_temp, residual_temp) + scratch;
         const size_t integral_peak = common + stored + metric + nthreads * eri_buffer;
         const size_t overlap_peak = common + stored + cached + nthreads * overlap_buffer;
-        const size_t iteration_peak = baseline + iteration + history + std::max(workspace, 4 * diis_size + 3 * extra_diis);
+        const size_t iteration_peak = baseline + iteration + history + ro_lambda +
+                                      std::max(workspace, 4 * diis_size + 3 * extra_diis);
         const size_t peak = std::max({integral_peak, overlap_peak, iteration_peak});
         if (peak >= ccsd_peak_memory_doubles_) continue;
         low_memory_overlap_ = direct;
@@ -498,6 +505,7 @@ void DLPNOCCSD::estimate_memory() {
     print_memory_line("Stored PNO overlaps (Eq. 65)", overlap);
     print_memory_line("Iterations / dressed DF and Fock (Eqs. 91-101)", dressed + fock);
     print_memory_line("Iterations / amplitudes, projections and residuals", iteration);
+    if (ro_lambda) print_memory_line("RO Lambda / additional storage bound", ro_lambda);
     print_memory_line("Iterations / DIIS history (maximum)", history);
     print_memory_line("Iterations / Fock or residual workspace", ccsd_iteration_workspace_doubles_);
     print_memory_line("  Disk read buffers included in contractions", nthreads * reload);
@@ -4296,7 +4304,7 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
     std::vector<bool> keep_pair(n_lmo_pairs);
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        keep_pair[ij] = i == j || (!crude && brueckner_orbs_ && !schur_);
+        keep_pair[ij] = i == j || (!crude && (brueckner_orbs_ || lambda_requested_) && !schur_);
         const int ji = ij_to_ji_[ij];
         // A spatial pair is discarded if and only if AA, AB/BA, and BB all
         // fail.  Inspecting both ordered orientations makes the decision
@@ -4857,7 +4865,9 @@ void RO_DLPNOCCSD::t1_ints_spin() {
     timer_off("DLPNO-ROCCSD: T1 Ints");
 }
 
-void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spin) {
+void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spin,
+                                std::array<SharedMatrix, 2>* Fki_lambda,
+                                std::array<std::vector<SharedMatrix>, 2>* Fkc_lambda) {
     timer_on("DLPNO-ROCCSD: T1 Fock");
 
     const int n_lmo_pairs = ij_to_i_j_.size();
@@ -5122,6 +5132,9 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spi
     }
 
     timer_off("DLPNO-ROCCSD: T1 Fock");
+    // Only Lambda needs the barred blocks after the Fock transformation.
+    if (Fki_lambda) *Fki_lambda = std::move(Fki_bar);
+    if (Fkc_lambda) *Fkc_lambda = std::move(Fkc_bar);
 }
 
 std::array<std::vector<SharedMatrix>, 3> RO_DLPNOCCSD::compute_beta() {
@@ -6547,9 +6560,9 @@ double RO_DLPNOCCSD::compute_dlpno_ccsd_energy() {
     timer_off("LCCSD");
 
     // Bye bye (Q_ij | m_ij a_ij) integrals. You won't be missed
-    psio_->close(PSIF_DLPNO_QIA_PNO, 0);
+    psio_->close(PSIF_DLPNO_QIA_PNO, lambda_requested_ && write_qia_pno_);
     // Bye bye (Q_ij | a_ij b_ij) integrals. You won't be missed
-    psio_->close(PSIF_DLPNO_QAB_PNO, 0);
+    psio_->close(PSIF_DLPNO_QAB_PNO, lambda_requested_ && write_qab_pno_);
 
     print_results();
 

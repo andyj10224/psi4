@@ -90,6 +90,48 @@ def test_asymmetric_tno(method, lambda1, expected, tno_run):
         assert w.variable("MP2 SINGLES ENERGY") == pytest.approx(-0.0015825005, abs=1.e-8)
 
 
+@pytest.mark.parametrize("method,geometry,lambda1,ordinary,asymmetric", [
+    ("dlpno-ccsd(at)", WATER, True, -0.000992902179, -0.001007100381),
+    ("dlpno-ccsd(t)_l", OH, True, -0.000549439584, -0.000573215362),
+    ("dlpno-ccsd(at)", "0 3\nN\nH 1 1.03", True, -0.000427602701, -0.000427503686),
+    ("dlpno-bccd(t)_l", OH, True, -0.000635829482, -0.000649865563),
+    ("dlpno-bccd(at)", OH, False, -0.000635829482, -0.000636152640),
+])
+def test_ro_lambda(method, geometry, lambda1, ordinary, asymmetric):
+    # Full-space PySCF UCCSD/Lambda at the same determinant, Fock blocks
+    # and DF integrals. The Lambda2-only value is a regression reference.
+    mol = psi4.geometry(geometry + "\nsymmetry c1")
+    disk = method == "dlpno-ccsd(t)_l"
+    psi4.set_options(dict(reference="rohf", basis="6-31g", scf_type="direct", freeze_core=True,
+                          e_convergence=1.e-11, r_convergence=1.e-10, d_convergence=1.e-10,
+                          dlpno_brueckner_lambda1=lambda1, brueckner_orbs_r_convergence=1.e-7,
+                          brueckner_maxiter=80, dlpno_maxiter=125, dlpno_schur=False,
+                          low_memory_overlap=disk, write_qia_pno=disk, write_qab_pno=disk,
+                          write_triples_intermediates=disk, write_triples_amplitudes=disk,
+                          t_cut_do=0., t_cut_mkn=0., t_cut_pno=0., t_cut_pno_mp2=0., t_cut_pairs=0.,
+                          t_cut_pairs_mp2=0., t_cut_pre=0., t_cut_do_ij=0., t_cut_tno=0.,
+                          t_cut_tno_pre=0., t_cut_triples_weak=0., t_cut_do_triples=0.,
+                          t_cut_mkn_triples=0., t_cut_iter=0.))
+    energy, w = psi4.energy(method, molecule=mol, return_wfn=True)
+    assert w.variable("DLPNO LAMBDA1 MAX RMS") < 1.e-10
+    assert w.variable("DLPNO LAMBDA2 MAX RMS") < 1.e-10
+    assert w.variable("(T) CORRECTION ENERGY") == pytest.approx(ordinary, abs=1.e-9)
+    assert w.variable("A-(T) CORRECTION ENERGY") == pytest.approx(asymmetric, abs=1.e-9)
+    assert energy - w.variable("CCSD TOTAL ENERGY") == pytest.approx(asymmetric, abs=1.e-9)
+    if "bccd" in method:
+        assert w.variable("BCCD(T)_L TOTAL ENERGY") == pytest.approx(energy, abs=1.e-10)
+        assert w.variable("BCCD(T) TOTAL ENERGY") - energy == pytest.approx(ordinary - asymmetric, abs=1.e-9)
+
+
+@pytest.mark.parametrize("reference,geometry", [("rohf", OH)])
+def test_ro_asymmetric_tno(tno_run):
+    bare, _ = tno_run("dlpno-ccsd(at)", 1.e-7, False)
+    energy, w = tno_run("dlpno-ccsd(at)", 1.e-7, True)
+    delta = w.variable("DLPNO ASYMMETRIC TNO TRUNCATION ERROR")
+    assert delta == pytest.approx(-1.39247241e-7, abs=1.e-10)
+    assert energy - bare == pytest.approx(delta, abs=1.e-10)
+
+
 @pytest.mark.parametrize("reference,geometry,triples,delta", [
     ("rhf", WATER, -0.00336995708592, -1.94583076207e-4),
     ("rohf", OH, -0.00223382877086, -7.56610482341e-5),
