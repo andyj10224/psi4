@@ -769,8 +769,8 @@ std::pair<double, double> DLPNOCCSD::CoulombTNO::energy(
         const int nmoments = lambda2[j] ? 2 : 1;
         for (int left = 0; left < nmoments; ++left) {
             const auto& T_jk = left ? lambda2[j] : T2[j];
-            const auto& T_kl_list = left ? lambda_pl[k] : T_pl[k][spin[j]];
-            const auto& T_jl_list = left ? lambda_pl[j] : T_pl[j][spin[k]];
+            const auto& T_kl_list = left ? lambda_pl[k][spin[j]] : T_pl[k][spin[j]];
+            const auto& T_jl_list = left ? lambda_pl[j][spin[k]] : T_pl[j][spin[k]];
             SharedMatrix& W = left ? L_ijk : W_ijk;
             W = linalg::doublet(K_ivvv, T_jk);
             SharedMatrix W_ikj = linalg::doublet(K_ivvv, T_jk, false, true);
@@ -1074,7 +1074,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
                 if (lambda_requested_) Lperms[idx] = Lperms[prev_perm];
                 if (coulomb.X_pao && idx % 2 == 0) {
                     coulomb.T_pl[idx / 2][0] = coulomb.T_pl[prev_perm / 2][0];
-                    if (lambda_requested_) coulomb.lambda_pl[idx / 2] = coulomb.lambda_pl[prev_perm / 2];
+                    if (lambda_requested_) coulomb.lambda_pl[idx / 2][0] = coulomb.lambda_pl[prev_perm / 2][0];
                 }
                 continue;
             }
@@ -1126,7 +1126,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
                         SharedMatrix lambda_il =
                             linalg::triplet(S_il_ijk, lambda_iajb_[il], S_il_ijk, true, false, false);
                         std::copy_n(lambda_il->get_pointer(), ntno2, lambda_il_ab->pointer()[l_ijk]);
-                        if (coulomb.X_pao) coulomb.lambda_pl[idx / 2].push_back(lambda_il);
+                        if (coulomb.X_pao) coulomb.lambda_pl[idx / 2][0].push_back(lambda_il);
                     }
                 }
             }

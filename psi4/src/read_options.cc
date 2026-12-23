@@ -2800,7 +2800,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("DLPNO_T1_DAMPING", 0.0);
         /*- How much to damp T2 updates in DLPNO-CCSD -*/
         options.add_double("DLPNO_T2_DAMPING", 0.0);
-        /*- Include Lambda1 in closed-shell Brueckner Lambda calculations.
+        /*- Include Lambda1 in RHF and ROHF Brueckner Lambda calculations.
             Set false for the Lambda2-only approximation. !expert -*/
         options.add_bool("DLPNO_BRUECKNER_LAMBDA1", true);
         /*- How much to damp the lambda updates, recommend 0.3 for hard to converge cases !expert -*/
@@ -2831,7 +2831,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         singles condition at the corresponding iterative rank. The final energy
         must be at least that rank. ROHF supports only HF and BCCD. -*/
         options.add_str("DLPNO_REFERENCE_ORBITALS", "HF", "HF BCCD BCCDT BCCDTQ");
-        /*- Solve the DLPNO-CCSD Lambda equations for an asymmetric-triples result. !expert -*/
+        /*- Solve the RHF or ROHF DLPNO-CCSD Lambda equations. Asymmetric triples enable this automatically. !expert -*/
         options.add_bool("DLPNO_DO_LAMBDA", false);
         /*- Form the correlated DLPNO-CCSD AO OPDM for the properties driver. !expert -*/
         options.add_bool("DLPNO_DO_ONEPDM", false);

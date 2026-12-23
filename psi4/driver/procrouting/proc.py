@@ -4636,9 +4636,9 @@ def _validate_dlpno_reference(method, reference, do_lambda=False):
             raise ValidationError("DLPNO Lambda/OPDM is available only for RHF CCSD and CCSD(T).")
         return
     if reference == "ROHF":
-        if algorithm not in {"CCSD", "CCSD(T)"} or orbital_level not in {"HF", "BCCD"} or do_lambda:
+        if algorithm not in {"CCSD", "CCSD(T)"} or orbital_level not in {"HF", "BCCD"}:
             raise ValidationError("ROHF DLPNO supports CCSD and CCSD(T), with HF or BCCD orbitals. "
-                                  "BCCDT/BCCDTQ orbitals, full triples/quadruples, and Lambda are RHF-only.")
+                                  "BCCDT/BCCDTQ orbitals and full triples/quadruples are RHF-only.")
         return
     if reference == "UHF" and algorithm == "CCSD" and orbital_level == "HF" and not do_lambda:
         return  # Existing UHF -> QRO -> RO-DLPNO-CCSD route.
@@ -4678,7 +4678,11 @@ def run_dlpno(name, **kwargs):
 
         do_brueckner = method["brueckner"]
         do_onepdm = kwargs.pop("_dlpno_do_onepdm", False)
+        if do_onepdm and core.get_global_option("REFERENCE") != "RHF":
+            raise ValidationError("DLPNO OPDM requires RHF.")
         do_lambda = method.get("use_lambda", False) or do_onepdm
+        if method["algorithm"] == "CCSD":
+            do_lambda = do_lambda or core.get_option("DLPNO", "DLPNO_DO_LAMBDA")
         _validate_dlpno_reference(method, core.get_global_option("REFERENCE"), do_lambda)
         core.set_local_option("DLPNO", "DLPNO_REFERENCE_ORBITALS", method["reference_orbitals"])
         if do_brueckner and core.get_global_option("SCF_TYPE") == "PK":
