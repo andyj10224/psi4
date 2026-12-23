@@ -231,13 +231,53 @@ void DLPNO::write_orbitals() const {
     writer.write("LMO", "lmo", C_lmo_, dlpno_orbital_energies(C_lmo_, F_average), occupied);
 
     if (brueckner_orbs_) {
-        // Ca_ is the final rotated determinant, including frozen occupied and
-        // virtual MOs. epsilon_a_ still belongs to the input SCF determinant;
-        // compute diagonal Fock expectations in the actual exported orbitals.
+        // Semicanonicalize the converged Brueckner orbitals
+        // without modifying the underlying wavefunction.
+        auto C_brueckner = Ca_->clone();
+        auto epsilon = std::make_shared<Vector>(Ca_->ncol());
+
+        auto semicanonicalize = [&](int first, int count,
+                                    const SharedMatrix& F) {
+            if (count == 0) return;
+
+            std::vector<int> indices(count);
+            std::iota(indices.begin(), indices.end(), first);
+
+            auto C = submatrix_cols(*Ca_, indices);
+            auto F_block = linalg::triplet(
+                C, F, C, true, false, false);
+
+            auto U = std::make_shared<Matrix>(
+                "Semicanonical eigenvectors", count, count);
+            auto e = std::make_shared<Vector>(
+                "Semicanonical energies", count);
+
+            F_block->diagonalize(U, e, ascending);
+
+            auto C_canon = linalg::doublet(C, U, false, false);
+
+            for (int p = 0; p < count; ++p) {
+                epsilon->set(first + p, e->get(p));
+
+                for (int mu = 0; mu < C_brueckner->nrow(); ++mu) {
+                    C_brueckner->set(
+                        mu, first + p, C_canon->get(mu, p));
+                }
+            }
+        };
+
+        // Preserve the different occupation classes.
+        semicanonicalize(0, nbeta_, F_reference_b_);
+        semicanonicalize(nbeta_, nalpha_ - nbeta_, F_average);
+        semicanonicalize(nalpha_, Ca_->ncol() - nalpha_,
+                        F_reference_a_);
+
         std::vector<double> occupation(Ca_->ncol(), 0.0);
         for (int p = 0; p < nalpha_; ++p) occupation[p] += 1.0;
         for (int p = 0; p < nbeta_; ++p) occupation[p] += 1.0;
-        writer.write("Brueckner", "brueckner", Ca_, dlpno_orbital_energies(Ca_, F_average), occupation);
+
+        writer.write("Brueckner", "brueckner",
+                    C_brueckner, epsilon, occupation);
     }
     write_natural_orbitals(writer);
     writer.finish();
