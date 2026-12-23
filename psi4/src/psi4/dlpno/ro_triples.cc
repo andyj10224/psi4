@@ -652,7 +652,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
                     SharedMatrix S_pao_ijk =
                         submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[pp], lmotriplet_to_paos_ro_[ijk]);
                     S_pao_ijk = linalg::doublet(S_pao_ijk, X_tno_ro_[ijk]);
-                    SharedMatrix S_pp_ijk = linalg::doublet(X_pno_[pp], S_pao_ijk, true, false);
+                    SharedMatrix S_pp_ijk = linalg::doublet(schur_ ? X_pno_large_[pp] : X_pno_[pp], S_pao_ijk, true, false);
                     T_ia[s][p] = linalg::doublet(S_pp_ijk, T_ia_spin_[s][ip], true, false);
                     F_ia[s][p] = linalg::doublet(Fov[p], X_tno_ro_[ijk])->transpose();
                     if (spins[p] == SpinCase::Alpha) {
@@ -1267,7 +1267,19 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
 double RO_DLPNOCCSD_T::compute_energy() { return DLPNOCCSD::compute_energy(); }
 
 void RO_DLPNOCCSD_T::post_ccsd_correction(DLPNOCCSDPhase phase) {
+    if (schur_) {
+        // Use the large pair density and doubles in every RO triples moment.
+        // The diagonal singles remain in their original frame below.
+        X_pno_.swap(X_pno_large_);
+        T_iajb_spin_.swap(T_iajb_large_spin_);
+        for (int ij = 0; ij < n_pno_.size(); ++ij) n_pno_[ij] = X_pno_[ij]->ncol();
+    }
     compute_ro_triples_correction();
+    if (schur_) {
+        X_pno_.swap(X_pno_large_);
+        T_iajb_spin_.swap(T_iajb_large_spin_);
+        for (int ij = 0; ij < n_pno_.size(); ++ij) n_pno_[ij] = X_pno_[ij]->ncol();
+    }
     const std::string suffix = options_.get_bool("T0_APPROXIMATION") ? "(T0)" : "(T)";
     if (phase == DLPNOCCSDPhase::FinalBrueckner) {
         set_scalar_variable("B(T) CORRECTION ENERGY", scalar_variable("(T) CORRECTION ENERGY"));

@@ -271,6 +271,12 @@ class DLPNO : public Wavefunction {
 
     // approximate LMO/LMO pair energies from dipole integrals (EQ 17)
     // used to screen out and estimate weakly interacting LMO/LMO pairs
+    // One-center data for reconstructing distant amplitudes on demand.
+    bool schur_ = false;
+    SparseMap dipole_paos_, fock_neighbors_;
+    std::vector<SharedMatrix> X_dipole_, mu_dipole_;
+    std::vector<SharedVector> eps_dipole_;
+    SharedMatrix dipole_centers_;
     SharedMatrix dipole_pair_e_; ///< actual approximate pair energy (used in final energy calculation)
     SharedMatrix dipole_pair_e_bound_; ///< upper bound to approximate pair energies (used for screening)
 
@@ -500,6 +506,27 @@ class DLPNOMP2 : public DLPNO {
 // (JCTC 22, 7667-7681, 2026; DOI: 10.1021/acs.jctc.6c00758).
 class PSI_API DLPNOCCSD : public DLPNO {
    protected:
+    // Frozen SC-LMP2 sources are indexed by the original crude pair map.
+    SparseMap sc_pairs_, sc_paos_;
+    std::vector<SharedMatrix> T_sc_uv_;
+    // Frozen source directions for the projected weak-pair adjoint (RHF).
+    std::vector<SharedMatrix> dT_sc_uv_, R_sc_weak_, dR_sc_weak_;
+    std::vector<double> de_sc_dipole_;
+    bool need_pair_integrals(int i, int j) const;
+    void dress_screened_pair(int ij, const SharedMatrix& X, const SharedVector& eps, const SharedMatrix& T);
+    std::vector<SharedMatrix> screened_pair_residual();
+
+    // U_ij maps the final PNO frame into the original PNO-LMP2 frame.
+    std::vector<SharedMatrix> U_ij_, X_pno_large_, K_iajb_large_, T_iajb_mp2_large_, T_iajb_mp2_small_;
+    std::vector<SharedMatrix> T_iajb_large_, lambda_iajb_large_;
+    void lift_doubles(const std::vector<SharedMatrix>& small, std::vector<SharedMatrix>& large, int spin = -1);
+    void project_doubles(const std::vector<SharedMatrix>& large, std::vector<SharedMatrix>& small);
+    double large_pair_energy(int ij, const SharedMatrix& T, const SharedMatrix& ti, const SharedMatrix& tj,
+                             int spin = -1) const;
+    void swap_pair_space();
+    std::vector<SharedMatrix> Tt_iajb_large_, T_ia_large_, lambda_ia_large_;
+    std::vector<int> n_pno_large_;
+
     using TripletMatrices = std::array<SharedMatrix, 3>;
     /// PAO coefficients and energies, or TNO coefficients before Fock rotation and density eigenvalues.
     using OrbitalEigenpairs = std::vector<std::pair<SharedMatrix, SharedVector>>;
@@ -835,6 +862,7 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     /// see: https://doi.org/10.1063/1.4981521
     void extend_virtual_by_somo();
     /// Get the correct spin-case for doubles amplitudes
+    std::array<std::vector<SharedMatrix>, 3> T_iajb_large_spin_;
     SharedMatrix T_iajb_spin_helper(const int ij, const SpinCase& sigma1, const SpinCase& sigma2);
     /// A helper funcion to zero matrix elements by spin case for X_ia-like elements
     void spin_enforcer(std::vector<SharedMatrix>& X_ia, const SpinCase &sigma);

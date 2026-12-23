@@ -116,6 +116,14 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     }
 
     // Ordered pairs. Lambda1 remains allocated as zero for Lambda2-only triples.
+    size_t response = 0;
+    if (schur_) {
+        if (include_singles) response += singles;
+        for (const auto& [i, j] : ij_to_i_j_weak_) {
+            const size_t v = n_pno_[i_j_to_ij_[i][j]];
+            response += v * v;
+        }
+    }
     const size_t lambda1 = vvv + ov + delta_imae + F_knia;
     const size_t fixed = beta + gamma_delta + F_vv + naocc * naocc;
     // Lambda2, barred Lambda2, both residual blocks, rho^VV and rho^OO.
@@ -123,7 +131,7 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     const size_t vectors = 2 * (doubles + (include_singles ? singles : 0));
     const size_t diis = vectors * options_.get_int("DIIS_MAX_VECS");
     const size_t scratch = nthreads * (alpha_buffer + overlap_buffer + df_buffer);
-    const size_t total = lambda1 + fixed + iter + diis + std::max(vectors, scratch);
+    const size_t total = lambda1 + fixed + iter + response + diis + std::max(vectors, scratch);
 
     // 1 GB = 1000^3 = 10^9 Bytes
     constexpr double gb = sizeof(double) * 1.e-9;
@@ -133,6 +141,7 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     outfile->Printf("      Three-virtual blocks            : %9.5f [GB]\n", vvv * gb);
     outfile->Printf("    Fock, beta, gamma and delta       : %9.5f [GB]\n", fixed * gb);
     outfile->Printf("    Amplitudes, residuals and density : %9.5f [GB]\n", iter * gb);
+    if (schur_) outfile->Printf("    Weak Lambda2 and singles source   : %9.5f [GB]\n", response * gb);
     outfile->Printf("    In-core DIIS history (full)       : %9.5f [GB]\n", diis * gb);
     outfile->Printf("    Flattened DIIS vectors            : %9.5f [GB]\n", vectors * gb);
     outfile->Printf("    Alpha and overlap setup           : %9.5f [GB]\n", nthreads * (alpha_buffer + overlap_buffer) * gb);
@@ -1345,6 +1354,31 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         if (include_singles) L_ia[i] = std::make_shared<Matrix>(n_pno_[ii], 1);
     }
 
+    // Differentiate the T1 T1 term of Jiang Eq. 102 in the large pair frame.
+    // Only the energy derivative changes. Keep Eq. 95 in the small CC frame.
+    std::vector<SharedMatrix> dE_ia;
+    if (schur_ && include_singles) {
+        dE_ia.resize(naocc);
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int i = 0; i < naocc; ++i) {
+            const int ii = i_j_to_ij_[i][i];
+            dE_ia[i] = std::make_shared<Matrix>(n_pno_[ii], 1);
+            for (const int j : lmopair_to_lmos_[ii]) {
+                const int ij = i_j_to_ij_[i][j], jj = i_j_to_ij_[j][j];
+                const auto S_i = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ii]);
+                const auto S_j = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[jj]);
+                const auto Si = linalg::triplet(X_pno_large_[ij], S_i, X_pno_[ii], true, false, false);
+                const auto Sj = linalg::triplet(X_pno_large_[ij], S_j, X_pno_[jj], true, false, false);
+                auto L = K_iajb_large_[ij]->clone();
+                L->scale(2.0);
+                L->subtract(K_iajb_large_[ij]->transpose());
+                dE_ia[i]->axpy(2.0, linalg::triplet(Si, L, linalg::doublet(Sj, T_ia_[j]), true, false, false));
+                const auto T_j = linalg::doublet(S_PNO(ij, jj), T_ia_[j]);
+                dE_ia[i]->axpy(-2.0, linalg::triplet(S_PNO(ii, ij), L_iajb_[ij], T_j));
+            }
+        }
+    }
+
     // => Initialize Doubles Residuals and Amplitudes <= //
 
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1374,7 +1408,19 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         lambda_vecs = lambda_ia_;
         L_vecs = L_ia;
     }
-    lambda_vecs.insert(lambda_vecs.end(), lambda_iajb_.begin(), lambda_iajb_.end());
+    // The CC blocks follow Toth et al., JCTC 22, 7667 (2026).
+    // In the triangular approximation the weak equations are MP2 equations.
+    // Keep their multipliers out of J_CC^T Lambda. The weak target of the
+    // ordinary CC transpose contraction supplies dE/dT_w + J_sw^T Lambda_s.
+    auto lambda2 = lambda_iajb_;
+    if (schur_) {
+        for (const auto& [i, j] : ij_to_i_j_weak_) {
+            const int ij = i_j_to_ij_[i][j];
+            lambda2[ij] = lambda_iajb_[ij]->clone();
+        }
+        outfile->Printf("    MP2 transpose response for %zu ordered weak pairs.\n", ij_to_i_j_weak_.size());
+    }
+    lambda_vecs.insert(lambda_vecs.end(), lambda2.begin(), lambda2.end());
     L_vecs.insert(L_vecs.end(), L_iajb.begin(), L_iajb.end());
 
     int iteration = 1;
@@ -1399,6 +1445,29 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         // Lambda-doubles residual (Toth Eqs. 75 and 86--91).
         compute_L_iajb(L_iajb, Ln_iajb, include_singles);
 
+        // Add A_ww^T Lambda_w. The real symmetric Fock matrix and the two
+        // transposed overlaps give the same action as the PNO-LMP2 residual.
+        if (schur_) {
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int w = 0; w < ij_to_i_j_weak_.size(); ++w) {
+                const auto& [i, j] = ij_to_i_j_weak_[w];
+                const int ij = i_j_to_ij_[i][j];
+                for (int a = 0; a < n_pno_[ij]; ++a)
+                    for (int b = 0; b < n_pno_[ij]; ++b)
+                        (*L_iajb[ij])(a, b) += (*lambda2[ij])(a, b) *
+                            (e_pno_[ij]->get(a) + e_pno_[ij]->get(b) - F_lmo_->get(i, i) - F_lmo_->get(j, j));
+                for (const int p : {i, j}) {
+                    for (const int k : fock_neighbors_[p]) {
+                        const int m = p == i ? k : i, n = p == j ? k : j;
+                        if (i_j_to_ij_weak_[m][n] == -1) continue;
+                        const int mn = i_j_to_ij_[m][n];
+                        const auto S = S_PNO(ij, mn);
+                        L_iajb[ij]->axpy(-F_lmo_->get(p, k), linalg::triplet(S, lambda2[mn], S, false, false, true));
+                    }
+                }
+            }
+        }
+
         // Track the largest pair RMS as the Lambda2 convergence metric.
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -1419,9 +1488,9 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 
             for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
                 for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
-                    double val = lambda_iajb_[ij]->get(a_ij, b_ij) - (1.0 - damping) * L_iajb[ij]->get(a_ij, b_ij) /
+                    double val = lambda2[ij]->get(a_ij, b_ij) - (1.0 - damping) * L_iajb[ij]->get(a_ij, b_ij) /
                                     (e_pno_[ij]->get(a_ij) + e_pno_[ij]->get(b_ij) - F_lmo_->get(i,i) - F_lmo_->get(j,j));
-                    lambda_iajb_[ij]->set(a_ij, b_ij, val);
+                    lambda2[ij]->set(a_ij, b_ij, val);
                 }
             }
             // L_iajb[ij]->scale(alpha);
@@ -1437,6 +1506,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
             // Track the largest occupied-domain RMS as the Lambda1 metric.
 #pragma omp parallel for schedule(dynamic, 1)
             for (int i = 0; i < naocc; ++i) {
+                if (schur_) L_ia[i]->add(dE_ia[i]);
                 L_ia_rms[i] = L_ia[i]->rms();
             }
 
@@ -1483,7 +1553,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
             lambda_iajb_bar_[ij]->scale(0.5);
             lambda_iajb_bar_[ij]->add(lambda_iajb_[ij]->transpose());
 
-            e_curr += 0.5 * K_iajb_[ij]->vector_dot(lambda_iajb_[ij]);
+            e_curr += 0.5 * K_iajb_[ij]->vector_dot(lambda2[ij]);
         }
 
         double l_curr1 = *max_element(L_ia_rms.begin(), L_ia_rms.end());
@@ -1508,6 +1578,25 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         e_prev = e_curr;
     } // end iter
 
+    // Contract the two source directions with the projected weak adjoint.
+    // The 1/2 in the ordered-pair Lagrangian cancels the ij,ji multiplicity.
+    // These are response diagnostics only, with strong MP2 and PNO tails fixed.
+    if (schur_) {
+        double sc_response = 0.0, dipole_response = 0.0;
+        for (const auto& [i, j] : ij_to_i_j_weak_) {
+            const int ij = i_j_to_ij_[i][j];
+            if (!R_sc_weak_[ij]) continue;
+            sc_response += lambda2[ij]->vector_dot(R_sc_weak_[ij]);
+            dipole_response += lambda2[ij]->vector_dot(dR_sc_weak_[ij]);
+        }
+        set_scalar_variable("DLPNO WEAK LAMBDA SC-LMP2 RESPONSE", sc_response);
+        set_scalar_variable("DLPNO WEAK LAMBDA DIPOLE RESPONSE", dipole_response);
+        outfile->Printf("    Weak Lambda response to the SC-LMP2 source = %16.9e\n", sc_response);
+        outfile->Printf("    Weak Lambda response through dipole pairs  = %16.9e\n", dipole_response);
+        R_sc_weak_.clear();
+        dR_sc_weak_.clear();
+    }
+    lambda_iajb_ = std::move(lambda2);
     clear_lambda_intermediates();
     lambda_solved_ = true;
 }

@@ -1875,6 +1875,8 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         }
     }
 
+    swap_pair_space();
+
     // Clear CCSD integrals if CCSD(T) is last step
     if (algorithm_ == DLPNOMethod::CCSD_T) {
         K_mibj_.clear();
@@ -2045,6 +2047,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         if (lambda_requested_) e_lccsd_t_l_ += de_tno_l_;
     }
     const double e_scf = reference_energy_;
+    swap_pair_space();
     const double right_corr = e_lccsd_t_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     const double right_total = e_scf + right_corr;
     const double right_correction = e_lccsd_t_ - e_lccsd_;
@@ -4236,6 +4239,11 @@ void DLPNOCCSDT::lccsdt_iterations() {
     #pragma omp parallel for schedule(dynamic, 1) reduction(+ : r_curr2)
             for (int ij = 0; ij < n_lmo_pairs; ++ij) {
                 const auto& [i, j] = ij_to_i_j_[ij];
+                // Higher-rank feedback relaxes only the strong small-space doubles.
+                if (schur_ && i_j_to_ij_weak_[i][j] != -1) {
+                    R_iajb[ij]->zero();
+                    continue;
+                }
                 double alpha = (fabs(R_iajb[ij]->rms()) > fabs(R_iajb_rms[ij])) ? damping_ratio_ : 0.0;
 
                 for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
@@ -4282,12 +4290,17 @@ void DLPNOCCSDT::lccsdt_iterations() {
         std::vector<SharedMatrix> T_lower;
         T_lower.reserve(T_ia_.size() + T_iajb_.size());
         T_lower.insert(T_lower.end(), T_ia_.begin(), T_ia_.end());
-        T_lower.insert(T_lower.end(), T_iajb_.begin(), T_iajb_.end());
+        if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
 
         std::vector<SharedMatrix> R_lower;
         R_lower.reserve(R_ia.size() + R_iajb.size());
         R_lower.insert(R_lower.end(), R_ia.begin(), R_ia.end());
-        R_lower.insert(R_lower.end(), R_iajb.begin(), R_iajb.end());
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto& [i, j] = ij_to_i_j_[ij];
+            if (schur_ && i_j_to_ij_weak_[i][j] != -1) continue;
+            T_lower.push_back(schur_ ? T_iajb_large_[ij] : T_iajb_[ij]);
+            R_lower.push_back(R_iajb[ij]);
+        }
 
         auto T_lower_flat = flatten_mats(T_lower);
         auto R_lower_flat = flatten_mats(R_lower);
@@ -4317,6 +4330,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
         diis.extrapolate_from_list(T_diis_items);
 
         copy_flat_mats(T_lower_flat, T_lower);
+        if (schur_) project_doubles(T_iajb_large_, T_iajb_);
         copy_flat_mats_chunked(T3_chunks, T_iajbkc_);
 
         // Evaluate the canonical CCSDT energy of Eq. (51) in the local representation;
@@ -4334,6 +4348,12 @@ void DLPNOCCSDT::lccsdt_iterations() {
             Tt_iajb_[ij]->scale(2.0);
             Tt_iajb_[ij]->subtract(T_iajb_[ij]->transpose());
 
+            if (schur_) {
+                const double e_ij = large_pair_energy(ij, T_iajb_large_[ij], T_ia_[i], T_ia_[j]);
+                e_curr += e_ij;
+                if (i_j_to_ij_weak_[i][j] != -1) e_weak += e_ij;
+                continue;
+            }
             auto tau = T_iajb_[ij]->clone();
             auto S_ij_ii = S_pno_ij_nn_[ij_idx][i];
             auto S_ij_jj = S_pno_ij_nn_[ij_idx][j];
@@ -4496,6 +4516,7 @@ double DLPNOCCSDT::compute_full_triples_energy() {
                           de_dipole_ + de_pno_total_;
     double e_ccsdt_total = e_scf + e_ccsdt_corr;
 
+    if (schur_) set_scalar_variable("DLPNO LMP2 WEAK PAIR ENERGY", de_weak_);
     set_scalar_variable("CCSDT CORRELATION ENERGY", e_ccsdt_corr);
     set_scalar_variable("CURRENT CORRELATION ENERGY", e_ccsdt_corr);
     set_scalar_variable("CCSDT TOTAL ENERGY", e_ccsdt_total);
@@ -4534,7 +4555,8 @@ void DLPNOCCSDT::print_results() {
                      de_pno_total_;
     const double e_ccsdt_total = reference_energy_ + e_total;
     const double ccsdt_minus_ccsd = e_ccsdt_total - variables_["CCSD TOTAL ENERGY"];
-    const double ccsdt_minus_ccsd_t = e_lccsdt_ + de_tno_ + de_lccsd_t_screened_ - e_lccsd_t_;
+    // The weak-pair T1 T1 energy changes when the singles relax in CCSDT.
+    const double ccsdt_minus_ccsd_t = e_ccsdt_total - variables_["CCSD(T) TOTAL ENERGY"];
 
     outfile->Printf("  \n");
     outfile->Printf("  Total DLPNO-CCSDT Correlation Energy: %16.12f \n", e_total);

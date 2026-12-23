@@ -115,13 +115,13 @@ orbital tuple.
 
 .. note::
 
-   For DLPNO-CCSDT and higher methods, |PSIfour| sets
+   By default, for DLPNO-CCSDT and higher methods, |PSIfour| sets
    |dlpno__t_cut_pairs_mp2| equal to |dlpno__t_cut_pairs|. This collapses the
    separate weak-pair interval used by the lower-order DLPNO methods: pairs below
    the common threshold are eliminated, while every retained pair is treated as
    strong. Triplets and quadruplets in these post-CCSD(T) methods are therefore
-   constructed only from retained strong pairs, and quadruplet construction has no
-   separate maximum-weak-pairs option.
+   constructed only from retained strong pairs. The experimental
+   |dlpno__dlpno_schur| option retains the separate pair thresholds.
 
 Strong and Weak Pairs Versus Occupied Tuples
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -133,7 +133,7 @@ DLPNO implementation:
   :math:`ij`, classified from their estimated pair-correlation energies. This
   distinction controls whether a pair is treated at the coupled-cluster level,
   retained only through a lower-level correction, or eliminated. As noted above,
-  the separate weak-pair interval is collapsed for DLPNO-CCSDT and higher methods,
+  by default the weak-pair interval is collapsed for DLPNO-CCSDT and higher methods,
   so every pair retained by those methods is a strong pair.
 
 * **Strong and weak triplets or quadruplets** refer instead to energy-ranked
@@ -711,6 +711,54 @@ the cost of reading and unpacking any disk-backed blocks. The first
 layout within 90% of the memory budget is used. With automatic selection
 disabled the requested layout is retained and an over-budget estimate
 produces a warning.
+
+**Experimental frozen pair sources and MP2 completion.**
+Set |dlpno__dlpno_schur| to true to enable the following energy model.
+For each screened semicanonical pair :math:`C`, reconstruct neighboring
+dipole amplitudes from signed transition dipoles. Retain the original
+screening decision. With :math:`I` denoting all iterative MP2 pairs,
+:math:`D` the distant pairs and :math:`D_C` the positive-gap diagonal,
+the forward substitution is
+
+.. math::
+
+   t_C = -D_C^{-1}(K_C + A_{CD}t_D), \qquad
+   R_I = K_I + A_{II}t_I + A_{IC}t_C .
+
+The off-diagonal blocks contain minus the occupied Fock element times
+the two virtual-space overlaps. Build :math:`A_{IC}t_C` once per MP2
+solve and release the screened amplitudes. The reciprocal Schur term
+:math:`-A_{IC}D_C^{-1}A_{CI}` is omitted. With bounded domains and
+bounded |dlpno__f_cut| neighbor counts, the extra contractions scale with
+the number of target pairs. The initial pair tables still have quadratic size.
+
+Let :math:`U` be the second PNO transformation, from the final CC basis
+:math:`S` into the larger PNO-LMP2 basis :math:`L`. The CC residuals,
+including iterative triples and quadruples feedback, use :math:`S`.
+The strong-pair DIIS solution vectors and the pair energy use
+
+.. math::
+
+   T^L = T_{\rm MP2}^L + U(T^S-U^T T_{\rm MP2}^L U)U^T .
+
+The DIIS errors stay small. The solution history costs an additional
+:math:`n_d\sum_{\rm strong}(v_L^2-v_S^2)` doubles per slot. Use the
+large pair frame in Eq. 102 of [Jiang:2024:082502]_, projecting singles
+directly from the diagonal domains. Only the first doubles truncation
+loss remains in the MP2 correction. For ROHF the MP2 complement covers
+external orbitals and the RCCSD solver supplies the semi-internal blocks.
+
+The perturbative triples and quadruples stages use completed doubles.
+To allow every retained pair position to be weak, set
+|dlpno__triples_max_weak_pairs| to 3 and |dlpno__quads_max_weak_pairs| to 6.
+The usual tuple screens still apply. The ROHF implementation ends at (T).
+For closed-shell Lambda, the weak targets of [Toth:2026:7667]_ drive a
+projected MP2 transpose solve. The printed screened and dipole responses
+are directional diagnostics with frozen projectors and MP2 complements.
+They are excluded from the energy. Fixed-space finite differences on the
+water dimer showed residual discrepancies in both directions. These
+responses are approximate. One-particle density requests are
+unsupported with this model.
 
 **Triplet natural orbitals.** Let :math:`X` be the orthocanonical PAO
 frame of triplet :math:`ijk` after linear-dependence removal. For each

@@ -213,3 +213,50 @@ def test_lambda_semidirect():
             assert density.np == pytest.approx(stored_density, abs=1.e-10)
         else:
             stored_triples, stored_density = triples, density.np.copy()
+
+
+@dimers
+def test_schur_pairs(reference, first_monomer):
+    """Activate all four pair classes and compare stored and semi-direct overlaps."""
+    mol = psi4.geometry(first_monomer + """
+        O  2.90  0.20  0.00
+        H  3.25  0.30  0.90
+        H  3.24  0.90 -0.55
+        symmetry c1
+    """)
+    rhf = reference == "rhf"
+    method = "dlpno-ccsd(at)" if rhf else "dlpno-ccsd(t)"
+    psi4.set_options(dict(basis="6-31g", reference=reference, freeze_core=True, scf_type="df",
+                          dlpno_schur=True, t_cut_do_ij=0.08, t_cut_pre=1.e-4, t_cut_pairs_mp2=1.e-4,
+                          t_cut_pairs=4.e-4 if rhf else 3.e-3, min_pnos=2, t_cut_pno=2.e-5,
+                          t_cut_tno_strong_scale=1., t_cut_tno_weak_scale=1.,
+                          t_cut_trace=0., t_cut_energy=0., triples_max_weak_pairs=3, t_cut_tno=1.e-7,
+                          diis_max_vecs=8, dlpno_maxiter=130, dlpno_toggle_memory=False,
+                          e_convergence=1.e-9, r_convergence=1.e-8, d_convergence=1.e-10))
+    _, ref = psi4.energy("scf", molecule=mol, return_wfn=True)
+    keys = ["DLPNO DIPOLE TO SC-LMP2 ENERGY", "DLPNO SC-LMP2 SOURCE NORM",
+            "DLPNO LMP2 WEAK PAIR ENERGY", "(T) CORRECTION ENERGY"]
+    if rhf:
+        keys += ["DLPNO WEAK LAMBDA SC-LMP2 RESPONSE", "DLPNO WEAK LAMBDA DIPOLE RESPONSE",
+                 "A-(T) CORRECTION ENERGY"]
+    for disk in (False, True):
+        psi4.set_options(dict(low_memory_overlap=disk, write_qia_pno=disk, write_qab_pno=disk))
+        energy, wfn = psi4.energy(method, molecule=mol, ref_wfn=ref, return_wfn=True)
+        values = [energy] + [wfn.variable(key) for key in keys]
+        assert all(abs(value) > 1.e-12 for value in values)
+        if disk:
+            assert values == pytest.approx(stored, abs=1.e-9, rel=0.)
+        else:
+            stored = values
+
+
+@pytest.mark.parametrize("reference,geometry", [("rhf", WATER), ("rohf", OH)])
+def test_schur_complete_space(reference, geometry, tno_run):
+    """With no discarded PNOs or screened pairs, lifting is a change of basis."""
+    method = "dlpno-ccsd(at)" if reference == "rhf" else "dlpno-ccsd(t)"
+    psi4.set_options(dict(t_cut_pre=0., t_cut_do_ij=0., t_cut_pairs_mp2=0., dlpno_schur=False))
+    original, _ = tno_run(method, 1.e-7, False)
+    psi4.set_options(dict(dlpno_schur=True))
+    lifted, wfn = tno_run(method, 1.e-7, False)
+    assert wfn.variable("DLPNO SC-LMP2 SOURCE NORM") == 0.
+    assert lifted == pytest.approx(original, abs=1.e-9, rel=0.)

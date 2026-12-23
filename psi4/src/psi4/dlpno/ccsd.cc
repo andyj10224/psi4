@@ -66,6 +66,8 @@ DLPNOCCSD::DLPNOCCSD(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_w
     // requires the stationary left amplitudes used in Toth Eqs. A1--A5.
     lambda_requested_ = options_.get_bool("DLPNO_DO_LAMBDA");
     onepdm_requested_ = options_.get_bool("DLPNO_DO_ONEPDM");
+    if (schur_ && onepdm_requested_)
+        throw PSIEXCEPTION("DLPNO_SCHUR does not include the response of the MP2 completion in the OPDM.");
     lambda_requested_ = lambda_requested_ || onepdm_requested_;
 }
 DLPNOCCSD::~DLPNOCCSD() {}
@@ -271,6 +273,14 @@ size_t DLPNOCCSD::df_memory() {
     return words;
 }
 
+// A frozen right-hand block can still be a source for the transpose
+// equations (Toth Eqs. 75 and 86-91) and for the higher-rank residuals.
+bool DLPNOCCSD::need_pair_integrals(int i, int j) const {
+    return i_j_to_ij_strong_[i][j] != -1 ||
+           (schur_ && (lambda_requested_ || algorithm_ == DLPNOMethod::CCSDT ||
+                       algorithm_ == DLPNOMethod::CCSDT_Q || algorithm_ == DLPNOMethod::CCSDTQ));
+}
+
 void DLPNOCCSD::estimate_memory() {
     const size_t naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
@@ -325,7 +335,7 @@ void DLPNOCCSD::estimate_memory() {
         const size_t o = lmos.size(), v = n_pno_[ij], p = lmopair_to_paos_[ij].size();
         const size_t q = lmopair_to_ribfs_[ij].size(), ov = o * v, vv = v * v;
         const size_t v_mp2 = v - (ro ? nalpha_ - nbeta_ : 0);
-        const bool strong = i_j_to_ij_strong_[i][j] != -1;
+        const bool strong = need_pair_integrals(i, j);
 
         // Ordered pairs store K_mibj, L_mibj, K_iajb, L_iajb and (i a_{ij} | b_{ij} c_{ij}).
         // T_iajb and Tt_iajb retain the selector rank. Only the fixed weak-pair
@@ -334,7 +344,7 @@ void DLPNOCCSD::estimate_memory() {
         selector += v_mp2 * v_mp2;
         if (i == j) singles += v;
         doubles += vv;
-        if (strong) strong_doubles += vv;
+        if (i_j_to_ij_strong_[i][j] != -1) strong_doubles += vv;
         else weak_extra += vv - v_mp2 * v_mp2;
         projected += spins * ov;  // T_n_ij, Jiang Eq. 70
         if (strong || ro) dressed += spins * q * (o + v);  // Eqs. 91 and 92
@@ -415,10 +425,22 @@ void DLPNOCCSD::estimate_memory() {
                              (ro ? 3 * (doubles + weak_extra) : 0);
     // Only strong-pair doubles enter DIIS. Include both flattened vectors
     // and the two largest clones used by the DIIS dot product.
+    size_t completion = 0, extra_diis = 0;
+    if (schur_) {
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto& [i, j] = ij_to_i_j_[ij];
+            const size_t v = n_pno_[ij], V = X_pno_large_[ij]->ncol();
+            if (i <= j) completion += V * (lmopair_to_paos_[ij].size() + v);
+            completion += v * v + (2 + spin_pairs) * V * V;
+            if (lambda_requested_ && R_sc_weak_[ij]) completion += 2 * v * v;
+            if (i_j_to_ij_strong_[i][j] != -1) extra_diis += spin_pairs * (V * V - v * v);
+            if (ro) eri_buffer = std::max(eri_buffer, 3 * V * lmopair_to_ribfs_[ij].size());
+        }
+    }
     const size_t diis_size = spins * singles + spin_pairs * strong_doubles;
-    const size_t history = 2 * diis_size * std::max(0, options_.get_int("DIIS_MAX_VECS"));
+    const size_t history = (2 * diis_size + extra_diis) * std::max(0, options_.get_int("DIIS_MAX_VECS"));
     const size_t limit = static_cast<size_t>(0.9 * memory_ / sizeof(double));
-    const size_t common = df + pno + eri + amplitudes;
+    const size_t common = df + pno + eri + amplitudes + completion;
 
     // Honor explicit storage requests. Try semi-direct overlaps before
     // disk, and test each DF block independently since unpacking costs RAM.
@@ -443,7 +465,7 @@ void DLPNOCCSD::estimate_memory() {
         const size_t workspace = std::max(fock_temp, residual_temp) + scratch;
         const size_t integral_peak = common + stored + metric + nthreads * eri_buffer;
         const size_t overlap_peak = common + stored + cached + nthreads * overlap_buffer;
-        const size_t iteration_peak = baseline + iteration + history + std::max(workspace, 4 * diis_size);
+        const size_t iteration_peak = baseline + iteration + history + std::max(workspace, 4 * diis_size + 3 * extra_diis);
         const size_t peak = std::max({integral_peak, overlap_peak, iteration_peak});
         if (peak >= ccsd_peak_memory_doubles_) continue;
         low_memory_overlap_ = direct;
@@ -466,6 +488,7 @@ void DLPNOCCSD::estimate_memory() {
     print_memory_line("LMO/PAO matrices, DF metric and sparse integrals", df);
     print_memory_line("PNO coefficients and orbital energies", pno);
     print_memory_line("PNO integrals including non-projected J and K", eri);
+    if (schur_) print_memory_line("Two-space PNO transforms, amplitudes and integrals", completion);
     print_memory_line("MP2 amplitudes and spin copies before iteration", amplitudes);
     print_memory_line("(Q|ma) in RAM", write_qia_pno_ ? 0 : qov);
     print_memory_line("(Q|ab) in RAM", write_qab_pno_ ? 0 : qvv);
@@ -477,7 +500,7 @@ void DLPNOCCSD::estimate_memory() {
     print_memory_line("Iterations / DIIS history (maximum)", history);
     print_memory_line("Iterations / Fock or residual workspace", ccsd_iteration_workspace_doubles_);
     print_memory_line("  Disk read buffers included in contractions", nthreads * reload);
-    print_memory_line("Iterations / DIIS packing and dot products", 4 * diis_size);
+    print_memory_line("Iterations / DIIS packing and dot products", 4 * diis_size + 3 * extra_diis);
     outfile->Printf("\n    Peaks include only the workspace needed at each stage.\n");
     print_memory_line("Integral build peak", build);
     print_memory_line("Overlap build peak", project);
@@ -646,6 +669,17 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         e_ijs[ij] = e_ij_initial;
         if (i < j) {
             e_ijs[ji] = e_ij_initial;
+        }
+
+        if constexpr (crude) {
+            if (schur_ && i != j && std::fabs(e_ij_initial) < T_CUT_PAIRS_MP2_) {
+                dress_screened_pair(ij, X_pao_ij, e_pao_ij, T_pao_ij);
+                Tt_pao_ij->copy(T_pao_ij);
+                Tt_pao_ij->scale(2.0);
+                Tt_pao_ij->subtract(T_pao_ij->transpose());
+                e_ijs[ij] = e_ijs[ji] = K_pao_ij->vector_dot(Tt_pao_ij);
+                de_sc_dipole_[ij] = de_sc_dipole_[ji] = e_ijs[ij] - e_ij_initial;
+            }
         }
 
         // Compute PNOs in the non-crude prescreening step :)
@@ -854,9 +888,15 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
     }
 
     // PNO-LMP2 extrapolates all ordered pairs, before the strong-pair screen.
+    const auto R_sc = schur_ ? screened_pair_residual() : std::vector<SharedMatrix>{};
+    size_t frozen = 0;
+    for (const auto& R : R_sc)
+        if (R) frozen += static_cast<size_t>(R->nrow()) * R->ncol();
+    if (lambda_requested_) frozen *= 2;  // Also retain the dipole direction.
+    if (schur_) print_memory_line("Frozen SC-LMP2 contributions to R2", frozen);
     const size_t df = df_memory();
     const size_t history = 2 * amplitude_memory * std::max(0, options_.get_int("DIIS_MAX_VECS"));
-    const size_t total_memory = df + pno_transform_memory + pno_overlap_memory + 8 * amplitude_memory + history;
+    const size_t total_memory = df + frozen + pno_transform_memory + pno_overlap_memory + 8 * amplitude_memory + history;
     print_memory_line("LMO/PAO matrices, metric and occupied DF blocks", df);
     print_memory_line("PNO coefficients and orbital energies", pno_transform_memory);
     print_memory_line("Pair integrals, T, U and residuals", 4 * amplitude_memory);
@@ -959,6 +999,8 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
                 }
             }
 
+            if (schur_ && R_sc[ij]) R_iajb[ij]->add(R_sc[ij]);
+
             for (int k = 0; k < naocc; ++k) {
                 int kj = i_j_to_ij_[k][j];
                 int ik = i_j_to_ij_[i][k];
@@ -1050,9 +1092,125 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
     return e_ijs;
 }
 
+// The second PNO diagonalization is inside the first space. Thus U^T U = I
+// and U^T T_MP2_large U = T_MP2_small. Only the CC increment is lifted.
+// For RO, append the SOMO identity to U and keep the semi-internal blocks
+// of the spin solver. The frozen MP2 complement is purely external.
+void DLPNOCCSD::lift_doubles(const std::vector<SharedMatrix>& small, std::vector<SharedMatrix>& large, int spin) {
+    large.resize(small.size());
+    const int nbocc = nbeta_ - nfrzc();
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < small.size(); ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        const auto& U = U_ij_[ij];
+        const auto& S = T_iajb_mp2_small_[ij];
+        const auto& L = T_iajb_mp2_large_[ij];
+        auto delta = small[ij]->clone();
+        const bool same = spin == 0 || spin == 2;
+        const bool allowed = spin < 0 || spin == 0 || (j < nbocc && (spin == 1 || i < nbocc));
+        if (allowed) {
+            for (int a = 0; a < S->nrow(); ++a)
+                for (int b = 0; b < S->ncol(); ++b)
+                    (*delta)(a, b) -= (*S)(a, b) - (same ? (*S)(b, a) : 0.0);
+        }
+        large[ij] = linalg::triplet(U, delta, U, false, false, true);
+        if (allowed) {
+            for (int a = 0; a < L->nrow(); ++a)
+                for (int b = 0; b < L->ncol(); ++b)
+                    (*large[ij])(a, b) += (*L)(a, b) - (same ? (*L)(b, a) : 0.0);
+        }
+    }
+}
+
+void DLPNOCCSD::project_doubles(const std::vector<SharedMatrix>& large, std::vector<SharedMatrix>& small) {
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < small.size(); ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        if (i_j_to_ij_strong_[i][j] != -1)
+            small[ij] = linalg::triplet(U_ij_[ij], large[ij], U_ij_[ij], true, false, false);
+    }
+}
+
+// Jiang 2024 Eq. 102 in the first PNO frame. Project the diagonal singles
+// directly, since projection via the truncated ij frame loses components.
+double DLPNOCCSD::large_pair_energy(int ij, const SharedMatrix& T, const SharedMatrix& ti,
+                                    const SharedMatrix& tj, int spin) const {
+    const auto& [i, j] = ij_to_i_j_[ij];
+    const int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
+    const auto S_i = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ii]);
+    const auto S_j = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[jj]);
+    const auto t_i = linalg::triplet(X_pno_large_[ij], S_i, linalg::doublet(X_pno_[ii], ti), true, false, false);
+    const auto t_j = linalg::triplet(X_pno_large_[ij], S_j, linalg::doublet(X_pno_[jj], tj), true, false, false);
+    const auto& K = K_iajb_large_[ij];
+    const bool same = spin == 0 || spin == 2;
+    const int external = T->nrow() - (nalpha_ - nbeta_);
+    double energy = 0.0;
+    for (int a = 0; a < T->nrow(); ++a) {
+        if ((spin == 0 || spin == 1) && a >= external) continue;
+        for (int b = 0; b < T->ncol(); ++b) {
+            if (spin == 0 && b >= external) continue;
+            const double L = spin < 0 ? 2 * (*K)(a, b) - (*K)(b, a)
+                                      : (*K)(a, b) - (same ? (*K)(b, a) : 0.0);
+            energy += L * ((same ? 0.25 : 1.0) * (*T)(a, b) +
+                           (same ? 0.5 : 1.0) * (*t_i)(a, 0) * (*t_j)(b, 0));
+        }
+    }
+    return energy;
+}
+
+// Enter and leave the perturbative (T)/(Q) stages as a unit. The iterative
+// higher-rank residuals always see their original small-space matrices.
+void DLPNOCCSD::swap_pair_space() {
+    if (!schur_) return;
+    const bool enter = n_pno_large_.empty();
+    if (enter) {
+        n_pno_large_.resize(n_pno_.size());
+        Tt_iajb_large_.resize(n_pno_.size());
+        T_ia_large_.resize(T_ia_.size());
+        if (lambda_requested_) {
+            // Here Lambda2 is already converted to the Toth triples convention.
+            lift_doubles(lambda_iajb_, lambda_iajb_large_);
+            lambda_ia_large_.resize(lambda_ia_.size());
+        }
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int ij = 0; ij < n_pno_.size(); ++ij) {
+            const auto& [i, j] = ij_to_i_j_[ij];
+            n_pno_large_[ij] = X_pno_large_[ij]->ncol();
+            auto U = T_iajb_large_[ij]->clone();
+            U->scale(2.0);
+            U->subtract(T_iajb_large_[ij]->transpose());
+            Tt_iajb_large_[ij] = U;
+            if (i != j) continue;
+            T_ia_large_[i] = linalg::doublet(U_ij_[ij], T_ia_[i]);
+            if (lambda_requested_) lambda_ia_large_[i] = linalg::doublet(U_ij_[ij], lambda_ia_[i]);
+        }
+    }
+    X_pno_.swap(X_pno_large_);
+    n_pno_.swap(n_pno_large_);
+    T_iajb_.swap(T_iajb_large_);
+    Tt_iajb_.swap(Tt_iajb_large_);
+    T_ia_.swap(T_ia_large_);
+    if (lambda_requested_) {
+        lambda_ia_.swap(lambda_ia_large_);
+        lambda_iajb_.swap(lambda_iajb_large_);
+    }
+    if (!enter) {
+        n_pno_large_.clear();
+        Tt_iajb_large_.clear();
+        T_ia_large_.clear();
+        lambda_ia_large_.clear();
+    }
+}
+
 void DLPNOCCSD::recompute_pnos() {
     /* Recompute Pair Natural Orbitals for LCCSD iterations */
 
+    if (schur_) {
+        X_pno_large_ = X_pno_;
+        K_iajb_large_ = K_iajb_;
+        T_iajb_mp2_large_ = T_iajb_;
+        U_ij_.resize(n_pno_.size());
+    }
     timer_on("Compute PNOs (CCSD)");
 
     const int nbf = basisset_->nbf();
@@ -1061,9 +1219,10 @@ void DLPNOCCSD::recompute_pnos() {
 
     outfile->Printf("\n  ==> Forming Pair Natural Orbitals (for LCCSD) <==\n");
 
+    double weak_doubles = 0.0;
     std::vector<double> de_pno_singles(n_lmo_pairs, 0.0);
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : weak_doubles)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
@@ -1139,6 +1298,7 @@ void DLPNOCCSD::recompute_pnos() {
         auto T_pno_ij = linalg::triplet(X_pno_ij, T_iajb_[ij], X_pno_ij, true, false, false);
         auto Tt_pno_ij = linalg::triplet(X_pno_ij, Tt_iajb_[ij], X_pno_ij, true, false, false);
 
+        if (schur_) U_ij_[ij] = U_ij_[ji] = X_pno_ij;
         // New PNO transformation matrix
         X_pno_ij = linalg::doublet(X_pno_[ij], X_pno_ij, false, false);
 
@@ -1146,9 +1306,13 @@ void DLPNOCCSD::recompute_pnos() {
         const double e_ij_singles_trunc =
             (i == j) ? compute_mp2_singles_energy(i, X_pno_ij, e_pno_ij) : 0.0;
 
+        if (i_j_to_ij_weak_[i][j] != -1)
+            weak_doubles += 2.0 * (schur_ ? e_ij_doubles_total : e_ij_doubles_trunc);
+
         // Add the second-stage loss of both doubles and the diagonal-pair
         // singles Fock energy to the accumulated MP2 PNO correction.
-        const double de_pno_ij = (e_ij_doubles_total - e_ij_doubles_trunc) +
+        // With the MP2 complement, the doubles loss is already in Eq. 102.
+        const double de_pno_ij = (schur_ ? 0.0 : e_ij_doubles_total - e_ij_doubles_trunc) +
                                  (e_ij_singles_total - e_ij_singles_trunc);
         de_pno_singles[ij] = e_ij_singles_total - e_ij_singles_trunc;
 
@@ -1180,18 +1344,31 @@ void DLPNOCCSD::recompute_pnos() {
         } // end if (i < j)
     }
 
+    if (schur_) {
+        T_iajb_mp2_small_.resize(n_lmo_pairs);
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            T_iajb_mp2_small_[ij] = T_iajb_[ij]->clone();
+            if (!lambda_requested_ || !R_sc_weak_[ij]) continue;
+            const auto& [i, j] = ij_to_i_j_[ij];
+            for (auto* R : {&R_sc_weak_[ij], &dR_sc_weak_[ij]}) {
+                if (i_j_to_ij_weak_[i][j] == -1)
+                    R->reset();
+                else
+                    *R = linalg::triplet(U_ij_[ij], *R, U_ij_[ij], true, false, false);
+            }
+        }
+    }
+
     // Print out PNO domain information
     int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
     double occ_number_total = 0.0, occ_number_min = 2.0, occ_number_max = 0.0;
     double trace_total = 0.0, trace_min = 1.0, trace_max = 0.0;
     double energy_total = 0.0, energy_min = 1.0, energy_max = 0.0;
-    de_weak_ = 0.0, de_pno_total_ = 0.0;
+    de_weak_ = weak_doubles;
+    de_pno_total_ = 0.0;
 
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        const auto& [i, j] = ij_to_i_j_[ij];
-
-        if (i_j_to_ij_strong_[i][j] == -1) de_weak_ += K_iajb_[ij]->vector_dot(Tt_iajb_[ij]);
-
         pno_count_total += n_pno_[ij];
         pno_count_min = std::min(pno_count_min, n_pno_[ij]);
         pno_count_max = std::max(pno_count_max, n_pno_[ij]);
@@ -1237,6 +1414,103 @@ void DLPNOCCSD::recompute_pnos() {
     timer_off("Compute PNOs (CCSD)");
 }
 
+// Adaptive multilevel local correlation, Project 01 (Level I, frozen source),
+// Magyarorszag 2027 research notes. Pair projections follow Jiang et al.,
+// J. Chem. Phys. 161, 082502 (2024), Eqs. 65 and 102.
+// One forward substitution in the dipole -> SC-LMP2 -> PNO-LMP2 hierarchy.
+// Recover the SIGNED dipole integral before squaring (cf. compute_dipole_ints,
+// Guo et al., JCP 144, 094111 (2016), Eq. 25 for the screening bound only).
+void DLPNOCCSD::dress_screened_pair(int ij, const SharedMatrix& X, const SharedVector& eps, const SharedMatrix& T) {
+    const auto& [i, j] = ij_to_i_j_[ij];
+    const auto& paos = lmopair_to_paos_[ij];
+    const auto T_sc = lambda_requested_ ? T->clone() : nullptr;
+    for (const int p : {i, j}) {
+        for (const int k : fock_neighbors_[p]) {
+            const int m = p == i ? k : i, n = p == j ? k : j;
+            if (i_j_to_ij_[m][n] != -1 || m >= X_dipole_.size() || n >= X_dipole_.size()) continue;
+            double r[3], r2 = 0.0;
+            for (int d = 0; d < 3; ++d) {
+                r[d] = dipole_centers_->get(m, d) - dipole_centers_->get(n, d);
+                r2 += r[d] * r[d];
+            }
+            if (r2 < 1.e-20) continue;
+            auto D = std::make_shared<Matrix>(3, 3);
+            for (int a = 0; a < 3; ++a)
+                for (int b = 0; b < 3; ++b)
+                    D->set(a, b, ((a == b) - 3.0 * r[a] * r[b] / r2) / (r2 * std::sqrt(r2)));
+            auto T_mn = linalg::triplet(mu_dipole_[m], D, mu_dipole_[n], false, false, true);
+            for (int a = 0; a < T_mn->nrow(); ++a)
+                for (int b = 0; b < T_mn->ncol(); ++b)
+                    (*T_mn)(a, b) /= F_lmo_->get(m, m) + F_lmo_->get(n, n) -
+                                     eps_dipole_[m]->get(a) - eps_dipole_[n]->get(b);
+
+            // The two dipole indices belong to different one-center frames.
+            const auto S_m = linalg::triplet(X, submatrix_rows_and_cols(*S_pao_, paos, dipole_paos_[m]),
+                                              X_dipole_[m], true, false, false);
+            const auto S_n = linalg::triplet(X, submatrix_rows_and_cols(*S_pao_, paos, dipole_paos_[n]),
+                                              X_dipole_[n], true, false, false);
+            const auto T_ij = linalg::triplet(S_m, T_mn, S_n, false, false, true);
+            for (int a = 0; a < T->nrow(); ++a)
+                for (int b = 0; b < T->ncol(); ++b)
+                    (*T)(a, b) += F_lmo_->get(p, k) * (*T_ij)(a, b) /
+                                  (eps->get(a) + eps->get(b) - F_lmo_->get(i, i) - F_lmo_->get(j, j));
+        }
+    }
+    // Freeze in the crude PAO domain before the refined sparsity pass replaces it.
+    const int ji = ij_to_ji_[ij];
+    sc_paos_[ij] = sc_paos_[ji] = paos;
+    T_sc_uv_[ij] = linalg::triplet(X, T, X, false, false, true);
+    T_sc_uv_[ji] = T_sc_uv_[ij]->transpose();
+    if (lambda_requested_) {
+        // dT_C/d eta for K_C + eta A_CD T_D + D_C T_C = 0.
+        T_sc->scale(-1.0);
+        T_sc->add(T);
+        dT_sc_uv_[ij] = linalg::triplet(X, T_sc, X, false, false, true);
+        dT_sc_uv_[ji] = dT_sc_uv_[ij]->transpose();
+    }
+}
+
+std::vector<SharedMatrix> DLPNOCCSD::screened_pair_residual() {
+    std::vector<SharedMatrix> R(ij_to_i_j_.size());
+    const double de_sc = std::accumulate(de_sc_dipole_.begin(), de_sc_dipole_.end(), 0.0);
+    set_scalar_variable("DLPNO DIPOLE TO SC-LMP2 ENERGY", de_sc);
+    outfile->Printf("    Dipole contribution included in SC-LMP2 = %16.12f\n", de_sc);
+    de_sc_dipole_.clear();
+    if (lambda_requested_) dR_sc_weak_.assign(R.size(), nullptr);
+    double norm2 = 0.0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : norm2)
+    for (int ij = 0; ij < ij_to_i_j_.size(); ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        if (i > j) continue;
+        for (int side = 0; side < 2; ++side) {
+            const int p = side == 0 ? i : j;
+            for (const int k : fock_neighbors_[p]) {
+                const int mn = side == 0 ? sc_pairs_[k][j] : sc_pairs_[i][k];
+                if (mn < 0 || !T_sc_uv_[mn]) continue;
+                const auto S_uv = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], sc_paos_[mn]);
+                const auto S = linalg::doublet(X_pno_[ij], S_uv, true, false);
+                if (!R[ij]) R[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
+                const double F_pk = F_lmo_->get(p, k);
+                R[ij]->axpy(-F_pk, linalg::triplet(S, T_sc_uv_[mn], S, false, false, true));
+                if (lambda_requested_) {
+                    if (!dR_sc_weak_[ij]) dR_sc_weak_[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
+                    dR_sc_weak_[ij]->axpy(-F_pk, linalg::triplet(S, dT_sc_uv_[mn], S, false, false, true));
+                }
+            }
+        }
+        if (R[ij]) norm2 += R[ij]->vector_dot(R[ij]);
+    }
+    set_scalar_variable("DLPNO SC-LMP2 SOURCE NORM", std::sqrt(norm2));
+    outfile->Printf("    Frozen SC-LMP2 source norm (i <= j) = %.10e\n", std::sqrt(norm2));
+    if (lambda_requested_) R_sc_weak_ = R;
+    dT_sc_uv_.clear();
+    T_sc_uv_.clear();
+    sc_paos_.clear();
+    sc_pairs_.clear();
+    if (!lambda_requested_) fock_neighbors_.clear();
+    return R;
+}
+
 template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
     /* If crude, this function filters out semicanonical MP2 pairs. Otherwise, it filters out the weak pairs from the strong pairs */
 
@@ -1261,7 +1535,9 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
         int ij_new = 0;
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
-            if (std::fabs(e_ijs[ij]) >= T_CUT_PAIRS_MP2_ || i == j) { // If this pair survives, it continues in the computation
+            // Preserve the original screening decision even if dressing changes the energy.
+            const bool keep = schur_ ? !T_sc_uv_[ij] : (std::fabs(e_ijs[ij]) >= T_CUT_PAIRS_MP2_ || i == j);
+            if (keep) { // If this pair survives, it continues in the computation
                 i_j_to_ij_new[i][j] = ij_new;
                 ij_to_i_j_new.push_back(std::make_pair(i, j));
                 ++ij_new;
@@ -1275,6 +1551,7 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
             ij_to_ji_new.push_back(i_j_to_ij_new[j][i]);
         }
 
+        if (schur_) sc_pairs_ = std::move(i_j_to_ij_);
         i_j_to_ij_ = i_j_to_ij_new;
         ij_to_i_j_ = ij_to_i_j_new;
         ij_to_ji_ = ij_to_ji_new;
@@ -1299,9 +1576,8 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
 
         // The present Lambda residuals (Toth Eqs. 58, 67--75, and 86--91)
         // require the integral/amplitude tensors allocated for strong pairs.
-        // Until weak-pair Lambda approximations are implemented, promote every
-        // pair surviving the initial screening whenever Lambda is requested.
-        const bool force_strong = lambda_requested_ || brueckner_orbs_;
+        // Only the original algorithm promotes weak pairs for Lambda and Brueckner.
+        const bool force_strong = !schur_ && (lambda_requested_ || brueckner_orbs_);
         int ij_strong = 0, ij_weak = 0;
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
@@ -1344,7 +1620,20 @@ template<bool crude> void DLPNOCCSD::pair_prescreening() {
 
         int n_lmo_pairs_init = ij_to_i_j_.size();
 
+        if (schur_) {
+            sc_paos_.resize(n_lmo_pairs_init);
+            T_sc_uv_.assign(n_lmo_pairs_init, nullptr);
+            de_sc_dipole_.assign(n_lmo_pairs_init, 0.0);
+            if (lambda_requested_) dT_sc_uv_.assign(n_lmo_pairs_init, nullptr);
+        }
         const std::vector<double>& e_ijs_crude = compute_pair_energies<true>();
+        if (schur_) {
+            X_dipole_.clear();
+            mu_dipole_.clear();
+            eps_dipole_.clear();
+            dipole_paos_.clear();
+            dipole_centers_.reset();
+        }
         de_lmp2_eliminated_ = filter_pairs<true>(e_ijs_crude);
 
         int n_lmo_pairs_final = ij_to_i_j_.size();
@@ -1533,7 +1822,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             cost += naux_ij * npao_ij * nlmo_ij * n_pno_[ij];
 
             // For strong pairs, there are the non-projected integrals
-            if (i_j_to_ij_strong_[i][j] != -1) {
+            if (need_pair_integrals(i, j)) {
 
                 std::vector<int> extended_pao_domain = lmopair_to_paos_[ij];
 
@@ -1558,7 +1847,7 @@ void DLPNOCCSD::compute_pno_integrals() {
 
         const auto& [i, j] = ij_to_i_j_[ij];
         const int ji = ij_to_ji_[ij];
-        const bool is_strong_pair = i_j_to_ij_strong_[i][j] != -1;
+        const bool is_strong_pair = need_pair_integrals(i, j);
 
         // number of PNOs in the pair domain
         const int npno_ij = n_pno_[ij];
@@ -1577,6 +1866,11 @@ void DLPNOCCSD::compute_pno_integrals() {
         // number of auxiliary functions in the pair domain
         const int naux_ij = lmopair_to_ribfs_[ij].size();
 
+        SharedMatrix q_iv_large, q_jv_large;
+        if (schur_ && somo_augmented_) {
+            q_iv_large = std::make_shared<Matrix>(naux_ij, X_pno_large_[ij]->ncol());
+            q_jv_large = std::make_shared<Matrix>(naux_ij, X_pno_large_[ij]->ncol());
+        }
         auto q_pair = std::make_shared<Matrix>(naux_ij, 1);
 
         auto q_io = std::make_shared<Matrix>(naux_ij, nlmo_ij);
@@ -1634,6 +1928,14 @@ void DLPNOCCSD::compute_pno_integrals() {
                 (*q_io)(q_ij, k) = (*qij_[q])(i_sparse, sparse_lmo_list[k]);
                 (*q_jo)(q_ij, k) = (*qij_[q])(j_sparse, sparse_lmo_list[k]);
             }
+            if (q_iv_large) {
+                const auto Q = linalg::doublet(submatrix_rows_and_cols(*qia_[q], {i_sparse, j_sparse}, sparse_pao_list),
+                                                X_pno_large_[ij]);
+                for (int a = 0; a < Q->ncol(); ++a) {
+                    (*q_iv_large)(q_ij, a) = (*Q)(0, a);
+                    (*q_jv_large)(q_ij, a) = (*Q)(1, a);
+                }
+            }
             auto Q_ma = linalg::doublet(submatrix_rows_and_cols(*qia_[q], sparse_lmo_list, sparse_pao_list), X_pno_[ij]);
             ::memcpy(q_ov->pointer()[q_ij], Q_ma->get_pointer(), nlmo_ij * npno_ij * sizeof(double));
             ::memcpy(q_iv->pointer()[q_ij], Q_ma->pointer()[lmopair_to_lmos_dense_[ij][i]], npno_ij * sizeof(double));
@@ -1680,6 +1982,12 @@ void DLPNOCCSD::compute_pno_integrals() {
             A_solve = J_mhalf_ij[ij];
         else
             A_solve->power(-0.5, 1.0e-14);
+        if (q_iv_large) {
+            q_iv_large = linalg::doublet(A_solve, q_iv_large);
+            q_jv_large = linalg::doublet(A_solve, q_jv_large);
+            K_iajb_large_[ij] = linalg::doublet(q_iv_large, q_jv_large, true, false);
+            if (i != j) K_iajb_large_[ji] = K_iajb_large_[ij]->transpose();
+        }
         q_pair = linalg::doublet(A_solve, q_pair);
         q_io = linalg::doublet(A_solve, q_io);
         q_jo = linalg::doublet(A_solve, q_jo);
@@ -1891,7 +2199,7 @@ void DLPNOCCSD::t1_ints() {
         int i_ij = lmopair_to_lmos_dense_[ij][i];
 
         // These are only needed to be computed over strong pairs
-        if (i_j_to_ij_strong_[i][j] == -1) continue;
+        if (!need_pair_integrals(i, j)) continue;
 
         // => Jiang Eq. 91 <= //
         // \widetilde{B}^{Q}_{ki} = B^{Q}_{ki} + B^{Q}_{ka} T_{i}^{a}
@@ -1954,7 +2262,7 @@ void DLPNOCCSD::t1_fock() {
         (*Fij_bar)(i, j) += 2.0 * T_n_ij_[ij]->vector_dot(J_ijmb_[ij]);
         (*Fij_bar)(i, j) -= T_n_ij_[ij]->vector_dot(K_mibj_[ji]);
 
-        if (i > j || (!lambda_requested_ && i_j_to_ij_strong_[i][j] == -1)) continue;
+        if (i > j || (!lambda_requested_ && !need_pair_integrals(i, j))) continue;
 
         // Partially dress Fia and Fab (Jiang Eq. 99 and 101)
         // \overline{F}_{kc} = f_{kc} + [2(kc|me) - (ke|mc)] T_{m}^{e}
@@ -2077,7 +2385,7 @@ void DLPNOCCSD::t1_fock() {
 
         // The rest of these quantities need only to be computed over strong pairs
         // i <= j is only needed due to the equivalence of PNO domains ij and ji
-        if (i_j_to_ij_strong_[i][j] == -1 || i > j) continue;
+        if (!need_pair_integrals(i, j) || i > j) continue;
 
         // Fully dress Fab matrices (Jiang Eq. 97)
         // \widetilde{F}_{ab} = \overline{F}_{ab} - T_{k}^{a} \overline{F}_{kb}
@@ -2120,7 +2428,7 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_beta() {
         int ji = ij_to_ji_[ij];
 
         // This only needs to be computed over strong pairs
-        if (i_j_to_ij_strong_[i][j] == -1) continue;
+        if (!need_pair_integrals(i, j)) continue;
         if (i > j && !lambda_requested_) continue;  // Eq. 77 reads only i <= j. Lambda needs both.
 
         const int naux_ij = lmopair_to_ribfs_[ij].size();
@@ -2844,6 +3152,7 @@ void DLPNOCCSD::lccsd_iterations() {
         }
 
         // DIIS Extrapolation
+        if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
         std::vector<SharedMatrix> T_vecs;
         T_vecs.reserve(T_ia_.size() + T_iajb_.size());
         T_vecs.insert(T_vecs.end(), T_ia_.begin(), T_ia_.end());
@@ -2855,7 +3164,7 @@ void DLPNOCCSD::lccsd_iterations() {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto [i, j] = ij_to_i_j_[ij];
             if (i_j_to_ij_strong_[i][j] == -1) continue;
-            T_vecs.push_back(T_iajb_[ij]);
+            T_vecs.push_back(schur_ ? T_iajb_large_[ij] : T_iajb_[ij]);
             R_vecs.push_back(R_iajb[ij]);
         }
 
@@ -2871,6 +3180,7 @@ void DLPNOCCSD::lccsd_iterations() {
         diis.extrapolate(T_vecs_flat.get());
 
         copy_flat_mats(T_vecs_flat, T_vecs);
+        if (schur_) project_doubles(T_iajb_large_, T_iajb_);
 
         // Update symmetrized doubles amplitude
         // Tt_iajb (or U_iajb)
@@ -2894,6 +3204,13 @@ void DLPNOCCSD::lccsd_iterations() {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
             int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
+
+            if (schur_) {
+                const double e_ij = large_pair_energy(ij, T_iajb_large_[ij], T_ia_[i], T_ia_[j]);
+                e_curr += e_ij;
+                if (i_j_to_ij_strong_[i][j] == -1) e_weak += e_ij;
+                continue;
+            }
 
             auto T_i = linalg::doublet(S_PNO(ij, ii), T_ia_[i]);
             auto T_j = linalg::doublet(S_PNO(ij, jj), T_ia_[j]);
@@ -3518,6 +3835,7 @@ void DLPNOCCSD::print_integral_sparsity() {
 
 void DLPNOCCSD::print_ccsd_thresholds() {
     outfile->Printf("  Detailed DLPNO thresholds and cutoffs:\n");
+    if (schur_) outfile->Printf("    DLPNO_SCHUR      = true (experimental frozen pair sources)\n");
     outfile->Printf("    T_CUT_PNO        = %6.4e \n", T_CUT_PNO_);
     outfile->Printf("    T_DIAG_SCALE     = %6.4e \n", T_CUT_PNO_DIAG_SCALE_);
     outfile->Printf("    T_CORE_SCALE     = %6.4e \n", T_CUT_PNO_CORE_SCALE_);
@@ -3552,7 +3870,7 @@ void DLPNOCCSD::print_header() {
     print_ccsd_thresholds();
     const bool post_ccsd_t = algorithm_ == DLPNOMethod::CCSDT || algorithm_ == DLPNOMethod::CCSDT_Q ||
                              algorithm_ == DLPNOMethod::CCSDTQ;
-    if (post_ccsd_t && options_["T_CUT_PAIRS_MP2"].has_changed()) {
+    if (post_ccsd_t && !schur_ && options_["T_CUT_PAIRS_MP2"].has_changed()) {
         outfile->Printf(
             "\n    WARNING: T_CUT_PAIRS_MP2 does not define a separate weak-pair interval for\n"
             "             DLPNO-CCSDT and higher methods. Its value is overridden by\n"
@@ -3808,6 +4126,24 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
             e_ijs[pair] = e_aa + e_ab + e_bb;
             if (i == j) break;
         }
+        // Keep the original AA/AB/BB screening decision. Dress the common
+        // spatial selector only after both ordered orientations have failed.
+        if (schur_ && print_header && i != j) {
+            bool screened = true;
+            for (const auto& block : sromp2_pair_energies_)
+                if (std::fabs(block[ij]) >= T_CUT_PAIRS_MP2_ || std::fabs(block[ji]) >= T_CUT_PAIRS_MP2_)
+                    screened = false;
+            if (screened) {
+                dress_screened_pair(ij, X_pao_ij, e_pao_ij, T_pao_ij);
+                const double e_sc = e_ijs[ij] + e_ijs[ji];
+                const double direct = K_pao_ij->vector_dot(T_pao_ij);
+                const double same = 0.5 * (direct - K_pao_ij->vector_dot(T_pao_ij->transpose()));
+                const double parallel = (i < nbocc && j < nbocc) ? 2 * same : same;
+                e_ijs[ij] = parallel + (j < nbocc ? direct : 0.0);
+                e_ijs[ji] = parallel + (i < nbocc ? direct : 0.0);
+                de_sc_dipole_[ij] = e_ijs[ij] + e_ijs[ji] - e_sc;
+            }
+        }
         if (i == j) {
             // ROHF Brillouin conditions apply to the spin-adapted orbital
             // rotations, not necessarily to Fa(ia) and Fb(ia) separately.
@@ -3945,7 +4281,7 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
     std::vector<bool> keep_pair(n_lmo_pairs);
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        keep_pair[ij] = i == j || (!crude && brueckner_orbs_);
+        keep_pair[ij] = i == j || (!crude && brueckner_orbs_ && !schur_);
         const int ji = ij_to_ji_[ij];
         // A spatial pair is discarded if and only if AA, AB/BA, and BB all
         // fail.  Inspecting both ordered orientations makes the decision
@@ -3980,6 +4316,7 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
         for (const auto& pair : ij_to_i_j_new) {
             ij_to_ji_new.push_back(i_j_to_ij_new[pair.second][pair.first]);
         }
+        if (schur_) sc_pairs_ = std::move(i_j_to_ij_);
         i_j_to_ij_ = std::move(i_j_to_ij_new);
         ij_to_i_j_ = std::move(ij_to_i_j_new);
         ij_to_ji_ = std::move(ij_to_ji_new);
@@ -4020,7 +4357,20 @@ void RO_DLPNOCCSD::pair_prescreening() {
     if constexpr (crude) {
         outfile->Printf("\n  ==> Initial SROMP2 prescreening of pairs <==\n");
         const int n_lmo_pairs_init = ij_to_i_j_.size();
+        if (schur_) {
+            sc_paos_.resize(n_lmo_pairs_init);
+            T_sc_uv_.assign(n_lmo_pairs_init, nullptr);
+            de_sc_dipole_.assign(n_lmo_pairs_init, 0.0);
+            if (lambda_requested_) dT_sc_uv_.assign(n_lmo_pairs_init, nullptr);
+        }
         const auto e_ijs_crude = compute_pair_energies<true>();
+        if (schur_) {
+            X_dipole_.clear();
+            mu_dipole_.clear();
+            eps_dipole_.clear();
+            dipole_paos_.clear();
+            dipole_centers_.reset();
+        }
         de_lmp2_eliminated_ = filter_pairs<true>(e_ijs_crude);
         const int n_lmo_pairs_final = ij_to_i_j_.size();
         outfile->Printf("    Eliminated Pairs (SC-SROMP2)       = %d\n",
@@ -4083,10 +4433,10 @@ void RO_DLPNOCCSD::recompute_pnos() {
     de_pno_total_ = 0.0;
     de_weak_ = 0.0;
     for (int ij = 0; ij < static_cast<int>(de_pno_.size()); ++ij) {
-        de_pno_[ij] = de_pno_before[ij] + e_before[ij] - e_after[ij];
+        de_pno_[ij] = schur_ ? de_pno_before[ij] : de_pno_before[ij] + e_before[ij] - e_after[ij];
         de_pno_total_ += de_pno_[ij];
         const auto& [i, j] = ij_to_i_j_[ij];
-        if (i_j_to_ij_strong_[i][j] == -1) de_weak_ += e_after[ij];
+        if (i_j_to_ij_strong_[i][j] == -1) de_weak_ += schur_ ? e_before[ij] : e_after[ij];
     }
     cache_srolmp2_spin_amplitudes();
 
@@ -4152,6 +4502,16 @@ void RO_DLPNOCCSD::extend_virtual_by_somo() {
         const int npao_ij = lmopair_to_paos_[ij].size();
         const int npno_ij = n_pno_[ij];
 
+        if (schur_ && nsomo) {
+            for (auto* frames : {&X_pno_large_, &U_ij_}) {
+                const auto& A = (*frames)[ij];
+                auto augmented = std::make_shared<Matrix>(A->nrow() + nsomo, A->ncol() + nsomo);
+                for (int a = 0; a < A->nrow(); ++a)
+                    for (int b = 0; b < A->ncol(); ++b) (*augmented)(a, b) = (*A)(a, b);
+                for (int t = 0; t < nsomo; ++t) (*augmented)(A->nrow() + t, A->ncol() + t) = 1.0;
+                (*frames)[ij] = (*frames)[ji] = augmented;
+            }
+        }
         auto X_pno_new = std::make_shared<Matrix>(npao_ij + nsomo, npno_ij + nsomo);
 
         for (int u_ij = 0; u_ij < npao_ij; ++u_ij) {
@@ -5941,11 +6301,13 @@ void RO_DLPNOCCSD::lccsd_iterations() {
                        R_iajb_spin[0].size() + R_iajb_spin[1].size() + R_iajb_spin[2].size());
         R_vecs.insert(R_vecs.end(), R_ia_spin[0].begin(), R_ia_spin[0].end());
         R_vecs.insert(R_vecs.end(), R_ia_spin[1].begin(), R_ia_spin[1].end());
+        if (schur_)
+            for (int ds = 0; ds < 3; ++ds) lift_doubles(T_iajb_spin_[ds], T_iajb_large_spin_[ds], ds);
         for (int ds = 0; ds < 3; ++ds) {
             for (int ij = 0; ij < n_lmo_pairs; ++ij) {
                 const auto [i, j] = ij_to_i_j_[ij];
                 if (i_j_to_ij_strong_[i][j] == -1) continue;
-                T_vecs.push_back(T_iajb_spin_[ds][ij]);
+                T_vecs.push_back(schur_ ? T_iajb_large_spin_[ds][ij] : T_iajb_spin_[ds][ij]);
                 R_vecs.push_back(R_iajb_spin[ds][ij]);
             }
         }
@@ -5962,6 +6324,9 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         diis.extrapolate(T_vecs_flat.get());
 
         copy_flat_mats(T_vecs_flat, T_vecs);
+
+        if (schur_)
+            for (int ds = 0; ds < 3; ++ds) project_doubles(T_iajb_large_spin_[ds], T_iajb_spin_[ds]);
 
         // DIIS combines flattened matrices without knowing the ROHF masks.
         // Reimpose them so invalid SOMO amplitudes cannot leak back in.
@@ -5995,6 +6360,10 @@ void RO_DLPNOCCSD::lccsd_iterations() {
                 const int ds = static_cast<int>(double_sigma);
                 const int s1 = static_cast<int>(sigma1), s2 = static_cast<int>(sigma2);
 
+                if (schur_) {
+                    e_ij += large_pair_energy(ij, T_iajb_large_spin_[ds][ij], T_ia_spin_[s1][i], T_ia_spin_[s2][j], ds);
+                    continue;
+                }
                 auto S_ij_ii_s1 = spin_pno_overlap(ij, ii, sigma1);
                 auto S_ij_jj_s2 = spin_pno_overlap(ij, jj, sigma2);
                 auto T_i = linalg::doublet(S_ij_ii_s1, T_ia_spin_[s1][i]);

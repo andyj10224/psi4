@@ -178,6 +178,7 @@ void DLPNO::common_init() {
     T_CUT_DO_ = options_.get_double("T_CUT_DO");
     T_CUT_MKN_ = options_.get_double("T_CUT_MKN");
     T_CUT_PAIRS_ = options_.get_double("T_CUT_PAIRS");
+    schur_ = options_.get_bool("DLPNO_SCHUR");
     T_CUT_PAIRS_MP2_ = options_.get_double("T_CUT_PAIRS_MP2");
     T_CUT_PRE_ = options_.get_double("T_CUT_PRE");
 
@@ -323,14 +324,14 @@ void DLPNO::common_init() {
         if (!PNO_CONVERGENCE_changed && !T_DIAG_SCALE_changed) T_CUT_PNO_DIAG_SCALE_ = 3e-2;
         if (!PNO_CONVERGENCE_changed && !T_CUT_MKN_changed) T_CUT_MKN_ = 1e-4;
 
-        // Post-CCSD(T) methods do not retain a separate weak-pair category. Honor an
+        // By default, post-CCSD(T) methods do not retain a separate weak-pair category. Honor an
         // explicitly requested pair cutoff, but otherwise use the method default and
         // collapse the MP2 screening boundary onto the same value.
         if (!PNO_CONVERGENCE_changed && !T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1.0e-8;
-        T_CUT_PAIRS_MP2_ = T_CUT_PAIRS_;
+        if (!schur_) T_CUT_PAIRS_MP2_ = T_CUT_PAIRS_;
     }
 
-    if (!post_ccsd_t && !options_["T_CUT_PAIRS_MP2"].has_changed()) {
+    if ((!post_ccsd_t || schur_) && !options_["T_CUT_PAIRS_MP2"].has_changed()) {
         T_CUT_PAIRS_MP2_ = std::min(1.0e-6, T_CUT_PAIRS_ * 0.1);
     }
 
@@ -1351,6 +1352,12 @@ void DLPNO::compute_dipole_ints() {
         R_i.push_back(Vector3(lmo_lmo_dipx->get(i, i), lmo_lmo_dipy->get(i, i), lmo_lmo_dipz->get(i, i)));
     }
 
+    if (schur_) {
+        X_dipole_.resize(ndipole_occ);
+        mu_dipole_.resize(ndipole_occ);
+        dipole_paos_.resize(ndipole_occ);
+        dipole_centers_ = std::make_shared<Matrix>(ndipole_occ, 3);
+    }
     const double T_CUT_DO_PRE = options_.get_double("T_CUT_DO_PRE");
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < ndipole_occ; ++i) {
@@ -1385,8 +1392,25 @@ void DLPNO::compute_dipole_ints() {
                 Vector3(lmo_pao_dipx_i->get(0, u), lmo_pao_dipy_i->get(0, u), lmo_pao_dipz_i->get(0, u)));
         }
         lmo_pao_e[i] = e_pao_i;
+        if (schur_) {
+            X_dipole_[i] = X_pao_i;
+            dipole_paos_[i] = std::move(pao_inds);
+            mu_dipole_[i] = std::make_shared<Matrix>(npao_i, 3);
+            for (int d = 0; d < 3; ++d) {
+                dipole_centers_->set(i, d, R_i[i][d]);
+                for (int a = 0; a < npao_i; ++a) mu_dipole_[i]->set(a, d, lmo_pao_dr[i][a][d]);
+            }
+        }
     }
 
+    if (schur_) {
+        eps_dipole_ = lmo_pao_e;
+        fock_neighbors_.assign(naocc, {});
+        const double cutoff = options_.get_double("F_CUT");
+        for (int i = 0; i < naocc; ++i)
+            for (int k = 0; k < naocc; ++k)
+                if (i != k && std::fabs(F_lmo_->get(i, k)) > cutoff) fock_neighbors_[i].push_back(k);
+    }
     dipole_pair_e_ = std::make_shared<Matrix>("Dipole SC MP2 Energies", naocc, naocc);
     dipole_pair_e_bound_ = std::make_shared<Matrix>("Parallel Dipole SC MP2 Energies", naocc, naocc);
 
