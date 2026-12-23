@@ -50,8 +50,8 @@ SharedWavefunction dlpno(SharedWavefunction ref_wfn, Options& options) {
     const bool open_shell = reference == "ROHF" || reference == "UHF";
     if (options.get_bool("DLPNO_DO_ONEPDM") && reference != "RHF")
         throw PSIEXCEPTION("DLPNO OPDM requires RHF.");
-    if (lambda && energy_rank != 2)
-        throw PSIEXCEPTION("DLPNO Lambda requires CCSD or CCSD(T).");
+    if (lambda && energy_rank != 2 && (algorithm != "CCSDT" || options.get_bool("DLPNO_DO_ONEPDM")))
+        throw PSIEXCEPTION("DLPNO Lambda requires CCSD, CCSD(T) or CCSDT. CCSDT OPDM is unavailable.");
     if (open_shell && (orbital_rank > 3 || energy_rank > 3))
         throw PSIEXCEPTION("DLPNO-CCSDTQ and BCCDTQ orbitals require RHF.");
 

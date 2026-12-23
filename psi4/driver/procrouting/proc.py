@@ -4631,8 +4631,8 @@ def _validate_dlpno_reference(method, reference, do_lambda=False):
     """Reject unsupported combinations before constructing the SCF reference."""
     algorithm = method["algorithm"]
     orbital_level = method["reference_orbitals"]
-    if do_lambda and algorithm not in {"CCSD", "CCSD(T)"}:
-        raise ValidationError("DLPNO Lambda requires CCSD or CCSD(T).")
+    if do_lambda and algorithm not in {"CCSD", "CCSD(T)", "CCSDT"}:
+        raise ValidationError("DLPNO Lambda requires CCSD, CCSD(T) or CCSDT.")
     if reference == "RHF":
         return
     # UHF is transformed to quasi-restricted orbitals before entering the ROHF solver.
@@ -4677,7 +4677,7 @@ def run_dlpno(name, **kwargs):
         if do_onepdm and core.get_global_option("REFERENCE") != "RHF":
             raise ValidationError("DLPNO OPDM requires RHF.")
         do_lambda = method.get("use_lambda", False) or do_onepdm
-        if method["algorithm"] == "CCSD":
+        if method["algorithm"] in {"CCSD", "CCSDT"}:
             do_lambda = do_lambda or core.get_option("DLPNO", "DLPNO_DO_LAMBDA")
         _validate_dlpno_reference(method, core.get_global_option("REFERENCE"), do_lambda)
         core.set_local_option("DLPNO", "DLPNO_REFERENCE_ORBITALS", method["reference_orbitals"])

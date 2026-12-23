@@ -1011,7 +1011,7 @@ external MP2 complement. Only the retained strong-pair correction to the
 left doubles is lifted. The RHF MP2 adjoint and screened-source diagnostics
 above do not apply to ROHF.
 
-For RHF and ROHF Brueckner calculations, |dlpno__dlpno_brueckner_lambda1|
+For CCSD Lambda on RHF and ROHF Brueckner references, |dlpno__dlpno_brueckner_lambda1|
 defaults to true. Set it to false to reproduce the Lambda2-only ansatz.
 The output identifies the left amplitudes used in the solve. The Lambda2-only
 path omits the Lambda1 intermediates and excludes the zero singles from DIIS.
@@ -1060,6 +1060,68 @@ With this option enabled, a closed-shell ``energy('dlpno-bccd(at)')`` or
 Subtract each increment from its own total to recover the corresponding
 uncorrected energy in the same domains. The option also supports ordinary
 ROHF triples. Higher-rank methods retain their separate TNO correction.
+
+**Iterative CCSDT Lambda**
+
+To solve for the left amplitudes on the converged RHF or ROHF CCSDT
+reference, use a build with Einsums 2.0 and request
+
+.. code-block:: python
+
+   psi4.set_options({"dlpno_do_lambda": True})
+   energy, wfn = psi4.energy("dlpno-ccsdt", return_wfn=True)
+
+The same option works with ``dlpno-bccdt`` after orbital convergence.
+The initial (T) calculation remains an ordinary right-hand calculation.
+All three left ranks are active even on Brueckner orbitals.
+The returned energy is the right-hand CCSDT energy.
+The CCSDT solver does not provide a density matrix or a Lambda-based
+quadruples correction.
+
+Extend the fixed-domain CCSD Lagrangian [Toth:2026:7667]_ with the
+triples terms of [Jiang:2025:2386]_, Eqs. 80, 87--90 and 99--110.
+Write :math:`L_r` for the multiplier including its metric weight.
+With :math:`R_3=W+V` and :math:`\Delta R_r=R_r^{\rm CCSDT}-R_r^{\rm CCSD}`,
+the additional equations are
+
+.. math::
+
+   \begin{aligned}
+   \Delta\mathcal L &= L_1\cdot\Delta R_1 + L_2:\Delta R_2 + L_3:R_3, \\
+   \Delta Z_1 &= (\partial_1\Delta R_2)^T L_2 + (\partial_1 R_3)^T L_3, \\
+   \Delta Z_2 &= (\partial_2 R_3)^T L_3, \\
+   Z_3 &= (\partial_3\Delta R_1)^T L_1 + (\partial_3\Delta R_2)^T L_2
+            + (\partial_3 R_3)^T L_3 .
+   \end{aligned}
+
+Here :math:`\partial_r=\partial/\partial T_r`. The singles correction
+depends only on triples. The doubles correction also depends on singles
+through the dressed occupied--virtual Fock, OVVV and OOOV blocks.
+Both factors of :math:`T_2\rho` contribute to the doubles derivative.
+The implementation contracts the derivatives of :math:`\rho` and
+:math:`\chi` with local densities, following the factorization in
+D. A. Matthews, University of Texas at Austin Ph.D. dissertation (2014),
+Appendix B, Eqs. B.1--B.5. It reverses each projection in place in the
+contraction sequence, since products of truncated overlaps need not
+equal direct overlaps.
+
+RHF uses ordered pairs with weight 1/2 and the same redundant-triples
+projection as the right equations. ROHF uses the spatial AAA, AAB, BBA
+and BBB blocks with the right-hand SOMO restrictions. The stored unique
+triplet duals absorb weights 1/6 for AAA and BBB or 1/2 for AAB and BBA.
+The common DIIS history is packed in bounded chunks. Its storage still
+grows with the total number of retained triples elements. The separately
+printed Lambda3 estimate excludes thread-local workspaces, DIIS packing
+and the resident right-hand solution. Domain selection, discarded spaces
+and the external Schur Level I amplitudes remain fixed.
+
+The largest block RMS at each rank is available as
+``DLPNO LAMBDA1 MAX RMS``, ``DLPNO LAMBDA2 MAX RMS`` and
+``DLPNO LAMBDA3 MAX RMS``. All must satisfy |dlpno__r_convergence|.
+The change in ``DLPNO CCSDT LAMBDA PSEUDOENERGY`` must also satisfy
+|dlpno__e_convergence|. This diagnostic is excluded from the total energy.
+
+**Brueckner orbital references**
 
 The orbital reference is selected independently of the final energy with
 |dlpno__dlpno_reference_orbitals|: ``HF`` (default), ``BCCD``, ``BCCDT``, or
