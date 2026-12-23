@@ -59,7 +59,6 @@
 #endif
 
 namespace psi {
-class Localizer;
 namespace dlpno {
 
 enum class DLPNOMethod { MP2, CCSD, CCSD_T, CCSDT, CCSDT_Q, CCSDTQ };
@@ -404,7 +403,6 @@ class DLPNO : public Wavefunction {
     /// Rebuilds the active occupied orbitals from an accumulated rotation in a fixed reference frame
     void brueckner_rotation(const SharedMatrix &C_brueckner_ref, const SharedMatrix &kappa_total);
 
-    void configure_matrix_localizer(Localizer& localizer);
     /// recanonicalize LMOs after Brueckner rotation
     void lmo_canonicalize();
 

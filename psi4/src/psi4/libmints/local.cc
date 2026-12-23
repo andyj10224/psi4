@@ -91,7 +91,6 @@ void Localizer::common_init() {
     maxiter_ = 50;
     use_augmented_hessian_ = true;
     augmented_hessian_start_ = 3;
-    augmented_hessian_max_rotations_ = 2048;
     augmented_hessian_max_subspace_ = 20;
     augmented_hessian_trust_radius_ = 0.25;
     saddle_tolerance_ = 1.0E-8;
@@ -108,8 +107,6 @@ void Localizer::configure(Options& options) {
     if (options.exists("LOCAL_USE_AUGMENTED_HESSIAN"))
         set_use_augmented_hessian(options.get_bool("LOCAL_USE_AUGMENTED_HESSIAN"));
     if (options.exists("LOCAL_AH_START")) set_augmented_hessian_start(options.get_int("LOCAL_AH_START"));
-    if (options.exists("LOCAL_AH_MAX_ROTATIONS"))
-        set_augmented_hessian_max_rotations(options.get_int("LOCAL_AH_MAX_ROTATIONS"));
     if (options.exists("LOCAL_AH_MAX_SUBSPACE"))
         set_augmented_hessian_max_subspace(options.get_int("LOCAL_AH_MAX_SUBSPACE"));
     if (options.exists("LOCAL_AH_TRUST_RADIUS"))
@@ -218,12 +215,13 @@ struct LocalizationPair {
 };
 
 struct LocalizationDiagnostics {
+    std::vector<double> hessian_diagonal;
     std::vector<double> gradient;
     double max_gradient = 0.0;
     double max_pair_gain = 0.0;
 };
 
-double localization_objective(const std::vector<std::shared_ptr<Matrix>>& operators, int power) {
+double localization_objective(const std::vector<SharedMatrix>& operators, int power) {
     if (operators.empty()) return 0.0;
     const int nmo = operators.front()->nrow();
     double value = 0.0;
@@ -256,7 +254,7 @@ std::vector<int> localization_ranges(int nmo, const std::vector<int>& requested_
 std::vector<LocalizationPair> localization_pairs(int nmo, const std::vector<int>& requested_ranges = {}) {
     const auto ranges = localization_ranges(nmo, requested_ranges);
     std::vector<LocalizationPair> pairs;
-    pairs.reserve(nmo * (nmo - 1) / 2);
+    pairs.reserve(static_cast<size_t>(nmo) * (nmo - 1) / 2);
     for (size_t block = 0; block + 1 < ranges.size(); ++block) {
         for (int i = ranges[block]; i < ranges[block + 1] - 1; ++i) {
             for (int j = i + 1; j < ranges[block + 1]; ++j) pairs.push_back({i, j});
@@ -265,29 +263,14 @@ std::vector<LocalizationPair> localization_pairs(int nmo, const std::vector<int>
     return pairs;
 }
 
-double localization_pair_objective(const std::vector<std::shared_ptr<Matrix>>& operators, int i, int j,
-                                   double theta, int power) {
-    const double cc = std::cos(theta);
-    const double ss = std::sin(theta);
-    double value = 0.0;
-    for (const auto& op : operators) {
-        double** Ap = op->pointer();
-        const double Aii = Ap[i][i];
-        const double Ajj = Ap[j][j];
-        const double Aij = Ap[i][j];
-        const double rotated_i = cc * cc * Aii + 2.0 * cc * ss * Aij + ss * ss * Ajj;
-        const double rotated_j = ss * ss * Aii - 2.0 * cc * ss * Aij + cc * cc * Ajj;
-        value += std::pow(rotated_i, power) + std::pow(rotated_j, power);
-    }
-    return value;
-}
-
 struct LocalizationJacobiStep {
+    double gradient = 0.0;
+    double curvature = 0.0;
     double theta = 0.0;
     double gain = 0.0;
 };
 
-LocalizationJacobiStep localization_jacobi_step(const std::vector<std::shared_ptr<Matrix>>& operators, int i, int j,
+LocalizationJacobiStep localization_jacobi_step(const std::vector<SharedMatrix>& operators, int i, int j,
                                                  int power) {
     LocalizationJacobiStep result;
     if (power == 2) {
@@ -304,8 +287,14 @@ LocalizationJacobiStep localization_jacobi_step(const std::vector<std::shared_pt
         }
         const double Hd = a - b;
         const double Ho = 2.0 * c;
+        // g_ij = 4 sum_K (Aii - Ajj) Aij, H_ij,ij = -4 Hd.
+        result.gradient = Ho;
+        result.curvature = -4.0 * Hd;
         result.theta = 0.25 * std::atan2(Ho, Hd);
-        result.gain = 0.25 * (std::hypot(Hd, Ho) - Hd);
+        // Rationalize (hypot(Hd, Ho) - Hd) / 4 near a maximum. The gain is
+        // quadratic in the gradient and can be much smaller than epsilon * metric.
+        const double radius = std::hypot(Hd, Ho);
+        result.gain = 0.25 * (Hd > 0.0 ? Ho * (Ho / (radius + Hd)) : radius - Hd);
         return result;
     }
 
@@ -327,11 +316,24 @@ LocalizationJacobiStep localization_jacobi_step(const std::vector<std::shared_pt
                  Qii2 * Qii * Qjj + Qii * Qjj2 * Qjj;
         Bcoef += 4.0 * Qij * (Qii2 * Qii - Qjj2 * Qjj);
     }
+    // g_ij = 8 sum_K Qij (Qii^3 - Qjj^3), H_ij,ij = 8 Acoef.
+    result.gradient = 2.0 * Bcoef;
+    result.curvature = 8.0 * Acoef;
     const double proposal = 0.25 * std::atan2(Bcoef, -Acoef);
-    const double old_value = localization_pair_objective(operators, i, j, 0.0, power);
     const double quarter_pi = 0.25 * std::acos(-1.0);
-    for (double theta : {proposal, -proposal, proposal + quarter_pi, -proposal + quarter_pi}) {
-        const double gain = localization_pair_objective(operators, i, j, theta, power) - old_value;
+    for (const double theta : {proposal, -proposal, proposal + quarter_pi, -proposal + quarter_pi}) {
+        const double cc = std::cos(theta);
+        const double ss = std::sin(theta);
+        double gain = 0.0;
+        for (const auto& op : operators) {
+            const auto Q = op->pointer();
+            const double a = Q[i][i], b = Q[j][j];
+            // Q'ii = a + dq, Q'jj = b - dq. Evaluate
+            // (a + dq)^4 + (b - dq)^4 - a^4 - b^4 without subtracting two large objectives.
+            const double dq = ss * (2.0 * cc * Q[i][j] + ss * (b - a));
+            gain += dq * (4.0 * (a - b) * (a * a + a * b + b * b) +
+                          dq * (6.0 * (a * a + b * b) + dq * (4.0 * (a - b) + 2.0 * dq)));
+        }
         if (gain > result.gain) {
             result.theta = theta;
             result.gain = gain;
@@ -340,38 +342,27 @@ LocalizationJacobiStep localization_jacobi_step(const std::vector<std::shared_pt
     return result;
 }
 
-LocalizationDiagnostics localization_diagnostics(const std::vector<std::shared_ptr<Matrix>>& operators,
+LocalizationDiagnostics localization_diagnostics(const std::vector<SharedMatrix>& operators,
                                                    const std::vector<LocalizationPair>& pairs, int power) {
     LocalizationDiagnostics result;
-    result.gradient.assign(pairs.size(), 0.0);
-
-    for (size_t pq = 0; pq < pairs.size(); ++pq) {
-        const int i = pairs[pq].i;
-        const int j = pairs[pq].j;
-        double gradient = 0.0;
-        if (power == 2) {
-            double cross = 0.0;
-            for (const auto& op : operators) {
-                double** Ap = op->pointer();
-                cross += (Ap[i][i] - Ap[j][j]) * (2.0 * Ap[i][j]);
-            }
-            gradient = 2.0 * cross;
-        } else {
-            for (const auto& op : operators) {
-                double** Ap = op->pointer();
-                gradient += 8.0 * Ap[i][j] *
-                            (Ap[i][i] * Ap[i][i] * Ap[i][i] - Ap[j][j] * Ap[j][j] * Ap[j][j]);
-            }
-        }
-        result.gradient[pq] = gradient;
-        result.max_gradient = std::max(result.max_gradient, std::fabs(gradient));
-        result.max_pair_gain =
-            std::max(result.max_pair_gain, localization_jacobi_step(operators, i, j, power).gain);
+    result.gradient.resize(pairs.size());
+    result.hessian_diagonal.resize(pairs.size());
+    double max_gradient = 0.0, max_pair_gain = 0.0;
+#pragma omp parallel for reduction(max : max_gradient, max_pair_gain) if(pairs.size() > 256)
+    for (int pq = 0; pq < static_cast<int>(pairs.size()); ++pq) {
+        const auto& [i, j] = pairs[pq];
+        const auto step = localization_jacobi_step(operators, i, j, power);
+        result.gradient[pq] = step.gradient;
+        result.hessian_diagonal[pq] = step.curvature;
+        max_gradient = std::max(max_gradient, std::fabs(step.gradient));
+        max_pair_gain = std::max(max_pair_gain, step.gain);
     }
+    result.max_gradient = max_gradient;
+    result.max_pair_gain = max_pair_gain;
     return result;
 }
 
-void apply_jacobi_rotation(std::vector<std::shared_ptr<Matrix>>& operators, const std::shared_ptr<Matrix>& U, int i,
+void apply_jacobi_rotation(std::vector<SharedMatrix>& operators, const std::shared_ptr<Matrix>& U, int i,
                            int j, double theta) {
     const int nmo = U->nrow();
     const double cc = std::cos(theta);
@@ -385,60 +376,6 @@ void apply_jacobi_rotation(std::vector<std::shared_ptr<Matrix>>& operators, cons
     // Store the direct input-MO -> localized-MO transformation: U <- U R.
     double** Up = U->pointer();
     C_DROT(nmo, &Up[0][i], nmo, &Up[0][j], nmo, cc, ss);
-}
-
-double operator_rotation_derivative(const std::shared_ptr<Matrix>& op, int p, int q,
-                                    const LocalizationPair& direction) {
-    const int k = direction.i;
-    const int l = direction.j;
-    double value = 0.0;
-    // dA/dx = A K - K A for K_kl = -1 and K_lk = +1.
-    if (q == k) value += op->get(p, l);
-    if (q == l) value -= op->get(p, k);
-    if (p == k) value += op->get(l, q);
-    if (p == l) value -= op->get(k, q);
-    return value;
-}
-
-double gradient_derivative(const std::vector<std::shared_ptr<Matrix>>& operators,
-                           const LocalizationPair& gradient_pair, const LocalizationPair& direction, int power) {
-    const int i = gradient_pair.i;
-    const int j = gradient_pair.j;
-    double value = 0.0;
-    for (const auto& op : operators) {
-        const double Aii = op->get(i, i);
-        const double Ajj = op->get(j, j);
-        const double Aij = op->get(i, j);
-        const double dAii = operator_rotation_derivative(op, i, i, direction);
-        const double dAjj = operator_rotation_derivative(op, j, j, direction);
-        const double dAij = operator_rotation_derivative(op, i, j, direction);
-        if (power == 2) {
-            value += 4.0 * ((dAii - dAjj) * Aij + (Aii - Ajj) * dAij);
-        } else {
-            value += 8.0 *
-                     (dAij * (Aii * Aii * Aii - Ajj * Ajj * Ajj) +
-                      3.0 * Aij * (Aii * Aii * dAii - Ajj * Ajj * dAjj));
-        }
-    }
-    return value;
-}
-
-std::shared_ptr<Matrix> localization_hessian(const std::vector<std::shared_ptr<Matrix>>& operators,
-                                             const std::vector<LocalizationPair>& pairs, int power) {
-    const int nrot = pairs.size();
-    auto H = std::make_shared<Matrix>("Localization Hessian", nrot, nrot);
-    for (int pq = 0; pq < nrot; ++pq) {
-        for (int rs = 0; rs <= pq; ++rs) {
-            // The derivative of the coordinate gradient is not symmetric away from the
-            // expansion point because finite rotations do not commute.  The symmetric
-            // exponential-coordinate Hessian is its Jordan symmetrization.
-            const double value = 0.5 * (gradient_derivative(operators, pairs[pq], pairs[rs], power) +
-                                        gradient_derivative(operators, pairs[rs], pairs[pq], power));
-            H->set(pq, rs, value);
-            H->set(rs, pq, value);
-        }
-    }
-    return H;
 }
 
 std::shared_ptr<Matrix> localization_generator(const std::vector<LocalizationPair>& pairs,
@@ -459,123 +396,45 @@ std::shared_ptr<Matrix> localization_rotation(const std::vector<LocalizationPair
     return R;
 }
 
-struct AugmentedHessianResult {
-    bool accepted = false;
-    bool stable = false;
-    double largest_curvature = 0.0;
-    double step_norm = 0.0;
-};
-
-AugmentedHessianResult augmented_hessian_step(std::vector<std::shared_ptr<Matrix>>& operators,
-                                              std::shared_ptr<Matrix>& U,
-                                              const std::vector<LocalizationPair>& pairs,
-                                              const LocalizationDiagnostics& diagnostics, double objective,
-                                              int power, double saddle_tolerance, double& trust_radius, int debug) {
-    // The dense second-order model follows the robust-optimization motivation
-    // of Clement, Wang, and Valeev, JCTC 2021, doi:10.1021/acs.jctc.1c00238.
-    // Here an augmented-Hessian root replaces a quasi-Newton step so positive
-    // curvature is available explicitly for saddle-point control.
-    AugmentedHessianResult result;
-    const int nrot = pairs.size();
-    if (nrot == 0) {
-        result.stable = true;
-        return result;
+// The derivative of the moving-frame gradient is not symmetric away from a
+// stationary point because finite rotations do not commute. The Levi-Civita
+// connection gives its Jordan symmetrization in exponential coordinates.
+// G_ij = -g_ij / 2, G_ji = g_ij / 2, so [G,K] = G K - (G K)^T.
+void add_localization_connection(const SharedMatrix& G, const SharedMatrix& K,
+                                 const std::vector<LocalizationPair>& pairs, std::vector<double>& product) {
+    const auto GK = linalg::doublet(G, K);
+    for (size_t pq = 0; pq < pairs.size(); ++pq) {
+        const auto& [i, j] = pairs[pq];
+        product[pq] += (*GK)(i, j) - (*GK)(j, i);
     }
+}
 
-    auto H = localization_hessian(operators, pairs, power);
-    auto Hwork = H->clone();
-    auto Hvectors = std::make_shared<Matrix>("Localization Hessian eigenvectors", nrot, nrot);
-    auto Hvalues = std::make_shared<Vector>("Localization Hessian eigenvalues", nrot);
-    Hwork->diagonalize(*Hvectors, *Hvalues, descending);
-    result.largest_curvature = Hvalues->get(0);
-    const double scaled_saddle_tolerance = saddle_tolerance * std::max(1.0, std::fabs(objective));
-    result.stable = result.largest_curvature <= scaled_saddle_tolerance;
-
-    std::vector<double> step(nrot, 0.0);
-    const bool stationary = diagnostics.max_gradient < std::sqrt(std::numeric_limits<double>::epsilon());
-    if (stationary && !result.stable) {
-        // A stationary point with positive curvature is a minimum/saddle of the
-        // maximization functional.  Follow the most positive Hessian mode away
-        // from it; both signs are tested below.
-        for (int pq = 0; pq < nrot; ++pq) step[pq] = Hvectors->get(pq, 0);
-    } else if (!stationary) {
-        auto AH = std::make_shared<Matrix>("Localization augmented Hessian", nrot + 1, nrot + 1);
-        for (int pq = 0; pq < nrot; ++pq) {
-            AH->set(0, pq + 1, diagnostics.gradient[pq]);
-            AH->set(pq + 1, 0, diagnostics.gradient[pq]);
-            for (int rs = 0; rs < nrot; ++rs) AH->set(pq + 1, rs + 1, H->get(pq, rs));
-        }
-        auto AHvectors = std::make_shared<Matrix>("Localization augmented-Hessian eigenvectors", nrot + 1,
-                                                  nrot + 1);
-        auto AHvalues = std::make_shared<Vector>("Localization augmented-Hessian eigenvalues", nrot + 1);
-        AH->diagonalize(*AHvectors, *AHvalues, descending);
-        const double reference_component = AHvectors->get(0, 0);
-        if (std::fabs(reference_component) > 1.0E-10) {
-            for (int pq = 0; pq < nrot; ++pq) step[pq] = AHvectors->get(pq + 1, 0) / reference_component;
-        } else {
-            // The selected root has become a pure curvature mode.  It is still
-            // a useful saddle-escape direction, but it cannot be projectively
-            // normalized by the augmented-Hessian reference component.
-            for (int pq = 0; pq < nrot; ++pq) step[pq] = Hvectors->get(pq, 0);
-        }
-    } else {
-        return result;
-    }
-
-    double norm = std::sqrt(std::inner_product(step.begin(), step.end(), step.begin(), 0.0));
-    if (!std::isfinite(norm) || norm < std::numeric_limits<double>::epsilon()) return result;
-    if (norm > trust_radius) {
-        const double scale = trust_radius / norm;
-        for (double& value : step) value *= scale;
-        norm = trust_radius;
-    }
-
-    const int nmo = U->nrow();
-    const double acceptance_tolerance = 64.0 * std::numeric_limits<double>::epsilon() *
-                                        std::max(1.0, std::fabs(objective));
-    double best_objective = objective;
-    std::vector<std::shared_ptr<Matrix>> best_operators;
-    std::shared_ptr<Matrix> best_U;
-    double accepted_scale = 0.0;
-
-    // A compact trust-region line search makes the initial implementation safe:
-    // only rotations that increase the actual localization functional are kept.
-    for (int trial = 0; trial < 8 && !result.accepted; ++trial) {
-        const double line_scale = std::ldexp(1.0, -trial);
-        for (double sign : {1.0, -1.0}) {
-            auto R = localization_rotation(pairs, step, sign * line_scale, nmo);
-            std::vector<std::shared_ptr<Matrix>> trial_operators;
-            trial_operators.reserve(operators.size());
-            for (const auto& op : operators)
-                trial_operators.push_back(linalg::triplet(R, op, R, true, false, false));
-            const double trial_objective = localization_objective(trial_operators, power);
-            if (trial_objective > best_objective + acceptance_tolerance) {
-                best_objective = trial_objective;
-                best_operators = std::move(trial_operators);
-                best_U = linalg::doublet(U, R, false, false);
-                accepted_scale = line_scale;
-                result.accepted = true;
+// Apply the exact Boys/PM/IBO Hessian without forming a rotation-by-rotation matrix.
+std::vector<double> localization_hessian_product(const std::vector<SharedMatrix>& operators,
+                                                 const std::vector<LocalizationPair>& pairs, int power,
+                                                 const SharedMatrix& G, const std::vector<double>& direction) {
+    const auto K = localization_generator(pairs, direction, 1.0, G->nrow());
+    std::vector<double> product(pairs.size(), 0.0);
+    for (const auto& op : operators) {
+        // dA/dx = A K - K A for K_kl = -1 and K_lk = +1.
+        // A is symmetric, so dA = A K + (A K)^T for an arbitrary direction K.
+        const auto AK = linalg::doublet(op, K);
+        const auto A = op->pointer();
+        const auto B = AK->pointer();
+        for (size_t pq = 0; pq < pairs.size(); ++pq) {
+            const auto& [i, j] = pairs[pq];
+            const double Aii = A[i][i], Ajj = A[j][j], Aij = A[i][j];
+            const double dAii = 2.0 * B[i][i], dAjj = 2.0 * B[j][j], dAij = B[i][j] + B[j][i];
+            if (power == 2) {
+                product[pq] += 4.0 * ((dAii - dAjj) * Aij + (Aii - Ajj) * dAij);
+            } else {
+                product[pq] += 8.0 * (dAij * (Aii * Aii * Aii - Ajj * Ajj * Ajj) +
+                                      3.0 * Aij * (Aii * Aii * dAii - Ajj * Ajj * dAjj));
             }
         }
     }
-
-    if (result.accepted) {
-        operators = std::move(best_operators);
-        U = std::move(best_U);
-        result.step_norm = norm * accepted_scale;
-        if (accepted_scale == 1.0)
-            trust_radius = std::min(0.5, 1.5 * trust_radius);
-        else
-            trust_radius = std::max(1.0E-4, accepted_scale * trust_radius);
-    } else {
-        trust_radius = std::max(1.0E-4, 0.5 * trust_radius);
-    }
-
-    if (debug > 1) {
-        outfile->Printf("    Localization AH: lambda(max) = %11.3E, step = %11.3E, accepted = %s\n",
-                        result.largest_curvature, result.step_norm, result.accepted ? "yes" : "no");
-    }
-    return result;
+    add_localization_connection(G, K, pairs, product);
+    return product;
 }
 
 double localization_vector_dot(const std::vector<double>& left, const std::vector<double>& right) {
@@ -602,6 +461,13 @@ bool append_orthonormal_vector(std::vector<std::vector<double>>& basis, std::vec
     return true;
 }
 
+std::vector<double> deterministic_localization_seed(int dimension, double phase) {
+    std::vector<double> seed(dimension, 0.0);
+    for (int i = 0; i < dimension; ++i)
+        seed[i] = std::sin((i + 1) * (1.0 + phase)) + std::cos((i + 1) * (0.5 + phase));
+    return seed;
+}
+
 struct MatrixFreeEigenpair {
     bool converged = false;
     double eigenvalue = 0.0;
@@ -610,12 +476,19 @@ struct MatrixFreeEigenpair {
     int subspace_dimension = 0;
 };
 
-MatrixFreeEigenpair largest_matrix_free_eigenpair(
-    int dimension, int maximum_subspace, double tolerance,
-    const std::function<std::vector<double>(const std::vector<double>&)>& apply,
-    std::vector<std::vector<double>> seeds) {
+// The second-order model follows the robust-optimization motivation of
+// Clement, Wang, and Valeev, JCTC 2021, doi:10.1021/acs.jctc.1c00238.
+// Use the largest root of [0 g^T; g H] for an AH step and of H alone
+// for a saddle check. Only the Davidson subspace is bounded, never the
+// set of independent orbital rotations.
+MatrixFreeEigenpair localization_root(
+    const std::vector<double>& gradient, bool augmented, int maximum_subspace, double tolerance,
+    const std::function<std::vector<double>(const std::vector<double>&)>& hessian_product,
+    std::vector<double>& curvature_mode, const std::vector<double>& hessian_diagonal = {}) {
     MatrixFreeEigenpair result;
-    if (dimension == 0) {
+    const int nrot = gradient.size();
+    const int dimension = nrot + augmented;
+    if (nrot == 0) {
         result.converged = true;
         return result;
     }
@@ -623,37 +496,52 @@ MatrixFreeEigenpair largest_matrix_free_eigenpair(
     maximum_subspace = std::max(1, std::min(dimension, maximum_subspace));
     std::vector<std::vector<double>> basis;
     basis.reserve(maximum_subspace);
-    for (auto& seed : seeds) {
-        if (static_cast<int>(seed.size()) != dimension)
-            throw PSIEXCEPTION("Localizer: invalid matrix-free augmented-Hessian seed dimension");
-        if (static_cast<int>(basis.size()) == maximum_subspace) break;
-        append_orthonormal_vector(basis, std::move(seed));
-    }
-    if (basis.empty()) {
-        std::vector<double> seed(dimension, 0.0);
-        seed[0] = 1.0;
-        basis.push_back(std::move(seed));
+    if (!augmented && !curvature_mode.empty()) {
+        // Continue an unfinished stability solve from its best Ritz vector.
+        // Reseeding each restart can repeatedly mix nearly degenerate modes.
+        basis.push_back(std::move(curvature_mode));
+    } else {
+        if (augmented) {
+            std::vector<double> reference(dimension, 0.0);
+            reference[0] = 1.0;
+            basis.push_back(std::move(reference));
+        }
+        std::vector<double> tangent(dimension, 0.0);
+        std::copy(gradient.begin(), gradient.end(), tangent.begin() + augmented);
+        append_orthonormal_vector(basis, std::move(tangent));
+        for (const double phase : {0.173, 0.719}) {
+            if (static_cast<int>(basis.size()) == maximum_subspace) break;
+            append_orthonormal_vector(basis, deterministic_localization_seed(dimension, phase));
+        }
     }
 
     std::vector<std::vector<double>> products;
     products.reserve(maximum_subspace);
     int fallback_coordinate = 0;
     const int minimum_subspace = std::min(4, maximum_subspace);
+    auto projected = std::make_shared<Matrix>("Projected localization Hessian", maximum_subspace, maximum_subspace);
 
     while (true) {
         while (products.size() < basis.size()) {
-            auto product = apply(basis[products.size()]);
-            if (static_cast<int>(product.size()) != dimension)
-                throw PSIEXCEPTION("Localizer: invalid matrix-free augmented-Hessian product dimension");
+            const auto& vector = basis[products.size()];
+            std::vector<double> product;
+            if (!augmented) {
+                product = hessian_product(vector);
+            } else if (products.empty()) {
+                // AH (1,0)^T = (0,g)^T.
+                product.resize(dimension);
+                std::copy(gradient.begin(), gradient.end(), product.begin() + 1);
+            } else {
+                // Every subsequent basis vector is orthogonal to the reference.
+                const std::vector<double> tangent(vector.begin() + 1, vector.end());
+                product = hessian_product(tangent);
+                product.insert(product.begin(), localization_vector_dot(gradient, tangent));
+            }
+            const int i = products.size();
             products.push_back(std::move(product));
-        }
-
-        const int nsub = basis.size();
-        auto projected = std::make_shared<Matrix>("Projected localization Hessian", nsub, nsub);
-        for (int i = 0; i < nsub; ++i) {
             for (int j = 0; j <= i; ++j) {
                 // Explicit symmetrization removes roundoff-level asymmetry from
-                // the THC contractions before the small projected solve.
+                // the Hessian contractions before the small projected solve.
                 const double value =
                     0.5 * (localization_vector_dot(basis[i], products[j]) +
                            localization_vector_dot(basis[j], products[i]));
@@ -661,9 +549,11 @@ MatrixFreeEigenpair largest_matrix_free_eigenpair(
                 projected->set(j, i, value);
             }
         }
+        const int nsub = basis.size();
         auto eigenvectors = std::make_shared<Matrix>("Projected localization eigenvectors", nsub, nsub);
         auto eigenvalues = std::make_shared<Vector>("Projected localization eigenvalues", nsub);
-        projected->diagonalize(*eigenvectors, *eigenvalues, descending);
+        const Slice subspace(Dimension(1), eigenvectors->rowspi());
+        projected->get_block(subspace)->diagonalize(*eigenvectors, *eigenvalues, descending);
 
         result.eigenvalue = eigenvalues->get(0);
         result.eigenvector.assign(dimension, 0.0);
@@ -681,8 +571,28 @@ MatrixFreeEigenpair largest_matrix_free_eigenpair(
         result.residual_norm = localization_vector_norm(residual);
         result.subspace_dimension = nsub;
         result.converged = result.residual_norm <= tolerance && nsub >= minimum_subspace;
-        if (result.converged || nsub == maximum_subspace) return result;
+        if (result.converged || nsub == maximum_subspace) {
+            if (augmented) {
+                const double reference = result.eigenvector.front();
+                result.eigenvector.erase(result.eigenvector.begin());
+                // A pure curvature mode cannot be projectively normalized.
+                // It is still a useful saddle-escape direction.
+                if (std::fabs(reference) > 1.0E-10)
+                    for (double& amplitude : result.eigenvector) amplitude /= reference;
+            } else if (!result.converged) {
+                curvature_mode = result.eigenvector;
+            }
+            return result;
+        }
 
+        // The Jacobi sweep already supplies H_ij,ij. Precondition the Davidson
+        // correction only after testing the unmodified Ritz residual.
+        if (!hessian_diagonal.empty()) {
+            for (int pq = 0; pq < nrot; ++pq) {
+                const double denominator = result.eigenvalue - hessian_diagonal[pq];
+                if (std::fabs(denominator) > 1.e-10) residual[pq + augmented] /= denominator;
+            }
+        }
         if (!append_orthonormal_vector(basis, std::move(residual))) {
             // A collapsed Ritz residual can indicate an invariant subspace that
             // does not yet contain the global largest root.  Add deterministic
@@ -693,19 +603,9 @@ MatrixFreeEigenpair largest_matrix_free_eigenpair(
                 candidate[fallback_coordinate++] = 1.0;
                 added = append_orthonormal_vector(basis, std::move(candidate));
             }
-            if (!added) {
-                result.converged = true;
-                return result;
-            }
+            if (!added) throw PSIEXCEPTION("Localizer: unable to expand the Hessian subspace");
         }
     }
-}
-
-std::vector<double> deterministic_localization_seed(int dimension, double phase) {
-    std::vector<double> seed(dimension, 0.0);
-    for (int i = 0; i < dimension; ++i)
-        seed[i] = std::sin((i + 1) * (1.0 + phase)) + std::cos((i + 1) * (0.5 + phase));
-    return seed;
 }
 
 struct ERTHCState {
@@ -808,26 +708,17 @@ std::vector<double> er_thc_hessian_product(const ERTHCState& state, const std::s
         product[pq] = 4.0 * (d_pppqp[p][q] - d_pppqp[q][p]);
     }
 
-    // The derivative above uses a moving right-invariant orbital frame and is
-    // not symmetric away from a stationary point.  Add the Levi-Civita
-    // connection term to obtain the symmetric exponential-coordinate Hessian.
-    // This is the matrix-free counterpart of the Jordan symmetrization used by
-    // the dense Boys/PM Hessian.
-    auto connection = linalg::doublet(state.orbital_gradient, K, false, false);
-    connection->subtract(linalg::doublet(K, state.orbital_gradient, false, false));
-    double** connectionp = connection->pointer();
-    for (size_t pq = 0; pq < pairs.size(); ++pq)
-        product[pq] += connectionp[pairs[pq].i][pairs[pq].j];
-
+    add_localization_connection(state.orbital_gradient, K, pairs, product);
     return product;
 }
 
 }  // namespace
 
-void Localizer::localize_matrix_objective(std::vector<std::shared_ptr<Matrix>> operators,
+void Localizer::localize_matrix_objective(std::vector<SharedMatrix> operators,
                                           const std::string& label, int power, const std::vector<int>& ranges) {
     const int nmo = C_->ncol();
-    if (gradient_convergence_ <= 0.0 || augmented_hessian_max_rotations_ < 0 ||
+    if (convergence_ <= 0.0 || gradient_convergence_ <= 0.0 || maxiter_ < 1 ||
+        (use_augmented_hessian_ && augmented_hessian_max_subspace_ < 2) ||
         augmented_hessian_trust_radius_ <= 0.0 || saddle_tolerance_ < 0.0)
         throw PSIEXCEPTION("Localizer: invalid convergence or augmented-Hessian control parameter");
     if (power != 2 && power != 4)
@@ -850,13 +741,8 @@ void Localizer::localize_matrix_objective(std::vector<std::shared_ptr<Matrix>> o
 
     const auto blocks = localization_ranges(nmo, ranges);
     const auto pairs = localization_pairs(nmo, blocks);
-    const bool dense_hessian_available = pairs.size() <= static_cast<size_t>(augmented_hessian_max_rotations_);
-    const bool stability_will_be_checked = use_augmented_hessian_ && dense_hessian_available &&
-                                           augmented_hessian_start_ <= maxiter_;
-    if (use_augmented_hessian_ && !dense_hessian_available) {
-        outfile->Printf("    Dense AH stability analysis disabled for %zu rotations (limit %d).\n\n", pairs.size(),
-                        augmented_hessian_max_rotations_);
-    }
+    const bool stability_will_be_checked = use_augmented_hessian_ && augmented_hessian_start_ <= maxiter_;
+    std::vector<double> curvature_mode;
 
     std::mt19937 generator(0);
     std::vector<std::vector<int>> block_orders;
@@ -881,6 +767,7 @@ void Localizer::localize_matrix_objective(std::vector<std::shared_ptr<Matrix>> o
         // Jacobi behavior of the original Boys/PM/IBO implementations.  Each
         // requested range is an independent variational block, so (for
         // example) frozen-core and valence orbitals are never mixed.
+        const double roundoff = 16.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, std::fabs(objective));
         for (auto& order : block_orders) {
             // Use the same portable draw as upstream within each independent orbital block.
             for (int remaining = static_cast<int>(order.size()); remaining > 1; --remaining)
@@ -890,8 +777,11 @@ void Localizer::localize_matrix_objective(std::vector<std::shared_ptr<Matrix>> o
                     const int i = order[p];
                     const int j = order[q];
                     const auto step = localization_jacobi_step(operators, i, j, power);
-                    if (step.gain <=
-                        16.0 * std::numeric_limits<double>::epsilon() * std::max(1.0, objective))
+                    // A resolvable angle can lower |g| even when the total metric rounds to the same value.
+                    // Conversely, preserve the transported Brueckner frame for a flat pair
+                    // whose gradient and gain are both at the numerical noise floor.
+                    if (step.gain <= 0.0 || (step.gain <= roundoff &&
+                                             std::fabs(step.gradient) < std::min(gradient_convergence_, roundoff)))
                         continue;
                     if (debug_ > 3)
                         outfile->Printf(
@@ -904,36 +794,82 @@ void Localizer::localize_matrix_objective(std::vector<std::shared_ptr<Matrix>> o
 
         objective = localization_objective(operators, power);
         diagnostics = localization_diagnostics(operators, pairs, power);
-        double relative_change = std::fabs(objective - old_objective) / std::max(1.0, std::fabs(old_objective));
-
         bool stability_checked = false;
         bool stable = false;
         bool ah_accepted = false;
         double largest_curvature = 0.0;
-        const bool ah_iteration = use_augmented_hessian_ && dense_hessian_available &&
-                                  iter >= std::max(1, augmented_hessian_start_);
-        if (ah_iteration) {
-            stability_checked = true;
-            const auto ah = augmented_hessian_step(operators, U_, pairs, diagnostics, objective, power,
-                                                   saddle_tolerance_, trust_radius, debug_);
-            stable = ah.stable;
-            ah_accepted = ah.accepted;
-            largest_curvature = ah.largest_curvature;
-            if (ah_accepted) {
-                objective = localization_objective(operators, power);
-                diagnostics = localization_diagnostics(operators, pairs, power);
-                relative_change =
-                    std::fabs(objective - old_objective) / std::max(1.0, std::fabs(old_objective));
+        if (stability_will_be_checked && iter >= augmented_hessian_start_) {
+            const bool stationary = diagnostics.max_gradient < gradient_convergence_;
+            const double scale = std::max(1.0, std::fabs(objective));
+            const double curvature_tolerance = saddle_tolerance_ * scale;
+            const double tolerance = 0.1 * (stationary ? curvature_tolerance : gradient_convergence_);
+            const auto G = localization_generator(pairs, diagnostics.gradient, 0.5, nmo);
+            const auto apply_hessian = [&operators, &pairs, power, &G](const std::vector<double>& direction) {
+                return localization_hessian_product(operators, pairs, power, G, direction);
+            };
+            auto root = localization_root(diagnostics.gradient, !stationary, augmented_hessian_max_subspace_,
+                                          std::max(1.e-13, tolerance), apply_hessian, curvature_mode,
+                                          diagnostics.hessian_diagonal);
+            if (debug_ > 1 && stationary)
+                outfile->Printf("    Hessian: largest Ritz value = %11.3E, residual = %11.3E, subspace = %d\n",
+                                root.eigenvalue, root.residual_norm, root.subspace_dimension);
+            stability_checked = stationary && root.converged;
+            largest_curvature = root.eigenvalue;
+            stable = stability_checked && largest_curvature <= curvature_tolerance;
+
+            // A stationary point with positive curvature is a minimum/saddle of the
+            // maximization functional. Follow the most positive mode away from it.
+            if (!stationary || largest_curvature > curvature_tolerance) {
+                curvature_mode.clear();
+                auto& step = root.eigenvector;
+                const double norm = localization_vector_norm(step);
+                if (norm > trust_radius)
+                    for (double& value : step) value *= trust_radius / norm;
+                const double slope = localization_vector_dot(diagnostics.gradient, step);
+                const double sign = slope < 0.0 ? -1.0 : 1.0;
+                const double ah_roundoff = 64.0 * std::numeric_limits<double>::epsilon() * scale;
+                // Trust-region line search on the actual functional. Test both
+                // signs for a saddle. Within roundoff require a smaller gradient.
+                for (int trial = 0; trial < 8 && !ah_accepted; ++trial) {
+                    const double line_scale = std::ldexp(1.0, -trial);
+                    for (const double direction : {sign, -sign}) {
+                        if (!stationary && direction * slope < 0.0) continue;
+                        const auto R = localization_rotation(pairs, step, direction * line_scale, nmo);
+                        std::vector<SharedMatrix> trial_operators(operators.size());
+#pragma omp parallel for if(operators.size() > 8)
+                        for (int atom = 0; atom < static_cast<int>(operators.size()); ++atom)
+                            trial_operators[atom] = linalg::triplet(R, operators[atom], R, true, false, false);
+                        const double trial_objective = localization_objective(trial_operators, power);
+                        const double gain = trial_objective - objective;
+                        if (gain < -ah_roundoff) continue;
+                        auto trial_diagnostics = localization_diagnostics(trial_operators, pairs, power);
+                        if (gain <= ah_roundoff && (stationary || trial_diagnostics.max_gradient >= diagnostics.max_gradient))
+                            continue;
+                        operators = std::move(trial_operators);
+                        diagnostics = std::move(trial_diagnostics);
+                        objective = trial_objective;
+                        U_ = linalg::doublet(U_, R);
+                        ah_accepted = true;
+                        trust_radius = trial == 0 ? std::min(0.5, 1.5 * trust_radius)
+                                                  : std::max(1.e-4, line_scale * trust_radius);
+                        break;
+                    }
+                }
+                if (!ah_accepted) trust_radius = std::max(1.e-4, 0.5 * trust_radius);
+                if (debug_ > 1)
+                    outfile->Printf("    Localization AH: root = %11.3E, residual = %11.3E, accepted = %s\n",
+                                    root.eigenvalue, root.residual_norm, ah_accepted ? "yes" : "no");
             }
         }
 
+        const double relative_change = std::fabs(objective - old_objective) / std::max(1.0, std::fabs(old_objective));
         if (stability_checked) {
             outfile->Printf("    @%-4s %4d %24.16E %14.6E %14.6E %14.6E%s\n", label.c_str(), iter, objective,
                             relative_change, diagnostics.max_gradient, largest_curvature,
                             ah_accepted ? "  AH" : "");
         } else {
-            outfile->Printf("    @%-4s %4d %24.16E %14.6E %14.6E %14s\n", label.c_str(), iter, objective,
-                            relative_change, diagnostics.max_gradient, "-");
+            outfile->Printf("    @%-4s %4d %24.16E %14.6E %14.6E %14s%s\n", label.c_str(), iter, objective,
+                            relative_change, diagnostics.max_gradient, "-", ah_accepted ? "  AH" : "");
         }
 
         const double objective_scale = std::max(1.0, std::fabs(objective));
@@ -955,9 +891,11 @@ void Localizer::localize_matrix_objective(std::vector<std::shared_ptr<Matrix>> o
     if (converged_ && hessian_stable_at_convergence)
         outfile->Printf("    %s Localizer converged to a Hessian-stable maximum.\n\n", label.c_str());
     else if (converged_)
-        outfile->Printf("    %s Localizer converged (dense Hessian stability was not tested).\n\n", label.c_str());
+        outfile->Printf("    %s Localizer converged (Hessian stability was not tested).\n\n", label.c_str());
     else
-        outfile->Printf("    %s Localizer failed to reach a Hessian-stable maximum.\n\n", label.c_str());
+        outfile->Printf("    %s Localizer failed to converge in %d iterations (max |grad| = %.3E, target %.3E, "
+                        "max pair gain = %.3E).\n\n", label.c_str(), maxiter_, diagnostics.max_gradient,
+                        gradient_convergence_, diagnostics.max_pair_gain);
 
     L_ = linalg::doublet(C_, U_, false, false);
 }
@@ -975,6 +913,7 @@ void BoysLocalizer::print_header() const {
     outfile->Printf("    Augmented Hessian     = %11s\n", use_augmented_hessian_ ? "enabled" : "disabled");
     if (use_augmented_hessian_) {
         outfile->Printf("    AH start iteration     = %11d\n", augmented_hessian_start_);
+        outfile->Printf("    AH maximum subspace    = %11d\n", augmented_hessian_max_subspace_);
         outfile->Printf("    AH trust radius        = %11.3E\n", augmented_hessian_trust_radius_);
     }
     outfile->Printf("\n");
@@ -984,12 +923,12 @@ void BoysLocalizer::localize() {
 
     auto factory = std::make_shared<IntegralFactory>(primary_);
     auto dipole = factory->ao_dipole();
-    std::vector<std::shared_ptr<Matrix>> dipole_ao;
+    std::vector<SharedMatrix> dipole_ao;
     for (int xyz = 0; xyz < 3; ++xyz)
         dipole_ao.push_back(std::make_shared<Matrix>("AO dipole", primary_->nbf(), primary_->nbf()));
     dipole->compute(dipole_ao);
 
-    std::vector<std::shared_ptr<Matrix>> dipole_mo;
+    std::vector<SharedMatrix> dipole_mo;
     dipole_mo.reserve(3);
     for (const auto& component : dipole_ao)
         dipole_mo.push_back(linalg::triplet(C_, component, C_, true, false, false));
@@ -1000,7 +939,7 @@ PMLocalizer::PMLocalizer(std::shared_ptr<BasisSet> primary, std::shared_ptr<Matr
     common_init();
 }
 PMLocalizer::PMLocalizer(std::shared_ptr<BasisSet> primary, std::shared_ptr<Matrix> C,
-                         const std::vector<std::shared_ptr<Matrix>>& population_matrices,
+                         const std::vector<SharedMatrix>& population_matrices,
                          const std::string& population_method)
     : Localizer(primary, C), population_method_(population_method) {
     population_matrices_.reserve(population_matrices.size());
@@ -1025,6 +964,7 @@ void PMLocalizer::print_header() const {
     outfile->Printf("    Augmented Hessian     = %11s\n", use_augmented_hessian_ ? "enabled" : "disabled");
     if (use_augmented_hessian_) {
         outfile->Printf("    AH start iteration     = %11d\n", augmented_hessian_start_);
+        outfile->Printf("    AH maximum subspace    = %11d\n", augmented_hessian_max_subspace_);
         outfile->Printf("    AH trust radius        = %11.3E\n", augmented_hessian_trust_radius_);
     }
     outfile->Printf("\n");
@@ -1136,6 +1076,7 @@ void IBOLocalizer::print_header() const {
     outfile->Printf("    Augmented Hessian     = %11s\n", use_augmented_hessian_ ? "enabled" : "disabled");
     if (use_augmented_hessian_) {
         outfile->Printf("    AH start iteration     = %11d\n", augmented_hessian_start_);
+        outfile->Printf("    AH maximum subspace    = %11d\n", augmented_hessian_max_subspace_);
         outfile->Printf("    AH trust radius        = %11.3E\n", augmented_hessian_trust_radius_);
     }
     outfile->Printf("\n");
@@ -1341,7 +1282,8 @@ void ERLocalizer::localize() {
     const int nso = C_->nrow();
     const int nmo = C_->ncol();
     if (convergence_ <= 0.0 || gradient_convergence_ <= 0.0 || maxiter_ < 1 ||
-        augmented_hessian_max_subspace_ < 1 || augmented_hessian_trust_radius_ <= 0.0 || saddle_tolerance_ < 0.0)
+        (use_augmented_hessian_ && augmented_hessian_max_subspace_ < 2) ||
+        augmented_hessian_trust_radius_ <= 0.0 || saddle_tolerance_ < 0.0)
         throw PSIEXCEPTION("ERLocalizer: invalid convergence or augmented-Hessian control parameter");
 
     L_ = C_->clone();
@@ -1361,15 +1303,18 @@ void ERLocalizer::localize() {
         thc_computer->compute_thc_factorization();
         x_ao_ = thc_computer->get_x1();
         Z_ = thc_computer->get_Z();
+        // Only (Z + Z^T)/2 contributes to (x_p^2)^T Z x_p^2. Use that
+        // same symmetric coupling in the gradient and Hessian products.
+        Z_->hermitivitize();
     }
     if (x_ao_->nirrep() != 1 || Z_->nirrep() != 1 || x_ao_->ncol() != nso || Z_->nrow() != Z_->ncol() ||
         Z_->nrow() != x_ao_->nrow())
         throw PSIEXCEPTION("ERLocalizer: inconsistent AO THC factor dimensions");
 
     const auto pairs = localization_pairs(nmo);
-    const int nrot = pairs.size();
     auto x_mo = linalg::doublet(x_ao_, C_, false, false);
     auto state = build_er_thc_state(x_mo, Z_, pairs);
+    std::vector<double> curvature_mode;
     double trust_radius = augmented_hessian_trust_radius_;
     const bool stability_will_be_checked = use_augmented_hessian_ && augmented_hessian_start_ <= maxiter_;
     bool hessian_stable_at_convergence = false;
@@ -1383,23 +1328,13 @@ void ERLocalizer::localize() {
         const double previous_objective = state.objective;
         const double objective_scale = std::max(1.0, std::fabs(state.objective));
         const double eigensolver_tolerance =
-            std::max(1.0E-10, 0.1 * std::max(gradient_convergence_, saddle_tolerance_) * objective_scale);
+            std::max(1.e-13, 0.1 * std::min(gradient_convergence_, saddle_tolerance_ * objective_scale));
         const double scaled_saddle_tolerance = saddle_tolerance_ * objective_scale;
         const bool ah_iteration = use_augmented_hessian_ && iter >= std::max(1, augmented_hessian_start_);
 
         auto apply_hessian = [&state, this, &pairs](const std::vector<double>& direction) {
             return er_thc_hessian_product(state, Z_, pairs, direction);
         };
-        auto largest_curvature = [&]() {
-            std::vector<std::vector<double>> seeds;
-            const double gradient_norm = localization_vector_norm(state.gradient);
-            if (gradient_norm > 1.0E-14) seeds.push_back(state.gradient);
-            seeds.push_back(deterministic_localization_seed(nrot, 0.173));
-            seeds.push_back(deterministic_localization_seed(nrot, 0.719));
-            return largest_matrix_free_eigenpair(nrot, augmented_hessian_max_subspace_, eigensolver_tolerance,
-                                                 apply_hessian, std::move(seeds));
-        };
-
         std::vector<double> step;
         std::string step_label;
         bool stability_checked = false;
@@ -1407,58 +1342,24 @@ void ERLocalizer::localize() {
         double curvature = 0.0;
         MatrixFreeEigenpair curvature_root;
 
-        if (ah_iteration && state.max_gradient < gradient_convergence_) {
-            curvature_root = largest_curvature();
-            stability_checked = curvature_root.converged;
+        if (ah_iteration) {
+            const bool stationary = state.max_gradient < gradient_convergence_;
+            curvature_root = localization_root(state.gradient, !stationary, augmented_hessian_max_subspace_,
+                                               eigensolver_tolerance, apply_hessian, curvature_mode);
+            stability_checked = stationary && curvature_root.converged;
             curvature = curvature_root.eigenvalue;
             stable = stability_checked && curvature <= scaled_saddle_tolerance;
-            if (!stable && !curvature_root.eigenvector.empty()) {
-                // A first-order stationary point with positive curvature is a
-                // saddle/minimum of the maximization functional.  Follow its
-                // most positive mode; the exact-objective search tests its sign.
-                step = curvature_root.eigenvector;
-                step_label = "SADDLE";
+            // A first-order stationary point with positive curvature is a
+            // saddle/minimum of the maximization functional. Follow its
+            // most positive mode; the exact-objective search tests its sign.
+            if (!stationary || curvature > scaled_saddle_tolerance) {
+                curvature_mode.clear();
+                step = std::move(curvature_root.eigenvector);
+                step_label = stationary ? "SADDLE" : "AH";
             }
-        } else if (ah_iteration) {
-            std::vector<std::vector<double>> seeds;
-            std::vector<double> reference_seed(nrot + 1, 0.0);
-            reference_seed[0] = 1.0;
-            seeds.push_back(std::move(reference_seed));
-            std::vector<double> gradient_seed(nrot + 1, 0.0);
-            for (int pq = 0; pq < nrot; ++pq) gradient_seed[pq + 1] = state.gradient[pq];
-            seeds.push_back(std::move(gradient_seed));
-            std::vector<double> curvature_seed(nrot + 1, 0.0);
-            auto tangent_seed = deterministic_localization_seed(nrot, 0.381);
-            for (int pq = 0; pq < nrot; ++pq) curvature_seed[pq + 1] = tangent_seed[pq];
-            seeds.push_back(std::move(curvature_seed));
-
-            auto apply_augmented_hessian = [&apply_hessian, &state, nrot](const std::vector<double>& vector) {
-                std::vector<double> tangent(nrot, 0.0);
-                for (int pq = 0; pq < nrot; ++pq) tangent[pq] = vector[pq + 1];
-                auto hessian_tangent = apply_hessian(tangent);
-                std::vector<double> product(nrot + 1, 0.0);
-                product[0] = localization_vector_dot(state.gradient, tangent);
-                for (int pq = 0; pq < nrot; ++pq)
-                    product[pq + 1] = vector[0] * state.gradient[pq] + hessian_tangent[pq];
-                return product;
-            };
-            const auto ah_root = largest_matrix_free_eigenpair(
-                nrot + 1, augmented_hessian_max_subspace_, eigensolver_tolerance, apply_augmented_hessian,
-                std::move(seeds));
-            if (!ah_root.eigenvector.empty()) {
-                const double reference_component = ah_root.eigenvector[0];
-                step.resize(nrot, 0.0);
-                if (std::fabs(reference_component) > 1.0E-10) {
-                    for (int pq = 0; pq < nrot; ++pq)
-                        step[pq] = ah_root.eigenvector[pq + 1] / reference_component;
-                } else {
-                    for (int pq = 0; pq < nrot; ++pq) step[pq] = ah_root.eigenvector[pq + 1];
-                }
-                step_label = "AH";
-            }
-            if (debug_ > 1 && !ah_root.converged)
+            if (debug_ > 1 && !curvature_root.converged)
                 outfile->Printf("    ER AH reached subspace %d with residual %11.3E.\n",
-                                ah_root.subspace_dimension, ah_root.residual_norm);
+                                curvature_root.subspace_dimension, curvature_root.residual_norm);
         } else {
             // Safeguarded gradient ascent is retained for startup iterations or
             // when AH is explicitly disabled.  The 1/4 factor reproduces the
@@ -1488,7 +1389,10 @@ void ERLocalizer::localize() {
                     auto rotation = localization_rotation(pairs, step, sign * line_scale, nmo);
                     auto trial_x = linalg::doublet(state.x, rotation, false, false);
                     auto trial_state = build_er_thc_state(trial_x, Z_, pairs);
-                    if (trial_state.objective > state.objective + acceptance_tolerance) {
+                    const double gain = trial_state.objective - state.objective;
+                    if (gain > acceptance_tolerance ||
+                        (std::fabs(gain) <= acceptance_tolerance && sign * directional_derivative > 0.0 &&
+                         trial_state.max_gradient < state.max_gradient)) {
                         U_ = linalg::doublet(U_, rotation, false, false);
                         state = std::move(trial_state);
                         accepted = true;
@@ -1516,8 +1420,9 @@ void ERLocalizer::localize() {
         // A step can land directly in the convergence region.  Perform the
         // matrix-free stability analysis there instead of waiting for another
         // outer iteration.
-        if (ah_iteration && first_order_converged && objective_converged && !stability_checked) {
-            curvature_root = largest_curvature();
+        if (ah_iteration && accepted && first_order_converged && objective_converged) {
+            curvature_root = localization_root(state.gradient, false, augmented_hessian_max_subspace_,
+                                               eigensolver_tolerance, apply_hessian, curvature_mode);
             stability_checked = curvature_root.converged;
             curvature = curvature_root.eigenvalue;
             stable = stability_checked && curvature <= saddle_tolerance_ * std::max(1.0, std::fabs(state.objective));
@@ -1548,7 +1453,8 @@ void ERLocalizer::localize() {
     else if (converged_)
         outfile->Printf("    ER Localizer converged (Hessian stability was not tested).\n\n");
     else
-        outfile->Printf("    ER Localizer failed to reach a Hessian-stable maximum.\n\n");
+        outfile->Printf("    ER Localizer failed to converge in %d iterations (max |grad| = %.3E, target %.3E).\n\n",
+                        maxiter_, state.max_gradient, gradient_convergence_);
 }
 
 }  // Namespace psi

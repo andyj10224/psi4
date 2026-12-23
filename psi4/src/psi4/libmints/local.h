@@ -48,7 +48,7 @@ class PSI_API Localizer {
 
     /// Print flag
     int print_;
-    /// Debug flug
+    /// Debug flag
     int debug_;
     /// Bench flag
     int bench_;
@@ -63,8 +63,6 @@ class PSI_API Localizer {
     bool use_augmented_hessian_;
     /// First iteration on which an augmented-Hessian step may be attempted
     int augmented_hessian_start_;
-    /// Largest number of independent rotations for which the dense Hessian is formed
-    int augmented_hessian_max_rotations_;
     /// Maximum Davidson subspace dimension for matrix-free augmented-Hessian solves
     int augmented_hessian_max_subspace_;
     /// Euclidean trust radius for an augmented-Hessian rotation step
@@ -88,8 +86,6 @@ class PSI_API Localizer {
 
     /// Set defaults
     void common_init();
-    /// Apply common localization controls from an Options object
-    void configure(Options &options);
 
     /// Maximize sum_K sum_p [(U^T A_K U)_pp]^power for symmetric orbital-space operators A_K.
     /// This is the common form of the Boys, generalized Pipek--Mezey, and IBO objectives.
@@ -136,6 +132,9 @@ class PSI_API Localizer {
 
     // => Knobs <= //
 
+    /// Apply common localization controls from an Options object
+    void configure(Options &options);
+
     void set_print(int print) { print_ = print; }
 
     void set_debug(int debug) { debug_ = debug; }
@@ -151,8 +150,6 @@ class PSI_API Localizer {
     void set_use_augmented_hessian(bool enabled) { use_augmented_hessian_ = enabled; }
 
     void set_augmented_hessian_start(int iteration) { augmented_hessian_start_ = iteration; }
-
-    void set_augmented_hessian_max_rotations(int rotations) { augmented_hessian_max_rotations_ = rotations; }
 
     void set_augmented_hessian_max_subspace(int vectors) { augmented_hessian_max_subspace_ = vectors; }
 
@@ -313,7 +310,7 @@ class PSI_API ERLocalizer : public Localizer {
     std::shared_ptr<BasisSet> auxiliary_;
     /// Reusable AO collocation factor, x^I_mu
     std::shared_ptr<Matrix> x_ao_;
-    /// Reusable THC coupling factor, Z^IJ
+    /// Reusable symmetric THC coupling factor, Z^IJ
     std::shared_ptr<Matrix> Z_;
 
    public:
