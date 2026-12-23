@@ -1118,9 +1118,9 @@ void DLPNO::brueckner_rotation(const SharedMatrix &C_brueckner_ref, const Shared
     // coordinates and avoids extrapolating the arbitrary LMO localization
     // gauge.  The transpose preserves the historical convention
     // kappa_ia = +t_i^a and kappa_ai = -t_i^a used by this module.
-    auto orbital_rotation = kappa_total->clone();
-    orbital_rotation->expm(4, true);
-    auto C_brueckner = linalg::doublet(C_brueckner_ref, orbital_rotation, false, true);
+    SharedMatrix U = kappa_total->clone();
+    U->expm(4, true);
+    SharedMatrix C_brueckner = linalg::doublet(C_brueckner_ref, U, false, true);
 
     C_lmo_ = std::make_shared<Matrix>("Unlocalized Brueckner occupied orbitals", nbf, naocc);
 #pragma omp parallel for
@@ -1134,21 +1134,22 @@ void DLPNO::brueckner_rotation(const SharedMatrix &C_brueckner_ref, const Shared
     // Kb independently; the RHF limit then reduces to H + 2J - K.
     timer_on("Rebuilding Fock matrix");
     const int nbocc = nbeta_ - nfrzc();
-    auto C_core = reference_wavefunction_->Ca_subset("AO", "FROZEN_OCC");
+    SharedMatrix C_core = reference_wavefunction_->Ca_subset("AO", "FROZEN_OCC");
     std::vector<int> docc(nbocc);
     std::iota(docc.begin(), docc.end(), 0);
     C_reference_active_a_ = C_lmo_->clone();
     C_reference_active_b_ = submatrix_cols(*C_lmo_, docc);
     C_reference_occ_ = linalg::horzcat({C_core, C_reference_active_a_});
-    auto C_beta_occ = linalg::horzcat({C_core, C_reference_active_b_});
-    auto& Cl = jk_->C_left();
-    auto& Cr = jk_->C_right();
-    Cl.clear(); Cr.clear();
-    Cl.push_back(C_reference_occ_);
-    Cl.push_back(C_beta_occ);
+    SharedMatrix C_occ_b = linalg::horzcat({C_core, C_reference_active_b_});
+    auto& C_left = jk_->C_left();
+    auto& C_right = jk_->C_right();
+    C_left.clear();
+    C_right.clear();
+    C_left.push_back(C_reference_occ_);
+    C_left.push_back(C_occ_b);
     jk_->compute();
 
-    auto J_total = jk_->J()[0]->clone();
+    SharedMatrix J_total = jk_->J()[0]->clone();
     J_total->add(jk_->J()[1]);
     F_reference_a_ = H_->clone();
     F_reference_a_->add(J_total);
@@ -1157,11 +1158,14 @@ void DLPNO::brueckner_rotation(const SharedMatrix &C_brueckner_ref, const Shared
     F_reference_b_->add(J_total);
     F_reference_b_->subtract(jk_->K()[1]);
     F_ao_ = F_reference_a_;
-    auto Da = linalg::doublet(C_reference_occ_, C_reference_occ_, false, true);
-    auto Db = linalg::doublet(C_beta_occ, C_beta_occ, false, true);
-    auto Ha = H_->clone(); Ha->add(F_reference_a_);
-    auto Hb = H_->clone(); Hb->add(F_reference_b_);
-    reference_energy_ = 0.5 * (Ha->vector_dot(Da) + Hb->vector_dot(Db)) +
+    SharedMatrix D_a = linalg::doublet(C_reference_occ_, C_reference_occ_, false, true);
+    SharedMatrix D_b = linalg::doublet(C_occ_b, C_occ_b, false, true);
+    // E_ref = (1/2) sum_sigma Tr[D_sigma (H + F_sigma)] + E_nuc
+    SharedMatrix H_plus_F_a = H_->clone();
+    H_plus_F_a->add(F_reference_a_);
+    SharedMatrix H_plus_F_b = H_->clone();
+    H_plus_F_b->add(F_reference_b_);
+    reference_energy_ = 0.5 * (H_plus_F_a->vector_dot(D_a) + H_plus_F_b->vector_dot(D_b)) +
         molecule_->nuclear_repulsion_energy(reference_wavefunction_->get_dipole_field_strength());
     set_scalar_variable("CURRENT REFERENCE ENERGY", reference_energy_);
     set_scalar_variable("BRUECKNER REFERENCE ENERGY", reference_energy_);
@@ -1170,8 +1174,8 @@ void DLPNO::brueckner_rotation(const SharedMatrix &C_brueckner_ref, const Shared
     Cb_ = Ca_->clone();
     Fa_ = F_reference_a_;
     Fb_ = F_reference_b_;
-    Da_ = Da;
-    Db_ = Db;
+    Da_ = D_a;
+    Db_ = D_b;
     outfile->Printf("\n  Updated Brueckner determinant energy: %16.12f\n", reference_energy_);
     timer_off("Rebuilding Fock matrix");
 }
@@ -1476,31 +1480,33 @@ void DLPNO::compute_dipole_ints() {
 // Jiang Eqs. 63-64. Scale the smaller AO index first, as in the row/column scaling of S.
 SharedMatrix DLPNO::lmo_populations(bool ro_triples) const {
     const int nbf = basisset_->nbf(), naocc = nalpha_ - nfrzc();
-    auto populations = std::make_shared<Matrix>(naocc, molecule_->natom());
+    auto mkn_pop_ia = std::make_shared<Matrix>(naocc, molecule_->natom());
     const auto S = reference_wavefunction_->S();
     std::vector<int> atom(nbf);
     for (int u = 0; u < nbf; ++u) atom[u] = basisset_->function_to_center(u);
 
 #pragma omp parallel for schedule(static)
     for (int i = 0; i < naocc; ++i) {
-        std::vector<double> C(nbf), diagonal(nbf);
+        std::vector<double> C_i(nbf), p_diag(nbf);
         for (int u = 0; u < nbf; ++u) {
-            C[u] = (*C_lmo_)(u, i);
-            diagonal[u] = (*S)(u, u) * C[u] * C[u];
+            C_i[u] = (*C_lmo_)(u, i);
+            p_diag[u] = (*S)(u, u) * C_i[u] * C_i[u];
         }
-        double* pop = populations->pointer()[i];
+        double* mkn_pop = mkn_pop_ia->pointer()[i];
         for (int u = 0; u < nbf; ++u) {
             for (int v = 0; v < nbf; ++v) {
-                const double sum = diagonal[u] + diagonal[v];
-                if (sum == 0.0 || (ro_triples && std::fabs(sum) < 1.e-16)) continue;
-                const double uv = (*S)(u, v) * C[std::min(u, v)] * C[std::max(u, v)];
+                // Split p_uv between u and v in proportion to p_uu and p_vv.
+                // For C_ui = C_vi = 0, p_uv is also zero.
+                const double p_diag_sum = p_diag[u] + p_diag[v];
+                if (p_diag_sum == 0.0 || (ro_triples && std::fabs(p_diag_sum) < 1.e-16)) continue;
+                const double p_uv = (*S)(u, v) * C_i[std::min(u, v)] * C_i[std::max(u, v)];
                 // Preserve the RO triples division order at screening boundaries.
-                pop[atom[u]] += ro_triples ? uv * diagonal[u] / sum : uv * (diagonal[u] / sum);
-                pop[atom[v]] += ro_triples ? uv * diagonal[v] / sum : uv * (diagonal[v] / sum);
+                mkn_pop[atom[u]] += ro_triples ? p_uv * p_diag[u] / p_diag_sum : p_uv * (p_diag[u] / p_diag_sum);
+                mkn_pop[atom[v]] += ro_triples ? p_uv * p_diag[v] / p_diag_sum : p_uv * (p_diag[v] / p_diag_sum);
             }
         }
     }
-    return populations;
+    return mkn_pop_ia;
 }
 
 void DLPNO::prep_sparsity(bool initial, bool final) {
@@ -1764,17 +1770,19 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     }
 }
 
-// Boughton and Pulay Eq. 3. Shells on a center use the same fit. Centers
+// Boughton and Pulay 1992 JCC, Equation 3
+// Solve for C_lmo_slice such that S[local,local] @ C_lmo_slice ~= S[local,all] @ C_lmo_
+// Shells on a center use the same fit. Centers
 // with identical AO lists can solve for the union of their LMO columns.
 std::vector<SharedMatrix> DLPNO::fitted_lmos(bool missing_only) {
     const int natom = molecule_->natom();
-    std::vector<SharedMatrix> fitted(natom);
+    std::vector<SharedMatrix> C_lmo_ri(natom);
     std::map<std::vector<int>, std::vector<int>> groups;
     for (int a = 0; a < natom; ++a) {
         if (atom_to_ribf_[a].empty() || (missing_only && qij_[atom_to_ribf_[a].front()])) continue;
         groups[riatom_to_bfs1_[a]].push_back(a);
     }
-    if (groups.empty()) return fitted;
+    if (groups.empty()) return C_lmo_ri;
     auto SC_lmo = linalg::doublet(reference_wavefunction_->S(), C_lmo_);
     std::vector<int> centers;
     for (const auto& [aos, group] : groups) centers.push_back(group.front());
@@ -1784,14 +1792,14 @@ std::vector<SharedMatrix> DLPNO::fitted_lmos(bool missing_only) {
         const auto& group = groups.at(aos);
         std::vector<int> lmos;
         for (int a : group) lmos = merge_lists(lmos, riatom_to_lmos_ext_[a]);
-        auto coefficients = submatrix_rows_and_cols(*SC_lmo, aos, lmos);
-        C_DGESV_wrapper(submatrix_rows_and_cols(*reference_wavefunction_->S(), aos, aos), coefficients);
+        SharedMatrix C_lmo_fit = submatrix_rows_and_cols(*SC_lmo, aos, lmos);
+        C_DGESV_wrapper(submatrix_rows_and_cols(*reference_wavefunction_->S(), aos, aos), C_lmo_fit);
         for (int a : group) {
             const auto& columns = riatom_to_lmos_ext_[a];
-            fitted[a] = columns == lmos ? coefficients : submatrix_cols(*coefficients, index_list(lmos, columns));
+            C_lmo_ri[a] = columns == lmos ? C_lmo_fit : submatrix_cols(*C_lmo_fit, index_list(lmos, columns));
         }
     }
-    return fitted;
+    return C_lmo_ri;
 }
 
 void DLPNO::compute_qij() {
@@ -1818,7 +1826,7 @@ void DLPNO::compute_qij() {
     outfile->Printf("\n  ==> Transforming 3-Index Integrals to LMO/LMO basis <==\n");
 
     qij_.resize(naux);
-    const auto fitted = fitted_lmos(true);
+    const auto C_lmo_ri = fitted_lmos(true);
 
     // LMO-LMO DF ints
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1896,7 +1904,7 @@ void DLPNO::compute_qij() {
             } // N loop
         } // M loop
 
-        const auto& C_lmo_slice = fitted[centerQ];
+        const auto& C_lmo_slice = C_lmo_ri[centerQ];
         // (mn|Q) C_mi C_nj ->(ij|Q)
         for (size_t q = 0; q < nq; q++) {
             qij_[qstart+q] = linalg::triplet(C_lmo_slice, qij_[qstart+q], C_lmo_slice, true, false, false);
@@ -1929,7 +1937,7 @@ void DLPNO::compute_qia(bool build_qij) {
 
     outfile->Printf("\n  ==> Transforming 3-Index Integrals to LMO/PAO basis <==\n");
 
-    const auto fitted = fitted_lmos(false);
+    const auto C_lmo_ri = fitted_lmos(false);
     if (build_qij) qij_.assign(naux, nullptr);
     qia_.clear();
     qia_.resize(naux);
@@ -2009,15 +2017,17 @@ void DLPNO::compute_qia(bool build_qij) {
 
         auto C_pao_slice = submatrix_rows_and_cols(*C_pao_, riatom_to_bfs2_[centerQ], riatom_to_paos_ext_[centerQ]);
 
-        const auto& C_lmo_slice = fitted[centerQ];
+        const auto& C_lmo_slice = C_lmo_ri[centerQ];
+        // (mn|Q) C_mi C_nu -> (iu|Q)
         // Reuse (in|Q) for the occupied block only if every required AO is present.
-        const bool complete = build_qij && std::includes(bf_map2.begin(), bf_map2.end(), bf_map1.begin(), bf_map1.end());
-        std::vector<int> occupied_aos;
-        if (complete) occupied_aos = index_list(bf_map2, bf_map1);
+        const bool have_qij_aos =
+            build_qij && std::includes(bf_map2.begin(), bf_map2.end(), bf_map1.begin(), bf_map1.end());
+        std::vector<int> lmo_ao_idx;
+        if (have_qij_aos) lmo_ao_idx = index_list(bf_map2, bf_map1);
         for (int q = qstart; q < qstart + nq; ++q) {
-            if (complete) {
+            if (have_qij_aos) {
                 auto Q_in = linalg::doublet(C_lmo_slice, qia_[q], true, false);
-                auto Q_im = bf_map1 == bf_map2 ? Q_in : submatrix_cols(*Q_in, occupied_aos);
+                auto Q_im = bf_map1 == bf_map2 ? Q_in : submatrix_cols(*Q_in, lmo_ao_idx);
                 qij_[q] = linalg::doublet(Q_im, C_lmo_slice);
                 qia_[q] = linalg::doublet(Q_in, C_pao_slice);
             } else {

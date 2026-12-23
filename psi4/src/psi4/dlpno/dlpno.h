@@ -489,16 +489,19 @@ class DLPNOMP2 : public DLPNO {
 class PSI_API DLPNOCCSD : public DLPNO {
    protected:
     using TripletMatrices = std::array<SharedMatrix, 3>;
-    using TNOParents = std::vector<std::pair<SharedMatrix, SharedVector>>;
-    void build_tnos(const std::vector<std::tuple<int, int, int>>& triplets, const SparseMap& domains,
-                     const SharedMatrix& F, int nsomo, size_t words, const std::function<SharedMatrix(int)>& build_pair_density,
-                     const std::function<double(int)>& cutoff, TNOParents* parents,
-                     std::vector<SharedMatrix>& X, std::vector<SharedVector>& eps);
+    /// TNO coefficients before the Fock rotation and the corresponding density eigenvalues.
+    using TNOEigenpairs = std::vector<std::pair<SharedMatrix, SharedVector>>;
+    void build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_i_j_k, const SparseMap& lmotriplet_to_paos,
+                     const SharedMatrix& F_pao, int nsomo, size_t words,
+                     const std::function<SharedMatrix(int)>& build_pair_density,
+                     const std::function<double(int)>& tno_cutoff, TNOEigenpairs* tno_cache,
+                     std::vector<SharedMatrix>& X_tno, std::vector<SharedVector>& e_tno);
     void release_df_integrals();
     void solve_metric(const SharedMatrix& metric, std::initializer_list<SharedMatrix*> blocks);
     std::vector<SharedMatrix> metric_cache(const SparseMap& domains, bool pairs);
-    SharedMatrix tno_q_vv(const std::vector<int>& domain, const std::vector<int>& aux, const SharedMatrix& X);
-    static SharedMatrix contract_vv(const SharedMatrix& q_ov, const SharedMatrix& q_vv, int n);
+    SharedMatrix tno_q_vv(const std::vector<int>& paos_ijk, const std::vector<int>& ribfs_ijk,
+                          const SharedMatrix& X_tno_ijk);
+    static SharedMatrix contract_vv(const SharedMatrix& q_ov, const SharedMatrix& q_vv, int ntno_ijk);
     struct CoulombTNO {
         SharedMatrix X_pao, X_tno, S_pao_tno, q_vv;
         TripletMatrices q_ov_metric, q_ov, q_oo;
@@ -636,7 +639,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     /// Returns the appropriate overlap matrix given two LMO pairs
     SharedMatrix S_PNO(const int ij, const int mn);
-    void project_pno_row(int ij, const std::vector<std::pair<int, SharedMatrix*>>& targets) const;
+    void project_pno_row(int ij, const std::vector<std::pair<int, SharedMatrix*>>& overlaps) const;
 
     // Cache only repeated ordered domains. The caller supplies the uncached fallback.
     template <typename Build>
@@ -725,7 +728,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     /// Higher-rank stages must wait for convergence of the selected Brueckner reference.
     void require_converged_brueckner_reference(int stage_rank, const std::string& stage) const;
     /// Spin-adapted, antisymmetric singles generator in the common optimizer frame.
-    virtual SharedMatrix brueckner_singles_generator(const SharedMatrix& C_optimizer);
+    virtual SharedMatrix brueckner_singles_generator(const SharedMatrix& C_opt);
     double singles_fock_energy(const std::vector<SharedMatrix>& singles) const;
     double singles_fock_energy() const { return 2.0 * singles_fock_energy(T_ia_); }
 
@@ -875,7 +878,7 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     void lccsd_iterations();
     /// computes DLPNO-CCSD energy for restricted open-shell case (decoupled from compute_energy in case Brueckner orbitals are requested)
     double compute_dlpno_ccsd_energy() override;
-    SharedMatrix brueckner_singles_generator(const SharedMatrix& C_optimizer) override;
+    SharedMatrix brueckner_singles_generator(const SharedMatrix& C_opt) override;
 
     public:
      RO_DLPNOCCSD(SharedWavefunction ref_wfn, Options& options);
@@ -900,7 +903,8 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
 
     /// triplet natural orbitals (TNOs)
     std::vector<SharedMatrix> W_iajbkc_; ///< W3 intermediate for each lmo triplet (Jiang Eq. 109)
-    std::vector<SharedMatrix> V_iajbkc_; ///< Spin-summed V3 moment (Jiang Eqs. 53, 110)
+    /// V3 intermediate for each LMO triplet (Jiang Eq. 110), spin summed per Jiang Eq. 53.
+    std::vector<SharedMatrix> V_iajbkc_;
     /// Spin-summed left triples moment used by the asymmetric correction of Toth et al.; [ijk](a, b * ntno + c).
     std::vector<SharedMatrix> L_iajbkc_;
     std::vector<SharedMatrix> T_iajbkc_; ///< Triples amplitude for each lmo triplet
@@ -931,7 +935,7 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     /// Create sparsity maps for triples
     void triples_sparsity(bool prescreening);
     /// Create TNOs (Triplet Natural Orbitals) for DLPNO-(T)
-    void tno_transform(double tno_tolerance, bool use_tuple_cutoffs = false, TNOParents* parents = nullptr);
+    void tno_transform(double tno_tolerance, bool use_tuple_cutoffs = false, TNOEigenpairs* tno_cache = nullptr);
     /// Sort triplets to split between "strong" and "weak" triplets (for (T) iterations)
     void sort_triplets(double e_total);
 
@@ -1013,15 +1017,15 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     double E_T_ro_ = 0.0;
 
     void ro_triples_sparsity(bool prescreening);
-    void ro_sort_triplets(double e_total);
-    void ro_tno_transform(double tno_tolerance, TNOParents* parents = nullptr);
+    void ro_sort_triplets(double E_T0);
+    void ro_tno_transform(double tno_tolerance, TNOEigenpairs* tno_cache = nullptr);
     void ro_estimate_memory();
     size_t ro_triples_fixed_memory() const;
     size_t ro_triples_init_workspace(bool correct_tno = false) const;
     std::string ro_t_amplitude_name(TripleSpinCase spin, int index, bool next = false) const;
 
-    double compute_ro_lccsd_t0(bool save_memory = false, std::array<double, 4>* correction = nullptr,
-                               size_t parent_words = 0);
+    double compute_ro_lccsd_t0(bool save_memory = false, std::array<double, 4>* de_tno_spin = nullptr,
+                               size_t tno_cache_words = 0);
     double compute_ro_t_iteration_energy();
     double ro_lccsd_t_iterations();
 
