@@ -751,7 +751,11 @@ external orbitals and the RCCSD solver supplies the semi-internal blocks.
 The perturbative triples and quadruples stages use completed doubles.
 To allow every retained pair position to be weak, set
 |dlpno__triples_max_weak_pairs| to 3 and |dlpno__quads_max_weak_pairs| to 6.
-The usual tuple screens still apply. The ROHF implementation ends at (T).
+The usual tuple screens still apply. In the ROHF CCSDT iterations, the
+triples contribution to the doubles residual stays in the smaller PNO
+space. The three spin blocks of the updated doubles use the same MP2
+completion, DIIS and correlation energy expression as in ROHF CCSD.
+The subsequent (Q) calculation uses the completed doubles.
 
 **Stationarity of the closed-shell pair amplitudes.**
 With |dlpno__dlpno_schur| and Lambda enabled, the RHF CC adjoint transposes
@@ -888,10 +892,29 @@ one thread and disable freezing with ``T_CUT_ITER = 0`` for (T) and
 Open-Shell References and UHF-to-QRO Transformation
 ----------------------------------------------------
 
-``DLPNO-CCSD`` and ``DLPNO-CCSD(T)`` support high-spin ``ROHF`` references.
-When ``REFERENCE UHF`` is requested for DLPNO-CCSD, |PSIfour| first constructs
-a common set of quasi-restricted orbitals (QROs) and then invokes the restricted
-open-shell DLPNO-CCSD solver.
+The same restricted open-shell solvers handle high-spin ``ROHF`` and
+``UHF`` inputs. For ``REFERENCE UHF``, |PSIfour| first constructs a common set
+of quasi-restricted orbitals (QROs). The frozen core, occupied orbitals and
+projected virtual space all use this common basis.
+
+.. list-table:: Available DLPNO energy methods
+   :header-rows: 1
+
+   * - Reference
+     - HF orbitals
+     - Brueckner orbitals
+   * - RHF
+     - CCSD, CCSD(T), CCSDT, CCSDT(Q), CCSDTQ
+     - BCCD, BCCD(T), BCCD(T)_L, BCCDT, BCCDT(Q), BCCDTQ
+   * - ROHF or UHF via QRO
+     - CCSD, CCSD(T), CCSDT, CCSDT(Q)
+     - BCCD, BCCD(T), BCCD(T)_L, BCCDT, BCCDT(Q)
+
+The Lambda triples correction is also available with HF orbitals.
+For example, use ``energy('dlpno-ccsd(t)_l')`` or ``energy('dlpno-bccd(t)_l')``.
+The one-particle density remains restricted to RHF.
+
+
 The QRO construction follows Neese [Neese:2006:10213]_ and the open-shell
 local-correlation formulation of Hansen, Liakos, and Neese
 [Hansen:2011:214102]_.  Related restricted-orbital open-shell local-correlation
@@ -917,11 +940,11 @@ energy are rebuilt from the QRO densities.  Energy variables follow
    E_\text{DLPNO-CCSD}=E_\text{QRO reference}+E_\text{CCSD correlation}.
 
 ``SCF TOTAL ENERGY`` remains the energy of the input UHF calculation for
-provenance, while ``QRO REFERENCE ENERGY`` and ``CURRENT REFERENCE ENERGY``
-contain the determinant energy used by the correlation calculation.  A
+provenance. ``QRO REFERENCE ENERGY`` records the initial transformed determinant.
+``CURRENT REFERENCE ENERGY`` follows the determinant used for correlation,
+including any subsequent Brueckner rotations. A
 broken-symmetry UHF singlet cannot be represented by this high-spin restricted
 formalism and is rejected; a collapsed closed-shell UHF reference is allowed.
-At present, the UHF-to-QRO route is available for ``DLPNO-CCSD`` only.
 
 The ROHF triples solver retains the full alpha/beta virtual Fock action in
 the common TNO basis. Its numerator and Fock contractions use BLAS without
@@ -1167,9 +1190,10 @@ both weighted SOMO blocks to satisfy ``BRUECKNER_ORBS_R_CONVERGENCE``. These
 are published as ``BRUECKNER MAX SPIN-SUM SINGLES``,
 ``BRUECKNER MAX DOCC-SOMO SINGLES``, and
 ``BRUECKNER MAX SOMO-VIRTUAL SINGLES``. The spin difference is retained;
-individual alpha and beta singles need not vanish. ROHF full triples,
-quadruples, and BCCDT/BCCDTQ references are rejected.
-The UHF-to-QRO route remains limited to CCSD with ``HF`` reference orbitals.
+individual alpha and beta singles need not vanish. For ``dlpno-bccdt`` and
+``dlpno-bccdt(q)`` the same rotation uses singles from the iterative CCSDT
+solve at each macroiteration. The (Q) correction is evaluated once after
+orbital convergence. Fully iterative quadruples require RHF.
 
 Orbital Localization
 ~~~~~~~~~~~~~~~~~~~~
@@ -1367,7 +1391,7 @@ Practical Advice
   When the exchanged occupied indices coincide, one tensor supplies both terms.
 
 * DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require a |PSIfour| build with the optional
-  Einsums tensor library enabled (``ENABLE_Einsums=ON``). DLPNO-MP2, DLPNO-CCSD,
+  Einsums 2.0 tensor library enabled (``ENABLE_Einsums=ON``). DLPNO-MP2, DLPNO-CCSD,
   and DLPNO-CCSD(T) remain available when Einsums support is disabled.
 
 * For higher-order calculations, the recommended starting settings are
@@ -1389,11 +1413,8 @@ Practical Advice
   point group, after which the converged wavefunction is transformed to C1 for the DLPNO calculation. A
   user-supplied higher-symmetry SCF reference wavefunction is transformed in the same way.
 
-* DLPNO-CCSD is available for closed-shell RHF, high-spin ROHF, and high-spin
-  UHF references transformed to QROs.  The perturbative triples correction is
-  available for closed-shell RHF and high-spin ROHF computations; the UHF-to-QRO
-  route is presently available only for DLPNO-CCSD.
-  Higher-order methods through CCSDTQ require RHF.
+* ROHF and high-spin UHF via QRO support iterative triples and perturbative
+  quadruples through DLPNO-CCSDT(Q) and DLPNO-BCCDT(Q).
 
 Computation Size Limits
 -----------------------

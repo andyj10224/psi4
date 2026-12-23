@@ -4636,17 +4636,13 @@ def _validate_dlpno_reference(method, reference, do_lambda=False):
     """Reject unsupported combinations before constructing the SCF reference."""
     algorithm = method["algorithm"]
     orbital_level = method["reference_orbitals"]
+    if do_lambda and algorithm not in {"CCSD", "CCSD(T)"}:
+        raise ValidationError("DLPNO Lambda requires CCSD or CCSD(T).")
     if reference == "RHF":
-        if do_lambda and algorithm not in {"CCSD", "CCSD(T)"}:
-            raise ValidationError("DLPNO Lambda/OPDM is available only for RHF CCSD and CCSD(T).")
         return
-    if reference == "ROHF":
-        if algorithm not in {"CCSD", "CCSD(T)"} or orbital_level not in {"HF", "BCCD"}:
-            raise ValidationError("ROHF DLPNO supports CCSD and CCSD(T), with HF or BCCD orbitals. "
-                                  "BCCDT/BCCDTQ orbitals and full triples/quadruples are RHF-only.")
+    # UHF is transformed to quasi-restricted orbitals before entering the ROHF solver.
+    if reference in {"ROHF", "UHF"} and algorithm in {"CCSD", "CCSD(T)", "CCSDT", "CCSDT(Q)"}:
         return
-    if reference == "UHF" and algorithm == "CCSD" and orbital_level == "HF" and not do_lambda:
-        return  # Existing UHF -> QRO -> RO-DLPNO-CCSD route.
     raise ValidationError(f"{method['banner']} with {orbital_level} orbitals is not available for {reference}.")
 
 
@@ -4710,12 +4706,6 @@ def run_dlpno(name, **kwargs):
                 "casting the supplied reference wavefunction to C1.\n\n"
             )
             ref_wfn = proc_util.prepare_c1_reference(ref_wfn)
-
-        reference = core.get_global_option("REFERENCE")
-        allowed = (("RHF", "ROHF", "UHF") if method["algorithm"] == "CCSD" else
-                   (("RHF", "ROHF") if method["algorithm"] == "CCSD(T)" else ("RHF",)))
-        if reference not in allowed:
-            raise ValidationError(f"{method['banner']} is not available for {reference} references.")
 
         core.tstart()
         timer_started = True
