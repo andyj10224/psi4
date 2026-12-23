@@ -1116,6 +1116,21 @@ Bibliography
    *J. Chem. Phys.* **161**, 082502 (2024).
    https://doi.org/10.1063/5.0219963
 
+.. [Neese:2006:10213]
+   F. Neese,
+   *J. Am. Chem. Soc.* **128**, 10213-10222 (2006).
+   https://doi.org/10.1021/ja061798a
+
+.. [Hansen:2011:214102]
+   A. Hansen, D. G. Liakos, and F. Neese,
+   *J. Chem. Phys.* **135**, 214102 (2011).
+   https://doi.org/10.1063/1.3663855
+
+.. [Szabo:2021:2886]
+   P. B. Szabó, J. Csóka, M. Kállay, and P. R. Nagy,
+   *J. Chem. Theory Comput.* **17**, 2886-2905 (2021).
+   https://doi.org/10.1021/acs.jctc.1c00093
+
 .. [Pak:2025:094110]
    "Fast simulation of soft x-ray near-edge spectra using a relativistic state-interaction approach: Application to closed-shell transition metal complexes",
    S. Pak, M. A. Dada, N. Govind, and D. R. Nascimento,
@@ -1133,15 +1148,3 @@ Bibliography
    E. Aprà, E. J. Bylaska, W. A. de Jong, N. Govind, K. Kowalski, T. P. Straatsma, M. Valiev, H. J. J. van Dam, Y. Alexeev, J. Anchell, V. Anisimov, F. W. Aquino, R. Atta-Fynn, J. Autschbach, N. P. Bauman, J. C. Becca, D. E. Bernholdt, K. Bhaskaran-Nair, S. Bogatko, P. Borowski, J. Boschen, J. Brabec, A. Bruner, E. Cauët, Y. Chen, G. N. Chuev, C. J. Cramer, J. Daily, M. J. O. Deegan, T. H. Dunning, M. Dupuis, K. G. Dyall, G. I. Fann, S. A. Fischer, A. Fonari, H. Früchtl, L. Gagliardi, J. Garza, N. Gawande, S. Ghosh, K. Glaesemann, A. W. Götz, J. Hammond, V. Helms, E. D. Hermes, K. Hirao, S. Hirata, M. Jacquelin, L. Jensen, B. G. Johnson, H. Jónsson, R. A. Kendall, M. Klemm, R. Kobayashi, V. Konkov, S. Krishnamoorthy, M. Krishnan, Z. Lin, R. D. Lins, R. J. Littlefield, A. J. Logsdail, K. Lopata, W. Ma, A. V. Marenich, J. Martin del Campo, D. Mejia-Rodriguez, J. E. Moore, J. M. Mullin, T. Nakajima, D. R. Nascimento, J. A. Nichols, P. J. Nichols, J. Nieplocha, A. Otero-de-la-Roza, B. Palmer, A. Panyala, T. Pirojsirikul, B. Peng, R. Peverati, J. Pittner, L. Pollack, R. M. Richard, P. Sadayappan, G. C. Schatz, W. A. Shelton, D. W. Silverstein, D. M. A. Smith, T. A. Soares, D. Song, M. Swart, H. L. Taylor, G. S. Thomas, V. Tipparaju, D. G. Truhlar, K. Tsemekhman, T. Van Voorhis, Á. Vázquez-Mayagoitia, P. Verma, O. Villa, A. Vishnu, K. D. Vogiatzis, D. Wang, J. H. Weare, M. J. Williamson, T. L. Windus, K. Woliński, A. T. Wong, Q. Wu, C. Yang, Q. Yu, M. Zacharias, Z. Zhang, Y. Zhao, and R. J. Harrison,
    *J. Chem. Phys.* **152**, 184102 (2020).
    https://doi.org/10.1063/5.0004997
-
-.. [Almlof:1982:385]
-   "Principles for a Direct SCF Approach to LCAO-MO Ab-initio Calculations",
-   J. Almlöf, K. Faegri, Jr., and K. Korsell,
-   *J. Comput. Chem.* **3**, 385 (1982).
-   https://doi.org/10.1002/jcc.540030314
-
-.. [VanLenthe:2006:926]
-   "Starting SCF calculations by superposition of atomic densities",
-   J. H. Van Lenthe, R. Zwaans, H. J. J. Van Dam, and M. F. Guest,
-   *J. Comput. Chem.* **27**, 926 (2006).
-   https://doi.org/10.1002/jcc.20393
