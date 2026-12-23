@@ -2887,6 +2887,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
         /*- Occupation number threshold for removing TNOs -*/
         options.add_double("T_CUT_TNO", 1e-9);
+        /*- Add the experimental mixed PAO/TNO direct correction to ordinary RHF or ROHF
+            DLPNO-(T0) and (T). Does not correct Lambda or higher-rank methods. !expert -*/
+        options.add_bool("DLPNO_TNO_CORRECTION", false);
         /*- Maximum number of weak pairs in (ij, jk, ik) to consider when forming triplet ijk !expert -*/
         options.add_int("TRIPLES_MAX_WEAK_PAIRS", 1);
         /*- Legacy multiplier that sets the strong-triplet iterative-(T) cutoff relative to
