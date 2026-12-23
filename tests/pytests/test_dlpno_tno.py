@@ -10,14 +10,8 @@ OH = "0 2\nO\nH 1 0.97"
 WATER = "0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5"
 
 
-@pytest.mark.parametrize("method,reference,geometry,expected", [
-    ("dlpno-ccsd(t)", "rhf", WATER, -1.04382973e-6),
-    ("dlpno-ccsd(t)", "rohf", WATER, -1.04382973e-6),
-    ("dlpno-ccsd(t)", "rohf", OH, -1.43792118e-7),
-    ("dlpno-bccd(t)", "rhf", WATER, -1.00104487e-6),
-    ("dlpno-bccd(t)", "rohf", OH, -1.35059866e-7),
-])
-def test_coulomb_tno(method, reference, geometry, expected):
+@pytest.fixture
+def tno_run(reference, geometry):
     # Diffuse functions leave a nonempty discarded space at the production cutoff.
     mol = psi4.geometry(geometry + "\nsymmetry c1")
     psi4.set_options(dict(reference=reference, basis="aug-cc-pvdz", scf_type="direct", freeze_core=True,
@@ -33,6 +27,18 @@ def test_coulomb_tno(method, reference, geometry, expected):
         psi4.set_options(dict(t_cut_tno=cutoff, dlpno_tno_correction=correction))
         return psi4.energy(method, ref_wfn=ref, molecule=mol, return_wfn=True)
 
+    return run
+
+
+@pytest.mark.parametrize("method,reference,geometry,expected", [
+    ("dlpno-ccsd(t)", "rhf", WATER, -1.04382973e-6),
+    ("dlpno-ccsd(t)", "rohf", WATER, -1.04382973e-6),
+    ("dlpno-ccsd(t)", "rohf", OH, -1.43792118e-7),
+    ("dlpno-bccd(t)", "rhf", WATER, -1.00104487e-6),
+    ("dlpno-bccd(t)", "rohf", OH, -1.35059866e-7),
+])
+def test_coulomb_tno(method, reference, expected, tno_run):
+    run = tno_run
     key = "DLPNO TNO TRUNCATION ERROR"
     if method == "dlpno-ccsd(t)":
         _, full = run("dlpno-ccsd(t0)", 0.0, True)
@@ -55,3 +61,30 @@ def test_coulomb_tno(method, reference, geometry, expected):
     if reference == "rohf":
         total = sum(w.variable(s + " (T) CORRECTION ENERGY") for s in ("AAA", "AAB", "ABB", "BBB"))
         assert total == pytest.approx(w.variable("(T) CORRECTION ENERGY"), abs=1.e-11)
+
+
+@pytest.mark.parametrize("reference,geometry", [("rhf", WATER)])
+@pytest.mark.parametrize("method,lambda1,expected", [
+    ("dlpno-ccsd(at)", True, -1.01251296e-6),
+    ("dlpno-bccd(at)", True, -9.76653878e-7),
+    ("dlpno-bccd(t)_l", False, -9.82411991e-7),
+])
+def test_asymmetric_tno(method, lambda1, expected, tno_run):
+    psi4.set_options({"dlpno_brueckner_lambda1": lambda1})
+    right = "DLPNO TNO TRUNCATION ERROR"
+    left = "DLPNO ASYMMETRIC TNO TRUNCATION ERROR"
+    if method == "dlpno-ccsd(at)":
+        _, full = tno_run(method, 0.0, True)
+        assert full.variable(left) == full.variable(right) == 0.0
+
+    bare, w0 = tno_run(method, 1.e-7, False)
+    corrected, w = tno_run(method, 1.e-7, True)
+    assert w.variable(left) == pytest.approx(expected, abs=1.e-10)
+    assert corrected - bare == pytest.approx(w.variable(left), abs=1.e-10)
+    for label, key in [("CCSD(T) TOTAL ENERGY", right), ("(T) CORRECTION ENERGY", right),
+                       ("A-(T) CORRECTION ENERGY", left), ("CCSD(AT) TOTAL ENERGY", left)]:
+        assert w.variable(label) - w0.variable(label) == pytest.approx(w.variable(key), abs=1.e-10)
+    if "bccd" in method:
+        assert w.variable("BCCD(AT) TOTAL ENERGY") == pytest.approx(corrected, abs=1.e-10)
+        assert w.variable("DLPNO-BCCD(T)_L TOTAL ENERGY") == pytest.approx(corrected, abs=1.e-10)
+        assert w.variable("MP2 SINGLES ENERGY") == pytest.approx(-0.0015825005, abs=1.e-8)

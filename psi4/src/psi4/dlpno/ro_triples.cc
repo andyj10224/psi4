@@ -1165,7 +1165,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
                 const double weight = !nsomo && (i == k || j == k) ? 2.0 : 1.0;
                 delta[ijk][ts] = weight * coulomb.energy(
                     focc, T1, T2, {K_ovov[0][1], K_ovov[1][2], K_ovov[2][0]}, Fov, eps, s, nvir,
-                    [&](int p, int q, int l) { return direct_pair(p, q, lmotriplet_to_lmos_ro_[ijk][l]); });
+                    [&](int p, int q, int l) { return direct_pair(p, q, lmotriplet_to_lmos_ro_[ijk][l]); }).first;
             }
 
             SharedMatrix W;

@@ -696,6 +696,26 @@ calculation shares the Lambda-compatible pair space and the union of ordinary
 and asymmetric triplet screens, so it need not be bit-for-bit identical to a
 standalone ordinary calculation.
 
+For closed-shell Brueckner calculations, |dlpno__dlpno_brueckner_lambda1|
+defaults to true. Set it to false to reproduce the Lambda2-only ansatz.
+The output identifies the left amplitudes used in the solve.
+
+Set |dlpno__dlpno_tno_correction| to true to estimate the direct contribution
+of discarded TNOs for surviving triplets. The estimate uses the accurate
+semicanonical pass and leaves screening and iterative triples unchanged.
+For each expanded virtual index the code subtracts the corresponding
+retained-space contraction. Both energies use the same right triples
+amplitude. The ordinary contraction uses the V moment and the asymmetric
+contraction uses the Lambda moment, including occupied-virtual Fock terms.
+
+With this option enabled, a closed-shell ``energy('dlpno-bccd(at)')`` or
+``energy('dlpno-ccsd(at)')`` calculation reports two increments in hartree.
+``DLPNO TNO TRUNCATION ERROR`` is included in the ordinary (T) energy and
+``DLPNO ASYMMETRIC TNO TRUNCATION ERROR`` in the returned (AT) energy.
+Subtract each increment from its own total to recover the corresponding
+uncorrected energy in the same domains. The option also supports ordinary
+ROHF triples. Higher-rank methods retain their separate TNO correction.
+
 The orbital reference is selected independently of the final energy with
 |dlpno__dlpno_reference_orbitals|: ``HF`` (default), ``BCCD``, ``BCCDT``, or
 ``BCCDTQ``. Each Brueckner macroiteration fully converges CCSD, CCSDT, or
