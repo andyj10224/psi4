@@ -817,6 +817,31 @@ std::pair<double, double> DLPNOCCSD::CoulombTNO::energy(
     return {delta, delta_l};
 }
 
+// Jiang Eq. 53. Fold the spin sum into the fixed energy moment once, leaving W
+// untouched for the residual. Tied occupied indices follow triples_permuter.
+static SharedMatrix spin_sum(const SharedMatrix& V, int i, int j, int k) {
+    const int n = V->nrow();
+    auto result = std::make_shared<Matrix>(V->name(), n, n * n);
+    auto v = [&](int a, int b, int c) { return (*V)(a, b * n + c); };
+    for (int a = 0; a < n; ++a) {
+        for (int b = 0; b < n; ++b) {
+            for (int c = 0; c < n; ++c) {
+                double& value = (*result)(a, b * n + c);
+                if (i == j && j == k)
+                    value = 0.0;
+                else if (i == j)
+                    value = 4 * v(a, b, c) - 2 * (v(b, c, a) + v(a, c, b));
+                else if (j == k)
+                    value = 4 * v(a, b, c) - 2 * (v(c, a, b) + v(b, a, c));
+                else
+                    value = 8 * v(a, b, c) - 4 * (v(c, b, a) + v(a, c, b) + v(b, a, c)) +
+                            2 * (v(b, c, a) + v(c, a, b));
+            }
+        }
+    }
+    return result;
+}
+
 std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool correct_tno) {
     // The asymmetric correction contracts L with the same right-hand T3 as ordinary (T).
     timer_on("LCCSD(T0)");
@@ -1025,17 +1050,20 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         for (int idx = 0; idx < perms.size(); ++idx) {
             int i, j, k;
             std::tie(i, j, k) = perms[idx];
+            // Repeated occupied labels give the same unpermuted moment.
+            const int prev = std::find(perms.begin(), perms.begin() + idx, perms[idx]) - perms.begin();
+            if (prev < idx) {
+                Wperms[idx] = Wperms[prev];
+                if (lambda_requested_) Lperms[idx] = Lperms[prev];
+                if (coulomb.X_pao && idx % 2 == 0) {
+                    T_pl[idx / 2] = T_pl[prev / 2];
+                    if (lambda_requested_) coulomb.lambda_pl[idx / 2] = coulomb.lambda_pl[prev / 2];
+                }
+                continue;
+            }
 
             int jk = i_j_to_ij_[j][k];
             int kj = ij_to_ji_[jk];
-
-            Wperms[idx] = std::make_shared<Matrix>(ntno_ijk, ntno_ijk * ntno_ijk);
-            Wperms[idx]->zero();
-
-            if (lambda_requested_) {
-                Lperms[idx] = std::make_shared<Matrix>(ntno_ijk, ntno_ijk * ntno_ijk);
-                Lperms[idx]->zero();
-            }
 
             // Compute overlap between TNOs of triplet ijk and PNOs of pair kj
             std::vector<int> kj_idx_list = index_list(triples_ext_domain, lmopair_to_paos_[kj]);
@@ -1050,24 +1078,16 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
                 lambda_kj = linalg::triplet(S_kj_ijk, lambda_iajb_[kj], S_kj_ijk, true, false, false);
             }
 
-            auto K_ovvv = K_ovvv_list[idx]->clone(); // (i a | b d) stored as: (a, b * d)
-
-            // Jiang Eq. 109a
-            // W_{ijk}^{abc} += (ia|bd)t_{kj}^{cd}
-            K_ovvv->reshape(ntno_ijk * ntno_ijk, ntno_ijk);  // (a, b * d) -> (a * b, d)
-            K_ovvv = linalg::doublet(K_ovvv, T_kj, false, true); // (a * b, d) (c, d) -> (a * b, c)
-            K_ovvv->reshape(ntno_ijk, ntno_ijk * ntno_ijk); // (a * b, c) -> (a, b * c)
-            Wperms[idx]->add(K_ovvv);
-
+            // Jiang Eq. 109a. Use the same (ab,d) view for T2 and Lambda2.
+            auto K_ovvv = K_ovvv_list[idx];
+            K_ovvv->reshape(ntno_ijk * ntno_ijk, ntno_ijk);
+            Wperms[idx] = linalg::doublet(K_ovvv, T_kj, false, true);
+            Wperms[idx]->reshape(ntno_ijk, ntno_ijk * ntno_ijk);
             if (lambda_requested_) {
-                // Left analogue of Jiang Eq. 109a: (ia|bd) lambda_kj^{cd}.
-                auto K_ovvv_lambda = K_ovvv_list[idx]->clone(); // (i a | b d) stored as: (a, b * d)
-                K_ovvv_lambda->reshape(ntno_ijk * ntno_ijk, ntno_ijk);  // (a, b * d) -> (a * b, d)
-                K_ovvv_lambda = linalg::doublet(K_ovvv_lambda, lambda_kj, false,
-                                                true); // (a * b, d) (c, d) -> (a * b, c)
-                K_ovvv_lambda->reshape(ntno_ijk, ntno_ijk * ntno_ijk); // (a * b, c) -> (a, b * c)
-                Lperms[idx]->add(K_ovvv_lambda);
+                Lperms[idx] = linalg::doublet(K_ovvv, lambda_kj, false, true);
+                Lperms[idx]->reshape(ntno_ijk, ntno_ijk * ntno_ijk);
             }
+            K_ovvv->reshape(ntno_ijk, ntno_ijk * ntno_ijk);
 
             for (int l_ijk = 0; l_ijk < lmotriplet_to_lmos_[ijk].size(); ++l_ijk) {
                 int l = lmotriplet_to_lmos_[ijk][l_ijk];
@@ -1242,9 +1262,6 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             }
         }
 
-        /* E_{(T)} = prefactor * T_{ijk}^{abc} * (8 V_{ijk}^{abc} - 4 V_{ijk}^{bac} - 4 V_{ijk}^{acb}
-                        - 4 V_{ijk}^{cab} + 2 V_{ijk}^{bca} + 2 V_{ijk}^{cab}) (Jiang Eq. 53) */
-
         double prefactor = 1.0;
         if (i == j && j == k) {
             prefactor /= 6.0;
@@ -1269,25 +1286,14 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             delta_l += 8.0 * prefactor * left;
         }
 
-        double e_t0_ijk = 8.0 * prefactor * V_ijk->vector_dot(T_ijk);
-        e_t0_ijk -= 4.0 * prefactor * triples_permuter(V_ijk, k, j, i)->vector_dot(T_ijk);
-        e_t0_ijk -= 4.0 * prefactor * triples_permuter(V_ijk, i, k, j)->vector_dot(T_ijk);
-        e_t0_ijk -= 4.0 * prefactor * triples_permuter(V_ijk, j, i, k)->vector_dot(T_ijk);
-        e_t0_ijk += 2.0 * prefactor * triples_permuter(V_ijk, j, k, i)->vector_dot(T_ijk);
-        e_t0_ijk += 2.0 * prefactor * triples_permuter(V_ijk, k, i, j)->vector_dot(T_ijk);
+        V_ijk = spin_sum(V_ijk, i, j, k);
+        const double e_t0_ijk = prefactor * V_ijk->vector_dot(T_ijk);
         E_T0 += e_t0_ijk;
         e_ijk_right_[ijk] = e_t0_ijk;
 
         if (lambda_requested_) {
-            // Asymmetric triples contraction of Toth et al.:
-            // E_(T)_L(ijk) = p_ijk <T_ijk, 8 L_ijk - 4 L_kji - 4 L_ikj
-            //                                  - 4 L_jik + 2 L_jki + 2 L_kij>.
-            e_ijk_[ijk] += 8.0 * prefactor * L_ijk->vector_dot(T_ijk);
-            e_ijk_[ijk] -= 4.0 * prefactor * triples_permuter(L_ijk, k, j, i)->vector_dot(T_ijk);
-            e_ijk_[ijk] -= 4.0 * prefactor * triples_permuter(L_ijk, i, k, j)->vector_dot(T_ijk);
-            e_ijk_[ijk] -= 4.0 * prefactor * triples_permuter(L_ijk, j, i, k)->vector_dot(T_ijk);
-            e_ijk_[ijk] += 2.0 * prefactor * triples_permuter(L_ijk, j, k, i)->vector_dot(T_ijk);
-            e_ijk_[ijk] += 2.0 * prefactor * triples_permuter(L_ijk, k, i, j)->vector_dot(T_ijk);
+            L_ijk = spin_sum(L_ijk, i, j, k);
+            e_ijk_[ijk] = prefactor * L_ijk->vector_dot(T_ijk);
             E_T_L0 += e_ijk_[ijk];
         } else {
             e_ijk_[ijk] = e_t0_ijk;
@@ -1344,10 +1350,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
 }
 
 double DLPNOCCSD_T::compute_t_iteration_energy() {
-    /* Jiang Eq. 53 */
-    /* E_{(T)} = prefactor * T_{ijk}^{abc} *(8 V_{ijk}^{abc} - 4 V_{ijk}^{bac} - 4 V_{ijk}^{acb}
-                    - 4 V_{ijk}^{cab} + 2 V_{ijk}^{bca} + 2 V_{ijk}^{cab}) */
-
+    // V already contains the spin sum in Jiang Eq. 53.
     timer_on("Compute (T) Energy");
 
     int n_lmo_triplets = ijk_to_i_j_k_.size();
@@ -1393,12 +1396,7 @@ double DLPNOCCSD_T::compute_t_iteration_energy() {
             T_ijk = T_iajbkc_[ijk];
         }
 
-        double e_triplet = 8.0 * prefactor * V_ijk->vector_dot(T_ijk);
-        e_triplet -= 4.0 * prefactor * triples_permuter(V_ijk, k, j, i)->vector_dot(T_ijk);
-        e_triplet -= 4.0 * prefactor * triples_permuter(V_ijk, i, k, j)->vector_dot(T_ijk);
-        e_triplet -= 4.0 * prefactor * triples_permuter(V_ijk, j, i, k)->vector_dot(T_ijk);
-        e_triplet += 2.0 * prefactor * triples_permuter(V_ijk, j, k, i)->vector_dot(T_ijk);
-        e_triplet += 2.0 * prefactor * triples_permuter(V_ijk, k, i, j)->vector_dot(T_ijk);
+        const double e_triplet = prefactor * V_ijk->vector_dot(T_ijk);
         e_ijk_[ijk] = e_triplet;
         E_T += e_triplet;
     }
@@ -1461,13 +1459,7 @@ double DLPNOCCSD_T::compute_t_l_iteration_energy() {
             T_ijk = T_iajbkc_[ijk];
         }
 
-        e_ijk_[ijk] = 8.0 * prefactor * L_ijk->vector_dot(T_ijk);
-        e_ijk_[ijk] -= 4.0 * prefactor * triples_permuter(L_ijk, k, j, i)->vector_dot(T_ijk);
-        e_ijk_[ijk] -= 4.0 * prefactor * triples_permuter(L_ijk, i, k, j)->vector_dot(T_ijk);
-        e_ijk_[ijk] -= 4.0 * prefactor * triples_permuter(L_ijk, j, i, k)->vector_dot(T_ijk);
-        e_ijk_[ijk] += 2.0 * prefactor * triples_permuter(L_ijk, j, k, i)->vector_dot(T_ijk);
-        e_ijk_[ijk] += 2.0 * prefactor * triples_permuter(L_ijk, k, i, j)->vector_dot(T_ijk);
-
+        e_ijk_[ijk] = prefactor * L_ijk->vector_dot(T_ijk);
         E_T_L += e_ijk_[ijk];
     }
 
@@ -1481,13 +1473,12 @@ SharedMatrix DLPNOCCSD_T::triples_permuter(const SharedMatrix &X, int i, int j, 
         This is helpful for getting the true permutation of the virtual indices for triples that are
         not in i <= j <= k ordering */
 
-    SharedMatrix Xperm = X->clone();
+    if (i <= j && j <= k) return X->clone();
+    auto Xperm = std::make_shared<Matrix>(X->name(), X->nrow(), X->ncol());
     int ntno_ijk = X->nrow();
 
     int perm_idx;
-    if (i <= j && j <= k && i <= k) {
-        perm_idx = 0;
-    } else if (i <= k && k <= j && i <= j) {
+    if (i <= k && k <= j && i <= j) {
         perm_idx = 1;
     } else if (j <= i && i <= k && j <= k) {
         perm_idx = 2;
@@ -1502,9 +1493,7 @@ SharedMatrix DLPNOCCSD_T::triples_permuter(const SharedMatrix &X, int i, int j, 
     for (int a_ijk = 0; a_ijk < ntno_ijk; a_ijk++) {
         for (int b_ijk = 0; b_ijk < ntno_ijk; b_ijk++) {
             for (int c_ijk = 0; c_ijk < ntno_ijk; c_ijk++) {
-                if (perm_idx == 0)
-                    (*Xperm)(a_ijk, b_ijk * ntno_ijk + c_ijk) = (*X)(a_ijk, b_ijk * ntno_ijk + c_ijk);
-                else if (perm_idx == 1)
+                if (perm_idx == 1)
                     (*Xperm)(a_ijk, b_ijk * ntno_ijk + c_ijk) = (*X)(a_ijk, c_ijk * ntno_ijk + b_ijk);
                 else if (perm_idx == 2)
                     (*Xperm)(a_ijk, b_ijk * ntno_ijk + c_ijk) = (*X)(b_ijk, a_ijk * ntno_ijk + c_ijk);

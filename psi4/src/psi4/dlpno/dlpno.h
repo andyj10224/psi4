@@ -895,8 +895,8 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
 
     /// triplet natural orbitals (TNOs)
     std::vector<SharedMatrix> W_iajbkc_; ///< W3 intermediate for each lmo triplet (Jiang Eq. 109)
-    std::vector<SharedMatrix> V_iajbkc_; ///< V3 intermediate for each lmo triplet (Jiang Eq. 110)
-    /// Left triples moment used by the asymmetric correction of Toth et al.; [ijk](a, b * ntno + c).
+    std::vector<SharedMatrix> V_iajbkc_; ///< Spin-summed V3 moment (Jiang Eqs. 53, 110)
+    /// Spin-summed left triples moment used by the asymmetric correction of Toth et al.; [ijk](a, b * ntno + c).
     std::vector<SharedMatrix> L_iajbkc_;
     std::vector<SharedMatrix> T_iajbkc_; ///< Triples amplitude for each lmo triplet
     std::vector<SharedMatrix> X_tno_; ///< global PAO -> canonical TNO transforms
