@@ -502,7 +502,8 @@ def return_energy_components():
                    'dlpno-ccsdtq': 'CCSDTQ TOTAL ENERGY'}
     # Brueckner references differ by optimization rank; only the same-rank
     # Brueckner parent is guaranteed to have been evaluated for these routes.
-    for method in ("bccdt", "bccdt(q0)", "bccdt(q)", "bccdtq"):
+    for method in ("bccdt", "bccdt(q0)", "bccdt(q)", "bccdtq",
+                   "ccsdt(q0)_l", "ccsdt(q)_l", "bccdt(q0)_l", "bccdt(q)_l"):
         VARH['dlpno-' + method] = {'hf': 'HF TOTAL ENERGY',
                                   'dlpno-' + method: method.upper() + ' TOTAL ENERGY'}
 

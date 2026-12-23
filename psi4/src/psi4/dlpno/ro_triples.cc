@@ -1357,7 +1357,7 @@ void RO_DLPNOCCSD_T::swap_ro_pair_space() {
 void RO_DLPNOCCSD_T::post_ccsd_correction(DLPNOCCSDPhase phase) {
     // CCSDT uses ordinary (T) for its initial guess. Solve Lambda only after T3 converges.
     const bool solve_left = lambda_requested_;
-    if (algorithm_ == DLPNOMethod::CCSDT) lambda_requested_ = false;
+    if (lambda_includes_triples()) lambda_requested_ = false;
     DLPNOCCSD::post_ccsd_correction(phase);
     swap_ro_pair_space();
     compute_ro_triples_correction();
@@ -2124,18 +2124,19 @@ void RO_DLPNOCCSDT::load_qab_tno_ro(int ijk) {
 
 Tensor<double, 3> RO_DLPNOCCSDT::transform_ro_t3_neighbor(TripleSpinCase spin, int lmn,
                                                           const SharedMatrix& S_target_lmn, int dim_target,
-                                                          int p, int q, int r) const {
+                                                          int p, int q, int r, bool left) const {
     const int ts = static_cast<int>(spin);
+    const auto& amplitudes = left ? L_iajbkc_q_spin_ : T_iajbkc_clone_spin_;
     const int dim_src = n_tno_ro_[lmn];
     // For AAA/BBB, stored order is i < j < k (all 6 permutations carry sign +1 under
     // simultaneous occupied/virtual permutation). For AAB/BBA, stored order is i < j
     // with arbitrary k, so only swapping axes 0 and 1 is possible when p > q.
     if (spin == TripleSpinCase::AAA || spin == TripleSpinCase::BBB) {
         return DLPNOCCSDT::transform_3d_tno_permuted(
-            T_iajbkc_clone_spin_[ts][lmn], S_target_lmn, dim_src, dim_target, p, q, r);
+            amplitudes[ts][lmn], S_target_lmn, dim_src, dim_target, p, q, r);
     }
     return DLPNOCCSDT::transform_3d_tno_permuted(
-        T_iajbkc_clone_spin_[ts][lmn], S_target_lmn, dim_src, dim_target,
+        amplitudes[ts][lmn], S_target_lmn, dim_src, dim_target,
         (p > q) ? 1 : 0, (p > q) ? 0 : 1, 2);
 }
 

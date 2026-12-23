@@ -2134,7 +2134,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
 void DLPNOCCSD_T::post_ccsd_correction(DLPNOCCSDPhase phase) {
     // CCSDT uses ordinary (T) for its initial guess. Solve Lambda only after T3 converges.
     const bool solve_left = lambda_requested_;
-    if (algorithm_ == DLPNOMethod::CCSDT) lambda_requested_ = false;
+    if (lambda_includes_triples()) lambda_requested_ = false;
     DLPNOCCSD::post_ccsd_correction(phase);
     compute_triples_correction(phase);
     lambda_requested_ = solve_left;

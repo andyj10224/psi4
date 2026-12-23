@@ -73,7 +73,7 @@ namespace dlpno {
  */
 
 void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const {
-    const bool transpose = schur_ || algorithm_ == DLPNOMethod::CCSDT;
+    const bool transpose = schur_ || lambda_includes_triples();
     const size_t naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
     size_t singles = 0, doubles = 0, beta = 0, F_vv = 0, gamma_delta = 0;
@@ -230,7 +230,7 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
 
     print_lambda_intermediate("T1-dressed integrals and Fock", "42-52", "70, 91-101", time_start);
 
-    if (include_singles && !schur_ && algorithm_ != DLPNOMethod::CCSDT) compute_lambda1_intermediates();
+    if (include_singles && !schur_ && !lambda_includes_triples()) compute_lambda1_intermediates();
 
     time_start = std::chrono::steady_clock::now();
 
@@ -280,7 +280,7 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
 
     time_start = std::chrono::steady_clock::now();
 
-    if (schur_ || algorithm_ == DLPNOMethod::CCSDT) {
+    if (schur_ || lambda_includes_triples()) {
         // Preserve the exact right-hand projection order for C and D
         // (Jiang Eqs. 78--79). These products are fixed during the adjoint solve.
         gamma_ij_n_.resize(n_lmo_pairs);
@@ -1604,7 +1604,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<Sh
         }
     }
 #ifdef USING_Einsums
-    if (algorithm_ == DLPNOMethod::CCSDT) {
+    if (lambda_includes_triples()) {
         // Toth Eq. 75 in ordered pairs. L2:R2 carries 1/2 before the
         // ij,ji symmetrization below. L3 already includes its multiplicity.
         auto& cc = static_cast<DLPNOCCSDT&>(*this);
@@ -1707,7 +1707,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     // Solve dL_CCSD/dT = 0 for the left amplitudes after the right-hand CCSD
     // amplitudes have converged. Lambda1 stays zero in the Lambda2-only variant.
     reset_lambda_state();
-    const bool triples = algorithm_ == DLPNOMethod::CCSDT;
+    const bool triples = lambda_includes_triples();
     const bool transpose = schur_ || triples;
 
     const int n_lmo_pairs = ij_to_i_j_.size();
@@ -2070,7 +2070,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
     const std::array F_lmo = {F_lmo_a_, F_lmo_b_};
     const std::array F_lmo_pao = {triplet(C_lmo_, F_reference_a_, C_pao_, true, false, false),
                                   triplet(C_lmo_, F_reference_b_, C_pao_, true, false, false)};
-    const bool triples = algorithm_ == DLPNOMethod::CCSDT;
+    const bool triples = lambda_includes_triples();
     lambda_solved_ = false;
     lambda_ia_spin_ = {};
     outfile->Printf("\n  ==> RO-DLPNO-CCSD%s Lambda (%s) <==\n\n", triples ? "T" : "", triples ? "singles, doubles and triples" : include_singles ? "singles and doubles" : "doubles");
@@ -2703,9 +2703,9 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
 
     diis.reset_subspace();
     // Schur Level I. Frozen weak pairs and the external MP2 complement
-    // use their spin-resolved first-order left amplitudes. Only the (T)_L
-    // consumer needs this lift. Keep the CCSDT duals in the residual frame.
-    if (schur_ && !triples) {
+    // use their spin-resolved first-order left amplitudes. Lift only for
+    // (T)_L and (Q)_L. A standalone CCSDT dual stays in the residual frame.
+    if (schur_ && algorithm_ != DLPNOMethod::CCSDT) {
         for (int ds = 0; ds < 3; ++ds) {
             for (const auto& [i, j] : ij_to_i_j_weak_) {
                 const int ij = i_j_to_ij_[i][j];
