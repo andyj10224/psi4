@@ -891,6 +891,11 @@ Bibliography
    *J. Chem. Phys.* **123**, 074101 (2005).
    https://doi.org/10.1063/1.1999632
 
+.. [Toth:2026:7667]
+   E. C. Toth, A. Jiang, and H. F. Schaefer III,
+   *J. Chem. Theory Comput.* **22** (15), 7667-7681 (2026).
+   https://doi.org/10.1021/acs.jctc.6c00758
+
 .. [Neese:2009:98]
    "Efficient, approximate and parallel Hartree–Fock and hybrid DFT calculations. A ‘chain-of-spheres’ algorithm for the Hartree–Fock exchange",
    F. Neese, F. Wennmohs, A. Hansen, and U. Becker,

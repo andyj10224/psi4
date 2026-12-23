@@ -4550,8 +4550,7 @@ def run_dlpnomp2(name, **kwargs):
                               """reference wavefunction must be C1.\n""")
 
     if core.get_global_option('REFERENCE') != "RHF":
-        raise ValidationError("DLPNO-MP2 is not available for %s references.",
-                              core.get_global_option('REFERENCE'))
+        raise ValidationError(f"DLPNO-MP2 is not available for {core.get_global_option('REFERENCE')} references.")
 
     core.tstart()
     core.print_out('\n')
@@ -4601,7 +4600,16 @@ def run_dlpnoccsd(name, **kwargs):
         ["DLPNO", 'DF_BASIS_CC'],
         ['SCF_TYPE'],
         ["DLPNO", "DLPNO_LOCAL_ORBITALS"],
-        ["DLPNO", "DLPNO_ALGORITHM"])
+        ["DLPNO", "DLPNO_ALGORITHM"],
+        ["DLPNO", "DLPNO_BRUECKNER_ORBS"],
+        ["DLPNO", "DLPNO_DO_LAMBDA"],
+        ["DLPNO", "DLPNO_DO_ONEPDM"])
+
+    if name not in {"dlpno-ccsd", "dlpno-bccd"}:
+        raise ValidationError(f"run_dlpnoccsd: method '{name}' is not recognized")
+
+    do_brueckner = name == "dlpno-bccd"
+    do_onepdm = kwargs.pop("_dlpno_do_onepdm", False)
 
     # Alter default algorithm (if not set by user)
     if not core.has_global_option_changed('SCF_TYPE'):
@@ -4627,12 +4635,11 @@ def run_dlpnoccsd(name, **kwargs):
                               """reference wavefunction must be C1.\n""")
     
     if core.get_global_option('REFERENCE') != "RHF":
-        raise ValidationError("DLPNO-CCSD is not available for %s references.",
-                              core.get_global_option('REFERENCE'))
+        raise ValidationError(f"DLPNO-CCSD is not available for {core.get_global_option('REFERENCE')} references.")
     
     core.tstart()
     core.print_out('\n')
-    p4util.banner('DLPNO-CCSD')
+    p4util.banner('DLPNO-BCCD' if do_brueckner else 'DLPNO-CCSD')
     core.print_out('\n')
 
     aux_basis = core.BasisSet.build(ref_wfn.molecule(), "DF_BASIS_CC",
@@ -4649,12 +4656,17 @@ def run_dlpnoccsd(name, **kwargs):
         ref_wfn.set_basisset("DF_BASIS_THC", aux_basis_thc)
 
     core.set_local_option("DLPNO", "DLPNO_ALGORITHM", "CCSD")
+    core.set_local_option("DLPNO", "DLPNO_BRUECKNER_ORBS", do_brueckner)
+    core.set_local_option("DLPNO", "DLPNO_DO_LAMBDA", do_onepdm)
+    core.set_local_option("DLPNO", "DLPNO_DO_ONEPDM", do_onepdm)
 
     dlpnoccsd_wfn = core.dlpno(ref_wfn)
     dlpnoccsd_wfn.compute_energy()
 
-    dlpnoccsd_wfn.set_variable('CURRENT ENERGY', dlpnoccsd_wfn.variable('CCSD TOTAL ENERGY'))
-    dlpnoccsd_wfn.set_variable('CURRENT CORRELATION ENERGY', dlpnoccsd_wfn.variable('CCSD CORRELATION ENERGY'))
+    energy_label = 'BCCD' if do_brueckner else 'CCSD'
+    dlpnoccsd_wfn.set_variable('CURRENT ENERGY', dlpnoccsd_wfn.variable(f'{energy_label} TOTAL ENERGY'))
+    dlpnoccsd_wfn.set_variable(
+        'CURRENT CORRELATION ENERGY', dlpnoccsd_wfn.variable(f'{energy_label} CORRELATION ENERGY'))
 
     # Shove variables into global space
     for k, v in dlpnoccsd_wfn.variables().items():
@@ -4663,6 +4675,18 @@ def run_dlpnoccsd(name, **kwargs):
     optstash.restore()
     core.tstop()
     return dlpnoccsd_wfn
+
+_DLPNO_TRIPLES_METHOD_SETTINGS = {
+    # method: (Brueckner orbitals, Lambda equations, semicanonical T0)
+    "dlpno-ccsd(t0)": (False, False, True),
+    "dlpno-ccsd(t)": (False, False, False),
+    "dlpno-ccsd(t)_l": (False, True, False),
+    "dlpno-ccsd(at)": (False, True, False),
+    "dlpno-bccd(t)": (True, False, False),
+    "dlpno-bccd(t)_l": (True, True, False),
+    "dlpno-bccd(at)": (True, True, False),
+}
+
 
 def run_dlpnoccsd_t(name, **kwargs):
     """Function encoding sequence of PSI module calls for
@@ -4674,7 +4698,14 @@ def run_dlpnoccsd_t(name, **kwargs):
         ['SCF_TYPE'],
         ["DLPNO", "DLPNO_LOCAL_ORBITALS"],
         ["DLPNO", "DLPNO_ALGORITHM"],
-        ["DLPNO", "T0_APPROXIMATION"])
+        ["DLPNO", "T0_APPROXIMATION"],
+        ["DLPNO", "DLPNO_BRUECKNER_ORBS"],
+        ["DLPNO", "DLPNO_DO_LAMBDA"],
+        ["DLPNO", "DLPNO_DO_ONEPDM"])
+
+    if name not in _DLPNO_TRIPLES_METHOD_SETTINGS:
+        raise ValidationError(f"run_dlpnoccsd_t: method '{name}' is not recognized")
+    do_brueckner, do_lambda, do_t0 = _DLPNO_TRIPLES_METHOD_SETTINGS[name]
 
     # Alter default algorithm (if not set by user)
     if not core.has_global_option_changed('SCF_TYPE'):
@@ -4700,12 +4731,12 @@ def run_dlpnoccsd_t(name, **kwargs):
                               """reference wavefunction must be C1.\n""")
     
     if core.get_global_option('REFERENCE') != "RHF":
-        raise ValidationError("DLPNO-CCSD(T) is not available for %s references.",
-                              core.get_global_option('REFERENCE'))
+        raise ValidationError(f"DLPNO-CCSD(T) is not available for {core.get_global_option('REFERENCE')} references.")
     
     core.tstart()
     core.print_out('\n')
-    p4util.banner('DLPNO-CCSD(T)')
+    method_banner = name.upper().replace("(AT)", "(T)_L")
+    p4util.banner(method_banner)
     core.print_out('\n')
 
     aux_basis = core.BasisSet.build(ref_wfn.molecule(), "DF_BASIS_CC",
@@ -4722,16 +4753,21 @@ def run_dlpnoccsd_t(name, **kwargs):
         ref_wfn.set_basisset("DF_BASIS_THC", aux_basis_thc)
 
     core.set_local_option("DLPNO", "DLPNO_ALGORITHM", "CCSD(T)")
-    if name == "dlpno-ccsd(t0)":
-        core.set_local_option("DLPNO", "T0_APPROXIMATION", True)
-    else:
-        core.set_local_option("DLPNO", "T0_APPROXIMATION", False)
+    core.set_local_option("DLPNO", "T0_APPROXIMATION", do_t0)
+    core.set_local_option("DLPNO", "DLPNO_BRUECKNER_ORBS", do_brueckner)
+    core.set_local_option("DLPNO", "DLPNO_DO_LAMBDA", do_lambda)
+    core.set_local_option("DLPNO", "DLPNO_DO_ONEPDM", False)
 
     dlpnoccsd_t_wfn = core.dlpno(ref_wfn)
     dlpnoccsd_t_wfn.compute_energy()
 
-    dlpnoccsd_t_wfn.set_variable('CURRENT ENERGY', dlpnoccsd_t_wfn.variable('CCSD(T) TOTAL ENERGY'))
-    dlpnoccsd_t_wfn.set_variable('CURRENT CORRELATION ENERGY', dlpnoccsd_t_wfn.variable('CCSD(T) CORRELATION ENERGY'))
+    if do_lambda:
+        energy_label = 'A-BCCD(T)' if do_brueckner else 'A-CCSD(T)'
+    else:
+        energy_label = 'BCCD(T)' if do_brueckner else 'CCSD(T)'
+    dlpnoccsd_t_wfn.set_variable('CURRENT ENERGY', dlpnoccsd_t_wfn.variable(f'{energy_label} TOTAL ENERGY'))
+    dlpnoccsd_t_wfn.set_variable(
+        'CURRENT CORRELATION ENERGY', dlpnoccsd_t_wfn.variable(f'{energy_label} CORRELATION ENERGY'))
 
     # Shove variables into global space
     for k, v in dlpnoccsd_t_wfn.variables().items():
@@ -4741,67 +4777,32 @@ def run_dlpnoccsd_t(name, **kwargs):
     core.tstop()
     return dlpnoccsd_t_wfn
 
-def run_dlpnoccsd_l(name, **kwargs):
-    """Function encoding sequence of PSI module calls for
-    a DLPNO-CCSD_Lambda calculation.
-    """
-    optstash = p4util.OptionsState(
-        ["DLPNO", 'DF_BASIS_CC'],
-        ['SCF_TYPE'],
-        ["DLPNO", "DLPNO_ALGORITHM"])
+def run_dlpnoccsd_property(name, **kwargs):
+    """Compute DLPNO-CCSD/BCCD one-electron properties through OEProp."""
+    properties = kwargs.pop("properties")
+    proc_util.oeprop_validator(properties)
+    properties = [prop.upper() for prop in properties]
 
-    # Alter default algorithm (if not set by user)
-    if not core.has_global_option_changed('SCF_TYPE'):
-        core.set_global_option('SCF_TYPE', 'DF')
-        core.print_out("""    SCF Algorithm Type (re)set to DF.\n""")
+    kwargs["_dlpno_do_onepdm"] = True
+    dlpno_wfn = run_dlpnoccsd(name, **kwargs)
 
-    # Bypass the scf call if a reference wavefunction is given
-    ref_wfn = kwargs.get('ref_wfn', None)
-    if ref_wfn is None:
-        molecule = kwargs.get('molecule', core.get_active_molecule())
-        # We need to force SCF to run in c1 for DLPNO methods
-        # TODO: Investigate why local DF domains are not properly assigned
-        # when the preceding SCF is NOT run in c1
-        if molecule.schoenflies_symbol() != 'c1':
-            core.print_out("""\n  A requested method does not make use of molecular symmetry: """
-                           """further calculations in C1 point group.\n\n""")
-            molecule.reset_point_group("c1")
-            molecule.update_geometry()
-            
-        ref_wfn = scf_helper(name, use_c1=True, **kwargs)  # C1 certified
-    elif ref_wfn.molecule().schoenflies_symbol() != 'c1':
-        raise ValidationError("""  DLPNO-CCSD_Lambda does not make use of molecular symmetry: """
-                              """reference wavefunction must be C1.\n""")
-    
-    if core.get_global_option('REFERENCE') != "RHF":
-        raise ValidationError("DLPNO-CCSD_Lambda is not available for %s references.",
-                              core.get_global_option('REFERENCE'))
-    
-    core.tstart()
-    core.print_out('\n')
-    p4util.banner('DLPNO-CCSD_Lambda')
-    core.print_out('\n')
+    # The C++ solver publishes a spin-summed AO OPDM. OEProp expects one-spin
+    # density for a restricted wavefunction and supplies the identical beta block.
+    Da_ao = dlpno_wfn.array_variable("DLPNO-CCSD AO OPDM").clone()
+    Da_ao.scale(0.5)
 
-    aux_basis = core.BasisSet.build(ref_wfn.molecule(), "DF_BASIS_CC",
-                                    core.get_option("DLPNO", "DF_BASIS_CC"),
-                                    "RIFIT", core.get_global_option('BASIS'))
-    ref_wfn.set_basisset("DF_BASIS_CC", aux_basis)
+    oe = core.OEProp(dlpno_wfn)
+    oe.set_Da_ao(Da_ao)
+    oe.set_title(name.upper())
+    for prop in properties:
+        oe.add(prop)
+    oe.compute()
+    dlpno_wfn.oeprop = oe
 
-    core.set_local_option("DLPNO", "DLPNO_ALGORITHM", "CCSD_Lambda")
+    for key, value in dlpno_wfn.variables().items():
+        core.set_variable(key, value)
 
-    dlpnoccsd_l_wfn = core.dlpno(ref_wfn)
-    dlpnoccsd_l_wfn.compute_energy()
-
-    # dlpnoccsd_l_wfn.set_variable('CURRENT ENERGY', dlpnoccsd_t_wfn.variable('CCSD(T) TOTAL ENERGY'))
-    # dlpnoccsd_l_wfn.set_variable('CURRENT CORRELATION ENERGY', dlpnoccsd_t_wfn.variable('CCSD(T) CORRELATION ENERGY'))
-
-    # Shove variables into global space
-    for k, v in dlpnoccsd_l_wfn.variables().items():
-        core.set_variable(k, v)
-
-    optstash.restore()
-    core.tstop()
-    return dlpnoccsd_l_wfn
+    return dlpno_wfn
 
 def run_mp2f12(name, **kwargs):
     r"""Function encoding sequence of PSI module calls

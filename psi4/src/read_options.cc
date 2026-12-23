@@ -2774,7 +2774,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("BRUECKNER_GMIX_START", 1.0e-4);
         /*- When to end start applying DIIS for Brueckner optimizatons 
             (turning on DIIS after a point (not initially) is helpful for stability) -*/
-        options.add_double("BRUECKNER_DIIS_START", 5);
+        options.add_int("BRUECKNER_DIIS_START", 5);
         /*- How long to delay the start of extrapolation after error vectors are set -*/
         options.add_int("BRUECKNER_DIIS_DELAY", 2);
         /*- How many DIIS vectors to use for Brueckner rotations -*/
@@ -2783,7 +2783,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- SUBSECTION Expert Options -*/
 
         /*- Which DLPNO Algorithm to run (not set by user) !expert -*/
-        options.add_str("DLPNO_ALGORITHM", "CCSD(T)", "MP2 CCSD CCSD(T) CCSD_Lambda");
+        options.add_str("DLPNO_ALGORITHM", "CCSD(T)", "MP2 CCSD CCSD(T)");
+        /*- Solve the DLPNO-CCSD Lambda equations for an asymmetric-triples result. !expert -*/
+        options.add_bool("DLPNO_DO_LAMBDA", false);
+        /*- Form the correlated DLPNO-CCSD AO OPDM for the properties driver. !expert -*/
+        options.add_bool("DLPNO_DO_ONEPDM", false);
         /*- Use T0 approximation for DLPNO-CCSD(T)? (not set explicitly), 
         triggered by indicating 'dlpno-ccsd(t0)' rather than 'dlpno-ccsd(t)' !expert -*/
         options.add_bool("T0_APPROXIMATION", false);
