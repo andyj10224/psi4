@@ -310,7 +310,9 @@ void RO_DLPNOCCSD_T::ro_triples_sparsity(bool prescreening) {
     const double t_cut_do = options_.get_double(prescreening ? "T_CUT_DO_TRIPLES_PRE" : "T_CUT_DO_TRIPLES");
 
     if (prescreening) lmo_populations_ = lmo_populations(true);
-    const auto [lmo_to_ribfs, lmo_to_paos] = lmo_domains(t_cut_mkn, t_cut_do);
+    const auto lmo_doms = lmo_domains(t_cut_mkn, t_cut_do);
+    const SparseMap& lmo_to_ribfs = lmo_doms.first;
+    const SparseMap& lmo_to_paos = lmo_doms.second;
 
     lmotriplet_to_ribfs_ro_.assign(ntriplets, {});
     lmotriplet_to_lmos_ro_.assign(ntriplets, {});

@@ -71,7 +71,7 @@ SharedWavefunction dlpno(SharedWavefunction ref_wfn, Options& options) {
             dlpno = std::make_shared<DLPNOCCSDTQ>(ref_wfn, options);
 #else
         } else if (algorithm == "CCSDT" || algorithm == "CCSDT(Q)" || algorithm == "CCSDTQ") {
-            throw PSIEXCEPTION("DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require Psi4 built with Einsums support (ENABLE_Einsums=ON).");
+            throw PSIEXCEPTION("DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require Psi4 built with Einsums 2.0 support (ENABLE_Einsums=ON).");
 #endif
         } else {
             throw PSIEXCEPTION("Requested DLPNO method is not available: " + algorithm);

@@ -186,12 +186,9 @@ void MP2F12::form_f12_energy(einsums::Tensor<double, 4>* V, einsums::Tensor<doub
             }
 
             // Getting V_Tilde and B_Tilde
-            Tensor V_ = TensorView<double, 2>{(*V), Dim<2>{nact_, nact_}, Offset<4>{i, j, 0, 0},
-                                              Stride<2>{(*V).stride(2), (*V).stride(3)}};
-            auto G_ = TensorView<double, 2>{(*G), Dim<2>{nvir_, nvir_}, Offset<4>{i, j, 0, 0},
-                                            Stride<2>{(*G).stride(2), (*G).stride(3)}};
-            auto D_ = TensorView<double, 2>{(*D), Dim<2>{nvir_, nvir_}, Offset<4>{i, j, 0, 0},
-                                            Stride<2>{(*D).stride(2), (*D).stride(3)}};
+            Tensor<double, 2> V_ = (*V)(i, j, All, All);
+            TensorView<double, 2> G_ = (*G)(i, j, All, All);
+            TensorView<double, 2> D_ = (*D)(i, j, All, All);
             auto VT = V_Tilde(V_, C, G_, D_, i, j);
             auto BT = B_Tilde(B_, C, D_, i, j);
 
@@ -241,7 +238,7 @@ void MP2F12::form_cabs_singles(einsums::Tensor<double, 2>* f) {
     {
         Tensor f_view = (*f)(Range{0, nocc_}, Range{nocc_, nri_});
 
-        gemm<false, false>(1.0, C_ij, gemm<false, true>(1.0, f_view, C_AB), 0.0, &f_iA);
+        gemm<true, false>(1.0, C_ij, gemm<false, false>(1.0, f_view, C_AB), 0.0, &f_iA);
     }
 
     double E_s = 0.0;
@@ -259,7 +256,6 @@ void MP2F12::form_cabs_singles(einsums::Tensor<double, 2>* f) {
 double MP2F12::compute_energy() {
     timer_on("MP2-F12 Compute Energy");
     using namespace einsums;
-    einsums::profile::initialize();
 
     print_header();
 
@@ -374,10 +370,6 @@ double MP2F12::compute_energy() {
 
     print_results();
 
-    if (print_ > 1) {
-        einsums::profile::report("timer_mp2f12.dat", false);
-    }
-    einsums::profile::finalize();
     timer_off("MP2-F12 Compute Energy");
 
     // Typically you would build a new wavefunction and populate it with data
@@ -544,16 +536,16 @@ void DiskMP2F12::form_f12_energy(einsums::DiskTensor<double, 4>* V, einsums::Dis
     for (size_t i = 0; i < nact_; i++) {
         for (size_t j = i; j < nact_; j++) {
             // Building B
-            Tensor B_ = B_klmn.get();
+            Tensor<double, 4> B_ = B_klmn.get();
             {
-                Tensor X_ = X_klmn.get();
+                Tensor<double, 4> X_ = X_klmn.get();
                 auto f_scale = f_act(i, i) + f_act(j, j);
                 einsums::linear_algebra::scale(f_scale, &X_);
                 permute(1.0, Indices{k, l, m, n}, &B_, -1.0, Indices{k, l, m, n}, X_);
             }
 
             // Getting V_Tilde and B_Tilde
-            Tensor V_ = ((*V)(i, j, All, All)).get();
+            Tensor<double, 2> V_ = ((*V)(i, j, All, All)).get();
             auto G_ = (*G)(i, j, Range{nocc_, nobs_}, Range{nocc_, nobs_});
             auto D_ = (*D)(i, j, All, All);
             auto VT = V_Tilde(V_, C, G_, D_, i, j);
@@ -601,7 +593,7 @@ void DiskMP2F12::form_cabs_singles(einsums::DiskTensor<double, 2>* f) {
         auto f_view = (*f)(Range{0, nocc_}, Range{nocc_, nri_});
         f_view.set_read_only(true);
 
-        gemm<false, false>(1.0, C_ij.get(), gemm<false, true>(1.0, f_view.get(), C_AB.get()), 0.0, &f_iA);
+        gemm<true, false>(1.0, C_ij.get(), gemm<false, false>(1.0, f_view.get(), C_AB.get()), 0.0, &f_iA);
     }
 
     double E_s = 0.0;
@@ -618,7 +610,6 @@ void DiskMP2F12::form_cabs_singles(einsums::DiskTensor<double, 2>* f) {
 
 double DiskMP2F12::compute_energy() {
     using namespace einsums;
-    einsums::profile::initialize();
 
     print_header();
 
@@ -637,11 +628,10 @@ double DiskMP2F12::compute_energy() {
 
     if (f12_read_ints_) {
         // Reads existing file
-        // formerly lhs einsums::state::data() . this is likely to change again in Einsums in the near future
-        ein_state_data_ = h5::open(file_name, H5F_ACC_RDWR);
+        ein_state_data_ = H5Fopen(file_name.c_str(), H5F_ACC_RDWR, H5P_DEFAULT);
     } else {
         // Creates new file
-        ein_state_data_ = h5::create(file_name, H5F_ACC_TRUNC);
+        ein_state_data_ = H5Fcreate(file_name.c_str(), H5F_ACC_TRUNC, H5P_DEFAULT, H5P_DEFAULT);
     }
 
     outfile->Printf("\n ===> Forming the Integrals <===");
@@ -809,18 +799,13 @@ double DiskMP2F12::compute_energy() {
 
     print_results();
 
-    if (print_ > 1) {
-        einsums::profile::report("timer_mp2f12.dat", false);
-    }
-    einsums::profile::finalize();
-
     // Typically you would build a new wavefunction and populate it with data
     return E_mp2f12_;
 }
 
 std::pair<double, double> DiskMP2F12::V_Tilde(einsums::Tensor<double, 2>& V_ij, einsums::DiskTensor<double, 4>* C,
-                                              einsums::DiskView<double, 2, 4>& G_ij,
-                                              einsums::DiskView<double, 2, 4>& D_ij, const int& i, const int& j) {
+                                              einsums::DiskView<double, 2>& G_ij,
+                                              einsums::DiskView<double, 2>& D_ij, const int& i, const int& j) {
     using namespace einsums;
     using namespace einsums::tensor_algebra;
     using namespace einsums::index;
@@ -861,7 +846,7 @@ std::pair<double, double> DiskMP2F12::V_Tilde(einsums::Tensor<double, 2>& V_ij, 
 }
 
 std::pair<double, double> DiskMP2F12::B_Tilde(einsums::Tensor<double, 4>& B_ij, einsums::DiskTensor<double, 4>* C,
-                                              einsums::DiskView<double, 2, 4>& D_ij, const int& i, const int& j) {
+                                              einsums::DiskView<double, 2>& D_ij, const int& i, const int& j) {
     using namespace einsums;
     using namespace einsums::tensor_algebra;
     using namespace einsums::index;
