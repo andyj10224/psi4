@@ -103,3 +103,35 @@ def test_tno_pair_span_disk(reference, geometry, triples, delta, tno_run):
     _, w = tno_run("dlpno-ccsd(t)", 1.e-8, True)
     assert w.variable("(T) CORRECTION ENERGY") == pytest.approx(triples, abs=1.e-9)
     assert w.variable("DLPNO TNO TRUNCATION ERROR") == pytest.approx(delta, abs=1.e-10)
+
+
+def test_iterative_triples_threads():
+    # Hold the SCF orbitals fixed and disable triplet freezing to isolate the
+    # in-place Fock couplings in Jiang Eqs. 111-112.
+    mol = psi4.geometry("""0 1
+        O  0.00  0.00  0.00
+        H  0.96  0.00  0.00
+        H -0.242 0.93  0.00
+        O  2.90  0.20  0.00
+        H  3.25  0.30  0.90
+        H  3.24  0.90 -0.55
+        symmetry c1
+    """)
+    psi4.set_options(dict(basis="6-31g", reference="rhf", freeze_core=True, scf_type="df",
+                          t_cut_iter=0.0, t_cut_tno=1.e-7, t_cut_tno_strong_scale=1.0,
+                          t_cut_tno_weak_scale=1.0, e_convergence=1.e-8,
+                          r_convergence=1.e-8, d_convergence=1.e-9))
+    nthreads = psi4.get_num_threads()
+    try:
+        psi4.set_num_threads(1)
+        _, ref = psi4.energy("scf", molecule=mol, return_wfn=True)
+        triples = []
+        for threads, disk in ((1, False), (4, False), (2, True)):
+            psi4.set_num_threads(threads)
+            psi4.set_options({"write_triples_amplitudes": disk})
+            _, wfn = psi4.energy("dlpno-ccsd(t)", molecule=mol, ref_wfn=ref, return_wfn=True)
+            triples.append(wfn.variable("(T) CORRECTION ENERGY"))
+        assert abs(triples[0]) > 1.e-4
+        assert max(triples) - min(triples) < 1.e-12
+    finally:
+        psi4.set_num_threads(nthreads)
