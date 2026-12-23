@@ -69,11 +69,9 @@ DLPNOCCSD::DLPNOCCSD(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_w
 DLPNOCCSD::~DLPNOCCSD() {}
 
 SharedMatrix DLPNOCCSD::S_PNO(const int ij, const int mn) {
-    int i, j, m, n;
-    std::tie(i, j) = ij_to_i_j_[ij];
-    std::tie(m, n) = ij_to_i_j_[mn];
-
-    int ji = ij_to_ji_[ij];
+    const auto& [i, j] = ij_to_i_j_[ij];
+    const auto& [m, n] = ij_to_i_j_[mn];
+    const int ji = ij_to_ji_[ij];
 
     if (i == m) { // S(ij, mn) -> S(ij, in) -> S(ji, ni)
         return S_pno_ij_kj_[ji][n];
@@ -87,10 +85,6 @@ SharedMatrix DLPNOCCSD::S_PNO(const int ij, const int mn) {
         const int ij_idx = (i > j) ? ji : ij;
         return S_pno_ij_nn_[ij_idx][m];
     } else {
-        int i, j, m, n;
-        std::tie(i, j) = ij_to_i_j_[ij];
-        std::tie(m, n) = ij_to_i_j_[mn];
-
         const int m_ij = lmopair_to_lmos_dense_[ij][m], n_ij = lmopair_to_lmos_dense_[ij][n];
         if (m_ij == -1 || n_ij == -1 || low_memory_overlap_) {
             auto S_ij_mn = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[mn]);
@@ -99,30 +93,19 @@ SharedMatrix DLPNOCCSD::S_PNO(const int ij, const int mn) {
 
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
 
-        int mn_ij;
-        if (m_ij > n_ij) {
-            mn_ij = n_ij * nlmo_ij + m_ij;
-        } else {
-            mn_ij = m_ij * nlmo_ij + n_ij;
-        }
-
-        if (i > j) {
-            const int ji = ij_to_ji_[ij];
-            return S_pno_ij_mn_[ji][mn_ij];
-        } else {
-            return S_pno_ij_mn_[ij][mn_ij];
-        }
+        const int mn_ij = std::min(m_ij, n_ij) * nlmo_ij + std::max(m_ij, n_ij);
+        return S_pno_ij_mn_[i > j ? ji : ij][mn_ij];
     }
 }
 
 std::vector<SharedMatrix> DLPNOCCSD::QIA_PNO(const int ij) {
-    auto &[i, j] = ij_to_i_j_[ij];
+    const auto& [i, j] = ij_to_i_j_[ij];
     int pair_idx = (i > j) ? ij_to_ji_[ij] : ij;
 
     if (write_qia_pno_) {
-        int naux_ij = lmopair_to_ribfs_[ij].size();
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
-        int npno_ij = n_pno_[ij];
+        const int naux_ij = lmopair_to_ribfs_[ij].size();
+        const int nlmo_ij = lmopair_to_lmos_[ij].size();
+        const int npno_ij = n_pno_[ij];
 
         std::stringstream toc_entry;
         toc_entry << "QIA (PNO) " << pair_idx;
@@ -143,12 +126,12 @@ std::vector<SharedMatrix> DLPNOCCSD::QIA_PNO(const int ij) {
 }
 
 std::vector<SharedMatrix> DLPNOCCSD::QAB_PNO(const int ij) {
-    auto &[i, j] = ij_to_i_j_[ij];
+    const auto& [i, j] = ij_to_i_j_[ij];
     int pair_idx = (i > j) ? ij_to_ji_[ij] : ij;
 
     if (write_qab_pno_) {
-        int naux_ij = lmopair_to_ribfs_[ij].size();
-        int npno_ij = n_pno_[ij];
+        const int naux_ij = lmopair_to_ribfs_[ij].size();
+        const int npno_ij = n_pno_[ij];
 
         std::stringstream toc_entry;
         toc_entry << "QAB (PNO) " << pair_idx;
@@ -208,8 +191,7 @@ void DLPNOCCSD::compute_pno_overlaps() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        int i, j;
-        std::tie(i, j) = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
 
         S_pno_ij_kj_[ij].resize(naocc);
 
@@ -231,8 +213,7 @@ void DLPNOCCSD::compute_pno_overlaps() {
 
         S_pno_ij_nn_[ij].resize(naocc);
 
-        for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-            int k = lmopair_to_lmos_[ij][k_ij];
+        for (const int k : lmopair_to_lmos_[ij]) {
             int kk = i_j_to_ij_[k][k];
 
             overlaps.emplace_back(kk, &S_pno_ij_nn_[ij][k]);
@@ -260,14 +241,14 @@ void DLPNOCCSD::compute_pno_overlaps() {
 void DLPNOCCSD::estimate_memory() {
     outfile->Printf("  ==> DLPNO-CCSD Memory Requirements <== \n\n");
 
-    int naocc = i_j_to_ij_.size();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = i_j_to_ij_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     // Estimate memory cost of storing overlap integrals
     size_t low_overlap_memory = 0, pno_overlap_memory = 0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : low_overlap_memory, pno_overlap_memory)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
 
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
 
@@ -324,7 +305,7 @@ void DLPNOCCSD::estimate_memory() {
 
 #pragma omp parallel for schedule(dynamic) reduction(+ : oo, ov, vv, vv_non_proj, vvv, qo, qv, qov, qvv)
     for (int ij = 0; ij < n_lmo_pairs; ij++) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
 
         const int naux_ij = lmopair_to_ribfs_[ij].size();
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
@@ -338,11 +319,10 @@ void DLPNOCCSD::estimate_memory() {
         // Tensors of the other types are only computed over strong pairs
         if (is_strong_pair) {
             // Memory cost of the special non-projected J_{ik}^{ac} and K_{ik}^{ac} integrals
-            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                int k = lmopair_to_lmos_[ij][k_ij];
-                int ik = i_j_to_ij_[i][k], jk = i_j_to_ij_[j][k];
+            for (const int k : lmopair_to_lmos_[ij]) {
+                int jk = i_j_to_ij_[j][k];
                 vv_non_proj += 2 * n_pno_[ij] * n_pno_[jk]; // 2 cases
-            } // end k_ij
+            } // end k
 
             qo += 2 * naux_ij * nlmo_ij; // 2 cases over all strong pairs
             qv += 2 * naux_ij * npno_ij; // 2 cases over all strong pairs
@@ -365,15 +345,13 @@ void DLPNOCCSD::estimate_memory() {
     for (int ij = 0; ij < n_lmo_pairs; ij++) {
         const int naux_ij = lmopair_to_ribfs_[ij].size();
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
-        const int npao_ij = lmopair_to_paos_[ij].size();
         const int npno_ij = n_pno_[ij];
 
         // Determine size of extended_pao_domain
         std::vector<int> extended_pao_domain;
 
         extended_pao_domain = lmopair_to_paos_[ij];
-        for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-            int k = lmopair_to_lmos_[ij][k_ij];
+        for (const int k : lmopair_to_lmos_[ij]) {
             extended_pao_domain = merge_lists(extended_pao_domain, lmo_to_paos_[k]);
         }
         const int npao_ext_ij = extended_pao_domain.size();
@@ -587,7 +565,7 @@ static double pno_energy_increment(int a, const std::vector<int>& a_curr, const 
         Tt_pno = linalg::triplet(X_pno, Tt_ij, X_pno, true, false, false);
     }
     double de_pno = (*K_pno)(a, a) * (*Tt_pno)(a, a);
-    for (int b : a_curr)
+    for (const int b : a_curr)
         de_pno += (*K_pno)(a, b) * (*Tt_pno)(a, b) + (*K_pno)(b, a) * (*Tt_pno)(b, a);
     return de_pno;
 }
@@ -598,9 +576,8 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         If non-crude, computes PNOs (through PNO transform), runs full iterative LMP2
     */
 
-    int nbf = basisset_->nbf();
-    int naocc = i_j_to_ij_.size();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int nbf = basisset_->nbf();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     const int MIN_PNOS = options_.get_int("MIN_PNOS");
 
@@ -632,7 +609,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     // Step 1: compute SC-LMP2 pair energies
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
 
         if (i > j) continue;
@@ -642,10 +619,10 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         //                                                   //
 
         // number of PAOs in the pair domain (before removing linear dependencies)
-        int npao_ij = lmopair_to_paos_[ij].size();  // X_pao_ij->rowspi(0);
+        const int npao_ij = lmopair_to_paos_[ij].size();  // X_pao_ij->rowspi(0);
 
         // number of auxiliary basis in the domain
-        int naux_ij = lmopair_to_ribfs_[ij].size();
+        const int naux_ij = lmopair_to_ribfs_[ij].size();
 
         auto i_qa = std::make_shared<Matrix>("Three-index Integrals", naux_ij, npao_ij);
         auto j_qa = std::make_shared<Matrix>("Three-index Integrals", naux_ij, npao_ij);
@@ -875,19 +852,18 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
     /* Code borrowed and adapted from Zach Glick's DLPNO-MP2 */
 
-    int nbf = basisset_->nbf();
-    int naocc = i_j_to_ij_.size();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = i_j_to_ij_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     outfile->Printf("\n  ==> PNO-LMP2 Memory Estimate <== \n\n");
 
-    double F_CUT_MP2 = options_.get_double("F_CUT");
+    const double F_CUT_MP2 = options_.get_double("F_CUT");
 
     size_t pno_transform_memory = 0, amplitude_memory = 0, pno_overlap_memory = 0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : pno_transform_memory, amplitude_memory, pno_overlap_memory)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
-        int npao_ij = lmopair_to_paos_[ij].size();
+        const auto& [i, j] = ij_to_i_j_[ij];
+        const int npao_ij = lmopair_to_paos_[ij].size();
 
         pno_transform_memory += npao_ij * n_pno_[ij];
         amplitude_memory += n_pno_[ij] * n_pno_[ij];
@@ -937,7 +913,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
 
         if (i > j) continue;
 
@@ -1002,8 +978,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
         // Calculate residuals from current amplitudes
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            int i, j;
-            std::tie(i, j) = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
 
             if (i > j) continue;
 
@@ -1024,17 +999,15 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
                 int kj = i_j_to_ij_[k][j];
                 int ik = i_j_to_ij_[i][k];
 
-                if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > options_.get_double("F_CUT") && n_pno_[kj] > 0) {
-                    auto S_ij_kj = S_pno_ij_kj[ij][k];
-                    auto temp = linalg::triplet(S_ij_kj, T_iajb_[kj], S_ij_kj, false, false, true);
-                    temp->scale(-1.0 * F_lmo_->get(i, k));
-                    R_iajb[ij]->add(temp);
+                if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT_MP2 && n_pno_[kj] > 0) {
+                    const auto& S_ij_kj = S_pno_ij_kj[ij][k];
+                    R_iajb[ij]->axpy(-F_lmo_->get(i, k),
+                                     linalg::triplet(S_ij_kj, T_iajb_[kj], S_ij_kj, false, false, true));
                 }
-                if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > options_.get_double("F_CUT") && n_pno_[ik] > 0) {
-                    auto S_ij_ik = S_pno_ij_ik[ij][k];
-                    auto temp = linalg::triplet(S_ij_ik, T_iajb_[ik], S_ij_ik, false, false, true);
-                    temp->scale(-1.0 * F_lmo_->get(k, j));
-                    R_iajb[ij]->add(temp);
+                if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT_MP2 && n_pno_[ik] > 0) {
+                    const auto& S_ij_ik = S_pno_ij_ik[ij][k];
+                    R_iajb[ij]->axpy(-F_lmo_->get(k, j),
+                                     linalg::triplet(S_ij_ik, T_iajb_[ik], S_ij_ik, false, false, true));
                 }
             }
 
@@ -1050,8 +1023,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
 // use residuals to get next amplitudes
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            int i, j;
-            std::tie(i, j) = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             for (int a = 0; a < n_pno_[ij]; ++a) {
                 for (int b = 0; b < n_pno_[ij]; ++b) {
                     T_iajb_[ij]->add(a, b, -R_iajb[ij]->get(a, b) / ((e_pno_[ij]->get(a) + e_pno_[ij]->get(b)) -
@@ -1086,8 +1058,6 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations() {
         e_curr = 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : e_curr)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            int i, j;
-            std::tie(i, j) = ij_to_i_j_[ij];
 
             e_ijs[ij] = K_iajb_[ij]->vector_dot(Tt_iajb_[ij]) + e_lmp2_singles_ii[ij];
             e_curr += e_ijs[ij];
@@ -1121,9 +1091,8 @@ void DLPNOCCSD::recompute_pnos() {
 
     timer_on("Compute PNOs (CCSD)");
 
-    int nbf = basisset_->nbf();
-    int naocc = i_j_to_ij_.size();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int nbf = basisset_->nbf();
+    const int n_lmo_pairs = ij_to_i_j_.size();
     const int MIN_PNOS = options_.get_int("MIN_PNOS");
 
     outfile->Printf("\n  ==> Forming Pair Natural Orbitals (for LCCSD) <==\n");
@@ -1132,7 +1101,7 @@ void DLPNOCCSD::recompute_pnos() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
 
         if (i > j) continue;
@@ -1255,7 +1224,7 @@ void DLPNOCCSD::recompute_pnos() {
     de_weak_ = 0.0, de_pno_total_ = 0.0;
 
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
 
         if (i_j_to_ij_strong_[i][j] == -1) de_weak_ += K_iajb_[ij]->vector_dot(Tt_iajb_[ij]);
 
@@ -1307,12 +1276,8 @@ void DLPNOCCSD::recompute_pnos() {
 template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
     /* If crude, this function filters out semicanonical MP2 pairs. Otherwise, it filters out the weak pairs from the strong pairs */
 
-    int natom = molecule_->natom();
-    int nbf = basisset_->nbf();
-    int naocc = i_j_to_ij_.size();
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int naux = ribasis_->nbf();
-    int npao = C_pao_->ncol();  // same as nbf
+    const int naocc = i_j_to_ij_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     if constexpr (crude) {
         // Clear information from old maps
@@ -1331,7 +1296,7 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
 
         int ij_new = 0;
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             if (std::fabs(e_ijs[ij]) >= T_CUT_PAIRS_MP2_ || i == j) { // If this pair survives, it continues in the computation
                 i_j_to_ij_new[i][j] = ij_new;
                 ij_to_i_j_new.push_back(std::make_pair(i, j));
@@ -1375,7 +1340,7 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
         const bool force_strong = lambda_requested_ || brueckner_orbs_;
         int ij_strong = 0, ij_weak = 0;
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             if (force_strong || std::fabs(e_ijs[ij]) >= T_CUT_PAIRS_ || i == j) {
                 // Ordinary right-hand calculations retain the requested
                 // strong/weak partition.
@@ -1409,7 +1374,6 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
 
 template<bool crude> void DLPNOCCSD::pair_prescreening() {
 
-    int naocc = i_j_to_ij_.size();
 
     if constexpr (crude) {
         outfile->Printf("\n  ==> Initial semi-canonical MP2 prescreening of pairs <==\n");
@@ -1429,7 +1393,7 @@ template<bool crude> void DLPNOCCSD::pair_prescreening() {
     } else {
         outfile->Printf("\n  ==> Determining Strong and Weak Pairs (Refined Prescreening Step) <==\n");
 
-        int n_lmo_pairs = ij_to_i_j_.size();
+        const int n_lmo_pairs = ij_to_i_j_.size();
 
         compute_pair_energies<false>();
 
@@ -1500,7 +1464,7 @@ DLPNOCCSD::OrbitalEigenpairs DLPNOCCSD::pair_pao_cache() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
         auto orbitals = canonical_paos(lmopair_to_paos_[repeated[g].front()], F_pao_);
-        for (int ij : repeated[g]) X_pao[ij] = orbitals;
+        for (const int ij : repeated[g]) X_pao[ij] = orbitals;
     }
     return X_pao;
 }
@@ -1513,7 +1477,7 @@ std::vector<SharedMatrix> DLPNOCCSD::metric_cache(const SparseMap& domains, bool
         const auto& ribfs = domains[repeated[g].front()];
         SharedMatrix J_PQ = submatrix_rows_and_cols(*full_metric_, ribfs, ribfs);
         J_PQ->power(-0.5, 1.0e-14);
-        for (int p : repeated[g]) J_mhalf[p] = J_PQ;
+        for (const int p : repeated[g]) J_mhalf[p] = J_PQ;
     }
     return J_mhalf;
 }
@@ -1521,7 +1485,7 @@ std::vector<SharedMatrix> DLPNOCCSD::metric_cache(const SparseMap& domains, bool
 void DLPNOCCSD::compute_pno_integrals() {
     outfile->Printf("    Computing integrals in the PNO basis from PAO integrals...\n\n");
 
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     // 1 virtual
     K_mibj_.clear();
@@ -1571,7 +1535,7 @@ void DLPNOCCSD::compute_pno_integrals() {
 
 #pragma omp parallel for
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
 
         const int npao_ij = lmopair_to_paos_[ij].size();
         const size_t naux_ij = lmopair_to_ribfs_[ij].size();
@@ -1591,8 +1555,7 @@ void DLPNOCCSD::compute_pno_integrals() {
 
                 std::vector<int> extended_pao_domain = lmopair_to_paos_[ij];
 
-                for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                    int k = lmopair_to_lmos_[ij][k_ij];
+                for (const int k : lmopair_to_lmos_[ij]) {
                     extended_pao_domain = merge_lists(extended_pao_domain, lmo_to_paos_[k]);
                 }
 
@@ -1607,18 +1570,11 @@ void DLPNOCCSD::compute_pno_integrals() {
     std::ranges::sort(ij_cost_tuple, std::greater<>{}, &std::pair<int, size_t>::second);
 
     auto J_mhalf_ij = metric_cache(lmopair_to_ribfs_, true);
-    std::vector<int> ij_sorted_by_cost(n_lmo_pairs);
-
-#pragma omp parallel for
-    for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
-        ij_sorted_by_cost[ij_idx] = ij_cost_tuple[ij_idx].first;
-    }
-
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
-        int ij = ij_sorted_by_cost[ij_idx];
+        const int ij = ij_cost_tuple[ij_idx].first;
 
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         const int ji = ij_to_ji_[ij];
         const bool is_strong_pair = i_j_to_ij_strong_[i][j] != -1;
 
@@ -1662,8 +1618,7 @@ void DLPNOCCSD::compute_pno_integrals() {
         int npao_ext_ij;
 
         extended_pao_domain = lmopair_to_paos_[ij];
-        for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-            int k = lmopair_to_lmos_[ij][k_ij];
+        for (const int k : lmopair_to_lmos_[ij]) {
             extended_pao_domain = merge_lists(extended_pao_domain, lmo_to_paos_[k]);
         }
         npao_ext_ij = extended_pao_domain.size();
@@ -1791,7 +1746,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             // K_{ik}^{ab} = (i a_{ij} | k_{ij} b_{kj}), with b transformed from the PAOs to the PNOs of kj.
             for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
                 const int k = lmopair_to_lmos_[ij][k_ij];
-                for (int pair : {ij, ji}) {
+                for (const int pair : {ij, ji}) {
                     const int kj = pair == ij ? i_j_to_ij_[k][j] : i_j_to_ij_[i][k];
                     const auto& Q_ia = pair == ij ? q_iv_metric : q_jv_metric;
                     const auto& paos_kj = lmopair_to_paos_[kj];
@@ -1920,18 +1875,16 @@ void DLPNOCCSD::t1_ints() {
 
     timer_on("DLPNO-CCSD: T1 Ints");
 
-    int naocc = nalpha_ - nfrzc();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
 
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
-        int naux_ij = lmopair_to_ribfs_[ij].size();
-        int npno_ij = n_pno_[ij];
-        int pair_idx = (i > j) ? ij_to_ji_[ij] : ij;
-        int i_ij = lmopair_to_lmos_dense_[ij][i], j_ij = lmopair_to_lmos_dense_[ij][j];
+        const int nlmo_ij = lmopair_to_lmos_[ij].size();
+        const int naux_ij = lmopair_to_ribfs_[ij].size();
+        const int npno_ij = n_pno_[ij];
+        int i_ij = lmopair_to_lmos_dense_[ij][i];
 
         // These are only needed to be computed over strong pairs
         if (i_j_to_ij_strong_[i][j] == -1) continue;
@@ -1972,8 +1925,8 @@ void DLPNOCCSD::t1_fock() {
 
     timer_on("DLPNO-CCSD: T1 Fock");
 
-    int naocc = nalpha_ - nfrzc();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = nalpha_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     // => Step 1: Dressing over the contracted indices <= //
 
@@ -1984,13 +1937,12 @@ void DLPNOCCSD::t1_fock() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
-        int pair_idx = (i > j) ? ji : ij;
 
-        int naux_ij = lmopair_to_ribfs_[ij].size();
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
-        int npno_ij = n_pno_[ij];
+        const int naux_ij = lmopair_to_ribfs_[ij].size();
+        const int nlmo_ij = lmopair_to_lmos_[ij].size();
+        const int npno_ij = n_pno_[ij];
 
         // Partially dress Fij (Jiang Eq. 98)
         // \overline{F}_{ij} = f_{ij} + [2(ij|kc) - (ic|kj)] T_{k}^{c} =>
@@ -2094,13 +2046,11 @@ void DLPNOCCSD::t1_fock() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
-        int ji = ij_to_ji_[ij], jj = i_j_to_ij_[j][j];
-        int pair_idx = (i > j) ? ji : ij;
+        const auto& [i, j] = ij_to_i_j_[ij];
+        int jj = i_j_to_ij_[j][j];
 
-        int naux_ij = lmopair_to_ribfs_[ij].size();
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
-        int npno_ij = n_pno_[ij];
+        const int nlmo_ij = lmopair_to_lmos_[ij].size();
+        const int npno_ij = n_pno_[ij];
 
         // Fully dress Fkj matrices (Jiang Eq. 94)
         // \widetilde{F}_{ij} = \overline{F}_{ij} (initialized earlier) + \overline{F}_{ic} T_{j}^{c}
@@ -2116,8 +2066,7 @@ void DLPNOCCSD::t1_fock() {
         Fkc_[ij] = submatrix_rows_and_cols(*F_lmo_pao_, std::vector<int>(1, i), lmopair_to_paos_[ij]);
         Fkc_[ij] = linalg::doublet(Fkc_[ij], X_pno_[ij], false, false)->transpose();
 
-        for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-            int k = lmopair_to_lmos_[ij][k_ij];
+        for (const int k : lmopair_to_lmos_[ij]) {
             int ik = i_j_to_ij_[i][k];
             Fkc_[ij]->add(linalg::doublet(S_PNO(ij, ik), L_ik_T_k[ik]));
         }
@@ -2155,8 +2104,7 @@ void DLPNOCCSD::t1_fock() {
 std::vector<SharedMatrix> DLPNOCCSD::compute_beta() {
     timer_on("DLPNO-CCSD: beta");
 
-    int naocc = nalpha_ - nfrzc();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     // Jiang Eq. 82
     // \beta_{ij}^{kl} = \widetilde{B}^{Q}_{ki} \widetilde{B}^{Q}_{lj} + t_{ij}^{cd} B^{Q}_{kc} B^{Q}_{ld}
@@ -2164,16 +2112,14 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_beta() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
 
         // This only needs to be computed over strong pairs
         if (i_j_to_ij_strong_[i][j] == -1) continue;
         if (i > j && !lambda_requested_) continue;  // Eq. 77 reads only i <= j. Lambda needs both.
 
-        int naux_ij = lmopair_to_ribfs_[ij].size();
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
-        int pair_idx = (i > j) ? ji : ij;
+        const int naux_ij = lmopair_to_ribfs_[ij].size();
 
         // Jiang Eq. 82a
         beta[ij] = linalg::doublet(i_Qk_t1_[ij], i_Qk_t1_[ji], true, false); // (Q, k) (Q, l) -> (k, l)
@@ -2194,8 +2140,7 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_gamma() {
 
     timer_on("DLPNO-CCSD: gamma");
 
-    int naocc = nalpha_ - nfrzc();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     // Jiang Eq. 83
     // \gamma_{ki}^{ac} = -t_{l}^{a} (ki|lc) + t_{i}^{b} (kb|ac) - t_{i}^{b} (kb|lc) t_{l}^{a} - 0.5 t_{li}^{ad} (kd|lc)
@@ -2203,13 +2148,10 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_gamma() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ki = 0; ki < n_lmo_pairs; ++ki) {
-        auto &[k, i] = ij_to_i_j_[ki];
+        const auto& [k, i] = ij_to_i_j_[ki];
         int ii = i_j_to_ij_[i][i];
 
-        int naux_ki = lmopair_to_ribfs_[ki].size();
-        int nlmo_ki = lmopair_to_lmos_[ki].size();
-        int npno_ki = n_pno_[ki];
-        int pair_idx = (k > i) ? ij_to_ji_[ki] : ki;
+        const int npno_ki = n_pno_[ki];
 
         gamma[ki] = std::make_shared<Matrix>(npno_ki, npno_ki);
         gamma[ki]->zero();
@@ -2224,8 +2166,7 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_gamma() {
         gamma[ki]->add(K_temp);
 
         // Jiang Eq. 83c \gamma_{ki}^{ac} -= t_{i}^{b} (kb|lc) t_{l}^{a}
-        for (int l_ki = 0; l_ki < nlmo_ki; ++l_ki) {
-            int l = lmopair_to_lmos_[ki][l_ki];
+        for (const int l : lmopair_to_lmos_[ki]) {
             int kl = i_j_to_ij_[k][l], ll = i_j_to_ij_[l][l];
 
             auto T_l = linalg::doublet(S_PNO(ki, ll), T_ia_[l]); // Project from PNO space ll to PNO space ki
@@ -2239,8 +2180,7 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_gamma() {
         }
 
         // Jiang Eq. 83d \gamma_{ki}^{ac} -= 0.5 t_{li}^{ad} (kd|lc)
-        for (int l_ki = 0; l_ki < nlmo_ki; ++l_ki) {
-            int l = lmopair_to_lmos_[ki][l_ki];
+        for (const int l : lmopair_to_lmos_[ki]) {
             int li = i_j_to_ij_[l][i], kl = i_j_to_ij_[k][l];
 
             // (a_{li}, d_{li}) (d_{li}, d_{kl}) (d_{kl}, c_{kl}) -> (a_{li}, c_{kl})
@@ -2263,8 +2203,7 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_delta() {
 
     timer_on("DLPNO-CCSD: delta");
 
-    int naocc = nalpha_ - nfrzc();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     // Jiang Eq. 84 (This term is a doozy)
     // \delta_{ik}^{ac} = -t_{l}^{a} [2(il|kc) - (ik|lc)] + t_{i}^{b} [2(kc|ab) - (kb|ca)]
@@ -2273,13 +2212,10 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_delta() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ik = 0; ik < n_lmo_pairs; ++ik) {
-        auto &[i, k] = ij_to_i_j_[ik];
+        const auto& [i, k] = ij_to_i_j_[ik];
         int ii = i_j_to_ij_[i][i], ki = ij_to_ji_[ik];
 
-        int naux_ik = lmopair_to_ribfs_[ik].size();
-        int nlmo_ik = lmopair_to_lmos_[ik].size();
-        int npno_ik = n_pno_[ik];
-        int pair_idx = (i > k) ? ki : ik;
+        const int npno_ik = n_pno_[ik];
 
         delta[ik] = std::make_shared<Matrix>(npno_ik, npno_ik);
         delta[ik]->zero();
@@ -2309,8 +2245,7 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_delta() {
 
         // Jiang Eq. 84c \delta_{ik}^{ac} -= t_{l}^{a} [2(lb|kc) - (lc|kb)] t_{i}^{b}
         // => t_{i}^{b} L_{lk}^{bc} t_{l}^{a}
-        for (int l_ik = 0; l_ik < nlmo_ik; ++l_ik) {
-            int l = lmopair_to_lmos_[ik][l_ik];
+        for (const int l : lmopair_to_lmos_[ik]) {
             int ll = i_j_to_ij_[l][l], lk = i_j_to_ij_[l][k];
 
             auto T_l = linalg::doublet(S_PNO(ik, ll), T_ia_[l]); // (l, a_{ll}) -> (l, a_{ik})
@@ -2325,8 +2260,7 @@ std::vector<SharedMatrix> DLPNOCCSD::compute_delta() {
 
         // Jiang Eq. 84d \delta_{ik}^{ac} += 0.5 u_{il}^{ad} [2(kc|ld) - (kd|lc)]
         // => 0.5 u_{il}^{ad} L_{kl}^{cd} or 0.5 u_{il}^{ad} L_{lk}^{dc}
-        for (int l_ik = 0; l_ik < nlmo_ik; ++l_ik) {
-            int l = lmopair_to_lmos_[ik][l_ik];
+        for (const int l : lmopair_to_lmos_[ik]) {
             int il = i_j_to_ij_[i][l], lk = i_j_to_ij_[l][k];
 
             // (a_{il}, d_{il}) (d_{il}, d_{lk}) (d_{lk}, c_{lk}) -> (a_{il}, c_{lk})
@@ -2349,8 +2283,7 @@ SharedMatrix DLPNOCCSD::compute_Fkj_double_tilde() {
 
     timer_on("DLPNO-CCSD: Fkj double tilde");
 
-    int naocc = nalpha_ - nfrzc();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     // Jiang Eq. 86
     // F_{kj}'' = F_{kj}' + u_{lj}^{cd} (lc|kd) (primes represent tildes)
@@ -2359,11 +2292,9 @@ SharedMatrix DLPNOCCSD::compute_Fkj_double_tilde() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
+        const auto& [i, j] = ij_to_i_j_[ij];
 
-        for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
-            int l = lmopair_to_lmos_[ij][l_ij];
+        for (const int l : lmopair_to_lmos_[ij]) {
 
             int li = i_j_to_ij_[l][i], lj = i_j_to_ij_[l][j];
             if (li == -1 || lj == -1) continue;
@@ -2375,7 +2306,7 @@ SharedMatrix DLPNOCCSD::compute_Fkj_double_tilde() {
 
             // (c_{li}, d_{li}) (c_{li}, d_{li}) -> scalar
             (*Fkj_double_tilde)(i, j) += K_iajb_[li]->vector_dot(U_lj);
-        } // end l_ij
+        } // end l
     } // end ij
 
     timer_off("DLPNO-CCSD: Fkj double tilde");
@@ -2387,8 +2318,8 @@ void DLPNOCCSD::compute_R_ia(std::vector<SharedMatrix>& R_ia, std::vector<std::v
 
     timer_on("DLPNO-CCSD: Compute R1");
 
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int naocc = nalpha_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = nalpha_ - nfrzc();
 
     // Thread and OMP Parallel info
     int nthreads = 1;
@@ -2413,20 +2344,17 @@ void DLPNOCCSD::compute_R_ia(std::vector<SharedMatrix>& R_ia, std::vector<std::v
     // Compute residual for singles amplitude (A and C contributions)
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ik = 0; ik < n_lmo_pairs; ++ik) {
-        auto &[i, k] = ij_to_i_j_[ik];
+        const auto& [i, k] = ij_to_i_j_[ik];
         int ki = ij_to_ji_[ik];
-        int pair_idx = (i > k) ? ki : ik;
 
-        int nlmo_ik = lmopair_to_lmos_[ik].size();
-        int naux_ik = lmopair_to_ribfs_[ik].size();
-        int npno_ik = n_pno_[ik];
+        const int npno_ik = n_pno_[ik];
 
         int thread = 0;
 #ifdef _OPENMP
         thread = omp_get_thread_num();
 #endif
 
-        int i_ik = lmopair_to_lmos_dense_[ik][i], k_ik = lmopair_to_lmos_dense_[ik][k];
+        int k_ik = lmopair_to_lmos_dense_[ik][k];
         std::vector<int> k_ik_slice = std::vector<int>(1, k_ik);
         int ii = i_j_to_ij_[i][i];
 
@@ -2442,8 +2370,7 @@ void DLPNOCCSD::compute_R_ia(std::vector<SharedMatrix>& R_ia, std::vector<std::v
         R_ia_buffer[thread][i]->add(linalg::triplet(S_PNO(ki, ii), K_kcad, Uki, true, true, false));
 
         // A_{i}^{a} -= u_{ki}^{cd} (kc|ld) t_{l}^{a}
-        for (int l_ik = 0; l_ik < nlmo_ik; ++l_ik) {
-            int l = lmopair_to_lmos_[ik][l_ik];
+        for (const int l : lmopair_to_lmos_[ik]) {
             int kl = i_j_to_ij_[k][l], ll = i_j_to_ij_[l][l];
 
             auto T_l = linalg::doublet(S_PNO(ii, ll), T_ia_[l]); // (l, a_{ll}) -> (l, a_{ii})
@@ -2464,11 +2391,8 @@ void DLPNOCCSD::compute_R_ia(std::vector<SharedMatrix>& R_ia, std::vector<std::v
     // B contributions
 #pragma omp parallel for schedule(dynamic, 1)
     for (int kl = 0; kl < n_lmo_pairs; ++kl) {
-        auto &[k, l] = ij_to_i_j_[kl];
 
-        int naux_kl = lmopair_to_ribfs_[kl].size();
-        int nlmo_kl = lmopair_to_lmos_[kl].size();
-        int pair_idx = (k > l) ? ij_to_ji_[kl] : kl;
+        const int nlmo_kl = lmopair_to_lmos_[kl].size();
 
         int thread = 0;
 #ifdef _OPENMP
@@ -2506,14 +2430,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
 
     timer_on("DLPNO-CCSD: Compute R2");
 
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int naocc = nalpha_ - nfrzc();
-
-    // Thread and OMP Parallel info
-    int nthreads = 1;
-#ifdef _OPENMP
-    nthreads = Process::environment.get_n_threads();
-#endif
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = nalpha_ - nfrzc();
 
     // Compute intermediates to make our lives easier
     auto beta = compute_beta(); // n_lmo_pairs * (nlmo_ij, nlmo_ij)
@@ -2533,38 +2451,31 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
 
 #pragma omp parallel for
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
-
-        const int npao_ij = lmopair_to_paos_[ij].size();
-        const size_t naux_ij = lmopair_to_ribfs_[ij].size();
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
+        const auto& [i, j] = ij_to_i_j_[ij];
 
         size_t cost = 0;
 
         if (i <= j) {
             // Cost of PNO projections
-            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                int k = lmopair_to_lmos_[ij][k_ij];
-                for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
-                    int l = lmopair_to_lmos_[ij][l_ij];
+            for (const int k : lmopair_to_lmos_[ij]) {
+                for (const int l : lmopair_to_lmos_[ij]) {
                     int kl = i_j_to_ij_[k][l];
                     if (kl == -1) continue;
 
                     cost += n_pno_[ij] * n_pno_[ij] * n_pno_[kl];
                     cost += n_pno_[ij] * n_pno_[kl] * n_pno_[kl];
-                } // end l_ij
-            } // end k_ij
+                } // end l
+            } // end k
         } else {
             // Cost of PNO projections
-            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                int k = lmopair_to_lmos_[ij][k_ij];
+            for (const int k : lmopair_to_lmos_[ij]) {
                 int ik = i_j_to_ij_[i][k], jk = i_j_to_ij_[j][k];
 
                 cost += n_pno_[ij] * n_pno_[ij] * n_pno_[ik];
                 cost += n_pno_[ij] * n_pno_[ik] * n_pno_[ik];
                 cost += n_pno_[ij] * n_pno_[ij] * n_pno_[jk];
                 cost += n_pno_[ij] * n_pno_[jk] * n_pno_[jk];
-            } // end k_ij
+            } // end k
         } // end else
 
         ij_cost_tuple[ij] = std::make_pair(ij, cost);
@@ -2572,30 +2483,22 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
 
     std::ranges::sort(ij_cost_tuple, std::greater<>{}, &std::pair<int, size_t>::second);
 
-    std::vector<int> ij_sorted_by_cost(n_lmo_pairs);
-
-#pragma omp parallel for
-    for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
-        ij_sorted_by_cost[ij_idx] = ij_cost_tuple[ij_idx].first;
-    }
-
     // Compute residual for doubles amplitude
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
-        int ij = ij_sorted_by_cost[ij_idx];
+        const int ij = ij_cost_tuple[ij_idx].first;
 
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         bool is_weak_pair = (i_j_to_ij_strong_[i][j] == -1);
         int ji = ij_to_ji_[ij];
 
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
-        int naux_ij = lmopair_to_ribfs_[ij].size();
-        int npno_ij = n_pno_[ij];
+        const int nlmo_ij = lmopair_to_lmos_[ij].size();
+        const int naux_ij = lmopair_to_ribfs_[ij].size();
+        const int npno_ij = n_pno_[ij];
 
         // Skip if this pair is a "weak pair"
         if (is_weak_pair) continue;
 
-        int pair_idx = (i > j) ? ji : ij;
 
         if (i <= j) {
             // R_{ij}^{ab} += \widetilde{B}^{Q}_{ai} \widetilde{B}^{Q}_{bj} (Jiang Eq. 75)
@@ -2627,10 +2530,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
             SharedMatrix S_ij;
             std::vector<int> pair_ext_domain;
             if (low_memory_overlap_) {
-                for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                    int k = lmopair_to_lmos_[ij][k_ij];
-                    for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
-                        int l = lmopair_to_lmos_[ij][l_ij];
+                for (const int k : lmopair_to_lmos_[ij]) {
+                    for (const int l : lmopair_to_lmos_[ij]) {
                         int kl = i_j_to_ij_[k][l];
                         if (kl == -1 || n_pno_[kl] == 0) continue;
                         pair_ext_domain = merge_lists(pair_ext_domain, lmopair_to_paos_[kl]);
@@ -2748,8 +2649,7 @@ void DLPNOCCSD::compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<Sh
     // Add the contributions from projection corrections
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        int i, j;
-        std::tie(i, j) = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
 
         if (i_j_to_ij_strong_[i][j] != -1) {
@@ -2780,8 +2680,8 @@ double DLPNOCCSD::singles_fock_energy(const std::vector<SharedMatrix>& singles) 
 
 void DLPNOCCSD::lccsd_iterations() {
 
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int naocc = nalpha_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = nalpha_ - nfrzc();
 
     // Thread and OMP Parallel info
     int nthreads = 1;
@@ -2834,12 +2734,11 @@ void DLPNOCCSD::lccsd_iterations() {
     double t2_damping = options_.get_double("DLPNO_T2_DAMPING");
 
     int iteration = 1, max_iteration = options_.get_int("DLPNO_MAXITER");
-    double e_curr = 0.0, e_prev = 0.0, e_weak = 0.0, r1_curr = 0.0, r2_curr = 0.0;
+    double e_curr = 0.0, e_prev = 0.0, e_weak = 0.0;
     bool e_converged = false, r_converged = false;
 
     DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "LCCSD DIIS", DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::InCore);
 
-    double F_CUT = options_.get_double("F_CUT");
 
     i_Qk_t1_.clear();
     i_Qa_t1_.clear();
@@ -2865,10 +2764,9 @@ void DLPNOCCSD::lccsd_iterations() {
         // n_{ij} is all n such that in and jn form valid pairs
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
 
-            int nlmo_ij = lmopair_to_lmos_[ij].size();
-            int npno_ij = n_pno_[ij];
+            const int nlmo_ij = lmopair_to_lmos_[ij].size();
+            const int npno_ij = n_pno_[ij];
 
             T_n_ij_[ij] = std::make_shared<Matrix>(nlmo_ij, npno_ij);
 
@@ -2919,7 +2817,7 @@ void DLPNOCCSD::lccsd_iterations() {
         // Update Doubles Amplitude (Jiang Eq. 104)
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
 
             for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
                 for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
@@ -2978,7 +2876,7 @@ void DLPNOCCSD::lccsd_iterations() {
         e_curr = 0.0, e_weak = 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : e_curr, e_weak)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
 
             auto T_i = linalg::doublet(S_PNO(ij, ii), T_ia_[i]);
@@ -3128,7 +3026,7 @@ double DLPNOCCSD::compute_dlpno_ccsd_energy() {
     // Rebuild any occupied blocks whose domains changed in the final sparsity pass.
     for (int a = 0; a < molecule_->natom(); ++a) {
         if (riatom_to_bfs1_fit[a] != riatom_to_bfs1_[a] || riatom_to_lmos_fit[a] != riatom_to_lmos_ext_[a])
-            for (int q : atom_to_ribf_[a]) qij_[q].reset();
+            for (const int q : atom_to_ribf_[a]) qij_[q].reset();
     }
     compute_qij();
     compute_qab();
@@ -3298,8 +3196,8 @@ double DLPNOCCSD::compute_energy() {
 
     if (brueckner_orbs_) {
         // Rank information
-        int nbf = basisset_->nbf();
-        int naocc = nalpha_ - nfrzc();
+        const int nbf = basisset_->nbf();
+        const int naocc = nalpha_ - nfrzc();
         int nvirt = nmo() - nalpha_;
 
         const std::string reference_label = brueckner_reference_rank_ == 4 ? "CCSDTQ" :
@@ -3558,10 +3456,10 @@ double DLPNOCCSD::compute_energy() {
 void DLPNOCCSD::print_integral_sparsity() {
     // statistics for number of (MN|K) shell triplets we need to compute
 
-    int nbf = basisset_->nbf();
-    int nshell = basisset_->nshell();
-    int naux = ribasis_->nbf();
-    int naocc = nalpha_ - nfrzc();
+    const int nbf = basisset_->nbf();
+    const int nshell = basisset_->nshell();
+    const int naux = ribasis_->nbf();
+    const int naocc = nalpha_ - nfrzc();
 
     size_t triplets = 0;          // computed (MN|K) triplets with no screening
     size_t triplets_lmo = 0;      // computed (MN|K) triplets with only LMO screening
@@ -3670,7 +3568,7 @@ void DLPNOCCSD::print_header() {
 }
 
 void DLPNOCCSD::print_results() {
-    int naocc = i_j_to_ij_.size();
+    const int naocc = i_j_to_ij_.size();
     double t1diag = 0.0;
 #pragma omp parallel for reduction(+ : t1diag)
     for (int i = 0; i < naocc; ++i) {
@@ -3947,8 +3845,7 @@ void RO_DLPNOCCSD::estimate_memory() {
 
         if (!is_strong_pair) continue;
 
-        for (size_t k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-            const int k = lmopair_to_lmos_[ij][k_ij];
+        for (const int k : lmopair_to_lmos_[ij]) {
             const int jk = i_j_to_ij_[j][k];
             if (jk == -1) continue;
             spatial_vv_non_proj += 2 * npno_ij * static_cast<size_t>(n_pno_[jk]);
@@ -3997,8 +3894,7 @@ void RO_DLPNOCCSD::estimate_memory() {
         const size_t npno_ij = n_pno_[ij];
 
         std::vector<int> integral_ext_domain = lmopair_to_paos_[ij];
-        for (size_t k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-            const int k = lmopair_to_lmos_[ij][k_ij];
+        for (const int k : lmopair_to_lmos_[ij]) {
             integral_ext_domain = merge_lists(integral_ext_domain, lmo_to_paos_[k]);
         }
         const size_t npao_ext_ij = integral_ext_domain.size();
@@ -4016,10 +3912,8 @@ void RO_DLPNOCCSD::estimate_memory() {
         std::vector<int> pair_ext_domain;
         size_t max_npao_kl = 0;
         size_t max_npno_kl = 0;
-        for (size_t k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-            const int k = lmopair_to_lmos_[ij][k_ij];
-            for (size_t l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
-                const int l = lmopair_to_lmos_[ij][l_ij];
+        for (const int k : lmopair_to_lmos_[ij]) {
+            for (const int l : lmopair_to_lmos_[ij]) {
                 const int kl = i_j_to_ij_[k][l];
                 if (kl == -1 || n_pno_[kl] == 0) continue;
                 pair_ext_domain = merge_lists(pair_ext_domain, lmopair_to_paos_[kl]);
@@ -4213,7 +4107,7 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         const int ji = ij_to_ji_[ij];
         if (i > j) continue;
 
@@ -4254,7 +4148,7 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
             }
         }
 
-        for (int pair : {ij, ji}) {
+        for (const int pair : {ij, ji}) {
             const auto& [occ1, occ2] = ij_to_i_j_[pair];
             SharedMatrix K = pair == ij ? K_pao_ij : K_pao_ij->transpose();
             SharedMatrix T = pair == ij ? T_pao_ij : T_pao_ij->transpose();
@@ -4282,7 +4176,7 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
             // diagonal spatial pair.  It never changes pair survival because
             // diagonal pairs are retained unconditionally.
             double e_singles = 0.0;
-            for (SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
+            for (const SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
                 const int s = static_cast<int>(sigma);
                 if (sigma == SpinCase::Beta && i >= nbocc) continue;
                 auto Fia_pao = submatrix_rows_and_cols(
@@ -4323,7 +4217,7 @@ std::vector<double> RO_DLPNOCCSD::update_sromp2_pair_energies() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         auto K = K_iajb_[ij];
         auto T = T_iajb_[ij];
 
@@ -4345,7 +4239,7 @@ std::vector<double> RO_DLPNOCCSD::update_sromp2_pair_energies() {
 
         if (i == j) {
             double e_singles = 0.0;
-            for (SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
+            for (const SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
                 const int s = static_cast<int>(sigma);
                 if (sigma == SpinCase::Beta && i >= nbocc) continue;
                 auto Fia_pao = submatrix_rows_and_cols(
@@ -4398,7 +4292,7 @@ std::vector<double> RO_DLPNOCCSD::pno_lmp2_iterations() {
     DLPNOCCSD::pno_lmp2_iterations();
     auto e_ijs = update_sromp2_pair_energies();
     e_lmp2_ = 0.0;
-    for (double e_ij : e_ijs) e_lmp2_ += e_ij;
+    for (const double e_ij : e_ijs) e_lmp2_ += e_ij;
     outfile->Printf("    Final spin-adapted SROLMP2 correlation energy = %.12f\n", e_lmp2_);
     return e_ijs;
 }
@@ -4418,7 +4312,7 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
         // fail.  Inspecting both ordered orientations makes the decision
         // symmetric for a DOCC-SOMO pair, for which only one AB orientation
         // is physically occupied.
-        for (DoubleSpinCase spin : {DoubleSpinCase::AA, DoubleSpinCase::AB,
+        for (const DoubleSpinCase spin : {DoubleSpinCase::AA, DoubleSpinCase::AB,
                                     DoubleSpinCase::BB}) {
             const int ds = static_cast<int>(spin);
             if (std::fabs(sromp2_pair_energies_[ds][ij]) >= threshold ||
@@ -4436,7 +4330,7 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
         double delta_e_crude = 0.0;
 
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             if (keep_pair[ij]) {
                 i_j_to_ij_new[i][j] = ij_to_i_j_new.size();
                 ij_to_i_j_new.emplace_back(i, j);
@@ -4459,7 +4353,7 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
         double delta_e_weak = 0.0;
 
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             if (keep_pair[ij]) {
                 i_j_to_ij_strong_[i][j] = ij_to_i_j_strong_.size();
                 ij_to_i_j_strong_.emplace_back(i, j);
@@ -4522,7 +4416,7 @@ void RO_DLPNOCCSD::cache_srolmp2_spin_amplitudes() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         auto same_spin = T_iajb_[ij]->clone();
         same_spin->subtract(T_iajb_[ij]->transpose());
 
@@ -4552,7 +4446,7 @@ void RO_DLPNOCCSD::recompute_pnos() {
     for (int ij = 0; ij < static_cast<int>(de_pno_.size()); ++ij) {
         de_pno_[ij] = de_pno_before[ij] + e_before[ij] - e_after[ij];
         de_pno_total_ += de_pno_[ij];
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         if (i_j_to_ij_strong_[i][j] == -1) de_weak_ += e_after[ij];
     }
     cache_srolmp2_spin_amplitudes();
@@ -4566,9 +4460,9 @@ void RO_DLPNOCCSD::restore_srolmp2_weak_amplitudes() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         if (i_j_to_ij_strong_[i][j] != -1) continue;
-        for (DoubleSpinCase spin : {DoubleSpinCase::AA, DoubleSpinCase::AB,
+        for (const DoubleSpinCase spin : {DoubleSpinCase::AA, DoubleSpinCase::AB,
                                     DoubleSpinCase::BB}) {
             const int ds = static_cast<int>(spin);
             T_iajb_spin_[ds][ij]->copy(T_iajb_srolmp2_spin_[ds][ij]);
@@ -4577,10 +4471,9 @@ void RO_DLPNOCCSD::restore_srolmp2_weak_amplitudes() {
 }
 
 void RO_DLPNOCCSD::extend_virtual_by_somo() {
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int nbf = basisset_->nbf();
-    int naocc = nalpha_ - nfrzc();
-    int nbocc = nbeta_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int nbf = basisset_->nbf();
+    const int nbocc = nbeta_ - nfrzc();
     int nsomo = nalpha_ - nbeta_;
 
     // Update PAO transformation matrix
@@ -4610,13 +4503,13 @@ void RO_DLPNOCCSD::extend_virtual_by_somo() {
 
 #pragma omp parallel for
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
 
         if (i > j) continue;
 
-        int npao_ij = lmopair_to_paos_[ij].size();
-        int npno_ij = n_pno_[ij];
+        const int npao_ij = lmopair_to_paos_[ij].size();
+        const int npno_ij = n_pno_[ij];
 
         auto X_pno_new = std::make_shared<Matrix>(npao_ij + nsomo, npno_ij + nsomo);
 
@@ -4666,7 +4559,6 @@ SharedMatrix RO_DLPNOCCSD::T_iajb_spin_helper(const int ij, const SpinCase& sigm
 }
 
 void RO_DLPNOCCSD::spin_enforcer(std::vector<SharedMatrix>& X_ia, const SpinCase &sigma) {
-    const int n_lmo_pairs = ij_to_i_j_.size();
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
@@ -4700,7 +4592,6 @@ void RO_DLPNOCCSD::double_spin_enforcer(std::vector<SharedMatrix>& X_iajb, const
     if (double_sigma == DoubleSpinCase::AA) {
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
 
             // AA spin case, last nsomo virtual elements are zero
             for (int a_ij = 0; a_ij < nsomo; ++a_ij) {
@@ -4719,7 +4610,7 @@ void RO_DLPNOCCSD::double_spin_enforcer(std::vector<SharedMatrix>& X_iajb, const
         // For T2 amplitudes, yikes
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
 
             if (!reverse_ab) {
                 // AB spin case, for i, zero out last somo virtuals, for j... zero out occupied >= nbocc
@@ -4745,7 +4636,7 @@ void RO_DLPNOCCSD::double_spin_enforcer(std::vector<SharedMatrix>& X_iajb, const
     } else if (double_sigma == DoubleSpinCase::BB) {
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
 
             if (i >= nbocc || j >= nbocc) X_iajb[ij]->zero();
         }
@@ -4755,10 +4646,7 @@ void RO_DLPNOCCSD::double_spin_enforcer(std::vector<SharedMatrix>& X_iajb, const
 } // end function
 
 void RO_DLPNOCCSD::matrix_spin_enforcer_qo(SharedMatrix &X, const int &ij, const SpinCase &sigma) {
-    const int n_lmo_pairs = ij_to_i_j_.size();
-    const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
-    const int nsomo = naocc - nbocc;
 
     // Do nothing in alpha case, all occupied indices are valid
     if (sigma == SpinCase::Alpha) return;
@@ -4775,7 +4663,6 @@ void RO_DLPNOCCSD::matrix_spin_enforcer_qo(SharedMatrix &X, const int &ij, const
 }
 
 void RO_DLPNOCCSD::matrix_spin_enforcer_qv(SharedMatrix &X, const SpinCase &sigma) {
-    const int n_lmo_pairs = ij_to_i_j_.size();
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
@@ -4817,7 +4704,6 @@ void RO_DLPNOCCSD::matrix_spin_enforcer_oo(SharedMatrix &X, const int &ij,
 }
 
 void RO_DLPNOCCSD::matrix_spin_enforcer_vv(SharedMatrix &X, const SpinCase &sigma) {
-    const int n_lmo_pairs = ij_to_i_j_.size();
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
@@ -4856,7 +4742,7 @@ void RO_DLPNOCCSD::form_projected_singles() {
     const int nbocc = nbeta_ - nfrzc();
     constexpr std::array<SpinCase, 2> spins = {SpinCase::Alpha, SpinCase::Beta};
 
-    for (SpinCase sigma : spins) {
+    for (const SpinCase sigma : spins) {
         const int s = static_cast<int>(sigma);
         T_n_ij_spin_[s].resize(n_lmo_pairs);
 
@@ -4889,14 +4775,14 @@ void RO_DLPNOCCSD::t1_ints_spin() {
     const int nbocc = nbeta_ - nfrzc();
     constexpr std::array<SpinCase, 2> spins = {SpinCase::Alpha, SpinCase::Beta};
 
-    for (SpinCase sigma : spins) {
+    for (const SpinCase sigma : spins) {
         const int s = static_cast<int>(sigma);
         i_Qk_t1_spin_[s].resize(n_lmo_pairs);
         i_Qa_t1_spin_[s].resize(n_lmo_pairs);
 
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             const int nlmo_ij = lmopair_to_lmos_[ij].size();
             const int naux_ij = lmopair_to_ribfs_[ij].size();
             const int npno_ij = n_pno_[ij];
@@ -4971,7 +4857,7 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spi
     std::array<std::vector<SharedMatrix>, 2> Fai_bar;
     std::array<std::vector<SharedMatrix>, 2> Fab_bar;
 
-    for (SpinCase sigma : spins) {
+    for (const SpinCase sigma : spins) {
         const int s = static_cast<int>(sigma);
         Fki_bar[s] = (sigma == SpinCase::Alpha) ? F_lmo_a_->clone() : F_lmo_b_->clone();
         Fkc_bar[s].resize(n_lmo_pairs);
@@ -4985,13 +4871,13 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spi
     // Eq. 9 occupied/occupied barred block.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         const int ji = ij_to_ji_[ij];
         if (i_j_to_ij_strong_[i][j] == -1) continue;
 
         const double coulomb = T_n_ij_spin_[0][ij]->vector_dot(J_ijmb_[ij]) +
                                T_n_ij_spin_[1][ij]->vector_dot(J_ijmb_[ij]);
-        for (SpinCase sigma : spins) {
+        for (const SpinCase sigma : spins) {
             const int s = static_cast<int>(sigma);
             if (sigma == SpinCase::Beta && (i >= nbocc || j >= nbocc)) continue;
 
@@ -5005,7 +4891,7 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spi
     // strong-pair space.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         const int ji = ij_to_ji_[ij];
         if (i > j) continue;
 
@@ -5027,7 +4913,7 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spi
             }
         }
 
-        for (SpinCase sigma : spins) {
+        for (const SpinCase sigma : spins) {
             const int s = static_cast<int>(sigma);
 
             Fkc_bar[s][ij] = submatrix_rows_and_cols(*F_lmo_pao_spin[s],
@@ -5099,13 +4985,13 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spi
     }
 
     // Eq. 5.  Notice the plus sign from dressing the free occupied index.
-    for (SpinCase sigma : spins) {
+    for (const SpinCase sigma : spins) {
         const int s = static_cast<int>(sigma);
         Fki_tilde_spin_[s] = Fki_bar[s]->clone();
 
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             if (sigma == SpinCase::Beta && (i >= nbocc || j >= nbocc)) continue;
             const int jj = i_j_to_ij_[j][j];
             const int i_jj = lmopair_to_lmos_dense_[jj][i];
@@ -5129,11 +5015,11 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spi
     // Eqs. 6--8: form the free-index transformed blocks.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         const int ji = ij_to_ji_[ij];
         const bool strong = (i_j_to_ij_strong_[i][j] != -1);
 
-        for (SpinCase sigma : spins) {
+        for (const SpinCase sigma : spins) {
             const int s = static_cast<int>(sigma);
 
             // Eq. 6 is unchanged by the free-index T1 transformation, but in
@@ -5147,8 +5033,7 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spi
             Fkc_tilde_spin_[s][ij] =
                 linalg::doublet(Fia_pao, X_pno_[ij], false, false)->transpose();
 
-            for (int k_ij = 0; k_ij < static_cast<int>(lmopair_to_lmos_[ij].size()); ++k_ij) {
-                const int k = lmopair_to_lmos_[ij][k_ij];
+            for (const int k : lmopair_to_lmos_[ij]) {
                 const int ik = i_j_to_ij_[i][k];
                 const int kk = i_j_to_ij_[k][k];
                 if (ik == -1 || kk == -1) continue;
@@ -5156,7 +5041,7 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spi
                 auto S_ij_ik_s = spin_pno_overlap(ij, ik, sigma);
 
                 // Coulomb density: sum the alpha and beta T1 amplitudes.
-                for (SpinCase tau : spins) {
+                for (const SpinCase tau : spins) {
                     if (tau == SpinCase::Beta && k >= nbocc) continue;
                     const int t = static_cast<int>(tau);
                     auto S_ik_kk_t = spin_pno_overlap(ik, kk, tau);
@@ -5230,19 +5115,19 @@ std::array<std::vector<SharedMatrix>, 3> RO_DLPNOCCSD::compute_beta() {
     std::array<std::vector<SharedMatrix>, 3> beta_ijkl;
     constexpr std::array<DoubleSpinCase, 3> doubles_spin_cases = { DoubleSpinCase::AA, DoubleSpinCase::AB, DoubleSpinCase::BB };
 
-    for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+    for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
         beta_ijkl[static_cast<int>(double_sigma)].resize(n_lmo_pairs);
     }
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         const int ji = ij_to_ji_[ij];
 
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
         const int naux_ij = lmopair_to_ribfs_[ij].size();
 
-        for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+        for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
             auto [sigma1, sigma2] = get_spin_pair(double_sigma);
             const int ds = static_cast<int>(double_sigma);
             const int s1 = static_cast<int>(sigma1), s2 = static_cast<int>(sigma2);
@@ -5277,16 +5162,16 @@ std::array<std::vector<SharedMatrix>, 3> RO_DLPNOCCSD::compute_beta() {
 
 std::array<std::array<std::vector<SharedMatrix>, 2>, 2> RO_DLPNOCCSD::compute_gamma() {
 
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int nbocc = nbeta_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int nbocc = nbeta_ - nfrzc();
 
     constexpr std::array<SpinCase, 2> singles_spin_cases = { SpinCase::Alpha, SpinCase::Beta };
 
     std::array<std::array<std::vector<SharedMatrix>, 2>, 2> gamma;
 
-    for (SpinCase sigma1 : singles_spin_cases) {
+    for (const SpinCase sigma1 : singles_spin_cases) {
         const int s1 = static_cast<int>(sigma1);
-        for (SpinCase sigma2 : singles_spin_cases) {
+        for (const SpinCase sigma2 : singles_spin_cases) {
             const int s2 = static_cast<int>(sigma2);
             gamma[s1][s2].resize(n_lmo_pairs);
         } // end sigma2
@@ -5294,16 +5179,15 @@ std::array<std::array<std::vector<SharedMatrix>, 2>, 2> RO_DLPNOCCSD::compute_ga
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ki = 0; ki < n_lmo_pairs; ++ki) {
-        auto &[k, i] = ij_to_i_j_[ki];
+        const auto& [k, i] = ij_to_i_j_[ki];
         const int ii = i_j_to_ij_[i][i];
 
-        const int nlmo_ki = lmopair_to_lmos_[ki].size();
         const int npno_ki = n_pno_[ki];
 
-        for (SpinCase sigma1 : singles_spin_cases) {
+        for (const SpinCase sigma1 : singles_spin_cases) {
             const int s1 = static_cast<int>(sigma1);
 
-            for (SpinCase sigma2 : singles_spin_cases) {
+            for (const SpinCase sigma2 : singles_spin_cases) {
                 const int s2 = static_cast<int>(sigma2);
 
                 gamma[s1][s2][ki] = std::make_shared<Matrix>(npno_ki, npno_ki);
@@ -5322,8 +5206,7 @@ std::array<std::array<std::vector<SharedMatrix>, 2>, 2> RO_DLPNOCCSD::compute_ga
                 gamma[s1][s2][ki]->add(gamma_vvv);
 
                 // Eq. 14c: -t_i^b(s1) (kb|lc) t_l^a(s2).
-                for (int l_ki = 0; l_ki < nlmo_ki; ++l_ki) {
-                    const int l = lmopair_to_lmos_[ki][l_ki];
+                for (const int l : lmopair_to_lmos_[ki]) {
                     if (sigma2 == SpinCase::Beta && l >= nbocc) continue;
                     const int kl = i_j_to_ij_[k][l];
                     const int ll = i_j_to_ij_[l][l];
@@ -5342,8 +5225,7 @@ std::array<std::array<std::vector<SharedMatrix>, 2>, 2> RO_DLPNOCCSD::compute_ga
                            K_kl->get_pointer(), 1, gamma[s1][s2][ki]->get_pointer(), npno_ki);
                 }
 
-                for (int l_ki = 0; l_ki < nlmo_ki; ++l_ki) {
-                    int l = lmopair_to_lmos_[ki][l_ki];
+                for (const int l : lmopair_to_lmos_[ki]) {
                     int li = i_j_to_ij_[l][i], kl = i_j_to_ij_[k][l];
                     if (li == -1 || kl == -1) continue;
                     if (sigma2 == SpinCase::Beta && l >= nbocc) continue;
@@ -5363,7 +5245,7 @@ std::array<std::array<std::vector<SharedMatrix>, 2>, 2> RO_DLPNOCCSD::compute_ga
                     gamma_temp->scale(0.5);
 
                     gamma[s1][s2][ki]->subtract(gamma_temp);
-                } // end l_ki
+                } // end l
 
                 matrix_spin_enforcer_vv(gamma[s1][s2][ki], sigma2);
             } // end sigma2
@@ -5375,9 +5257,9 @@ std::array<std::array<std::vector<SharedMatrix>, 2>, 2> RO_DLPNOCCSD::compute_ga
 
 std::array<RO_DLPNOCCSD::SpinPairMatrixBlocks, 2> RO_DLPNOCCSD::compute_delta() {
 
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int naocc = nalpha_ - nfrzc();
-    int nbocc = nbeta_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = nalpha_ - nfrzc();
+    const int nbocc = nbeta_ - nfrzc();
     int nsomo = naocc - nbocc;
 
     constexpr std::array<SpinCase, 2> singles_spin_cases = { SpinCase::Alpha, SpinCase::Beta };
@@ -5385,9 +5267,9 @@ std::array<RO_DLPNOCCSD::SpinPairMatrixBlocks, 2> RO_DLPNOCCSD::compute_delta() 
     SpinPairMatrixBlocks delta;
     SpinPairMatrixBlocks delta_bar;
 
-    for (SpinCase sigma1 : singles_spin_cases) {
+    for (const SpinCase sigma1 : singles_spin_cases) {
         const int s1 = static_cast<int>(sigma1);
-        for (SpinCase sigma2 : singles_spin_cases) {
+        for (const SpinCase sigma2 : singles_spin_cases) {
             const int s2 = static_cast<int>(sigma2);
             delta[s1][s2].resize(n_lmo_pairs);
             delta_bar[s1][s2].resize(n_lmo_pairs);
@@ -5396,16 +5278,15 @@ std::array<RO_DLPNOCCSD::SpinPairMatrixBlocks, 2> RO_DLPNOCCSD::compute_delta() 
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ik = 0; ik < n_lmo_pairs; ++ik) {
-        auto &[i, k] = ij_to_i_j_[ik];
+        const auto& [i, k] = ij_to_i_j_[ik];
         const int ki = ij_to_ji_[ik];
         const int ii = i_j_to_ij_[i][i];
 
-        const int nlmo_ik = lmopair_to_lmos_[ik].size();
         const int npno_ik = n_pno_[ik];
 
-        for (SpinCase sigma1 : singles_spin_cases) {
+        for (const SpinCase sigma1 : singles_spin_cases) {
             const int s1 = static_cast<int>(sigma1);
-            for (SpinCase sigma2 : singles_spin_cases) {
+            for (const SpinCase sigma2 : singles_spin_cases) {
                 const int s2 = static_cast<int>(sigma2);
 
                 delta[s1][s2][ik] = std::make_shared<Matrix>(npno_ik, npno_ik);
@@ -5439,8 +5320,7 @@ std::array<RO_DLPNOCCSD::SpinPairMatrixBlocks, 2> RO_DLPNOCCSD::compute_delta() 
                 }
 
                 // Eq. 15c: -t_l^a(s1) [(lb|kc) - delta(s1,s2)(lc|kb)] t_i^b(s1).
-                for (int l_ik = 0; l_ik < nlmo_ik; ++l_ik) {
-                    const int l = lmopair_to_lmos_[ik][l_ik];
+                for (const int l : lmopair_to_lmos_[ik]) {
                     if (sigma1 == SpinCase::Beta && l >= nbocc) continue;
                     const int ll = i_j_to_ij_[l][l];
                     const int lk = i_j_to_ij_[l][k];
@@ -5464,12 +5344,11 @@ std::array<RO_DLPNOCCSD::SpinPairMatrixBlocks, 2> RO_DLPNOCCSD::compute_delta() 
 
                 // Jiang Eq. 84d \delta_{ik}^{ac} += 0.5 u_{il}^{ad} [2(kc|ld) - (kd|lc)]
                 // => 0.5 u_{il}^{ad} L_{kl}^{cd} or 0.5 u_{il}^{ad} L_{lk}^{dc}
-                for (int l_ik = 0; l_ik < nlmo_ik; ++l_ik) {
-                    int l = lmopair_to_lmos_[ik][l_ik];
+                for (const int l : lmopair_to_lmos_[ik]) {
                     int il = i_j_to_ij_[i][l], lk = i_j_to_ij_[l][k];
                     if (il == -1 || lk == -1) continue;
 
-                    for (SpinCase gamma : singles_spin_cases) {
+                    for (const SpinCase gamma : singles_spin_cases) {
                         auto S_ik_il_s1 = spin_pno_overlap(ik, il, sigma1);
 
                         if (gamma == SpinCase::Beta && l >= nbocc) continue;
@@ -5490,7 +5369,7 @@ std::array<RO_DLPNOCCSD::SpinPairMatrixBlocks, 2> RO_DLPNOCCSD::compute_delta() 
 
                         delta_bar[s1][s2][ik]->add(delta_temp);
                     }
-                } // end l_ik
+                } // end l
 
                 // Rows carry s1 virtuals; columns carry s2 virtuals.
                 if (sigma1 == SpinCase::Alpha) {
@@ -5520,9 +5399,9 @@ std::array<RO_DLPNOCCSD::SpinPairMatrixBlocks, 2> RO_DLPNOCCSD::compute_delta() 
 
 std::array<SharedMatrix, 2> RO_DLPNOCCSD::compute_Fki_double_tilde() {
 
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int naocc = nalpha_ - nfrzc();
-    int nbocc = nbeta_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = nalpha_ - nfrzc();
+    const int nbocc = nbeta_ - nfrzc();
 
     constexpr std::array<SpinCase, 2> singles_spin_cases = { SpinCase::Alpha, SpinCase::Beta };
     std::array<SharedMatrix, 2> F_ki_double_tilde;
@@ -5535,16 +5414,14 @@ std::array<SharedMatrix, 2> RO_DLPNOCCSD::compute_Fki_double_tilde() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
-        int nlmo_ij = lmopair_to_lmos_[ij].size();
+        const auto& [i, j] = ij_to_i_j_[ij];
 
-        for (SpinCase sigma : singles_spin_cases) {
+        for (const SpinCase sigma : singles_spin_cases) {
             const int s = static_cast<int>(sigma);
             if (sigma == SpinCase::Beta && (i >= nbocc || j >= nbocc)) continue;
 
-            for (SpinCase gamma : singles_spin_cases) {
-                for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
-                    int l = lmopair_to_lmos_[ij][l_ij];
+            for (const SpinCase gamma : singles_spin_cases) {
+                for (const int l : lmopair_to_lmos_[ij]) {
                     int il = i_j_to_ij_[i][l], jl = i_j_to_ij_[j][l];
                     if (gamma == SpinCase::Beta && l >= nbocc) continue;
 
@@ -5556,7 +5433,7 @@ std::array<SharedMatrix, 2> RO_DLPNOCCSD::compute_Fki_double_tilde() {
 
                     // The zero-ing of necessary virtuals is taken care of by the T amplitudes and overlaps S
                     (*F_ki_double_tilde[s])(i, j) += K_iajb_[il]->vector_dot(T_jl_s_g_proj);
-                } // end l_ij
+                } // end l
 
             } // end gamma
         } // end sigma
@@ -5591,7 +5468,7 @@ void RO_DLPNOCCSD::compute_R_ia(
     constexpr std::array<SpinCase, 2> spins = {SpinCase::Alpha, SpinCase::Beta};
 
     // Eq. 12a: the one-body T1-transformed contribution.
-    for (SpinCase sigma : spins) {
+    for (const SpinCase sigma : spins) {
         const int s = static_cast<int>(sigma);
 #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < naocc; ++i) {
@@ -5606,10 +5483,9 @@ void RO_DLPNOCCSD::compute_R_ia(
     // Three-external and F*T2 pieces of Eq. 12.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ik = 0; ik < n_lmo_pairs; ++ik) {
-        auto &[i, k] = ij_to_i_j_[ik];
+        const auto& [i, k] = ij_to_i_j_[ik];
         const int ki = ij_to_ji_[ik];
         const int ii = i_j_to_ij_[i][i];
-        const int nlmo_ik = lmopair_to_lmos_[ik].size();
         const int npno_ik = n_pno_[ik];
 
         int thread = 0;
@@ -5617,11 +5493,11 @@ void RO_DLPNOCCSD::compute_R_ia(
         thread = omp_get_thread_num();
 #endif
 
-        for (SpinCase sigma : spins) {
+        for (const SpinCase sigma : spins) {
             const int s = static_cast<int>(sigma);
             if (sigma == SpinCase::Beta && i >= nbocc) continue;
 
-            for (SpinCase tau : spins) {
+            for (const SpinCase tau : spins) {
                 const int t = static_cast<int>(tau);
                 if (tau == SpinCase::Beta && k >= nbocc) continue;
                 const double prefactor = (s == t) ? 0.5 : 1.0;
@@ -5647,8 +5523,7 @@ void RO_DLPNOCCSD::compute_R_ia(
                 R_ia_buffer[s][thread][i]->add(A_i);
 
                 // The T1 part of the transformed three-external integral.
-                for (int l_ik = 0; l_ik < nlmo_ik; ++l_ik) {
-                    const int l = lmopair_to_lmos_[ik][l_ik];
+                for (const int l : lmopair_to_lmos_[ik]) {
                     if (sigma == SpinCase::Beta && l >= nbocc) continue;
                     const int kl = i_j_to_ij_[k][l];
                     const int ll = i_j_to_ij_[l][l];
@@ -5676,7 +5551,7 @@ void RO_DLPNOCCSD::compute_R_ia(
     // Negative occupied/external contraction in Eq. 12.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int kl = 0; kl < n_lmo_pairs; ++kl) {
-        auto &[k, l] = ij_to_i_j_[kl];
+        const auto& [k, l] = ij_to_i_j_[kl];
         const int lk = ij_to_ji_[kl];
         const int nlmo_kl = lmopair_to_lmos_[kl].size();
 
@@ -5685,11 +5560,11 @@ void RO_DLPNOCCSD::compute_R_ia(
         thread = omp_get_thread_num();
 #endif
 
-        for (SpinCase sigma : spins) {
+        for (const SpinCase sigma : spins) {
             const int s = static_cast<int>(sigma);
             if (sigma == SpinCase::Beta && k >= nbocc) continue;
 
-            for (SpinCase tau : spins) {
+            for (const SpinCase tau : spins) {
                 const int t = static_cast<int>(tau);
                 if (tau == SpinCase::Beta && l >= nbocc) continue;
                 const double prefactor = (s == t) ? 0.5 : 1.0;
@@ -5715,7 +5590,7 @@ void RO_DLPNOCCSD::compute_R_ia(
         }
     }
 
-    for (SpinCase sigma : spins) {
+    for (const SpinCase sigma : spins) {
         const int s = static_cast<int>(sigma);
         for (int i = 0; i < naocc; ++i) {
             for (int thread = 0; thread < nthreads; ++thread) {
@@ -5731,8 +5606,8 @@ void RO_DLPNOCCSD::compute_R_ia(
 void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_iajb, std::array<std::vector<SharedMatrix>, 3> &Rn_iajb) {
     timer_on("DLPNO-ROCCSD: Compute R2");
 
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int nbocc = nbeta_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int nbocc = nbeta_ - nfrzc();
 
     auto beta_ijkl = compute_beta();
     auto gamma_ki = compute_gamma();
@@ -5748,7 +5623,7 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
     // including invalid beta/SOMO blocks, before any early exit below.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+        for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
             const int ds = static_cast<int>(double_sigma);
             R_iajb[ds][ij]->zero();
             Rn_iajb[ds][ij]->zero();
@@ -5757,7 +5632,7 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         const int ji = ij_to_ji_[ij];
 
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
@@ -5780,14 +5655,14 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
          * spin block and every contraction.
          */
         std::array<SharedMatrix, 3> B_ij_spin;
-        for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+        for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
             const int ds = static_cast<int>(double_sigma);
             B_ij_spin[ds] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
             B_ij_spin[ds]->zero();
         }
 
         std::array<SharedMatrix, 2> F_bc_double_tilde_ij;
-        for (SpinCase sigma : singles_spin_cases) {
+        for (const SpinCase sigma : singles_spin_cases) {
             const int s = static_cast<int>(sigma);
             F_bc_double_tilde_ij[s] = Fab_tilde_spin_[s][ij]->clone();
         }
@@ -5795,10 +5670,8 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
         SharedMatrix S_ij;
         std::vector<int> pair_ext_domain;
         if (low_memory_overlap_) {
-            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                const int k = lmopair_to_lmos_[ij][k_ij];
-                for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
-                    const int l = lmopair_to_lmos_[ij][l_ij];
+            for (const int k : lmopair_to_lmos_[ij]) {
+                for (const int l : lmopair_to_lmos_[ij]) {
                     const int kl = i_j_to_ij_[k][l];
                     if (kl == -1 || n_pno_[kl] == 0) continue;
                     pair_ext_domain = merge_lists(pair_ext_domain, lmopair_to_paos_[kl]);
@@ -5835,14 +5708,14 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
                 }
 
                 std::array<SharedMatrix, 2> S_kl_ij_spin;
-                for (SpinCase sigma : singles_spin_cases) {
+                for (const SpinCase sigma : singles_spin_cases) {
                     const int s = static_cast<int>(sigma);
                     S_kl_ij_spin[s] = S_kl_ij->clone();
                     matrix_spin_enforcer_vv(S_kl_ij_spin[s], sigma);
                 }
 
                 // Eq. 21: B_ij(s1,s2) += beta_kl^ij T_kl(s1,s2).
-                for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+                for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
                     const int ds = static_cast<int>(double_sigma);
                     const std::pair<SpinCase, SpinCase> spin_pair =
                         get_spin_pair(double_sigma);
@@ -5863,11 +5736,11 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
 
                 // Eq. 17: F_bc''(sigma) -=
                 // sum_gamma u_kl(sigma,gamma) K_kl, projected to PNO_ij.
-                for (SpinCase sigma : singles_spin_cases) {
+                for (const SpinCase sigma : singles_spin_cases) {
                     if (sigma == SpinCase::Beta && k >= nbocc) continue;
                     const int s = static_cast<int>(sigma);
 
-                    for (SpinCase gamma : singles_spin_cases) {
+                    for (const SpinCase gamma : singles_spin_cases) {
                         if (gamma == SpinCase::Beta && l >= nbocc) continue;
 
                         auto T_kl_s_g = T_iajb_spin_helper(kl, sigma, gamma);
@@ -5881,7 +5754,7 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
             }
         }
 
-        for (SpinCase sigma : singles_spin_cases) {
+        for (const SpinCase sigma : singles_spin_cases) {
             const int s = static_cast<int>(sigma);
             matrix_spin_enforcer_vv(F_bc_double_tilde_ij[s], sigma);
         }
@@ -5892,13 +5765,13 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
         // Stream q to keep the workspace at two PNO matrices per worker.
         for (int q_ij = 0; q_ij < naux_ij; ++q_ij) {
             std::array<SharedMatrix, 2> Qab_t1;
-            for (SpinCase sigma : singles_spin_cases) {
+            for (const SpinCase sigma : singles_spin_cases) {
                 const int s = static_cast<int>(sigma);
                 Qab_t1[s] = qab_ij[q_ij]->clone();
                 Qab_t1[s]->subtract(linalg::doublet(T_n_ij_spin_[s][ij], qma_ij[q_ij], true, false));
                 matrix_spin_enforcer_vv(Qab_t1[s], sigma);
             }
-            for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+            for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
                 const auto spin_pair = get_spin_pair(double_sigma);
                 if (spin_pair.first == SpinCase::Beta && i >= nbocc) continue;
                 if (spin_pair.second == SpinCase::Beta && j >= nbocc) continue;
@@ -5909,7 +5782,7 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
             }
         }
 
-        for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+        for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
             auto [sigma1, sigma2] = get_spin_pair(double_sigma);
             const int ds = static_cast<int>(double_sigma);
             const int s1 = static_cast<int>(sigma1), s2 = static_cast<int>(sigma2);
@@ -5987,7 +5860,7 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
 
                 // Same spin contributions
                 if (s1 == s2) {
-                    for (SpinCase gamma : singles_spin_cases) {
+                    for (const SpinCase gamma : singles_spin_cases) {
                         const int g = static_cast<int>(gamma);
                         if (gamma == SpinCase::Beta && k >= nbocc) continue;
 
@@ -6063,7 +5936,7 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
                         false, false, true));
 
                     // "D" term: Jiang and Toth Eq. 27
-                    for (SpinCase gamma : singles_spin_cases) {
+                    for (const SpinCase gamma : singles_spin_cases) {
                         const int g = static_cast<int>(gamma);
 
                         SharedMatrix T_ik_s1_g = T_iajb_spin_helper(ik, sigma1, gamma);
@@ -6101,11 +5974,11 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         const int ji = ij_to_ji_[ij];
         if (i_j_to_ij_strong_[i][j] == -1) continue;
 
-        for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+        for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
             const int ds = static_cast<int>(double_sigma);
 
             R_iajb[ds][ij]->add(Rn_iajb[ds][ij]);
@@ -6113,7 +5986,7 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
         } // end for
     } // end for
 
-    for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+    for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
         const int ds = static_cast<int>(double_sigma);
         double_spin_enforcer(R_iajb[ds], double_sigma);
     }
@@ -6122,9 +5995,9 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3> &R_ia
 
 void RO_DLPNOCCSD::lccsd_iterations() {
 
-    int n_lmo_pairs = ij_to_i_j_.size();
-    int naocc = nalpha_ - nfrzc();
-    int nbocc = nbeta_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    const int naocc = nalpha_ - nfrzc();
+    const int nbocc = nbeta_ - nfrzc();
     int nsomo = naocc - nbocc;
 
     // Thread and OMP Parallel info
@@ -6150,13 +6023,13 @@ void RO_DLPNOCCSD::lccsd_iterations() {
     std::array<SharedMatrix, 2> F_lmo_pao_spin = {
         linalg::triplet(C_lmo_, F_reference_a_, C_pao_, true, false, false),
         linalg::triplet(C_lmo_, F_reference_b_, C_pao_, true, false, false)};
-    for (SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
+    for (const SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
         Fia_energy_spin[static_cast<int>(sigma)].resize(naocc);
     }
 #pragma omp parallel for schedule(dynamic, 1)
     for (int i = 0; i < naocc; ++i) {
         const int ii = i_j_to_ij_[i][i];
-        for (SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
+        for (const SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
             const int s = static_cast<int>(sigma);
             auto Fia_pao = submatrix_rows_and_cols(
                 *F_lmo_pao_spin[s], std::vector<int>(1, i), lmopair_to_paos_[ii]);
@@ -6169,7 +6042,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
     // The appended SOMOs make a single spin-independent e_pno denominator
     // inappropriate.  Retain the actual alpha/beta Fock matrices in every
     // PNO domain for the Jacobi updates.
-    for (SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
+    for (const SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
         F_pno_spin_[static_cast<int>(sigma)].resize(n_lmo_pairs);
     }
 #pragma omp parallel for schedule(dynamic, 1)
@@ -6215,7 +6088,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
     constexpr std::array<SpinCase, 2> singles_spin_cases = { SpinCase::Alpha, SpinCase::Beta };
     constexpr std::array<DoubleSpinCase, 3> doubles_spin_cases = { DoubleSpinCase::AA, DoubleSpinCase::AB, DoubleSpinCase::BB };
 
-    for (SpinCase sigma : singles_spin_cases) {
+    for (const SpinCase sigma : singles_spin_cases) {
         const int s = static_cast<int>(sigma);
         R_ia_spin[s].clear();
         T_ia_spin_[s].clear();
@@ -6231,7 +6104,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         }
     }
 
-    for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+    for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
         const int ds = static_cast<int>(double_sigma);
         // NOTE: plain variables, not a structured binding.  These names are read inside the
         // `omp parallel for` below, and clang cannot capture structured bindings in an OpenMP
@@ -6272,7 +6145,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
             // virtual sectors with semicanonical first-order amplitudes;
             // leaving these blocks at zero would omit semi-internal weak-pair
             // correlation even though the augmented orbitals are present.
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             const bool occupied_block_allowed =
                 !(sigma1 == SpinCase::Beta && i >= nbocc) &&
                 !(sigma2 == SpinCase::Beta && j >= nbocc);
@@ -6299,7 +6172,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         } // end for
     } // end for
 
-    for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+    for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
         double_spin_enforcer(T_iajb_spin_[static_cast<int>(double_sigma)], double_sigma);
     }
 
@@ -6307,9 +6180,9 @@ void RO_DLPNOCCSD::lccsd_iterations() {
     // SOMO-augmented PNO space, including the semi-internal blocks above.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        auto &[i, j] = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         if (i_j_to_ij_strong_[i][j] != -1) continue;
-        for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+        for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
             const int ds = static_cast<int>(double_sigma);
             T_iajb_srolmp2_spin_[ds][ij] = T_iajb_spin_[ds][ij]->clone();
         }
@@ -6319,7 +6192,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
 
     std::array<std::vector<std::vector<SharedMatrix>>, 2> R_ia_buffer;
 
-    for (SpinCase sigma : singles_spin_cases) {
+    for (const SpinCase sigma : singles_spin_cases) {
         const int s = static_cast<int>(sigma);
         R_ia_buffer[s].resize(nthreads);
 
@@ -6355,7 +6228,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         compute_R_ia(R_ia_spin, R_ia_buffer);
 #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < naocc; ++i) {
-            for (SpinCase sigma : singles_spin_cases) {
+            for (const SpinCase sigma : singles_spin_cases) {
                 const int s = static_cast<int>(sigma);
                 R_ia_rms[i] = std::max(R_ia_rms[i], R_ia_spin[s][i]->rms());
             }
@@ -6366,14 +6239,14 @@ void RO_DLPNOCCSD::lccsd_iterations() {
 
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+            for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
                 const int ds = static_cast<int>(double_sigma);
                 R_iajb_rms[ij] = std::max(R_iajb_rms[ij], R_iajb_spin[ds][ij]->rms());
             } // end double_sigma
         } // end for
 
         // Spin-resolved singles Jacobi update.
-        for (SpinCase sigma : singles_spin_cases) {
+        for (const SpinCase sigma : singles_spin_cases) {
             const int s = static_cast<int>(sigma);
 #pragma omp parallel for schedule(dynamic, 1)
             for (int i = 0; i < naocc; ++i) {
@@ -6392,9 +6265,9 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         // Update doubles amplitude
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
 
-            for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+            for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
                 auto [sigma1, sigma2] = get_spin_pair(double_sigma);
                 const int ds = static_cast<int>(double_sigma);
                 const int s1 = static_cast<int>(sigma1), s2 = static_cast<int>(sigma2);
@@ -6421,7 +6294,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         } // end ij
 
         // Probably not needed, but good to get into the habit of doing
-        for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+        for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
             const int ds = static_cast<int>(double_sigma);
             double_spin_enforcer(T_iajb_spin_[ds], double_sigma);
         }
@@ -6462,10 +6335,10 @@ void RO_DLPNOCCSD::lccsd_iterations() {
 
         // DIIS combines flattened matrices without knowing the ROHF masks.
         // Reimpose them so invalid SOMO amplitudes cannot leak back in.
-        for (SpinCase sigma : singles_spin_cases) {
+        for (const SpinCase sigma : singles_spin_cases) {
             spin_enforcer(T_ia_spin_[static_cast<int>(sigma)], sigma);
         }
-        for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+        for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
             double_spin_enforcer(T_iajb_spin_[static_cast<int>(double_sigma)], double_sigma);
         }
         // A zero residual is not, by itself, a sufficiently explicit promise
@@ -6479,14 +6352,14 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         e_curr = 0.0, e_weak = 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : e_curr, e_weak)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto &[i, j] = ij_to_i_j_[ij];
+            const auto& [i, j] = ij_to_i_j_[ij];
             int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
 
             double e_ij = 0.0;
 
             // The amplitudes are already spin-enforced
 
-            for (DoubleSpinCase double_sigma : doubles_spin_cases) {
+            for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
                 auto [sigma1, sigma2] = get_spin_pair(double_sigma);
                 const int ds = static_cast<int>(double_sigma);
                 const int s1 = static_cast<int>(sigma1), s2 = static_cast<int>(sigma2);
@@ -6516,7 +6389,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         }
 
         // Authoritative roccsd.py lines 306--307: sum_sigma f(ia) t(i,a).
-        for (SpinCase sigma : singles_spin_cases) {
+        for (const SpinCase sigma : singles_spin_cases) {
             const int s = static_cast<int>(sigma);
             for (int i = 0; i < naocc; ++i) {
                 e_curr += Fia_energy_spin[s][i]->vector_dot(T_ia_spin_[s][i]);

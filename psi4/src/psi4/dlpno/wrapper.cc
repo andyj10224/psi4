@@ -55,40 +55,37 @@ SharedWavefunction dlpno(SharedWavefunction ref_wfn, Options& options) {
         throw PSIEXCEPTION("DLPNO Brueckner optimization requires RHF or ROHF; the UHF-QRO route supports HF orbitals only.");
 
     std::shared_ptr<Wavefunction> dlpno;
-    if (options.get_str("REFERENCE") == "RHF") {
-        if (options.get_str("DLPNO_ALGORITHM") == "MP2") {
+    if (reference == "RHF") {
+        if (algorithm == "MP2") {
             dlpno = std::make_shared<DLPNOMP2>(ref_wfn, options);
-        } else if (options.get_str("DLPNO_ALGORITHM") == "CCSD") {
+        } else if (algorithm == "CCSD") {
             dlpno = std::make_shared<DLPNOCCSD>(ref_wfn, options);
-        } else if (options.get_str("DLPNO_ALGORITHM") == "CCSD(T)") {
+        } else if (algorithm == "CCSD(T)") {
             dlpno = std::make_shared<DLPNOCCSD_T>(ref_wfn, options);
 #ifdef USING_Einsums
-        } else if (options.get_str("DLPNO_ALGORITHM") == "CCSDT") {
+        } else if (algorithm == "CCSDT") {
             dlpno = std::make_shared<DLPNOCCSDT>(ref_wfn, options);
-        } else if (options.get_str("DLPNO_ALGORITHM") == "CCSDT(Q)") {
+        } else if (algorithm == "CCSDT(Q)") {
             dlpno = std::make_shared<DLPNOCCSDT_Q>(ref_wfn, options);
-        } else if (options.get_str("DLPNO_ALGORITHM") == "CCSDTQ") {
+        } else if (algorithm == "CCSDTQ") {
             dlpno = std::make_shared<DLPNOCCSDTQ>(ref_wfn, options);
 #else
-        } else if (options.get_str("DLPNO_ALGORITHM") == "CCSDT" ||
-                   options.get_str("DLPNO_ALGORITHM") == "CCSDT(Q)" ||
-                   options.get_str("DLPNO_ALGORITHM") == "CCSDTQ") {
+        } else if (algorithm == "CCSDT" || algorithm == "CCSDT(Q)" || algorithm == "CCSDTQ") {
             throw PSIEXCEPTION("DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require Psi4 built with Einsums support (ENABLE_Einsums=ON).");
 #endif
         } else {
-            throw PSIEXCEPTION("Requested DLPNO method is not available: " +
-                               options.get_str("DLPNO_ALGORITHM"));
+            throw PSIEXCEPTION("Requested DLPNO method is not available: " + algorithm);
         }
-    } else if (options.get_str("REFERENCE") == "ROHF") {
-        if (options.get_str("DLPNO_ALGORITHM") == "CCSD") {
+    } else if (reference == "ROHF") {
+        if (algorithm == "CCSD") {
             dlpno = std::make_shared<RO_DLPNOCCSD>(ref_wfn, options);
-        } else if (options.get_str("DLPNO_ALGORITHM") == "CCSD(T)") {
+        } else if (algorithm == "CCSD(T)") {
             dlpno = std::make_shared<RO_DLPNOCCSD_T>(ref_wfn, options);
         } else {
             throw PSIEXCEPTION("Requested DLPNO method is not yet available for ROHF reference!");
         }
-    } else if (options.get_str("REFERENCE") == "UHF") {
-        if (options.get_str("DLPNO_ALGORITHM") == "CCSD") {
+    } else if (reference == "UHF") {
+        if (algorithm == "CCSD") {
             dlpno = std::make_shared<RO_DLPNOCCSD>(ref_wfn, options);
         } else {
             throw PSIEXCEPTION(
