@@ -49,10 +49,9 @@ SharedWavefunction dlpno(SharedWavefunction ref_wfn, Options& options) {
     const bool lambda = options.get_bool("DLPNO_DO_LAMBDA") || options.get_bool("DLPNO_DO_ONEPDM");
     if (lambda && (reference != "RHF" || energy_rank != 2))
         throw PSIEXCEPTION("DLPNO Lambda/OPDM is available only for RHF CCSD and CCSD(T).");
-    if (reference == "ROHF" && (orbital_rank > 3 || energy_rank > 3))
+    if (reference == "ROHF" && (orbital_rank > 4 || energy_rank > 4))
         throw PSIEXCEPTION(
-            "ROHF DLPNO supports CCSD, CCSD(T), CCSDT, and CCSDT(Q) with HF, BCCD, or BCCDT orbitals; "
-            "CCSDTQ and BCCDTQ currently require RHF.");
+            "ROHF DLPNO supports CCSD, CCSD(T), CCSDT, CCSDT(Q), and CCSDTQ with HF, BCCD, BCCDT, or BCCDTQ orbitals.");
     if (reference == "UHF" && orbital_rank)
         throw PSIEXCEPTION("DLPNO Brueckner optimization requires RHF or ROHF; the UHF-QRO route supports HF orbitals only.");
 
@@ -88,9 +87,11 @@ SharedWavefunction dlpno(SharedWavefunction ref_wfn, Options& options) {
             dlpno = std::make_shared<RO_DLPNOCCSDT>(ref_wfn, options);
         } else if (algorithm == "CCSDT(Q)") {
             dlpno = std::make_shared<RO_DLPNOCCSDT_Q>(ref_wfn, options);
+        } else if (algorithm == "CCSDTQ") {
+            dlpno = std::make_shared<RO_DLPNOCCSDTQ>(ref_wfn, options);
 #else
-        } else if (algorithm == "CCSDT" || algorithm == "CCSDT(Q)") {
-            throw PSIEXCEPTION("ROHF DLPNO-CCSDT and DLPNO-CCSDT(Q) require Psi4 built with Einsums 2.0 support (ENABLE_Einsums=ON).");
+        } else if (algorithm == "CCSDT" || algorithm == "CCSDT(Q)" || algorithm == "CCSDTQ") {
+            throw PSIEXCEPTION("ROHF DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require Psi4 built with Einsums 2.0 support (ENABLE_Einsums=ON).");
 #endif
         } else {
             throw PSIEXCEPTION("Requested DLPNO method is not yet available for ROHF reference!");
