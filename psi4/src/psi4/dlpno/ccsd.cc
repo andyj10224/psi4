@@ -3029,7 +3029,9 @@ double DLPNOCCSD::compute_dlpno_ccsd_energy() {
 
     timer_on("Refined DF Ints");
     print_integral_sparsity();
-    compute_qia();
+    const auto fitted_aos = riatom_to_bfs1_;
+    const auto fitted_lmos = riatom_to_lmos_ext_;
+    compute_qia(true);
     timer_off("Refined DF Ints");
 
     timer_on("Refined Pair Prescreening");
@@ -3071,6 +3073,11 @@ double DLPNOCCSD::compute_dlpno_ccsd_energy() {
     recompute_pnos();
 
     timer_on("DF Ints");
+    // Rebuild any occupied blocks whose domains changed in the final sparsity pass.
+    for (int a = 0; a < molecule_->natom(); ++a) {
+        if (fitted_aos[a] != riatom_to_bfs1_[a] || fitted_lmos[a] != riatom_to_lmos_ext_[a])
+            for (int q : atom_to_ribf_[a]) qij_[q].reset();
+    }
     compute_qij();
     compute_qab();
     timer_off("DF Ints");
@@ -6618,8 +6625,8 @@ double RO_DLPNOCCSD::compute_dlpno_ccsd_energy() {
     timer_off("Sparsity");
 
     timer_on("DF Ints");
+    compute_qia(true);
     compute_qij();
-    compute_qia();
     compute_qab();
     timer_off("DF Ints");
 
