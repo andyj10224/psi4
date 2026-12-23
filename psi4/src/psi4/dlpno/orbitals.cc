@@ -321,6 +321,23 @@ void RO_DLPNOCCSD_T::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
 }
 
 #ifdef USING_Einsums
+void RO_DLPNOCCSDT_Q::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
+    RO_DLPNOCCSD_T::write_natural_orbitals(writer);
+    // All five spin cases share the same SOMO-augmented spatial QNOs.
+    auto F_average = F_pao_a_->clone();
+    F_average->add(F_pao_b_);
+    F_average->scale(0.5);
+    for (size_t ijkl = 0; ijkl < ijkl_to_i_j_k_l_ro_.size(); ++ijkl) {
+        const auto& [i, j, k, l] = ijkl_to_i_j_k_l_ro_[ijkl];
+        const auto& X = X_qno_ro_.at(ijkl);
+        if (!X || X->ncol() == 0) continue;
+        const auto& domain = lmoquadruplet_to_paos_ro_.at(ijkl);
+        auto F_domain = submatrix_rows_and_cols(*F_average, domain, domain);
+        writer.write("QNO", dlpno_orbital_tuple_name("qno", {i, j, k, l}),
+                     orbital_coefficients_ao(domain, X), dlpno_orbital_energies(X, F_domain));
+    }
+}
+
 void DLPNOCCSDT_Q::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
     DLPNOCCSD_T::write_natural_orbitals(writer);
     for (size_t ijkl = 0; ijkl < ijkl_to_i_j_k_l_.size(); ++ijkl) {

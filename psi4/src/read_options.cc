@@ -2651,7 +2651,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_int("EP2_MAXITER", 20);
     }
     if (name == "DLPNO" || options.read_globals()) {
-        /*- MODULEDESCRIPTION Performs DLPNO-MP2 and coupled-cluster calculations through DLPNO-CCSDTQ for RHF. ROHF and UHF transformed to QROs support coupled cluster through DLPNO-CCSDT(Q), including Brueckner orbitals. -*/
+        /*- MODULEDESCRIPTION Performs DLPNO-MP2 for RHF and coupled-cluster calculations through DLPNO-CCSDTQ and DLPNO-BCCDTQ for RHF, ROHF and UHF transformed to QROs. -*/
 
         /*- SUBSECTION General Options -*/
 
@@ -2742,7 +2742,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str("DLPNO_ALGORITHM", "CCSD(T)", "MP2 CCSD CCSD(T) CCSDT CCSDT(Q) CCSDTQ");
         /*- Orbital reference for DLPNO energies. BCCD, BCCDT and BCCDTQ optimize the
         singles condition at the corresponding iterative rank. The final energy
-        must be at least that rank. ROHF and UHF via QRO support HF, BCCD, and BCCDT. -*/
+        must be at least that rank. RHF, ROHF and UHF via QRO support HF, BCCD, BCCDT and BCCDTQ. -*/
         options.add_str("DLPNO_REFERENCE_ORBITALS", "HF", "HF BCCD BCCDT BCCDTQ");
         /*- Solve the RHF or ROHF Lambda equations at the selected DLPNO-CCSD or DLPNO-CCSDT rank.
         Asymmetric triples and quadruples select CCSD and CCSDT Lambda, respectively. !expert -*/

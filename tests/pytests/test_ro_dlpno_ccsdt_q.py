@@ -271,7 +271,7 @@ def test_ro_dlpno_ccsdt_q_pno_convergence_tiers():
         assert compare_values(e_tot, psi4.variable(f"{lbl} TOTAL ENERGY"), 12, f"OH/cc-pVDZ {lbl} total")
 
 
-@pytest.mark.parametrize("method", ["dlpno-ccsdt(q)", "dlpno-bccdt(q)"])
+@pytest.mark.parametrize("method", ["dlpno-ccsdt(q)", "dlpno-bccdt(q)", "dlpno-ccsdtq", "dlpno-bccdtq"])
 def test_qro_dlpno_ccsdt_q(method):
     """The UHF energy is retained for provenance when correlation starts from frozen-core QROs."""
     mol = psi4.geometry("0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1")
@@ -282,18 +282,20 @@ def test_qro_dlpno_ccsdt_q(method):
     assert wfn.variable("SCF TOTAL ENERGY") == pytest.approx(e_uhf, abs=1.e-10)
     assert wfn.variable("QRO ORTHONORMALITY ERROR") < 1.e-9
     assert abs(wfn.variable("QRO REFERENCE ENERGY") - e_uhf) > 1.e-5
-    if method == "dlpno-bccdt(q)":
-        assert wfn.variable("BRUECKNER REFERENCE RANK") == 3
+    full = method.endswith("tq")
+    if method.startswith("dlpno-b"):
+        assert wfn.variable("BRUECKNER REFERENCE RANK") == (4 if full else 3)
         assert wfn.variable("BRUECKNER ORBITAL RESIDUAL MAX") < 1.e-7
-        assert wfn.variable("BCCDT(Q) TOTAL ENERGY") == pytest.approx(energy, abs=1.e-10)
+        assert wfn.variable(method[6:].upper() + " TOTAL ENERGY") == pytest.approx(energy, abs=1.e-10)
     else:
         assert wfn.variable("CURRENT REFERENCE ENERGY") == pytest.approx(wfn.variable("QRO REFERENCE ENERGY"), abs=1.e-10)
-    assert energy == pytest.approx(wfn.variable("CCSDT TOTAL ENERGY") + wfn.variable("(Q) CORRECTION ENERGY"), abs=1.e-10)
+    correction = wfn.variable("Q CORRECTION ENERGY" if full else "(Q) CORRECTION ENERGY")
+    assert energy == pytest.approx(wfn.variable("CCSDT TOTAL ENERGY") + correction, abs=1.e-10)
 
 
-@pytest.mark.parametrize("suffix", ["", "_l"])
+@pytest.mark.parametrize("suffix", ["(q)", "(q)_l", "q"])
 def test_ro_dlpno_ccsdt_q_schur(suffix):
-    """Weak pairs and both PNO spaces survive the (T), iterative triples and (Q) stages."""
+    """Weak pairs and both PNO spaces survive through perturbative and iterative quadruples."""
     mol = psi4.geometry("0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1")
     psi4.set_options(dict(ZERO_CUTOFFS, basis="6-31g", reference="rohf", freeze_core=True, scf_type="direct",
                           dlpno_schur=True, t_cut_pairs=8.e-3, t_cut_pno=3.e-4, min_pnos=2,
@@ -303,10 +305,10 @@ def test_ro_dlpno_ccsdt_q_schur(suffix):
     for disk in (False, True):
         psi4.set_options(dict(low_memory_overlap=disk, write_qia_pno=disk, write_qab_pno=disk,
                               write_triples_amplitudes=disk, dlpno_ccsdt_disk_ints=disk,
-                              write_quadruples_intermediates=disk))
-        energy, wfn = psi4.energy("dlpno-ccsdt(q)" + suffix, molecule=mol, ref_wfn=ref, return_wfn=True)
+                              write_quadruples_intermediates=disk, dlpno_ccsdtq_disk_ints=disk))
+        energy, wfn = psi4.energy("dlpno-ccsdt" + suffix, molecule=mol, ref_wfn=ref, return_wfn=True)
         weak = wfn.variable("DLPNO LMP2 WEAK PAIR ENERGY")
-        correction = wfn.variable(f"(Q){suffix.upper()} CORRECTION ENERGY")
+        correction = wfn.variable(f"{suffix.upper()} CORRECTION ENERGY")
         assert abs(weak) > 1.e-6
         assert abs(correction) > 1.e-8
         results.append((energy, weak, correction))

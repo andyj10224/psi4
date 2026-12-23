@@ -1739,13 +1739,15 @@ void enforce_tno_cube_vvv(Tensor<double, 3>& X, SpinCase s1, SpinCase s2, SpinCa
     }
 }
 
+}  // namespace
+
 // Fermionic antisymmetry projector for spin-resolved triples tensors (open-shell analogue of
 // closed-shell triples_spin_desummation(triples_spin_summation(...)) in triples.cc):
 //   AAA / BBB: A_{abc} X = (1/6)(X_abc - X_acb - X_bac + X_bca + X_cab - X_cba)
 //   AAB / BBA: A_{ab}  X = (1/2)(X_abc - X_bac)
 // Exact identity on canonical tensors; suppresses Pauli-forbidden symmetric PNO/TNO truncation
 // artifacts that otherwise flip the sign of the 1-body Fock operator under the 3-term P(a/bc).
-void antisymmetrize_ro_t3(SharedMatrix& X, TripleSpinCase spin) {
+void RO_DLPNOCCSDT::antisymmetrize_ro_t3(SharedMatrix& X, TripleSpinCase spin) const {
     const int n = X->nrow();
     if (n == 0) return;
     TensorView<double, 3> X_view(X->get_pointer(), Dim<3>{n, n, n});
@@ -1767,22 +1769,19 @@ void antisymmetrize_ro_t3(SharedMatrix& X, TripleSpinCase spin) {
 
 // Fermionic antisymmetry projector for same-spin (AA / BB) strong-pair doubles:
 //   X_{ii}^{ab} = 0,  X_{ij}^{ab} = -X_{ij}^{ba} = -X_{ji}^{ab}
-void antisymmetrize_same_spin_doubles(std::vector<SharedMatrix>& X_iajb,
-                                      const std::vector<std::pair<int, int>>& ij_to_i_j,
-                                      const std::vector<std::vector<int>>& i_j_to_ij,
-                                      const std::vector<std::vector<int>>& i_j_to_ij_strong) {
-    const int n_lmo_pairs = static_cast<int>(ij_to_i_j.size());
+void RO_DLPNOCCSDT::antisymmetrize_same_spin_doubles(std::vector<SharedMatrix>& X_iajb) const {
+    const int n_lmo_pairs = static_cast<int>(ij_to_i_j_.size());
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        const auto& [i, j] = ij_to_i_j[ij];
-        if (i_j_to_ij_strong[i][j] == -1) continue;
+        const auto& [i, j] = ij_to_i_j_[ij];
+        if (i_j_to_ij_strong_[i][j] == -1) continue;
         if (i == j) {
             X_iajb[ij]->zero();
         } else if (i < j) {
-            const int ji = i_j_to_ij[j][i];
+            const int ji = i_j_to_ij_[j][i];
             auto X_asym = X_iajb[ij]->clone();
             X_asym->subtract(X_iajb[ij]->transpose());
-            if (ji != -1 && i_j_to_ij_strong[j][i] != -1) {
+            if (ji != -1 && i_j_to_ij_strong_[j][i] != -1) {
                 X_asym->subtract(X_iajb[ji]);
                 X_asym->add(X_iajb[ji]->transpose());
                 X_asym->scale(0.25);
@@ -1796,8 +1795,6 @@ void antisymmetrize_same_spin_doubles(std::vector<SharedMatrix>& X_iajb,
         }
     }
 }
-
-}  // namespace
 
 RO_DLPNOCCSDT::RO_DLPNOCCSDT(SharedWavefunction ref_wfn, Options& options)
     : RO_DLPNOCCSD_T(ref_wfn, options), disk_ints_ro_(options.get_bool("DLPNO_CCSDT_DISK_INTS")) {}
@@ -1933,7 +1930,9 @@ void RO_DLPNOCCSDT::ro_ccsdt_estimate_memory() {
 
     ro_ccsdt_resident_memory_doubles_ = base_memory + triples_amplitude_memory +
                                         inexpensive_df_memory + k_ovov_cache_memory + in_core_disk_eligible_df_memory;
-    ro_ccsdt_iteration_workspace_doubles_ = rho_intermediate_memory + nthreads * contraction_workspace_per_thread;
+    // The coupled T4 solver keeps its DIIS history on disk. Only the current entry is packed.
+    ro_ccsdt_iteration_workspace_doubles_ = triples_iteration_memory +
+        std::max(diis_words, rho_intermediate_memory + nthreads * contraction_workspace_per_thread);
 
     if (disk_ints_ro_) {
         outfile->Printf("    Writing the largest RO TNO-basis DF integrals to disk.\n\n");
@@ -2246,7 +2245,7 @@ void RO_DLPNOCCSDT::compute_lambda3(const std::array<std::vector<SharedMatrix>, 
         for (auto& block : L) block = block->clone();
         double_spin_enforcer(L, spin);
         if (spin != DoubleSpinCase::AB)
-            antisymmetrize_same_spin_doubles(L, ij_to_i_j_, i_j_to_ij_, i_j_to_ij_strong_);
+            antisymmetrize_same_spin_doubles(L);
     }
     contract_triples_doubles(nullptr, L_ia, L_iajb, &Z_iajbkc);
     ro_ccsdt_compute_R_iajbkc(Z_iajbkc, &lambda_iajbkc);
@@ -2291,7 +2290,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajb(std::array<std::vector<SharedMatrix>
             }
         }
         if (ds_enum == DoubleSpinCase::AA || ds_enum == DoubleSpinCase::BB) {
-            antisymmetrize_same_spin_doubles(R_iajb[ds], ij_to_i_j_, i_j_to_ij_, i_j_to_ij_strong_);
+            antisymmetrize_same_spin_doubles(R_iajb[ds]);
         }
         double_spin_enforcer(R_iajb[ds], ds_enum);
     }
@@ -4526,7 +4525,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
     // Project initial same-spin T2 and all active T3 onto exact fermionic antisymmetry subspaces.
     for (const DoubleSpinCase ds_enum : {DoubleSpinCase::AA, DoubleSpinCase::BB}) {
         const int ds = static_cast<int>(ds_enum);
-        antisymmetrize_same_spin_doubles(T_iajb_spin_[ds], ij_to_i_j_, i_j_to_ij_, i_j_to_ij_strong_);
+        antisymmetrize_same_spin_doubles(T_iajb_spin_[ds]);
         double_spin_enforcer(T_iajb_spin_[ds], ds_enum);
     }
     for (const TripleSpinCase spin : kTripleSpins) {
@@ -4759,7 +4758,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             const int ds = static_cast<int>(ds_enum);
             if (schur_) project_doubles(T_iajb_large_spin_[ds], T_iajb_spin_[ds]);
             if (ds_enum == DoubleSpinCase::AA || ds_enum == DoubleSpinCase::BB) {
-                antisymmetrize_same_spin_doubles(T_iajb_spin_[ds], ij_to_i_j_, i_j_to_ij_, i_j_to_ij_strong_);
+                antisymmetrize_same_spin_doubles(T_iajb_spin_[ds]);
             }
             double_spin_enforcer(T_iajb_spin_[ds], ds_enum);
         }

@@ -195,15 +195,15 @@ symmetry c1
 
 
 @uusing('einsums')
-def test_dlpno_molden_quadruples(tmp_path, monkeypatch):
+@pytest.mark.parametrize('reference,geometry', [('rhf', '0 1\nB\nH 1 1.232'), ('rohf', '0 3\nBe 0 0 0')])
+def test_dlpno_molden_quadruples(reference, geometry, tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    mol = psi4.geometry('''0 1
-B
-H 1 1.232
-symmetry c1
-''')
+    mol = psi4.geometry(geometry + '\nsymmetry c1')
     _options()
-    psi4.set_options({'basis': '6-31g', 'reference': 'rhf', 'dlpno_write_orbitals': True,
+    if reference == 'rohf':
+        psi4.set_options({'df_basis_scf': 'def2-universal-jkfit', 'df_basis_cc': 'cc-pvtz-ri'})
+    psi4.set_options({'basis': '6-31g', 'reference': reference, 'freeze_core': reference == 'rhf',
+                      'dlpno_write_orbitals': True,
                       't_cut_pno': 0.0, 't_cut_pno_mp2': 0.0, 't_cut_pairs': 0.0,
                       't_cut_tno': 0.0, 't_cut_tno_pre': 0.0, 't_cut_tno_full': 0.0,
                       't_cut_qno': 0.0, 't_cut_qno_pre': 0.0, 't_cut_qno_full': 0.0,

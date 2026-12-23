@@ -6570,7 +6570,7 @@ double RO_DLPNOCCSD::compute_dlpno_ccsd_energy() {
 
     // Lambda and iterative triples both reuse the disk-backed PNO integrals.
     const bool keep_pno_integrals = lambda_requested_ || algorithm_ == DLPNOMethod::CCSDT ||
-                                    algorithm_ == DLPNOMethod::CCSDT_Q;
+                                    algorithm_ == DLPNOMethod::CCSDT_Q || algorithm_ == DLPNOMethod::CCSDTQ;
     psio_->close(PSIF_DLPNO_QIA_PNO, keep_pno_integrals && write_qia_pno_);
     psio_->close(PSIF_DLPNO_QAB_PNO, keep_pno_integrals && write_qab_pno_);
 
