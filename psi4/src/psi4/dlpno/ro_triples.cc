@@ -81,18 +81,8 @@ inline void cube_add(const SharedMatrix& X, int n, int a, int b, int c, double v
     X->add(0, a, b * n + c, value);
 }
 
-// The K and work cubes are local to the current triplet.
-void ro_contract_vvv_t2(const SharedMatrix& K_ovvv, const SharedMatrix& T_ij, const SharedMatrix& W_ijk,
-                        int n, bool transpose_t) {
-    K_ovvv->reshape(n * n, n);
-    W_ijk->reshape(n * n, n);
-    W_ijk->gemm(false, transpose_t, 1.0, K_ovvv, T_ij, 0.0);
-    W_ijk->reshape(n, n * n);
-    K_ovvv->reshape(n, n * n);
-}
-
-// Only the O(n^3) index permutation remains outside BLAS.  Reuse one work
-// cube for successive contractions rather than keeping four products live.
+// Only the O(n^3) index permutation remains outside BLAS.
+// Read both (a,b*c) and (a*b,c) products in contiguous abc order.
 void ro_add_permuted_cube(const SharedMatrix& result, const SharedMatrix& source, int n,
                          const std::array<int, 3>& axes, double scale) {
     const auto src = source->get_pointer();
@@ -110,23 +100,6 @@ void ro_add_permuted_cube(const SharedMatrix& result, const SharedMatrix& source
                     scale * src[index[axes[0]] * nn + index[axes[1]] * n + index[axes[2]]];
             }
         }
-    }
-}
-
-// Full spin-dependent virtual Fock action, with no semicanonical or
-// spin-averaging approximation.  Fixed-a slices handle the middle index
-// without transposing an entire cube or allocating another work tensor.
-void ro_add_virtual_fock(const SharedMatrix& residual, const SharedMatrix& T,
-                        const std::array<SharedMatrix, 3>& F, double occupied_diagonal, int n) {
-    const int nn = n * n;
-    auto t = T->get_pointer();
-    auto r = residual->get_pointer();
-    C_DAXPY(static_cast<size_t>(n) * nn, -occupied_diagonal, t, 1, r, 1);
-    C_DGEMM('N', 'N', n, nn, n, 1.0, F[0]->get_pointer(), n, t, nn, 1.0, r, nn);
-    C_DGEMM('N', 'T', nn, n, n, 1.0, t, n, F[2]->get_pointer(), n, 1.0, r, n);
-    for (int a = 0; a < n; ++a) {
-        const size_t offset = static_cast<size_t>(a) * nn;
-        C_DGEMM('N', 'N', n, n, n, 1.0, F[1]->get_pointer(), n, t + offset, n, 1.0, r + offset, n);
     }
 }
 
@@ -165,23 +138,6 @@ void RO_DLPNOCCSD_T::ro_print_header() {
     }
     outfile->Printf("    MIN_TNOS                    = %6d\n", options_.get_int("MIN_TNOS"));
     outfile->Printf("    TRIPLES_MAX_WEAK_PAIRS      = %6d\n\n", options_.get_int("TRIPLES_MAX_WEAK_PAIRS"));
-}
-
-SharedMatrix RO_DLPNOCCSD_T::ro_matmul_3d(SharedMatrix A, SharedMatrix X, int dim_old, int dim_new) {
-    // X(new,old); A'[a,b,c] = X(a,I) X(b,J) X(c,K) A[I,J,K].
-    auto A_new = linalg::doublet(X, A, false, false);
-    A_new->reshape(dim_new * dim_old, dim_old);
-    A_new = linalg::doublet(A_new, X, false, true);
-
-    // A_new is now (a,J,c). Contract J in fixed-a slices to produce
-    // (a,b,c) directly, avoiding two full-cube permutations and their buffers.
-    SharedMatrix A_ijk = std::make_shared<Matrix>(dim_new, dim_new * dim_new);
-    for (int a = 0; a < dim_new; ++a) {
-        C_DGEMM('N', 'N', dim_new, dim_new, dim_old, 1.0, X->get_pointer(), dim_old,
-                A_new->get_pointer() + static_cast<size_t>(a) * dim_old * dim_new, dim_new, 0.0,
-                A_ijk->get_pointer() + static_cast<size_t>(a) * dim_new * dim_new, dim_new);
-    }
-    return A_ijk;
 }
 
 SharedMatrix RO_DLPNOCCSD_T::ro_triples_permuter(const SharedMatrix& X, TripleSpinCase spin, int i, int j, int k) {
@@ -277,28 +233,6 @@ void RO_DLPNOCCSD_T::ro_triples_sparsity(bool prescreening) {
     const int npao = C_pao_->ncol();
     const int natom = molecule_->natom();
 
-    auto rebuild_maps = [&]() {
-        for (auto& ijk_map : i_j_k_to_ijk_spin_) ijk_map.clear();
-        for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_ro_.size()); ++ijk) {
-            int i, j, k;
-            std::tie(i, j, k) = ijk_to_i_j_k_ro_[ijk];
-            for (TripleSpinCase spin : kTripleSpins) {
-                const int ts = static_cast<int>(spin);
-                if (!active_ijk_spin_[ts][ijk]) continue;
-                auto& ijk_map = i_j_k_to_ijk_spin_[ts];
-                if (spin == TripleSpinCase::AAB || spin == TripleSpinCase::BBA) {
-                    ijk_map[triple_key(i, j, k, naocc)] = ijk;
-                    ijk_map[triple_key(j, i, k, naocc)] = ijk;
-                } else {
-                    const std::array<std::array<int, 3>, 6> permutations = {
-                        std::array<int, 3>{i, j, k}, std::array<int, 3>{i, k, j}, std::array<int, 3>{j, i, k},
-                        std::array<int, 3>{j, k, i}, std::array<int, 3>{k, i, j}, std::array<int, 3>{k, j, i}};
-                    for (const auto& p : permutations) ijk_map[triple_key(p[0], p[1], p[2], naocc)] = ijk;
-                }
-            }
-        }
-    };
-
     if (prescreening) {
         ijk_to_i_j_k_ro_.clear();
         for (auto& active : active_ijk_spin_) active.clear();
@@ -324,7 +258,7 @@ void RO_DLPNOCCSD_T::ro_triples_sparsity(bool prescreening) {
                                                   i < nbocc && j < nbocc,  // BBA: i < j beta occupied, k alpha occupied
                                                   j < k && k < nbocc};     // BBB: i < j < k beta occupied
 
-                    if (!std::any_of(active.begin(), active.end(), [](bool value) { return value; })) continue;
+                    if (std::find(active.begin(), active.end(), true) == active.end()) continue;
                     ijk_to_i_j_k_ro_.emplace_back(i, j, k);
                     for (int ts = 0; ts < 4; ++ts) active_ijk_spin_[ts].push_back(active[ts]);
                 }
@@ -355,7 +289,25 @@ void RO_DLPNOCCSD_T::ro_triples_sparsity(bool prescreening) {
         active_ijk_spin_ = std::move(retained_active);
     }
 
-    rebuild_maps();
+    for (auto& ijk_map : i_j_k_to_ijk_spin_) ijk_map.clear();
+    for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_ro_.size()); ++ijk) {
+        int i, j, k;
+        std::tie(i, j, k) = ijk_to_i_j_k_ro_[ijk];
+        for (TripleSpinCase spin : kTripleSpins) {
+            const int ts = static_cast<int>(spin);
+            if (!active_ijk_spin_[ts][ijk]) continue;
+            auto& ijk_map = i_j_k_to_ijk_spin_[ts];
+            if (spin == TripleSpinCase::AAB || spin == TripleSpinCase::BBA) {
+                ijk_map[triple_key(i, j, k, naocc)] = ijk;
+                ijk_map[triple_key(j, i, k, naocc)] = ijk;
+            } else {
+                const std::array<std::array<int, 3>, 6> permutations = {
+                    std::array<int, 3>{i, j, k}, std::array<int, 3>{i, k, j}, std::array<int, 3>{j, i, k},
+                    std::array<int, 3>{j, k, i}, std::array<int, 3>{k, i, j}, std::array<int, 3>{k, j, i}};
+                for (const auto& p : permutations) ijk_map[triple_key(p[0], p[1], p[2], naocc)] = ijk;
+            }
+        }
+    }
 
     const int ntriplets = ijk_to_i_j_k_ro_.size();
     tno_scale_ro_.assign(ntriplets, 1.0);
@@ -412,8 +364,7 @@ void RO_DLPNOCCSD_T::ro_sort_triplets(double E_T0) {
     const int ntriplets = ijk_to_i_j_k_ro_.size();
     std::vector<std::pair<int, double>> ijk_e_pairs(ntriplets);
     for (int ijk = 0; ijk < ntriplets; ++ijk) ijk_e_pairs[ijk] = {ijk, e_ijk_ro_[ijk]};
-    std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(),
-              [](const auto& lhs, const auto& rhs) { return std::fabs(lhs.second) > std::fabs(rhs.second); });
+    std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(), compare_pair_energy);
 
     const double strong_scale = options_.get_double("T_CUT_TNO_STRONG_SCALE");
     const double weak_scale = options_.get_double("T_CUT_TNO_WEAK_SCALE");
@@ -434,7 +385,30 @@ void RO_DLPNOCCSD_T::ro_sort_triplets(double E_T0) {
     timer_off("RO Sort Triplets");
 }
 
-void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance, TNOEigenpairs* tno_cache) {
+SharedMatrix RO_DLPNOCCSD::tno_pair_density(int ij) {
+    // D_ij = [D(T_ij^aa)/4 + D(T_ij^ab)/2 + D(T_ij^ba)/2 + D(T_ij^bb)/4] / (1 + delta_ij)
+    const int npno_ij = n_pno_[ij];
+    SharedMatrix D_ij = std::make_shared<Matrix>(npno_ij, npno_ij);
+    // The spin trace includes both mixed-spin orientations and exactly recovers the established restricted
+    // density D(T) + 1/2 D(T - T^T) when the alpha and beta amplitudes coincide.
+    // D(T) = T T^T + T^T T is invariant to transposing T.
+    // Use AB(ji) directly for BA(ij), avoiding an amplitude copy.
+    const auto& T_aa = T_iajb_spin_[static_cast<int>(DoubleSpinCase::AA)];
+    const auto& T_ab = T_iajb_spin_[static_cast<int>(DoubleSpinCase::AB)];
+    const auto& T_bb = T_iajb_spin_[static_cast<int>(DoubleSpinCase::BB)];
+    for (const auto& [T_ij, scale] : {std::pair{T_aa[ij], 0.25}, {T_ab[ij], 0.5},
+                                      {T_ab[ij_to_ji_[ij]], 0.5}, {T_bb[ij], 0.25}}) {
+        SharedMatrix D_ij_spin = linalg::doublet(T_ij, T_ij, false, true);
+        D_ij_spin->add(linalg::doublet(T_ij, T_ij, true, false));
+        D_ij_spin->scale(scale);
+        D_ij->add(D_ij_spin);
+    }
+    const auto& [i, j] = ij_to_i_j_[ij];
+    if (i == j) D_ij->scale(0.5);
+    return D_ij;
+}
+
+void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance, OrbitalEigenpairs* tno_cache) {
     timer_on("RO TNO Transform");
 
     const int naocc = nalpha_ - nfrzc();
@@ -445,32 +419,6 @@ void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance, TNOEigenpairs* tno_c
     n_tno_ro_.assign(ntriplets, 0);
     for (auto& fock : F_tno_spin_) fock.assign(ntriplets, nullptr);
 
-    // D_ij = [D(T_ij^aa)/4 + D(T_ij^ab)/2 + D(T_ij^ba)/2 + D(T_ij^bb)/4] / (1 + delta_ij)
-    auto build_pair_density = [&](int ij) {
-        const int npno_ij = n_pno_[ij];
-        SharedMatrix D_ij = std::make_shared<Matrix>(npno_ij, npno_ij);
-        D_ij->zero();
-
-        auto add_density = [&](const SharedMatrix& T_ij, double scale) {
-            SharedMatrix D_ij_spin = linalg::doublet(T_ij, T_ij, false, true);
-            D_ij_spin->add(linalg::doublet(T_ij, T_ij, true, false));
-            D_ij_spin->scale(scale);
-            D_ij->add(D_ij_spin);
-        };
-
-        // The spin trace includes both mixed-spin orientations and exactly recovers the established restricted
-        // density D(T) + 1/2 D(T - T^T) when the alpha and beta amplitudes coincide.
-        add_density(T_iajb_spin_[static_cast<int>(DoubleSpinCase::AA)][ij], 0.25);
-        add_density(T_iajb_spin_[static_cast<int>(DoubleSpinCase::AB)][ij], 0.5);
-        // D(T) = T T^T + T^T T is invariant to transposing T.
-        // Use AB(ji) directly for BA(ij), avoiding an amplitude copy.
-        add_density(T_iajb_spin_[static_cast<int>(DoubleSpinCase::AB)][ij_to_ji_[ij]], 0.5);
-        add_density(T_iajb_spin_[static_cast<int>(DoubleSpinCase::BB)][ij], 0.25);
-        const auto& [i, j] = ij_to_i_j_[ij];
-        if (i == j) D_ij->scale(0.5);
-        return D_ij;
-    };
-
     const size_t budget = static_cast<size_t>(0.9 * memory_ / sizeof(double));
     const size_t fixed = ro_triples_fixed_memory();
     size_t cache_budget = fixed < budget ? std::min(static_cast<size_t>(memory_ / (20 * sizeof(double))),
@@ -479,10 +427,11 @@ void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance, TNOEigenpairs* tno_c
     F_pao_avg->add(F_pao_b_);
     F_pao_avg->scale(0.5);
 
-    auto tno_cutoff = [&](int ijk) { return tno_scale_ro_[ijk] * tno_tolerance; };
+    std::vector<double> tno_cutoff(ntriplets);
+    for (int ijk = 0; ijk < ntriplets; ++ijk) tno_cutoff[ijk] = tno_scale_ro_[ijk] * tno_tolerance;
     std::vector<SharedVector> e_tno;
-    build_tnos(ijk_to_i_j_k_ro_, lmotriplet_to_paos_ro_, F_pao_avg, nsomo, cache_budget, build_pair_density,
-               tno_cutoff, tno_cache, X_tno_ro_, e_tno);
+    build_tnos(ijk_to_i_j_k_ro_, lmotriplet_to_paos_ro_, F_pao_avg, nsomo, cache_budget, tno_cutoff,
+               tno_cache, X_tno_ro_, e_tno);
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < ntriplets; ++ijk) {
@@ -530,6 +479,35 @@ void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance, TNOEigenpairs* tno_c
     timer_off("RO TNO Transform");
 }
 
+SharedMatrix RO_DLPNOCCSD_T::project_T2(int ijk, int p, int q, SpinCase spin_p, SpinCase spin_q,
+                                        std::unordered_map<size_t, SharedMatrix>& T2_tno) {
+    const int naocc = nalpha_ - nfrzc(), nbocc = nbeta_ - nfrzc();
+    const int ntno = n_tno_ro_[ijk], nsomo = naocc - nbocc;
+    const size_t key = ((static_cast<size_t>(p) * naocc + q) * 2 + static_cast<int>(spin_p)) * 2 +
+                       static_cast<int>(spin_q);
+    SharedMatrix& T_pq = T2_tno[key];
+    if (T_pq) return T_pq;
+    const int pq = i_j_to_ij_[p][q];
+    if (pq == -1 || (spin_p == SpinCase::Beta && p >= nbocc) || (spin_q == SpinCase::Beta && q >= nbocc)) {
+        T_pq = std::make_shared<Matrix>(ntno, ntno);
+        return T_pq;
+    }
+
+    SharedMatrix S_pao_ijk =
+        submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[pq], lmotriplet_to_paos_ro_[ijk]);
+    S_pao_ijk = linalg::doublet(S_pao_ijk, X_tno_ro_[ijk]);
+    SharedMatrix S_pq_ijk = linalg::doublet(X_pno_[pq], S_pao_ijk, true, false);
+    T_pq = linalg::triplet(S_pq_ijk, T_iajb_spin_helper(pq, spin_p, spin_q), S_pq_ijk, true, false, false);
+    const int ntno_alpha = ntno - nsomo;
+    if (spin_p == SpinCase::Alpha) {
+        for (int a = ntno_alpha; a < ntno; ++a) T_pq->zero_row(0, a);
+    }
+    if (spin_q == SpinCase::Alpha) {
+        for (int b = ntno_alpha; b < ntno; ++b) T_pq->zero_column(0, b);
+    }
+    return T_pq;
+}
+
 double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 4>* de_tno_spin,
                                              size_t tno_cache_words) {
     timer_on("RO LCCSD(T0)");
@@ -564,8 +542,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
         const size_t ntno = n_tno_ro_[ijk];
         ijk_cost_tuple[ijk] = {ijk, naux * ntno * npao * (npao + ntno)};
     }
-    std::sort(ijk_cost_tuple.begin(), ijk_cost_tuple.end(),
-              [](const auto& lhs, const auto& rhs) { return lhs.second > rhs.second; });
+    std::ranges::sort(ijk_cost_tuple, std::greater<>{}, &std::pair<int, size_t>::second);
 
     double E_T0 = 0.0;
     std::time_t start_time = std::time(nullptr);
@@ -654,7 +631,10 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
 
         // These twelve spatial integral blocks are formed once and reused by every spin case.
         std::array<SharedMatrix, 3> K_ovvv;
-        for (int p = 0; p < 3; ++p) K_ovvv[p] = contract_vv(q_ov_metric[p], q_vv, ntno);
+        for (int p = 0; p < 3; ++p) {
+            K_ovvv[p] = contract_vv(q_ov_metric[p], q_vv, ntno);
+            K_ovvv[p]->reshape(ntno * ntno, ntno);  // (a,b*d) -> (a*b,d)
+        }
 
         std::array<std::array<SharedMatrix, 3>, 3> K_ooov{};
         K_ooov[0][1] = linalg::doublet(q_oo[0], q_ov[1], true, false);
@@ -680,291 +660,41 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
             q_ov_metric[p].reset();
         }
 
-        std::unordered_map<long long, SharedMatrix> T2_tno;
-        auto project_T2 = [&](int p, int q, SpinCase spin_p, SpinCase spin_q) -> SharedMatrix {
-            const long long key = (((static_cast<long long>(p) * naocc + q) * 2 + static_cast<int>(spin_p)) * 2 +
-                                   static_cast<int>(spin_q));
-            auto found = T2_tno.find(key);
-            if (found != T2_tno.end()) return found->second;
-
-            SharedMatrix T_pq = std::make_shared<Matrix>(ntno, ntno);
-            if ((spin_p == SpinCase::Beta && p >= nbocc) || (spin_q == SpinCase::Beta && q >= nbocc)) {
-                T2_tno[key] = T_pq;
-                return T_pq;
-            }
-            const int pq = i_j_to_ij_[p][q];
-            if (pq == -1) {
-                T2_tno[key] = T_pq;
-                return T_pq;
-            }
-            SharedMatrix S_pao_ijk =
-                submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[pq], lmotriplet_to_paos_ro_[ijk]);
-            S_pao_ijk = linalg::doublet(S_pao_ijk, X_tno_ro_[ijk]);
-            SharedMatrix S_pq_ijk = linalg::doublet(X_pno_[pq], S_pao_ijk, true, false);
-            T_pq = linalg::triplet(S_pq_ijk, T_iajb_spin_helper(pq, spin_p, spin_q), S_pq_ijk, true,
-                                        false, false);
-            const int ntno_alpha = ntno - nsomo;
-            if (spin_p == SpinCase::Alpha) {
-                for (int a = ntno_alpha; a < ntno; ++a) T_pq->zero_row(0, a);
-            }
-            if (spin_q == SpinCase::Alpha) {
-                for (int b = ntno_alpha; b < ntno; ++b) T_pq->zero_column(0, b);
-            }
-            T2_tno[key] = T_pq;
-            return T_pq;
-        };
-
-        std::unordered_map<long long, SharedMatrix> T1_tno;
-        auto project_T1 = [&](int p, SpinCase spin) -> SharedMatrix {
-            const long long key = static_cast<long long>(p) * 2 + static_cast<int>(spin);
-            auto found = T1_tno.find(key);
-            if (found != T1_tno.end()) return found->second;
-            SharedMatrix T_p = std::make_shared<Matrix>(ntno, 1);
-            if (spin == SpinCase::Beta && p >= nbocc) {
-                T1_tno[key] = T_p;
-                return T_p;
-            }
-            const int pp = i_j_to_ij_[p][p];
-            SharedMatrix S_pao_ijk =
-                submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[pp], lmotriplet_to_paos_ro_[ijk]);
-            S_pao_ijk = linalg::doublet(S_pao_ijk, X_tno_ro_[ijk]);
-            SharedMatrix S_pp_ijk = linalg::doublet(X_pno_[pp], S_pao_ijk, true, false);
-            T_p = linalg::doublet(S_pp_ijk, T_ia_spin_[static_cast<int>(spin)][p], true, false);
-            if (spin == SpinCase::Alpha) {
-                for (int a = ntno - nsomo; a < ntno; ++a) T_p->set(a, 0, 0.0);
-            }
-            T1_tno[key] = T_p;
-            return T_p;
-        };
-
-        std::unordered_map<long long, SharedMatrix> Fia_tno;
-        auto project_Fia = [&](int p, SpinCase spin) -> SharedMatrix {
-            const long long key = static_cast<long long>(p) * 2 + static_cast<int>(spin);
-            auto found = Fia_tno.find(key);
-            if (found != Fia_tno.end()) return found->second;
-            SharedMatrix F_pa = std::make_shared<Matrix>(ntno, 1);
-            if (spin == SpinCase::Beta && p >= nbocc) {
-                Fia_tno[key] = F_pa;
-                return F_pa;
-            }
-            SharedMatrix F_pu = submatrix_rows_and_cols(*F_lmo_pao_spin[static_cast<int>(spin)], {p},
-                                                       lmotriplet_to_paos_ro_[ijk]);
-            F_pa = linalg::doublet(F_pu, X_tno_ro_[ijk])->transpose();
-            if (spin == SpinCase::Alpha) {
-                for (int a = ntno - nsomo; a < ntno; ++a) F_pa->set(a, 0, 0.0);
-            }
-            Fia_tno[key] = F_pa;
-            return F_pa;
-        };
-
-        SharedMatrix W_tmp = std::make_shared<Matrix>(ntno, ntno * ntno);
+        std::unordered_map<size_t, SharedMatrix> T2_tno;
+        std::array<TripletMatrices, 2> T_ia, F_ia;
         SharedMatrix T_l_ab = std::make_shared<Matrix>(nlmo, ntno * ntno);
-        // (jl|kc) t_{il}^{ab}   (l,c)^T (l,a*b) -> (c,a*b) before permutation.
-        auto add_K_ooov_T2 = [&](const SharedMatrix& W_ijk, const SharedMatrix& K_ooov_ijk, int p,
-                               SpinCase first_spin, SpinCase second_spin, bool local_first,
-                               const std::array<int, 3>& axes, double scale) {
-            if (nlmo == 0) return;
-            const size_t nn = static_cast<size_t>(ntno) * ntno;
-            for (int l_ijk = 0; l_ijk < nlmo; ++l_ijk) {
-                const int l = lmotriplet_to_lmos_ro_[ijk][l_ijk];
-                const auto T_pl = local_first ? project_T2(l, p, first_spin, second_spin)
-                                              : project_T2(p, l, first_spin, second_spin);
-                ::memcpy(T_l_ab->get_pointer() + l_ijk * nn, T_pl->get_pointer(), nn * sizeof(double));
-            }
-            W_tmp->gemm(true, false, 1.0, K_ooov_ijk, T_l_ab, 0.0);
-            ro_add_permuted_cube(W_ijk, W_tmp, ntno, axes, scale);
-        };
-
-        // p, q, r index the three occupied slots (i,j,k). The same-spin
-        // expressions apply to both AAA and BBB.
-        auto compute_W_pqr = [&](int p, int q, int r, SpinCase spin) {
-            SharedMatrix W_pqr = std::make_shared<Matrix>(ntno, ntno * ntno);
-            const auto T_qr = project_T2(occ[q], occ[r], spin, spin);
-            // -K_p(c,b,d) T_qr(d,a) - K_p(b,c,d) T_qr(a,d)
-            ro_contract_vvv_t2(K_ovvv[p], T_qr, W_tmp, ntno, false);
-            ro_add_permuted_cube(W_pqr, W_tmp, ntno, {2, 1, 0}, -1.0);
-            ro_contract_vvv_t2(K_ovvv[p], T_qr, W_tmp, ntno, true);
-            ro_add_permuted_cube(W_pqr, W_tmp, ntno, {1, 2, 0}, -1.0);
-            add_K_ooov_T2(W_pqr, K_ooov[q][r], occ[p], spin, spin, false, {0, 2, 1}, 1.0);
-            add_K_ooov_T2(W_pqr, K_ooov[r][q], occ[p], spin, spin, false, {0, 1, 2}, 1.0);
-            return W_pqr;
-        };
-
-        auto compute_W_aaa = [&](SpinCase spin) {
-            const std::array<std::array<int, 3>, 3> perms = {
-                std::array<int, 3>{0, 1, 2}, std::array<int, 3>{1, 0, 2}, std::array<int, 3>{2, 1, 0}};
-            const std::array<double, 3> signs = {1.0, -1.0, -1.0};
-            std::array<SharedMatrix, 3> Wperms;
-            for (int p = 0; p < 3; ++p) {
-                Wperms[p] = compute_W_pqr(perms[p][0], perms[p][1], perms[p][2], spin);
-            }
-            SharedMatrix W_ijk = std::make_shared<Matrix>(ntno, ntno * ntno);
-            for (int a = 0; a < ntno; ++a) {
-                for (int b = 0; b < ntno; ++b) {
-                    for (int c = 0; c < ntno; ++c) {
-                        double W_abc = 0.0;
-                        for (int p = 0; p < 3; ++p) {
-                            W_abc +=
-                                signs[p] * (cube_get(Wperms[p], ntno, a, b, c) - cube_get(Wperms[p], ntno, b, a, c) -
-                                            cube_get(Wperms[p], ntno, c, b, a));
-                        }
-                        cube_set(W_ijk, ntno, a, b, c, W_abc);
-                    }
-                }
-            }
-            return W_ijk;
-        };
-
-        auto compute_V_pqr = [&](int p, int q, int r, SpinCase spin) {
-            SharedMatrix V_pqr = std::make_shared<Matrix>(ntno, ntno * ntno);
-            const SharedMatrix T_p = project_T1(occ[p], spin);
-            const auto F_p = project_Fia(occ[p], spin);
-            const auto T_qr = project_T2(occ[q], occ[r], spin, spin);
-            for (int a = 0; a < ntno; ++a) {
-                for (int b = 0; b < ntno; ++b) {
-                    for (int c = 0; c < ntno; ++c) {
-                        const double V_abc = (K_ovov[q][r]->get(b, c) - K_ovov[q][r]->get(c, b)) * T_p->get(a, 0) +
-                                             F_p->get(a, 0) * T_qr->get(b, c);
-                        cube_set(V_pqr, ntno, a, b, c, V_abc);
-                    }
-                }
-            }
-            return V_pqr;
-        };
-
-        auto compute_V_aaa = [&](SpinCase spin) {
-            const std::array<std::array<int, 3>, 3> perms = {
-                std::array<int, 3>{0, 1, 2}, std::array<int, 3>{1, 0, 2}, std::array<int, 3>{2, 1, 0}};
-            const std::array<double, 3> signs = {1.0, -1.0, -1.0};
-            std::array<SharedMatrix, 3> Vperms;
-            for (int p = 0; p < 3; ++p) {
-                Vperms[p] = compute_V_pqr(perms[p][0], perms[p][1], perms[p][2], spin);
-            }
-            SharedMatrix V_ijk = std::make_shared<Matrix>(ntno, ntno * ntno);
-            for (int a = 0; a < ntno; ++a) {
-                for (int b = 0; b < ntno; ++b) {
-                    for (int c = 0; c < ntno; ++c) {
-                        double V_abc = 0.0;
-                        for (int p = 0; p < 3; ++p) {
-                            V_abc +=
-                                signs[p] * (cube_get(Vperms[p], ntno, a, b, c) - cube_get(Vperms[p], ntno, b, a, c) -
-                                            cube_get(Vperms[p], ntno, c, b, a));
-                        }
-                        cube_set(V_ijk, ntno, a, b, c, V_abc);
-                    }
-                }
-            }
-            return V_ijk;
-        };
-
-        // For AAB and BBA, i and j have the same spin.
-        // W_ijk^{abc} = (1 - P_ij) W_pij^{abc} + (1 - P_ab) W_pab^{abc}
-        auto W_pij = [&](int p, int q, SpinCase spin_ij, SpinCase spin_k) {
-            constexpr int r = 2;
-            SharedMatrix W_pq = std::make_shared<Matrix>(ntno, ntno * ntno);
-            const auto T_qr = project_T2(occ[q], occ[r], spin_ij, spin_k);
-            const auto T_pr = project_T2(occ[p], occ[r], spin_ij, spin_k);
-            ro_contract_vvv_t2(K_ovvv[p], T_qr, W_tmp, ntno, false);
-            ro_add_permuted_cube(W_pq, W_tmp, ntno, {0, 1, 2}, 1.0);
-            ro_contract_vvv_t2(K_ovvv[q], T_pr, W_tmp, ntno, true);
-            ro_add_permuted_cube(W_pq, W_tmp, ntno, {1, 2, 0}, 1.0);
-            ro_contract_vvv_t2(K_ovvv[p], T_qr, W_tmp, ntno, true);
-            ro_add_permuted_cube(W_pq, W_tmp, ntno, {0, 2, 1}, 1.0);
-            ro_contract_vvv_t2(K_ovvv[q], T_pr, W_tmp, ntno, false);
-            ro_add_permuted_cube(W_pq, W_tmp, ntno, {1, 0, 2}, 1.0);
-            add_K_ooov_T2(W_pq, K_ooov[q][r], occ[p], spin_ij, spin_ij, false, {2, 0, 1}, -1.0);
-            add_K_ooov_T2(W_pq, K_ooov[r][p], occ[q], spin_ij, spin_k, false, {0, 1, 2}, -1.0);
-            add_K_ooov_T2(W_pq, K_ooov[r][q], occ[p], spin_ij, spin_k, false, {1, 0, 2}, -1.0);
-            return W_pq;
-        };
-
-        auto W_pab = [&](SpinCase spin_ij, SpinCase spin_k) {
-            constexpr int p = 0, q = 1, r = 2;
-            SharedMatrix W_ab = std::make_shared<Matrix>(ntno, ntno * ntno);
-            const SharedMatrix T_pq = project_T2(occ[p], occ[q], spin_ij, spin_ij);
-            ro_contract_vvv_t2(K_ovvv[r], T_pq, W_tmp, ntno, true);
-            ro_add_permuted_cube(W_ab, W_tmp, ntno, {2, 1, 0}, 1.0);
-            add_K_ooov_T2(W_ab, K_ooov[q][p], occ[r], spin_ij, spin_k, true, {0, 1, 2}, -1.0);
-            add_K_ooov_T2(W_ab, K_ooov[p][q], occ[r], spin_ij, spin_k, true, {1, 0, 2}, -1.0);
-            return W_ab;
-        };
-
-        auto compute_W_aab = [&](SpinCase spin_ij, SpinCase spin_k) {
-            const auto W_ijk_pij = W_pij(0, 1, spin_ij, spin_k);
-            const auto W_jik_pij = W_pij(1, 0, spin_ij, spin_k);
-            const auto W_ijk_pab = W_pab(spin_ij, spin_k);
-            SharedMatrix W_ijk = std::make_shared<Matrix>(ntno, ntno * ntno);
-            for (int a = 0; a < ntno; ++a) {
-                for (int b = 0; b < ntno; ++b) {
-                    for (int c = 0; c < ntno; ++c) {
-                        cube_set(W_ijk, ntno, a, b, c,
-                                 cube_get(W_ijk_pij, ntno, a, b, c) - cube_get(W_jik_pij, ntno, a, b, c) +
-                                     cube_get(W_ijk_pab, ntno, a, b, c) - cube_get(W_ijk_pab, ntno, b, a, c));
-                    }
-                }
-            }
-            return W_ijk;
-        };
-
-        auto V_pij = [&](int p, int q, SpinCase spin_ij, SpinCase spin_k) {
-            constexpr int r = 2;
-            SharedMatrix V_pq = std::make_shared<Matrix>(ntno, ntno * ntno);
-            const SharedMatrix T_p = project_T1(occ[p], spin_ij);
-            const auto T_q = project_T1(occ[q], spin_ij);
-            const auto T_r = project_T1(occ[r], spin_k);
-            const auto F_p = project_Fia(occ[p], spin_ij);
-            const auto F_q = project_Fia(occ[q], spin_ij);
-            const auto T_qr = project_T2(occ[q], occ[r], spin_ij, spin_k);
-            const auto T_pr = project_T2(occ[p], occ[r], spin_ij, spin_k);
-            for (int a = 0; a < ntno; ++a) {
-                for (int b = 0; b < ntno; ++b) {
-                    for (int c = 0; c < ntno; ++c) {
-                        const double V_abc = K_ovov[q][r]->get(b, c) * T_p->get(a, 0) +
-                                             K_ovov[p][r]->get(a, c) * T_q->get(b, 0) +
-                                             K_ovov[p][q]->get(a, b) * T_r->get(c, 0) +
-                                             F_p->get(a, 0) * T_qr->get(b, c) + F_q->get(b, 0) * T_pr->get(a, c);
-                        cube_set(V_pq, ntno, a, b, c, V_abc);
-                    }
-                }
-            }
-            return V_pq;
-        };
-
-        auto compute_V_aab = [&](SpinCase spin_ij, SpinCase spin_k) {
-            constexpr int p = 0, q = 1, r = 2;
-            const auto V_ijk_pij = V_pij(p, q, spin_ij, spin_k);
-            const auto V_jik_pij = V_pij(q, p, spin_ij, spin_k);
-            const auto F_r = project_Fia(occ[r], spin_k);
-            const SharedMatrix T_pq = project_T2(occ[p], occ[q], spin_ij, spin_ij);
-            SharedMatrix V_ijk = std::make_shared<Matrix>(ntno, ntno * ntno);
-            // The direct-minus-exchanged blocks already contain all four
-            // P(ij)P(ab) [t_i^a (jb|kc)] terms. Adding an unpermuted copy
-            // would double count one term and break occupied-orbital invariance.
-            for (int a = 0; a < ntno; ++a) {
-                for (int b = 0; b < ntno; ++b) {
-                    for (int c = 0; c < ntno; ++c) {
-                        cube_set(V_ijk, ntno, a, b, c,
-                                 cube_get(V_ijk_pij, ntno, a, b, c) - cube_get(V_jik_pij, ntno, a, b, c) +
-                                     F_r->get(c, 0) * T_pq->get(a, b));
-                    }
-                }
-            }
-            return V_ijk;
-        };
-
         for (TripleSpinCase spin : kTripleSpins) {
             const int ts = static_cast<int>(spin);
             if (!active_ijk_spin_[ts][ijk]) continue;
             const auto spins = get_spin_triple(spin);
 
+            TripletMatrices T1, Fov, F_ov;
+            for (int p = 0; p < 3; ++p) {
+                const int s = static_cast<int>(spins[p]);
+                const int ip = occ[p], pp = i_j_to_ij_[ip][ip];
+                Fov[p] = submatrix_rows_and_cols(*F_lmo_pao_spin[s], {ip}, lmotriplet_to_paos_ro_[ijk]);
+                if (!T_ia[s][p]) {
+                    SharedMatrix S_pao_ijk =
+                        submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[pp], lmotriplet_to_paos_ro_[ijk]);
+                    S_pao_ijk = linalg::doublet(S_pao_ijk, X_tno_ro_[ijk]);
+                    SharedMatrix S_pp_ijk = linalg::doublet(X_pno_[pp], S_pao_ijk, true, false);
+                    T_ia[s][p] = linalg::doublet(S_pp_ijk, T_ia_spin_[s][ip], true, false);
+                    F_ia[s][p] = linalg::doublet(Fov[p], X_tno_ro_[ijk])->transpose();
+                    if (spins[p] == SpinCase::Alpha) {
+                        for (int a = ntno - nsomo; a < ntno; ++a) {
+                            T_ia[s][p]->set(a, 0, 0.0);
+                            F_ia[s][p]->set(a, 0, 0.0);
+                        }
+                    }
+                }
+                T1[p] = T_ia[s][p];
+                F_ov[p] = F_ia[s][p];
+            }
+
             if (coulomb.X_pao) {
                 // In the closed-shell limit AB is the spatial T2. AA and BB
                 // already contain exchange and would spoil the RHF direct term.
-                auto T2_direct = [&](int p, int q, int l) {
-                    if (!nsomo) return project_T2(occ[p], l, SpinCase::Alpha, SpinCase::Beta);
-                    return project_T2(occ[p], l, spins[p], spins[q]);
-                };
-                TripletMatrices T1, T2, Fov;
+                TripletMatrices T2;
                 std::array<SharedVector, 3> e_tno_spin;
                 std::array<int, 3> s, nvir;
                 double F_ii_jj_kk = 0.0;
@@ -975,31 +705,142 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
                     F_ii_jj_kk += F_lmo_spin[s[p]]->get(occ[p], occ[p]);
                     e_tno_spin[p] = std::make_shared<Vector>(ntno);
                     for (int a = 0; a < ntno; ++a) e_tno_spin[p]->set(a, F_tno_spin_[s[p]][ijk]->get(a, a));
-                    Fov[p] = submatrix_rows_and_cols(*F_lmo_pao_spin[s[p]], {occ[p]}, lmotriplet_to_paos_ro_[ijk]);
-                    T1[p] = project_T1(occ[p], spins[p]);
-                    T2[p] = T2_direct(p, q, occ[q]);
+                    const auto spin_p = nsomo ? spins[p] : SpinCase::Alpha;
+                    const auto spin_q = nsomo ? spins[q] : SpinCase::Beta;
+                    T2[p] = project_T2(ijk, occ[p], occ[q], spin_p, spin_q, T2_tno);
+                    for (int u : {q, (p + 2) % 3}) {
+                        if (u != q && spins[u] == spins[q]) continue;
+                        auto& T_pl = coulomb.T_pl[p][static_cast<int>(spins[u])];
+                        T_pl.resize(nlmo);
+                        for (int l = 0; l < nlmo; ++l)
+                            T_pl[l] = project_T2(ijk, occ[p], lmotriplet_to_lmos_ro_[ijk][l], spin_p,
+                                                 nsomo ? spins[u] : SpinCase::Beta, T2_tno);
+                    }
                 }
                 // One direct term per active spin assignment. For a closed-shell
                 // repeated triplet only AAB and BBA survive, sharing 8 p_ijk = 4.
                 const double prefactor_tno = !nsomo && (i == k || j == k) ? 2.0 : 1.0;
                 de_tno_ijk[ijk][ts] = prefactor_tno * coulomb.energy(
-                    F_ii_jj_kk, T1, T2, {K_ovov[0][1], K_ovov[1][2], K_ovov[2][0]}, Fov, e_tno_spin, s, nvir,
-                    [&](int p, int q, int l) { return T2_direct(p, q, lmotriplet_to_lmos_ro_[ijk][l]); }).first;
+                    F_ii_jj_kk, T1, T2, {K_ovov[0][1], K_ovov[1][2], K_ovov[2][0]}, Fov, e_tno_spin, s, nvir).first;
             }
 
-            SharedMatrix W_ijk;
-            SharedMatrix V_ijk;
-            if (spin == TripleSpinCase::AAA) {
-                W_ijk = compute_W_aaa(SpinCase::Alpha);
-                V_ijk = compute_V_aaa(SpinCase::Alpha);
-            } else if (spin == TripleSpinCase::BBB) {
-                W_ijk = compute_W_aaa(SpinCase::Beta);
-                V_ijk = compute_V_aaa(SpinCase::Beta);
+            SharedMatrix W_ijk = std::make_shared<Matrix>(ntno, ntno * ntno);
+            SharedMatrix V_ijk = std::make_shared<Matrix>(ntno, ntno * ntno);
+            const auto spin_ij = spins[0], spin_k = spins[2];
+            // p, q, r index the occupied slots (i,j,k). AAA and BBB share the same equations.
+            if (spin_ij == spin_k) {
+                const int perms[][3] = {{0, 1, 2}, {1, 0, 2}, {2, 1, 0}};
+                for (const auto& [p, q, r] : perms) {
+                    const double sign = p == 0 ? 1.0 : -1.0;
+                    SharedMatrix T_qr = project_T2(ijk, occ[q], occ[r], spin_ij, spin_ij, T2_tno);
+                    SharedMatrix W_pqr = std::make_shared<Matrix>(ntno, ntno * ntno);
+                    // -K_p(c,b,d) T_qr(d,a) - K_p(b,c,d) T_qr(a,d)
+                    ro_add_permuted_cube(W_pqr, linalg::doublet(K_ovvv[p], T_qr, false, false), ntno, {2, 1, 0}, -1.0);
+                    ro_add_permuted_cube(W_pqr, linalg::doublet(K_ovvv[p], T_qr, false, true), ntno, {1, 2, 0}, -1.0);
+                    // (jl|kc) t_{il}^{ab}   (l,c)^T (l,a*b) -> (c,a*b) before permutation.
+                    for (int l = 0; l < nlmo; ++l) {
+                        const int m = lmotriplet_to_lmos_ro_[ijk][l];
+                        SharedMatrix T_pm = project_T2(ijk, occ[p], m, spin_ij, spin_ij, T2_tno);
+                        std::copy_n(T_pm->get_pointer(), ntno * ntno, T_l_ab->pointer()[l]);
+                    }
+                    ro_add_permuted_cube(W_pqr, linalg::doublet(K_ooov[q][r], T_l_ab, true, false),
+                                         ntno, {0, 2, 1}, 1.0);
+                    ro_add_permuted_cube(W_pqr, linalg::doublet(K_ooov[r][q], T_l_ab, true, false),
+                                         ntno, {0, 1, 2}, 1.0);
+
+                    SharedMatrix V_pqr = std::make_shared<Matrix>(ntno, ntno * ntno);
+                    for (int a = 0; a < ntno; ++a) {
+                        for (int b = 0; b < ntno; ++b) {
+                            for (int c = 0; c < ntno; ++c) {
+                                const double V_abc =
+                                    (K_ovov[q][r]->get(b, c) - K_ovov[q][r]->get(c, b)) * T1[p]->get(a, 0) +
+                                    F_ov[p]->get(a, 0) * T_qr->get(b, c);
+                                cube_set(V_pqr, ntno, a, b, c, V_abc);
+                            }
+                        }
+                    }
+                    for (const auto& [X_ijk, X_pqr] : {std::pair{W_ijk, W_pqr}, {V_ijk, V_pqr}}) {
+                        for (int a = 0; a < ntno; ++a)
+                            for (int b = 0; b < ntno; ++b)
+                                for (int c = 0; c < ntno; ++c)
+                                    cube_add(X_ijk, ntno, a, b, c, sign * (cube_get(X_pqr, ntno, a, b, c) -
+                                        cube_get(X_pqr, ntno, b, a, c) - cube_get(X_pqr, ntno, c, b, a)));
+                    }
+                }
             } else {
-                const SpinCase spin_ij = spins[0];
-                const SpinCase spin_k = spins[2];
-                W_ijk = compute_W_aab(spin_ij, spin_k);
-                V_ijk = compute_V_aab(spin_ij, spin_k);
+                // For AAB and BBA, i and j have the same spin.
+                // W_ijk^{abc} = (1 - P_ij) W_pij^{abc} + (1 - P_ab) W_pab^{abc}
+                constexpr int r = 2;
+                for (int p = 0; p < 2; ++p) {
+                    const int q = 1 - p;
+                    const double sign = p == 0 ? 1.0 : -1.0;
+                    SharedMatrix T_qr = project_T2(ijk, occ[q], occ[r], spin_ij, spin_k, T2_tno);
+                    SharedMatrix T_pr = project_T2(ijk, occ[p], occ[r], spin_ij, spin_k, T2_tno);
+                    SharedMatrix W_pq = std::make_shared<Matrix>(ntno, ntno * ntno);
+                    ro_add_permuted_cube(W_pq, linalg::doublet(K_ovvv[p], T_qr, false, false), ntno, {0, 1, 2}, 1.0);
+                    ro_add_permuted_cube(W_pq, linalg::doublet(K_ovvv[q], T_pr, false, true), ntno, {1, 2, 0}, 1.0);
+                    ro_add_permuted_cube(W_pq, linalg::doublet(K_ovvv[p], T_qr, false, true), ntno, {0, 2, 1}, 1.0);
+                    ro_add_permuted_cube(W_pq, linalg::doublet(K_ovvv[q], T_pr, false, false), ntno, {1, 0, 2}, 1.0);
+                    for (int l = 0; l < nlmo; ++l) {
+                        const int m = lmotriplet_to_lmos_ro_[ijk][l];
+                        SharedMatrix T_pm = project_T2(ijk, occ[p], m, spin_ij, spin_ij, T2_tno);
+                        std::copy_n(T_pm->get_pointer(), ntno * ntno, T_l_ab->pointer()[l]);
+                    }
+                    ro_add_permuted_cube(W_pq, linalg::doublet(K_ooov[q][r], T_l_ab, true, false),
+                                         ntno, {2, 0, 1}, -1.0);
+                    for (int l = 0; l < nlmo; ++l) {
+                        const int m = lmotriplet_to_lmos_ro_[ijk][l];
+                        SharedMatrix T_qm = project_T2(ijk, occ[q], m, spin_ij, spin_k, T2_tno);
+                        std::copy_n(T_qm->get_pointer(), ntno * ntno, T_l_ab->pointer()[l]);
+                    }
+                    ro_add_permuted_cube(W_pq, linalg::doublet(K_ooov[r][p], T_l_ab, true, false),
+                                         ntno, {0, 1, 2}, -1.0);
+                    for (int l = 0; l < nlmo; ++l) {
+                        const int m = lmotriplet_to_lmos_ro_[ijk][l];
+                        SharedMatrix T_pm = project_T2(ijk, occ[p], m, spin_ij, spin_k, T2_tno);
+                        std::copy_n(T_pm->get_pointer(), ntno * ntno, T_l_ab->pointer()[l]);
+                    }
+                    ro_add_permuted_cube(W_pq, linalg::doublet(K_ooov[r][q], T_l_ab, true, false),
+                                         ntno, {1, 0, 2}, -1.0);
+                    W_ijk->axpy(sign, W_pq);
+
+                    // The direct-minus-exchanged blocks already contain all four
+                    // P(ij)P(ab) [t_i^a (jb|kc)] terms. Adding an unpermuted copy
+                    // would double count one term and break occupied-orbital invariance.
+                    for (int a = 0; a < ntno; ++a) {
+                        for (int b = 0; b < ntno; ++b) {
+                            for (int c = 0; c < ntno; ++c) {
+                                const double V_abc = K_ovov[q][r]->get(b, c) * T1[p]->get(a, 0) +
+                                                     K_ovov[p][r]->get(a, c) * T1[q]->get(b, 0) +
+                                                     K_ovov[p][q]->get(a, b) * T1[r]->get(c, 0) +
+                                                     F_ov[p]->get(a, 0) * T_qr->get(b, c) +
+                                                     F_ov[q]->get(b, 0) * T_pr->get(a, c);
+                                cube_add(V_ijk, ntno, a, b, c, sign * V_abc);
+                            }
+                        }
+                    }
+                }
+
+                constexpr int p = 0, q = 1;
+                SharedMatrix T_pq = project_T2(ijk, i, j, spin_ij, spin_ij, T2_tno);
+                SharedMatrix W_ab = std::make_shared<Matrix>(ntno, ntno * ntno);
+                ro_add_permuted_cube(W_ab, linalg::doublet(K_ovvv[r], T_pq, false, true), ntno, {2, 1, 0}, 1.0);
+                for (int l = 0; l < nlmo; ++l) {
+                    const int m = lmotriplet_to_lmos_ro_[ijk][l];
+                    SharedMatrix T_mk = project_T2(ijk, m, k, spin_ij, spin_k, T2_tno);
+                    std::copy_n(T_mk->get_pointer(), ntno * ntno, T_l_ab->pointer()[l]);
+                }
+                ro_add_permuted_cube(W_ab, linalg::doublet(K_ooov[q][p], T_l_ab, true, false),
+                                     ntno, {0, 1, 2}, -1.0);
+                ro_add_permuted_cube(W_ab, linalg::doublet(K_ooov[p][q], T_l_ab, true, false),
+                                     ntno, {1, 0, 2}, -1.0);
+                for (int a = 0; a < ntno; ++a)
+                    for (int b = 0; b < ntno; ++b)
+                        for (int c = 0; c < ntno; ++c) {
+                            const double W_abc = cube_get(W_ijk, ntno, a, b, c) + cube_get(W_ab, ntno, a, b, c);
+                            cube_set(W_ijk, ntno, a, b, c, W_abc - cube_get(W_ab, ntno, b, a, c));
+                            cube_add(V_ijk, ntno, a, b, c, F_ov[r]->get(c, 0) * T_pq->get(a, b));
+                        }
             }
             W_ijk->set_name(std::string("RO W ") + triple_spin_label(spin) + " " + std::to_string(ijk));
             V_ijk->set_name(std::string("RO V ") + triple_spin_label(spin) + " " + std::to_string(ijk));
@@ -1080,25 +921,24 @@ size_t RO_DLPNOCCSD_T::ro_triples_fixed_memory() const {
     // Count resident matrices by allocation, not by ordered-pair alias.
     // CCSD-only intermediates have already been released at this point.
     size_t words = qij_memory_ + qia_memory_ + qab_memory_;
-    std::unordered_set<const Matrix*> counted;
-    auto add = [&](const SharedMatrix& matrix) {
-        if (matrix && counted.insert(matrix.get()).second)
-            for (int h = 0; h < matrix->nirrep(); ++h) words += matrix->size(h);
-    };
-    for (const auto& blocks : T_ia_spin_) for (const auto& matrix : blocks) add(matrix);
-    for (const auto& blocks : T_iajb_spin_) for (const auto& matrix : blocks) add(matrix);
-    for (const auto& matrix : X_pno_) add(matrix);
-    for (const auto& matrix : X_tno_ro_) add(matrix);
-    for (const auto& blocks : F_tno_spin_) for (const auto& matrix : blocks) add(matrix);
-    for (const auto& matrix : {C_lmo_, C_lmo_previous_, C_pao_, S_pao_, F_pao_, F_pao_a_, F_pao_b_,
-                               F_lmo_, F_lmo_a_, F_lmo_b_, F_lmo_pao_, F_ao_, F_reference_a_, F_reference_b_,
-                               full_metric_, DOI_ij_, DOI_iu_, DOI_uv_, dipole_pair_e_, dipole_pair_e_bound_,
-                               er_thc_x_ao_, er_thc_Z_}) add(matrix);
+    std::unordered_set<SharedMatrix> counted;
+    for (const auto& blocks : T_ia_spin_) counted.insert(blocks.begin(), blocks.end());
+    for (const auto& blocks : T_iajb_spin_) counted.insert(blocks.begin(), blocks.end());
+    counted.insert(X_pno_.begin(), X_pno_.end());
+    counted.insert(X_tno_ro_.begin(), X_tno_ro_.end());
+    for (const auto& blocks : F_tno_spin_) counted.insert(blocks.begin(), blocks.end());
+    counted.insert({C_lmo_, C_lmo_previous_, C_pao_, S_pao_, F_pao_, F_pao_a_, F_pao_b_,
+                    F_lmo_, F_lmo_a_, F_lmo_b_, F_lmo_pao_, F_ao_, F_reference_a_, F_reference_b_,
+                    full_metric_, DOI_ij_, DOI_iu_, DOI_uv_, dipole_pair_e_, dipole_pair_e_bound_,
+                    er_thc_x_ao_, er_thc_Z_});
     // AO reference data can be shared with the wavefunction above.
-    for (const auto& matrix : {reference_wavefunction_->Ca(), reference_wavefunction_->Cb(),
-                               reference_wavefunction_->Fa(), reference_wavefunction_->Fb(),
-                               reference_wavefunction_->Da(), reference_wavefunction_->Db(),
-                               reference_wavefunction_->S(), reference_wavefunction_->H()}) add(matrix);
+    counted.insert({reference_wavefunction_->Ca(), reference_wavefunction_->Cb(),
+                    reference_wavefunction_->Fa(), reference_wavefunction_->Fb(),
+                    reference_wavefunction_->Da(), reference_wavefunction_->Db(),
+                    reference_wavefunction_->S(), reference_wavefunction_->H()});
+    for (const auto& matrix : counted)
+        if (matrix)
+            for (int h = 0; h < matrix->nirrep(); ++h) words += matrix->size(h);
     return words;
 }
 
@@ -1182,46 +1022,44 @@ void RO_DLPNOCCSD_T::ro_estimate_memory() {
     if (!write_amplitudes_ro_) resident_memory += current_t_memory;
     if (!write_next_amplitudes_ro_) resident_memory += next_t_memory;
 
-    const auto exceeds_memory = [&]() {
-        return static_cast<double>(resident_memory) * sizeof(double) > 0.9 * static_cast<double>(memory_);
-    };
+    const double max_words = 0.9 * memory_ / sizeof(double);
 
     // Immutable W/V are consumed once per block and are therefore the
     // highest-throughput tensors to spill.  Preserve current T in memory as
     // long as possible because every residual can request several neighbor
     // amplitudes.
-    if (toggle_memory_ && !write_intermediates_ro_ && exceeds_memory()) {
+    if (toggle_memory_ && !write_intermediates_ro_ && resident_memory > max_words) {
         write_intermediates_ro_ = true;
         resident_memory -= w_memory + v_memory;
     }
-    if (toggle_memory_ && !write_next_amplitudes_ro_ && exceeds_memory()) {
+    if (toggle_memory_ && !write_next_amplitudes_ro_ && resident_memory > max_words) {
         write_next_amplitudes_ro_ = true;
         resident_memory -= next_t_memory;
     }
-    if (toggle_memory_ && !write_amplitudes_ro_ && exceeds_memory()) {
+    if (toggle_memory_ && !write_amplitudes_ro_ && resident_memory > max_words) {
         write_amplitudes_ro_ = true;
         write_next_amplitudes_ro_ = true;
         resident_memory -= current_t_memory;
     }
-    if (toggle_memory_ && exceeds_memory())
+    if (toggle_memory_ && resident_memory > max_words)
         throw PSIEXCEPTION("Too little memory for the RO-DLPNO-(T) intermediates");
 
-    constexpr double bytes_to_gb = 1.0e-9;
-    const auto words_to_gb = [&](size_t words) { return words * sizeof(double) * bytes_to_gb; };
+    constexpr double words_to_gb = sizeof(double) * 1.0e-9;
     outfile->Printf("\n  ==> RO-DLPNO-(T) Memory Requirements <==\n\n");
     outfile->Printf("    Active spin-resolved T cubes : %zu\n", active_spin_blocks);
-    outfile->Printf("    Integral storage              : %8.3f [GB]\n", words_to_gb(integral_memory));
-    outfile->Printf("    Resident orbitals/amplitudes   : %8.3f [GB]\n", words_to_gb(fixed_memory - integral_memory));
-    outfile->Printf("    W generation                  : %8.3f [GB]\n", words_to_gb(w_memory));
-    outfile->Printf("    V generation                  : %8.3f [GB]\n", words_to_gb(v_memory));
-    outfile->Printf("    Current T generation          : %8.3f [GB]\n", words_to_gb(current_t_memory));
-    outfile->Printf("    Next T generation             : %8.3f [GB]\n", words_to_gb(next_t_memory));
+    outfile->Printf("    Integral storage              : %8.3f [GB]\n", integral_memory * words_to_gb);
+    outfile->Printf("    Resident orbitals/amplitudes   : %8.3f [GB]\n",
+                    (fixed_memory - integral_memory) * words_to_gb);
+    outfile->Printf("    W generation                  : %8.3f [GB]\n", w_memory * words_to_gb);
+    outfile->Printf("    V generation                  : %8.3f [GB]\n", v_memory * words_to_gb);
+    outfile->Printf("    Current T generation          : %8.3f [GB]\n", current_t_memory * words_to_gb);
+    outfile->Printf("    Next T generation             : %8.3f [GB]\n", next_t_memory * words_to_gb);
     outfile->Printf("    Initialization/iteration work : %8.3f [GB] (%zu iteration threads)\n",
-                    words_to_gb(workspace_memory + fock_workspace), nthreads);
-    outfile->Printf("    All-in-core requirement       : %8.3f [GB]\n", words_to_gb(all_in_core_memory));
-    outfile->Printf("    Selected resident memory      : %8.3f [GB]\n", words_to_gb(resident_memory));
-    outfile->Printf("    Automatic memory limit (90%%)  : %8.3f [GB]\n", 0.9 * memory_ * bytes_to_gb);
-    outfile->Printf("    Total memory available        : %8.3f [GB]\n\n", memory_ * bytes_to_gb);
+                    (workspace_memory + fock_workspace) * words_to_gb, nthreads);
+    outfile->Printf("    All-in-core requirement       : %8.3f [GB]\n", all_in_core_memory * words_to_gb);
+    outfile->Printf("    Selected resident memory      : %8.3f [GB]\n", resident_memory * words_to_gb);
+    outfile->Printf("    Automatic memory limit (90%%)  : %8.3f [GB]\n", 0.9 * memory_ * 1.0e-9);
+    outfile->Printf("    Total memory available        : %8.3f [GB]\n\n", memory_ * 1.0e-9);
     if (write_intermediates_ro_) outfile->Printf("    Writing RO W and V intermediates to disk.\n");
     if (write_amplitudes_ro_) {
         outfile->Printf("    Writing current and next RO T generations to disk.\n");
@@ -1256,21 +1094,24 @@ double RO_DLPNOCCSD_T::compute_ro_t_iteration_energy() {
             const int ts = static_cast<int>(spin);
             if (!active_ijk_spin_[ts][ijk]) continue;
 
-            auto load_ijk = [&](const char* kind, bool from_disk,
-                                   const std::array<std::vector<SharedMatrix>, 4>& matrices) {
-                if (!from_disk) return matrices[ts][ijk];
-                auto X_ijk = std::make_shared<Matrix>(
-                    std::strcmp(kind, "T") == 0 ? ro_t_amplitude_name(spin, ijk) :
-                        std::string("RO ") + kind + " " + triple_spin_label(spin) + " " + std::to_string(ijk), ntno,
-                    ntno * ntno);
+            SharedMatrix W_ijk = W_iajbkc_spin_[ts][ijk];
+            SharedMatrix V_ijk = V_iajbkc_spin_[ts][ijk];
+            if (write_intermediates_ro_) {
+                const std::string label = std::string(triple_spin_label(spin)) + " " + std::to_string(ijk);
+                W_ijk = std::make_shared<Matrix>("RO W " + label, ntno, ntno * ntno);
+                V_ijk = std::make_shared<Matrix>("RO V " + label, ntno, ntno * ntno);
 #pragma omp critical(ro_triples_psio)
-                X_ijk->load(psio_, PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
-                return X_ijk;
-            };
-
-            SharedMatrix W_ijk = load_ijk("W", write_intermediates_ro_, W_iajbkc_spin_);
-            SharedMatrix V_ijk = load_ijk("V", write_intermediates_ro_, V_iajbkc_spin_);
-            SharedMatrix T_ijk = load_ijk("T", write_amplitudes_ro_, T_iajbkc_spin_);
+                {
+                    W_ijk->load(psio_, PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
+                    V_ijk->load(psio_, PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
+                }
+            }
+            SharedMatrix T_ijk = T_iajbkc_spin_[ts][ijk];
+            if (write_amplitudes_ro_) {
+                T_ijk = std::make_shared<Matrix>(ro_t_amplitude_name(spin, ijk), ntno, ntno * ntno);
+#pragma omp critical(ro_triples_psio)
+                T_ijk->load(psio_, PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
+            }
             const double prefactor =
                 (spin == TripleSpinCase::AAA || spin == TripleSpinCase::BBB) ? 1.0 / 6.0 : 1.0 / 2.0;
             e_ijk_spin_[ts][ijk] = prefactor * (W_ijk->vector_dot(T_ijk) + V_ijk->vector_dot(T_ijk));
@@ -1331,28 +1172,29 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
                                          std::fabs(e_ijk_spin_old[ts][ijk] * t_cut_iter))
                     continue;
 
-                auto load_ijk = [&](const char* kind, bool from_disk,
-                                       const std::array<std::vector<SharedMatrix>, 4>& matrices, int index) {
-                    if (!from_disk) return matrices[ts][index];
-                    const int n = n_tno_ro_[index];
-                    auto X_lmn = std::make_shared<Matrix>(
-                        std::strcmp(kind, "T") == 0 ? ro_t_amplitude_name(spin, index) :
-                            std::string("RO ") + kind + " " + triple_spin_label(spin) + " " + std::to_string(index), n,
-                        n * n);
+                SharedMatrix W_ijk = W_iajbkc_spin_[ts][ijk];
+                if (write_intermediates_ro_) {
+                    const std::string label = std::string(triple_spin_label(spin)) + " " + std::to_string(ijk);
+                    W_ijk = std::make_shared<Matrix>("RO W " + label, ntno, ntno * ntno);
 #pragma omp critical(ro_triples_psio)
-                    X_lmn->load(psio_, PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
-                    return X_lmn;
-                };
-
-                SharedMatrix W_ijk = load_ijk("W", write_intermediates_ro_, W_iajbkc_spin_, ijk);
-                SharedMatrix T_ijk = load_ijk("T", write_amplitudes_ro_, T_iajbkc_spin_, ijk)->clone();
+                    W_ijk->load(psio_, PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
+                }
+                SharedMatrix T_ijk = T_iajbkc_spin_[ts][ijk];
+                if (write_amplitudes_ro_) {
+                    T_ijk = std::make_shared<Matrix>(ro_t_amplitude_name(spin, ijk), ntno, ntno * ntno);
+#pragma omp critical(ro_triples_psio)
+                    T_ijk->load(psio_, PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
+                } else {
+                    T_ijk = T_ijk->clone();
+                }
                 SharedMatrix R_ijk = W_ijk->clone();
                 R_ijk->set_name("RO triples residual");
                 const auto spins = get_spin_triple(spin);
 
                 // R_ijk^{abc} = W_ijk^{abc} - (F_ii + F_jj + F_kk) t_ijk^{abc}
                 //             + sum_d (F_ad t_ijk^{dbc} + F_bd t_ijk^{adc} + F_cd t_ijk^{abd})
-                // Full virtual Fock action in the common RO TNO basis.  Its diagonal gives the T0 denominator;
+                // Full spin-dependent virtual Fock action in the common RO TNO basis, without spin averaging.
+                // Its diagonal gives the T0 denominator;
                 // retaining the off-diagonal part makes the iterative result invariant to the common spatial basis.
                 const auto F_ad = F_tno_spin_[static_cast<int>(spins[0])][ijk];
                 const auto F_bd = F_tno_spin_[static_cast<int>(spins[1])][ijk];
@@ -1360,7 +1202,20 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
                 const double F_ii_jj_kk = F_lmo_spin[static_cast<int>(spins[0])]->get(i, i) +
                                           F_lmo_spin[static_cast<int>(spins[1])]->get(j, j) +
                                           F_lmo_spin[static_cast<int>(spins[2])]->get(k, k);
-                ro_add_virtual_fock(R_ijk, T_ijk, {F_ad, F_bd, F_cd}, F_ii_jj_kk, ntno);
+                R_ijk->axpy(-F_ii_jj_kk, T_ijk);
+                R_ijk->add(linalg::doublet(F_ad, T_ijk));
+                const int ntno2 = ntno * ntno;
+                T_ijk->reshape(ntno2, ntno);
+                R_ijk->reshape(ntno2, ntno);
+                R_ijk->add(linalg::doublet(T_ijk, F_cd, false, true));
+                T_ijk->reshape(ntno, ntno2);
+                R_ijk->reshape(ntno, ntno2);
+                // Fixed-a slices apply F_bd without a cube transpose or another work tensor.
+                for (int a = 0; a < ntno; ++a) {
+                    const size_t offset = static_cast<size_t>(a) * ntno2;
+                    R_ijk->gemm('N', 'N', ntno, ntno, ntno, 1.0, F_bd, ntno, T_ijk, ntno, 1.0, ntno,
+                                0, offset, offset);
+                }
 
                 // R_ijk^{abc} -= sum_{l != i} F_li t_ljk^{abc} + sum_{l != j} F_lj t_ilk^{abc}
                 //              + sum_{l != k} F_lk t_ijl^{abc}
@@ -1381,14 +1236,21 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
                         const int lmn = lmo_iter->second;
                         if (n_tno_ro_[lmn] == 0) continue;
 
-                        SharedMatrix T_lmn = load_ijk("T", write_amplitudes_ro_, T_iajbkc_spin_, lmn);
+                        SharedMatrix T_lmn = T_iajbkc_spin_[ts][lmn];
+                        if (write_amplitudes_ro_) {
+                            const int ntno_lmn = n_tno_ro_[lmn];
+                            T_lmn = std::make_shared<Matrix>(ro_t_amplitude_name(spin, lmn), ntno_lmn,
+                                                             ntno_lmn * ntno_lmn);
+#pragma omp critical(ro_triples_psio)
+                            T_lmn->load(psio_, PSIF_DLPNO_TRIPLES, psi::Matrix::SubBlocks);
+                        }
                         T_lmn = ro_triples_permuter(T_lmn, spin, occ_l[0], occ_l[1], occ_l[2]);
 
                         SharedMatrix S_ijk_lmn =
                             submatrix_rows_and_cols(*S_pao_, lmotriplet_to_paos_ro_[ijk], lmotriplet_to_paos_ro_[lmn]);
                         S_ijk_lmn = linalg::triplet(X_tno_ro_[ijk], S_ijk_lmn, X_tno_ro_[lmn], true, false, false);
                         SharedMatrix T_lmn_ijk =
-                            ro_matmul_3d(T_lmn, S_ijk_lmn, n_tno_ro_[lmn], n_tno_ro_[ijk]);
+                            matmul_3d(T_lmn, S_ijk_lmn, n_tno_ro_[lmn], n_tno_ro_[ijk]);
                         C_DAXPY(static_cast<size_t>(ntno) * ntno * ntno, -F_lp, T_lmn_ijk->get_pointer(), 1,
                                 R_ijk->get_pointer(), 1);
                     }
@@ -1549,7 +1411,7 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
     outfile->Printf("\n   Continuing with RO triplets above %6.3e Eh...\n", options_.get_double("T_CUT_TRIPLES_WEAK"));
     ro_triples_sparsity(false);
     outfile->Printf("    Screened RO triplet contribution: %.12f\n\n", de_lccsd_t_screened_ro_);
-    TNOEigenpairs tno_cache;
+    OrbitalEigenpairs tno_cache;
     ro_tno_transform(t_cut_tno, options_.get_bool("T0_APPROXIMATION") ? nullptr : &tno_cache);
     size_t tno_cache_words = 0;
     for (const auto& [X_tno_ijk, tno_occ] : tno_cache)
@@ -1558,15 +1420,11 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
     std::array<double, 4> de_tno_spin{};
     const double E_T0 = compute_ro_lccsd_t0(false, correct_tno ? &de_tno_spin : nullptr, tno_cache_words);
 
-    auto sum_current_spin_energies = [&]() {
-        std::array<double, 4> E_T0_spin{};
-        for (int ts = 0; ts < 4; ++ts) {
-            E_T0_spin[ts] = de_lccsd_t_screened_spin_ro_[ts];
-            for (double energy : e_ijk_spin_[ts]) E_T0_spin[ts] += energy;
-        }
-        return E_T0_spin;
-    };
-    std::array<double, 4> E_T_final_spin = sum_current_spin_energies();
+    std::array<double, 4> E_T_final_spin{};
+    for (int ts = 0; ts < 4; ++ts) {
+        E_T_final_spin[ts] = de_lccsd_t_screened_spin_ro_[ts];
+        for (double energy : e_ijk_spin_[ts]) E_T_final_spin[ts] += energy;
+    }
     e_lccsd_t_ro_ = e_lccsd_ + E_T0 + de_lccsd_t_screened_ro_;
 
     outfile->Printf("    RO-DLPNO-CCSD(T0) correlation energy: %16.12f\n", e_lccsd_t_ro_);
