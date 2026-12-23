@@ -1159,13 +1159,29 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     einsums::Tensor<double, 3> triples_spin_desummation(const einsums::Tensor<double, 3> &X);
 
     /// Factorized cross-domain contribution implied by rho_k(d,b,c), manuscript Eq. (101) and SI Algorithm S3
-    std::vector<einsums::Tensor<double, 3>> rho_dbck_contribution();
+    void rho_dbck_contribution(std::vector<einsums::Tensor<double, 3>>& rho_dbck_cont,
+                               std::vector<SharedMatrix>* Z_iajbkc);
     /// Add triples to the singles residual: canonical Eq. (32), DLPNO Eq. (80), Algorithm 1
     void compute_R_ia_triples(std::vector<SharedMatrix>& R_ia, std::vector<std::vector<SharedMatrix>>& R_ia_buffer);
     /// Add triples to the doubles residual: canonical Eqs. (33)-(34), DLPNO Eqs. (87)-(90), Algorithm 2
     void compute_R_iajb_triples(std::vector<SharedMatrix>& R_iajb, std::vector<SharedMatrix>& Rn_iajb, std::vector<std::vector<SharedMatrix>>& R_iajb_buffer);
     /// Form the triples residual: canonical Eqs. (37)-(50), DLPNO Eqs. (99)-(110), Algorithms 3-4
-    void compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc);
+    void compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc,
+                          const std::vector<SharedMatrix>* lambda_iajbkc = nullptr);
+    /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
+    /// Inputs are dual coefficients (include multiplicities), Z is a separate, preallocated output.
+    /// Requires the same T1, T2 and integral caches as a full triples macroiteration.
+    /// Keep frozen pair duals zero. Use the T1-transformed Lagrangian of Toth et al.
+    /// (2026, DOI 10.1021/acs.jctc.6c00758), extended here to CCSDT.
+    void compute_lambda3(const std::vector<SharedMatrix>& lambda_ia,
+                         const std::vector<SharedMatrix>& lambda_iajb,
+                         const std::vector<SharedMatrix>& lambda_iajbkc,
+                         std::vector<SharedMatrix>& Z_iajbkc);
+    /// Forward T3 -> R2, or the adjoint of T3 -> (R1,R2) when Z_iajbkc is supplied.
+    void contract_triples_doubles(std::vector<std::vector<SharedMatrix>>* R_iajb_buffer,
+                                  const std::vector<SharedMatrix>& lambda_ia,
+                                  const std::vector<SharedMatrix>& lambda_iajb,
+                                  std::vector<SharedMatrix>* Z_iajbkc);
 
     void print_header();
     void estimate_memory();
@@ -1179,6 +1195,10 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
 
     double compute_energy() override;
 
+    /// Adjoint of the three-index basis change and occupied permutation, Eqs. (91)-(96).
+    static void accumulate_lambda3(const SharedMatrix& Z, const einsums::Tensor<double, 3>& density,
+                                   const SharedMatrix& overlap, int i, int j, int k, double scale = 1.0,
+                                   bool mixed_spin = false);
     /// Shared Einsums 2.0 3D virtual-space transformation utilities reused by RO_DLPNOCCSDT.
     static einsums::Tensor<double, 3> transform_3d_tno(const einsums::Tensor<double, 3> &A, const SharedMatrix &X,
                                                        int dim_old, int dim_new) {
@@ -1245,7 +1265,9 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
                                                         int dim_target, int p, int q, int r) const;
 
     /// Factorized cross-domain T3 contribution to rho_dbck[s1][s2][k](d, b, c) in diagonal PNO space.
-    std::array<std::array<std::vector<einsums::Tensor<double, 3>>, 2>, 2> ro_ccsdt_rho_dbck_contribution();
+    using ROTriplesDensity = std::array<std::array<std::vector<einsums::Tensor<double, 3>>, 2>, 2>;
+    void ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
+                                        std::array<std::vector<SharedMatrix>, 4>* Z_iajbkc);
     /// Add spin-integrated T3 contributions to the alpha/beta singles residuals R_ia[0..1].
     void ro_ccsdt_compute_R_ia(std::array<std::vector<SharedMatrix>, 2>& R_ia,
                                std::array<std::vector<std::vector<SharedMatrix>>, 2>& R_ia_buffer);
@@ -1254,7 +1276,24 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
                                  std::array<std::vector<SharedMatrix>, 3>& Rn_iajb,
                                  std::array<std::vector<std::vector<SharedMatrix>>, 3>& R_iajb_buffer);
     /// Form spin-integrated T3 residuals R_iajbkc[AAA/AAB/BBA/BBB] for all active triplets.
-    void ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatrix>, 4>& R_iajbkc);
+    void ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatrix>, 4>& R_iajbkc,
+                                   const std::array<std::vector<SharedMatrix>, 4>* lambda_iajbkc = nullptr);
+    /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
+    /// Inputs are dual coefficients (include multiplicities), Z is a separate, preallocated output.
+    /// Requires the same T1, T2 and integral caches as a full triples macroiteration.
+    /// Keep frozen pair duals zero. Use the T1-transformed Lagrangian of Toth et al.
+    /// (2026, DOI 10.1021/acs.jctc.6c00758), extended here to CCSDT.
+    /// Ordered AA/BB pairs carry 1/4, AB carries 1. Unique AAA/BBB and AAB/BBA
+    /// occupied triplets carry 1/6 and 1/2, respectively, for full virtual cubes.
+    void compute_lambda3(const std::array<std::vector<SharedMatrix>, 2>& lambda_ia,
+                         const std::array<std::vector<SharedMatrix>, 3>& lambda_iajb,
+                         const std::array<std::vector<SharedMatrix>, 4>& lambda_iajbkc,
+                         std::array<std::vector<SharedMatrix>, 4>& Z_iajbkc);
+    /// Forward T3 -> R2, or the adjoint of T3 -> (R1,R2) when Z_iajbkc is supplied.
+    void contract_triples_doubles(std::array<std::vector<std::vector<SharedMatrix>>, 3>* R_iajb_buffer,
+                                  const std::array<std::vector<SharedMatrix>, 2>& lambda_ia,
+                                  const std::array<std::vector<SharedMatrix>, 3>& lambda_iajb,
+                                  std::array<std::vector<SharedMatrix>, 4>* Z_iajbkc);
 
     void ro_ccsdt_print_header();
     void ro_ccsdt_estimate_memory();
