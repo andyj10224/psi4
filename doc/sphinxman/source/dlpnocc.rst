@@ -632,8 +632,17 @@ Reuse of local domains and triples intermediates
 
 The closed- and open-shell energy algorithms reuse Mulliken populations
 for each fixed set of localized orbitals. A Brueckner orbital update
-requires new populations. Independent dipole domains and auxiliary-center
-PAO pair lists are built in parallel.
+requires new populations. Triples and quadruples build their fitting and
+PAO domains from these populations and the differential overlap integrals
+using the cutoffs for each stage. The RO triples domains also include
+the appended SOMOs as beta virtuals.
+
+The LMO domains, auxiliary-center PAO pair lists, and dipole pair energies
+are built in parallel. Each dipole pair :math:`i < j` supplies both
+symmetric entries, with a reduction for the number of retained
+SOMO-containing pairs. Pair contractions and the construction of the
+triples intermediates use the sorted cost lists directly, avoiding a
+separate copy of the ordered indices.
 
 **Density fitting and pairs.** For an AO list :math:`A`, the fit
 :math:`S_{AA} C^{\mathrm{fit}}_{A i} = (S C)_{A i}` is solved once for

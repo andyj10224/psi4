@@ -549,26 +549,21 @@ void DLPNO::build_qro_reference() {
  * The workaround used here is to switch the layout of B before and after the call
  */
 void DLPNO::C_DGESV_wrapper(SharedMatrix A, SharedMatrix B) {
-    int N = B->nrow();
-    int M = B->ncol();
+    const int N = B->nrow();
+    const int M = B->ncol();
     if (N == 0 || M == 0) return;
 
     // create a copy of B in fortran ordering
-    std::vector<double> B_fortran(N * M, 0.0);
-    for (int n = 0; n < N; n++) {
-        for (int m = 0; m < M; m++) {
-            B_fortran[m * N + n] = B->get(n, m);
-        }
-    }
+    const auto B_fortran = B->transpose();
 
     // make the C_DGESV call, solving AX=B for X
     std::vector<int> ipiv(N);
-    int errcode = C_DGESV(N, M, A->pointer()[0], N, ipiv.data(), B_fortran.data(), N);
+    C_DGESV(N, M, A->pointer()[0], N, ipiv.data(), B_fortran->pointer()[0], N);
 
     // copy the fortran-ordered X into the original matrix, reverting to C-ordering
     for (int n = 0; n < N; n++) {
         for (int m = 0; m < M; m++) {
-            B->set(n, m, B_fortran[m * N + n]);
+            B->set(n, m, B_fortran->get(m, n));
         }
     }
 }
@@ -596,7 +591,7 @@ SharedVector DLPNO::flatten_mats(const std::vector<SharedMatrix>& mat_list) {
     double* flatp = flat->pointer();
 
     size_t flat_ind = 0;
-    for (SharedMatrix mat : mat_list) {
+    for (const auto& mat : mat_list) {
         if (mat->size() == 0) continue;
         ::memcpy(&flatp[flat_ind], mat->pointer()[0], sizeof(double) * mat->size());
         flat_ind += mat->size();
@@ -617,7 +612,7 @@ void DLPNO::copy_flat_mats(SharedVector flat, std::vector<SharedMatrix>& mat_lis
 
     double* flatp = flat->pointer();
     size_t flat_ind = 0;
-    for (SharedMatrix mat : mat_list) {
+    for (const auto& mat : mat_list) {
         if (mat->size() == 0) continue;
         ::memcpy(mat->pointer()[0], &flatp[flat_ind], sizeof(double) * mat->size());
         flat_ind += mat->size();
@@ -757,7 +752,6 @@ std::pair<SharedMatrix, SharedVector> DLPNO::orthocanonicalizer(SharedMatrix S, 
                                      0);
     auto X = orthog.basis_to_orthog_basis();
 
-    int nmo_initial = X->nrow();
     int nmo_final = X->ncol();
 
     auto U = std::make_shared<Matrix>("eigenvectors", nmo_final, nmo_final);
@@ -788,13 +782,13 @@ void DLPNO::configure_matrix_localizer(Localizer& localizer) {
 void DLPNO::setup_orbitals() {
     prepare_reference();
 
-    int natom = molecule_->natom();
-    int nbf = basisset_->nbf();
-    int nshell = basisset_->nshell();
-    int naux = ribasis_->nbf();
+    const int natom = molecule_->natom();
+    const int nbf = basisset_->nbf();
+    const int nshell = basisset_->nshell();
+    const int naux = ribasis_->nbf();
     int nshellri = ribasis_->nshell();
-    int naocc = nalpha_ - nfrzc();
-    int nbocc = nbeta_ - nfrzc();
+    const int naocc = nalpha_ - nfrzc();
+    const int nbocc = nbeta_ - nfrzc();
     int nsomo = naocc - nbocc;
 
     // Compute number of core orbitals
@@ -1101,7 +1095,7 @@ void DLPNO::setup_orbitals() {
 }
 
 void DLPNO::brueckner_rotation(const SharedMatrix &C_brueckner_ref, const SharedMatrix &kappa_total) {
-    int naocc = nalpha_ - nfrzc();
+    const int naocc = nalpha_ - nfrzc();
     const int nbf = basisset_->nbf();
 
     // kappa_total is an absolute, anti-Hermitian orbital coordinate measured
@@ -1199,9 +1193,9 @@ void DLPNO::lmo_canonicalize() {
 }
 
 void DLPNO::compute_overlap_ints() {
-    int nbf = basisset_->nbf();
-    int naocc = nalpha_ - nfrzc();
-    int npao = C_pao_->ncol();  // same as nbf
+    const int nbf = basisset_->nbf();
+    const int naocc = nalpha_ - nfrzc();
+    const int npao = C_pao_->ncol();  // same as nbf
 
     timer_on("Construct Grid");
     // Create a grid for the DOI integrals
@@ -1320,10 +1314,9 @@ void DLPNO::compute_overlap_ints() {
 }
 
 void DLPNO::compute_dipole_ints() {
-    int natom = molecule_->natom();
-    int naocc = nalpha_ - nfrzc();
-    int nbocc = nbeta_ - nfrzc();
-    int nbf = C_lmo_->nrow();
+    const int naocc = nalpha_ - nfrzc();
+    const int nbocc = nbeta_ - nfrzc();
+    const int nbf = C_lmo_->nrow();
     const bool open_shell = naocc != nbocc;
 
     // The dipole estimate is well-defined only for pairs of doubly occupied
@@ -1370,7 +1363,7 @@ void DLPNO::compute_dipole_ints() {
         R_i.push_back(Vector3(lmo_lmo_dipx->get(i, i), lmo_lmo_dipy->get(i, i), lmo_lmo_dipz->get(i, i)));
     }
 
-    double T_CUT_DO_PRE = options_.get_double("T_CUT_DO_PRE");
+    const double T_CUT_DO_PRE = options_.get_double("T_CUT_DO_PRE");
 #pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < ndipole_occ; ++i) {
         std::vector<int> pao_inds;
@@ -1409,7 +1402,9 @@ void DLPNO::compute_dipole_ints() {
     dipole_pair_e_ = std::make_shared<Matrix>("Dipole SC MP2 Energies", naocc, naocc);
     dipole_pair_e_bound_ = std::make_shared<Matrix>("Parallel Dipole SC MP2 Energies", naocc, naocc);
 
+    // Each i < j iteration owns both symmetric entries of the dipole pair matrices.
     size_t n_somo_pairs_retained = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : n_somo_pairs_retained)
     for (size_t i = 0; i < naocc; ++i) {
         for (size_t j = i + 1; j < naocc; ++j) {
             // In the open-shell dipole/SC-NEVPT prescreen, a pair energy cannot
@@ -1427,37 +1422,39 @@ void DLPNO::compute_dipole_ints() {
                 continue;
             }
 
-            auto R_ij = R_i[i] - R_i[j];
-            auto Rh_ij = R_ij / R_ij.norm();
+            const auto R_ij = R_i[i] - R_i[j];
+            const double r_ij = R_ij.norm();
+            const auto Rh_ij = R_ij / r_ij;
+            const double F_ii_jj = F_lmo_dipole->get(i, i) + F_lmo_dipole->get(j, j);
 
             double dipole_pair_e_temp = 0.0;
             double dipole_pair_e_bound_temp = 0.0;
 
-            for (int u = 0; u < lmo_pao_dr[i].size(); u++) {
-                for (int v = 0; v < lmo_pao_dr[j].size(); v++) {
-                    Vector3 iu = lmo_pao_dr[i][u];
-                    Vector3 jv = lmo_pao_dr[j][v];
+            for (size_t u = 0; u < lmo_pao_dr[i].size(); ++u) {
+                const auto& iu = lmo_pao_dr[i][u];
+                const double iu_sq = iu.dot(iu);
+                const double iu_parallel = iu.dot(Rh_ij);
+                for (size_t v = 0; v < lmo_pao_dr[j].size(); ++v) {
+                    const auto& jv = lmo_pao_dr[j][v];
 
-                    double num_actual = iu.dot(jv) - 3 * (iu.dot(Rh_ij) * jv.dot(Rh_ij));
+                    double num_actual = iu.dot(jv) - 3 * (iu_parallel * jv.dot(Rh_ij));
                     num_actual *= num_actual;
 
                     // Conservative parallel-dipole bound (Guo et al.,
                     // J. Chem. Phys. 144, 094111 (2016), Eq. 25).  The norm
                     // product is essential: using iu.dot(jv) can vanish for
                     // orthogonal transition dipoles and underestimate a pair.
-                    double num_bound = 4 * iu.dot(iu) * jv.dot(jv);
-
-                    double denom =
-                        (lmo_pao_e[i]->get(u) + lmo_pao_e[j]->get(v)) -
-                        (F_lmo_dipole->get(i, i) + F_lmo_dipole->get(j, j));
+                    const double num_bound = 4 * iu_sq * jv.dot(jv);
+                    const double denom = (lmo_pao_e[i]->get(u) + lmo_pao_e[j]->get(v)) - F_ii_jj;
 
                     dipole_pair_e_temp += (num_actual / denom);
                     dipole_pair_e_bound_temp += (num_bound / denom);
                 }
             }
 
-            dipole_pair_e_temp *= (-4 * pow(R_ij.norm(), -6));
-            dipole_pair_e_bound_temp *= (-4 * pow(R_ij.norm(), -6));
+            const double prefactor = -4 * pow(r_ij, -6);
+            dipole_pair_e_temp *= prefactor;
+            dipole_pair_e_bound_temp *= prefactor;
 
             dipole_pair_e_->set(i, j, dipole_pair_e_temp);
             dipole_pair_e_->set(j, i, dipole_pair_e_temp);
@@ -1492,7 +1489,9 @@ SharedMatrix DLPNO::lmo_populations(bool ro_triples) const {
         for (int u = 0; u < nbf; ++u) {
             for (int v = 0; v < nbf; ++v) {
                 // Split p_uv between u and v in proportion to p_uu and p_vv.
-                // For C_ui = C_vi = 0, p_uv is also zero.
+                // Symmetry-exact orbitals can have C_ui = C_vi = 0. In that
+                // case p_uv is also zero and the limiting contribution is
+                // zero; avoid contaminating the atomic population with 0/0.
                 const double p_diag_sum = p_diag[u] + p_diag[v];
                 if (p_diag_sum == 0.0 || (ro_triples && std::fabs(p_diag_sum) < 1.e-16)) continue;
                 const double p_uv = (*S)(u, v) * C_i[std::min(u, v)] * C_i[std::max(u, v)];
@@ -1505,16 +1504,45 @@ SharedMatrix DLPNO::lmo_populations(bool ro_triples) const {
     return mkn_pop_ia;
 }
 
+std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cut_do) const {
+    const int naocc = nalpha_ - nfrzc(), natom = molecule_->natom();
+    const int nbf = basisset_->nbf(), npao = C_pao_->ncol();
+    SparseMap lmo_to_ribfs(naocc), lmo_to_paos(naocc);
+
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < naocc; ++i) {
+        // Local density fitting domains from atomic Mulliken populations for this orbital.
+        const double* mkn_pop = lmo_populations_->pointer()[i];
+        for (int a = 0; a < natom; ++a) {
+            // If the population passes the cutoff, take all auxiliary functions on the atom.
+            if (std::fabs(mkn_pop[a]) > t_cut_mkn) {
+                const auto& ribfs = atom_to_ribf_[a];
+                lmo_to_ribfs[i].insert(lmo_to_ribfs[i].end(), ribfs.begin(), ribfs.end());
+            }
+        }
+
+        // PAO domains determined by differential overlap integral
+        std::vector<int> paos_i;
+        for (int u = 0; u < nbf; ++u) {
+            if (std::fabs(DOI_iu_->get(i, u)) > t_cut_do) paos_i.push_back(u);
+        }
+        // if any PAO on an atom is in the list, we take all of the PAOs on that atom
+        lmo_to_paos[i] = contract_lists(paos_i, atom_to_bf_);
+        // The appended SOMOs are mandatory beta virtuals and must be present in every triples domain.
+        for (int u = nbf; u < npao; ++u) lmo_to_paos[i].push_back(u);
+    }
+    return {std::move(lmo_to_ribfs), std::move(lmo_to_paos)};
+}
+
 void DLPNO::prep_sparsity(bool initial, bool final) {
     const double t_cut_clmo = options_.get_double("T_CUT_CLMO");
     const double t_cut_cpao = options_.get_double("T_CUT_CPAO");
     const double t_cut_do_ij = options_.get_double("T_CUT_DO_IJ");
-    int natom = molecule_->natom();
-    int nbf = basisset_->nbf();
-    int nshell = basisset_->nshell();
-    int naux = ribasis_->nbf();
-    int naocc = nalpha_ - nfrzc();
-    int npao = C_pao_->ncol();  // either nbf or nbf + nsomo, depending on stage of computation
+    const int natom = molecule_->natom();
+    const int nbf = basisset_->nbf();
+    const int naux = ribasis_->nbf();
+    const int naocc = nalpha_ - nfrzc();
+    const int npao = C_pao_->ncol();  // either nbf or nbf + nsomo, depending on stage of computation
 
     auto bf_to_atom = std::vector<int>(nbf);
     auto ribf_to_atom = std::vector<int>(naux);
@@ -1540,6 +1568,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         lmo_to_riatoms_.resize(naocc);
 
         if (initial) lmo_populations_ = lmo_populations();
+#pragma omp parallel for schedule(static)
         for (int i = 0; i < naocc; ++i) {
             const double* mkn_pop = lmo_populations_->pointer()[i];
             // if non-zero mulliken pop on atom, include atom in the LMO's fitting domain
@@ -1548,7 +1577,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
                     lmo_to_riatoms_[i].push_back(a);
 
                     // each atom's aux orbitals are all-or-nothing for each LMO
-                    for (int u : atom_to_ribf_[a]) {
+                    for (const int u : atom_to_ribf_[a]) {
                         lmo_to_ribfs_[i].push_back(u);
                     }
                 }
@@ -1561,6 +1590,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 
     lmo_to_paos_.resize(naocc);
     lmo_to_paoatoms_.resize(naocc);
+#pragma omp parallel for schedule(static)
     for (size_t i = 0; i < naocc; ++i) {
         // PAO domains determined by differential overlap integral
         std::vector<int> lmo_to_paos_temp;
@@ -1612,7 +1642,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
             }
         }
 
-        int n_lmo_pairs = ij_to_i_j_.size();
+        const int n_lmo_pairs = ij_to_i_j_.size();
 
         for (size_t ij = 0; ij < n_lmo_pairs; ++ij) {
             size_t i, j;
@@ -1630,7 +1660,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     // map from (LMO, LMO) pair to local auxiliary and virtual domains
     // LMO pair domains are the union of LMO domains
 
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     lmopair_to_paos_.resize(n_lmo_pairs);
     lmopair_to_paoatoms_.resize(n_lmo_pairs);
@@ -1657,8 +1687,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 
 #pragma omp parallel for
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        int i, j;
-        std::tie(i, j) = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         lmopair_to_lmos_dense_[ij] = std::vector<int>(naocc, -1);
 
         int m_ij = 0;
@@ -1757,10 +1786,10 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
             int u = riatom_to_paos_ext_[a_ri][u_ind];
             riatom_to_paos_ext_dense_[a_ri][u] = u_ind;
         }
-        for (int a_bf : riatom_to_atoms1_[a_ri]) {
+        for (const int a_bf : riatom_to_atoms1_[a_ri]) {
             riatom_to_atoms1_dense_[a_ri][a_bf] = true;
         }
-        for (int a_bf : riatom_to_atoms2_[a_ri]) {
+        for (const int a_bf : riatom_to_atoms2_[a_ri]) {
             riatom_to_atoms2_dense_[a_ri][a_bf] = true;
         }
     }
@@ -1787,10 +1816,10 @@ std::vector<SharedMatrix> DLPNO::fitted_lmos(bool missing_only) {
         const auto& aos = riatom_to_bfs1_[centers[g]];
         const auto& group = groups.at(aos);
         std::vector<int> lmos;
-        for (int a : group) lmos = merge_lists(lmos, riatom_to_lmos_ext_[a]);
+        for (const int a : group) lmos = merge_lists(lmos, riatom_to_lmos_ext_[a]);
         SharedMatrix C_lmo_fit = submatrix_rows_and_cols(*SC_lmo, aos, lmos);
         C_DGESV_wrapper(submatrix_rows_and_cols(*reference_wavefunction_->S(), aos, aos), C_lmo_fit);
-        for (int a : group) {
+        for (const int a : group) {
             const auto& columns = riatom_to_lmos_ext_[a];
             C_lmo_ri[a] = columns == lmos ? C_lmo_fit : submatrix_cols(*C_lmo_fit, index_list(lmos, columns));
         }
@@ -1801,8 +1830,8 @@ std::vector<SharedMatrix> DLPNO::fitted_lmos(bool missing_only) {
 void DLPNO::compute_qij() {
     timer_on("(mn|K)->(ij|K)");
 
-    int nbf = basisset_->nbf();
-    int naux = ribasis_->nbf();
+    const int nbf = basisset_->nbf();
+    const int naux = ribasis_->nbf();
     double ints_tolerance = options_.get_double("DLPNO_AO_INTS_TOL");
 
     size_t nthread = 1;
@@ -1850,12 +1879,12 @@ void DLPNO::compute_qij() {
             qij_[qstart + q] = std::make_shared<Matrix>("(mn|Q)", bf_map_lmo.size(), bf_map_lmo.size());
         }
 
-        for (int M : riatom_to_shells1_[centerQ]) {
+        for (const int M : riatom_to_shells1_[centerQ]) {
             int nm = basisset_->shell(M).nfunction();
             int mstart = basisset_->shell(M).function_index();
             int centerM = basisset_->shell_to_center(M);
 
-            for (int N : riatom_to_shells1_[centerQ]) {
+            for (const int N : riatom_to_shells1_[centerQ]) {
                 int nn = basisset_->shell(N).nfunction();
                 int nstart = basisset_->shell(N).function_index();
                 int centerN = basisset_->shell_to_center(N);
@@ -1913,8 +1942,8 @@ void DLPNO::compute_qij() {
 void DLPNO::compute_qia(bool build_qij) {
     timer_on("(mn|K) -> (ia|K)");
 
-    int nbf = basisset_->nbf();
-    int naux = ribasis_->nbf();
+    const int nbf = basisset_->nbf();
+    const int naux = ribasis_->nbf();
     double ints_tolerance = options_.get_double("DLPNO_AO_INTS_TOL");
 
     size_t nthread = 1;
@@ -1966,12 +1995,12 @@ void DLPNO::compute_qia(bool build_qij) {
             qia_[qstart + q] = std::make_shared<Matrix>("(mn|Q)", bf_map1.size(), bf_map2.size());
         }
 
-        for (int M : riatom_to_shells1_[centerQ]) {
+        for (const int M : riatom_to_shells1_[centerQ]) {
             int nm = basisset_->shell(M).nfunction();
             int mstart = basisset_->shell(M).function_index();
             int centerM = basisset_->shell_to_center(M);
 
-            for (int N : riatom_to_shells2_[centerQ]) {
+            for (const int N : riatom_to_shells2_[centerQ]) {
                 int nn = basisset_->shell(N).nfunction();
                 int nstart = basisset_->shell(N).function_index();
                 int centerN = basisset_->shell_to_center(N);
@@ -2048,12 +2077,12 @@ void DLPNO::compute_qia(bool build_qij) {
 void DLPNO::compute_qab() {
     timer_on("(mn|K)->(ab|K)");
 
-    int nbf = basisset_->nbf();
-    int naux = ribasis_->nbf();
+    const int nbf = basisset_->nbf();
+    const int naux = ribasis_->nbf();
     int npao = C_pao_->colspi(0);
-    int natom = molecule_->natom();
+    const int natom = molecule_->natom();
     double ints_tolerance = options_.get_double("DLPNO_AO_INTS_TOL");
-    double T_CUT_DO_UV = options_.get_double("T_CUT_DO_UV");
+    const double T_CUT_DO_UV = options_.get_double("T_CUT_DO_UV");
 
     // Prepare Sparsity info for QAB intergrals
     riatom_to_pao_pairs_.clear();
@@ -2136,12 +2165,12 @@ void DLPNO::compute_qab() {
             qab_[qstart + q] = std::make_shared<Matrix>("(mn|Q)", bf_map_pao.size(), bf_map_pao.size());
         }
 
-        for (int M : riatom_to_shells2_[centerQ]) {
+        for (const int M : riatom_to_shells2_[centerQ]) {
             int nm = basisset_->shell(M).nfunction();
             int mstart = basisset_->shell(M).function_index();
             int centerM = basisset_->shell_to_center(M);
 
-            for (int N : riatom_to_shells2_[centerQ]) {
+            for (const int N : riatom_to_shells2_[centerQ]) {
                 int nn = basisset_->shell(N).nfunction();
                 int nstart = basisset_->shell(N).function_index();
                 int centerN = basisset_->shell_to_center(N);
@@ -2236,8 +2265,8 @@ void DLPNO::compute_metric() {
 }
 
 void DLPNO::pno_transform() {
-    int nbf = basisset_->nbf();
-    int n_lmo_pairs = ij_to_i_j_.size();
+    const int nbf = basisset_->nbf();
+    const int n_lmo_pairs = ij_to_i_j_.size();
 
     size_t MIN_PNO = options_.get_int("MIN_PNOS");
 
@@ -2266,8 +2295,7 @@ void DLPNO::pno_transform() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        int i, j;
-        std::tie(i, j) = ij_to_i_j_[ij];
+        const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
 
         if (i > j) continue;
@@ -2277,10 +2305,10 @@ void DLPNO::pno_transform() {
         //                                                   //
 
         // number of PAOs in the pair domain (before removing linear dependencies)
-        int npao_ij = lmopair_to_paos_[ij].size();  // X_pao_ij->rowspi(0);
+        const int npao_ij = lmopair_to_paos_[ij].size();  // X_pao_ij->rowspi(0);
 
         // number of auxiliary basis in the domain
-        int naux_ij = lmopair_to_ribfs_[ij].size();
+        const int naux_ij = lmopair_to_ribfs_[ij].size();
 
         auto i_qa = std::make_shared<Matrix>("Three-index Integrals", naux_ij, npao_ij);
         auto j_qa = std::make_shared<Matrix>("Three-index Integrals", naux_ij, npao_ij);
@@ -2459,7 +2487,7 @@ void DLPNO::print_aux_domains() {
         max_bfs = std::max(max_bfs, bf_list.size());
     }
 
-    size_t naocc = lmo_to_ribfs_.size();
+    const size_t naocc = lmo_to_ribfs_.size();
     outfile->Printf("\n");
     outfile->Printf("    Auxiliary BFs per Local MO:\n");
     outfile->Printf("      Average = %4zu AUX BFs (%zu atoms)\n", total_bfs / naocc, total_atoms / naocc);
@@ -2482,7 +2510,7 @@ void DLPNO::print_pao_domains() {
         max_paos = std::max(max_paos, pao_list.size());
     }
 
-    size_t naocc = lmo_to_paos_.size();
+    const size_t naocc = lmo_to_paos_.size();
     outfile->Printf("  \n");
     outfile->Printf("    Projected AOs per Local MO:\n");
     outfile->Printf("      Average = %4zu PAOs (%zu atoms)\n", total_paos / naocc, total_atoms / naocc);
@@ -2491,7 +2519,7 @@ void DLPNO::print_pao_domains() {
 }
 
 void DLPNO::print_lmo_domains(bool initial) {
-    int naocc = i_j_to_ij_.size();
+    const int naocc = i_j_to_ij_.size();
 
     int exclude_pairs_overlap = 0;
     int exclude_pairs_energy = 0;
@@ -2529,7 +2557,7 @@ void DLPNO::print_lmo_domains(bool initial) {
 }
 
 void DLPNO::print_aux_pair_domains() {
-    int n_lmo_pairs = lmopair_to_ribfs_.size();
+    const int n_lmo_pairs = lmopair_to_ribfs_.size();
     int min_domain_ri = lmopair_to_ribfs_[0].size(), max_domain_ri = 0, total_domain_ri = 0;
     int min_domain_ri_atom = lmopair_to_riatoms_[0].size(), max_domain_ri_atom = 0, total_domain_ri_atom = 0;
     for (size_t ij = 0; ij < n_lmo_pairs; ij++) {
@@ -2555,7 +2583,7 @@ void DLPNO::print_aux_pair_domains() {
 }
 
 void DLPNO::print_lmo_pair_domains() {
-    int n_lmo_pairs = lmopair_to_lmos_.size();
+    const int n_lmo_pairs = lmopair_to_lmos_.size();
     int min_domain_lmo = lmopair_to_lmos_[0].size(), max_domain_lmo = 0, total_domain_lmo = 0;
     for (size_t ij = 0; ij < n_lmo_pairs; ij++) {
         int pair_domain_size_lmo = lmopair_to_lmos_[ij].size();
@@ -2579,7 +2607,7 @@ void DLPNO::print_lmo_pair_domains() {
 }
 
 void DLPNO::print_pao_pair_domains() {
-    int n_lmo_pairs = lmopair_to_paos_.size();
+    const int n_lmo_pairs = lmopair_to_paos_.size();
     int min_domain_pao = lmopair_to_paos_[0].size(), max_domain_pao = 0, total_domain_pao = 0;
     int min_domain_atom = lmopair_to_paoatoms_[0].size(), max_domain_atom = 0, total_domain_atom = 0;
     for (size_t ij = 0; ij < n_lmo_pairs; ij++) {
