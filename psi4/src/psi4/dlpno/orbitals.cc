@@ -66,7 +66,7 @@ SharedVector dlpno_orbital_energies(const SharedMatrix& C, const SharedMatrix& F
 
 std::string dlpno_orbital_tuple_name(const std::string& prefix, std::initializer_list<int> indices) {
     std::string name = prefix;
-    for (int i : indices) name += "_" + std::to_string(i + 1);
+    for (const int i : indices) name += "_" + std::to_string(i + 1);
     return name;
 }
 
@@ -209,7 +209,7 @@ class DLPNOOrbitalWriter {
 SharedMatrix DLPNO::orbital_coefficients_ao(const std::vector<int>& domain, const SharedMatrix& X) const {
     if (!X || X->nirrep() != 1 || X->nrow() != static_cast<int>(domain.size()))
         throw PSIEXCEPTION("DLPNO orbital export: PAO domain and orbital transformation have different dimensions.");
-    for (int u : domain) {
+    for (const int u : domain) {
         if (u < 0 || u >= C_pao_->ncol())
             throw PSIEXCEPTION("DLPNO orbital export: invalid PAO/SOMO domain index.");
     }

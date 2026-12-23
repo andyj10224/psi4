@@ -113,14 +113,22 @@ def _check_export(root, wfn, kinds, brueckner=False):
     if brueckner:
         C, occ, eps = _read_molden(root / 'Brueckner/brueckner.molden', wfn)
         C = _psi4_coefficients(C, wfn)
-        np.testing.assert_allclose(C, wfn.Ca().np, atol=2.e-12, rtol=0)
-        np.testing.assert_allclose(C, wfn.Cb().np, atol=2.e-12, rtol=0)
+        # Semicanonicalization preserves the DOCC, SOMO and virtual spaces,
+        # but individual columns may rotate or change sign within each block.
+        Fa, Fb = wfn.Fa().np, wfn.Fb().np
+        for first, last, F in ((0, wfn.nbeta(), Fb),
+                               (wfn.nbeta(), wfn.nalpha(), (Fa + Fb) / 2),
+                               (wfn.nalpha(), wfn.nmo(), Fa)):
+            block = C[:, first:last]
+            for coeff in (wfn.Ca().np, wfn.Cb().np):
+                original = coeff[:, first:last]
+                np.testing.assert_allclose(block @ block.T, original @ original.T, atol=2.e-12, rtol=0)
+            np.testing.assert_allclose(block.T @ F @ block, np.diag(eps[first:last]), atol=2.e-10, rtol=0)
+            assert np.all(np.diff(eps[first:last]) >= -2.e-12)
         expected_occ = np.zeros(wfn.nmo())
         expected_occ[:wfn.nalpha()] += 1
         expected_occ[:wfn.nbeta()] += 1
         np.testing.assert_array_equal(occ, expected_occ)
-        np.testing.assert_allclose(eps, np.diag(C.T @ (wfn.Fa().np + wfn.Fb().np) @ C) / 2,
-                                   atol=2.e-10, rtol=0)
         # Compare against Psi4's independent public Molden writer, which sorts
         # orbitals by energy and, for ROHF, writes both spin channels.
         standard = root / 'standard.molden'
@@ -128,7 +136,7 @@ def _check_export(root, wfn, kinds, brueckner=False):
         C_standard, _, _ = _read_molden(standard, wfn)
         C_standard = _psi4_coefficients(C_standard, wfn)
         order = np.argsort(wfn.epsilon_a().np, kind='stable')
-        np.testing.assert_allclose(C_standard[:, :wfn.nmo()], C[:, order], atol=2.e-8, rtol=0)
+        np.testing.assert_allclose(C_standard[:, :wfn.nmo()], wfn.Ca().np[:, order], atol=2.e-8, rtol=0)
     return files
 
 

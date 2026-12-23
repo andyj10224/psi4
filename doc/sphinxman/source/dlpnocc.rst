@@ -996,7 +996,10 @@ it directly in `vibemol <https://vibemol.org/>`_.
 
 Indices in filenames start at **1** and refer to columns of ``LMO/lmo.molden``;
 frozen occupied orbitals are excluded from this indexing. The files preserve
-the solver's column order. Only spaces retained by the final screening and
+the solver's column order for local orbitals. The Brueckner file
+semicanonicalizes the doubly occupied, singly occupied, and virtual
+blocks separately without changing the returned wavefunction. Only
+spaces retained by the final screening and
 truncation are exported, including the weak-pair spaces still stored by the
 solver. No spaces are constructed for screened-out tuples just for plotting.
 For ROHF, PNO/TNO files include the appended SOMOs used as beta virtuals;
@@ -1007,9 +1010,11 @@ These are the semicanonical orbital sets used by the calculation, after
 natural-orbital truncation. Their Molden ``Occup`` entries are zero placeholders,
 **not** natural occupation numbers. LMO and Brueckner files instead use spatial
 occupations 2, 1, or 0, with one ``Alpha`` record per spatial orbital. ``Ene``
-entries contain semicanonical energies (PNOs and RHF TNOs/QNOs), or diagonal
-Fock expectations (LMOs, Brueckner MOs, and ROHF TNOs). The latter use the
-spin-averaged Fock matrix for open shells. Thus, the local-space files describe
+entries contain semicanonical energies for PNOs, RHF TNOs/QNOs, and
+Brueckner MOs. The Brueckner blocks use :math:`F^\beta`,
+:math:`(F^\alpha + F^\beta)/2`, and :math:`F^\alpha`, respectively.
+LMOs and ROHF TNOs use diagonal expectations of the spin-averaged Fock
+matrix. Thus, the local-space files describe
 orbitals for visualization, not a density matrix or a restart wavefunction.
 
 The first export uses ``dlpno_info`` in the current working directory. If that
