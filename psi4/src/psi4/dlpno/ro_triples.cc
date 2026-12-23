@@ -363,26 +363,9 @@ void RO_DLPNOCCSD_T::ro_triples_sparsity(bool prescreening) {
     const double mkn_cutoff = options_.get_double(prescreening ? "T_CUT_MKN_TRIPLES_PRE" : "T_CUT_MKN_TRIPLES");
     const double doi_cutoff = options_.get_double(prescreening ? "T_CUT_DO_TRIPLES_PRE" : "T_CUT_DO_TRIPLES");
 
+    if (prescreening) lmo_populations_ = lmo_populations(true);
     for (int i = 0; i < naocc; ++i) {
-        std::vector<double> mulliken_population(natom, 0.0);
-        auto orbital_density = reference_wavefunction_->S()->clone();
-        for (int mu = 0; mu < nbf; ++mu) {
-            orbital_density->scale_row(0, mu, C_lmo_->get(mu, i));
-            orbital_density->scale_column(0, mu, C_lmo_->get(mu, i));
-        }
-        for (int mu = 0; mu < nbf; ++mu) {
-            const int center_mu = basisset_->function_to_center(mu);
-            const double p_mu_mu = orbital_density->get(mu, mu);
-            for (int nu = 0; nu < nbf; ++nu) {
-                const int center_nu = basisset_->function_to_center(nu);
-                const double p_nu_nu = orbital_density->get(nu, nu);
-                const double denominator = p_mu_mu + p_nu_nu;
-                if (std::fabs(denominator) < 1.0e-16) continue;
-                const double p_mu_nu = orbital_density->get(mu, nu);
-                mulliken_population[center_mu] += p_mu_nu * p_mu_mu / denominator;
-                mulliken_population[center_nu] += p_mu_nu * p_nu_nu / denominator;
-            }
-        }
+        const double* mulliken_population = lmo_populations_->pointer()[i];
         for (int atom = 0; atom < natom; ++atom) {
             if (std::fabs(mulliken_population[atom]) <= mkn_cutoff) continue;
             lmo_to_ribfs[i] = merge_lists(lmo_to_ribfs[i], atom_to_ribf_[atom]);
@@ -407,9 +390,8 @@ void RO_DLPNOCCSD_T::ro_triples_sparsity(bool prescreening) {
         std::tie(i, j, k) = ijk_to_i_j_k_ro_[ijk];
         lmotriplet_to_ribfs_ro_[ijk] = merge_lists(lmo_to_ribfs[i], merge_lists(lmo_to_ribfs[j], lmo_to_ribfs[k]));
         lmotriplet_to_paos_ro_[ijk] = merge_lists(lmo_to_paos[i], merge_lists(lmo_to_paos[j], lmo_to_paos[k]));
-        for (int l = 0; l < naocc; ++l) {
-            if (i_j_to_ij_[i][l] != -1 && i_j_to_ij_[j][l] != -1 && i_j_to_ij_[k][l] != -1)
-                lmotriplet_to_lmos_ro_[ijk].push_back(l);
+        for (int l : lmopair_to_lmos_[i_j_to_ij_[i][j]]) {
+            if (i_j_to_ij_[k][l] != -1) lmotriplet_to_lmos_ro_[ijk].push_back(l);
         }
     }
 

@@ -1371,6 +1371,7 @@ void DLPNO::compute_dipole_ints() {
     }
 
     double T_CUT_DO_PRE = options_.get_double("T_CUT_DO_PRE");
+#pragma omp parallel for schedule(dynamic, 1)
     for (size_t i = 0; i < ndipole_occ; ++i) {
         std::vector<int> pao_inds;
         for (size_t u = 0; u < nbf; u++) {
@@ -1472,7 +1473,40 @@ void DLPNO::compute_dipole_ints() {
 }
 
 
+// Jiang Eqs. 63-64. Scale the smaller AO index first, as in the row/column scaling of S.
+SharedMatrix DLPNO::lmo_populations(bool ro_triples) const {
+    const int nbf = basisset_->nbf(), naocc = nalpha_ - nfrzc();
+    auto populations = std::make_shared<Matrix>(naocc, molecule_->natom());
+    const auto S = reference_wavefunction_->S();
+    std::vector<int> atom(nbf);
+    for (int u = 0; u < nbf; ++u) atom[u] = basisset_->function_to_center(u);
+
+#pragma omp parallel for schedule(static)
+    for (int i = 0; i < naocc; ++i) {
+        std::vector<double> C(nbf), diagonal(nbf);
+        for (int u = 0; u < nbf; ++u) {
+            C[u] = (*C_lmo_)(u, i);
+            diagonal[u] = (*S)(u, u) * C[u] * C[u];
+        }
+        double* pop = populations->pointer()[i];
+        for (int u = 0; u < nbf; ++u) {
+            for (int v = 0; v < nbf; ++v) {
+                const double sum = diagonal[u] + diagonal[v];
+                if (sum == 0.0 || (ro_triples && std::fabs(sum) < 1.e-16)) continue;
+                const double uv = (*S)(u, v) * C[std::min(u, v)] * C[std::max(u, v)];
+                // Preserve the RO triples division order at screening boundaries.
+                pop[atom[u]] += ro_triples ? uv * diagonal[u] / sum : uv * (diagonal[u] / sum);
+                pop[atom[v]] += ro_triples ? uv * diagonal[v] / sum : uv * (diagonal[v] / sum);
+            }
+        }
+    }
+    return populations;
+}
+
 void DLPNO::prep_sparsity(bool initial, bool final) {
+    const double t_cut_clmo = options_.get_double("T_CUT_CLMO");
+    const double t_cut_cpao = options_.get_double("T_CUT_CPAO");
+    const double t_cut_do_ij = options_.get_double("T_CUT_DO_IJ");
     int natom = molecule_->natom();
     int nbf = basisset_->nbf();
     int nshell = basisset_->nshell();
@@ -1503,37 +1537,9 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         lmo_to_ribfs_.resize(naocc);
         lmo_to_riatoms_.resize(naocc);
 
-        for (size_t i = 0; i < naocc; ++i) {
-            // atomic mulliken populations for this orbital
-            std::vector<double> mkn_pop(natom, 0.0);
-
-            auto P_i = reference_wavefunction_->S()->clone();
-
-            for (size_t u = 0; u < nbf; u++) {
-                P_i->scale_row(0, u, C_lmo_->get(u, i));
-                P_i->scale_column(0, u, C_lmo_->get(u, i));
-            }
-
-            for (size_t u = 0; u < nbf; u++) {
-                int centerU = basisset_->function_to_center(u);
-                double p_uu = P_i->get(u, u);
-
-                for (size_t v = 0; v < nbf; v++) {
-                    int centerV = basisset_->function_to_center(v);
-                    double p_vv = P_i->get(v, v);
-
-                    // off-diag pops (p_uv) split between u and v prop to diag pops
-                    double p_uv = P_i->get(u, v);
-                    double p_diag_sum = p_uu + p_vv;
-                    // Symmetry-exact orbitals can have C_ui = C_vi = 0. In that
-                    // case p_uv is also zero and the limiting contribution is
-                    // zero; avoid contaminating the atomic population with 0/0.
-                    if (p_diag_sum == 0.0) continue;
-                    mkn_pop[centerU] += p_uv * (p_uu / p_diag_sum);
-                    mkn_pop[centerV] += p_uv * (p_vv / p_diag_sum);
-                }
-            }
-
+        if (initial) lmo_populations_ = lmo_populations();
+        for (int i = 0; i < naocc; ++i) {
+            const double* mkn_pop = lmo_populations_->pointer()[i];
             // if non-zero mulliken pop on atom, include atom in the LMO's fitting domain
             for (size_t a = 0; a < natom; a++) {
                 if (fabs(mkn_pop[a]) > T_CUT_MKN_) {
@@ -1591,7 +1597,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 
         for (size_t i = 0, ij = 0; i < naocc; i++) {
             for (size_t j = 0; j < naocc; j++) {
-                bool overlap_big = (DOI_ij_->get(i, j) > options_.get_double("T_CUT_DO_IJ"));
+                bool overlap_big = (DOI_ij_->get(i, j) > t_cut_do_ij);
                 bool energy_big = (fabs(dipole_pair_e_bound_->get(i, j)) > T_CUT_PRE_);
 
                 if (overlap_big || energy_big || i == j) {
@@ -1680,7 +1686,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 
     for (int i = 0; i < naocc; ++i) {
         for (int bf_ind = 0; bf_ind < nbf; ++bf_ind) {
-            if (fabs(C_lmo_->get(bf_ind, i)) > options_.get_double("T_CUT_CLMO")) {
+            if (fabs(C_lmo_->get(bf_ind, i)) > t_cut_clmo) {
                 lmo_to_bfs_[i].push_back(bf_ind);
             }
         }
@@ -1695,7 +1701,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 
     for (int u = 0; u < npao; ++u) {
         for (int bf_ind = 0; bf_ind < nbf; ++bf_ind) {
-            if (fabs(C_pao_->get(bf_ind, u)) > options_.get_double("T_CUT_CPAO")) {
+            if (fabs(C_pao_->get(bf_ind, u)) > t_cut_cpao) {
                 pao_to_bfs_[u].push_back(bf_ind);
             }
         } // end bf_ind
@@ -2026,8 +2032,8 @@ void DLPNO::compute_qab() {
     riatom_to_pao_pairs_.resize(natom);
     riatom_to_pao_pairs_dense_.resize(natom);
 
+#pragma omp parallel for schedule(dynamic, 1)
     for (int Qatom = 0; Qatom < natom; ++Qatom) {
-        int npao_Q = riatom_to_paos_ext_[Qatom].size();
         riatom_to_pao_pairs_dense_[Qatom].resize(npao);
 
         for (int u = 0; u < npao; ++u) {
@@ -2039,9 +2045,9 @@ void DLPNO::compute_qab() {
             int u_idx = riatom_to_paos_ext_dense_[Qatom][u];
             if (u_idx == -1) continue;
 
-            for (int v = 0; v < npao; ++v) {
+            for (int v = u; v < npao; ++v) {
                 int v_idx = riatom_to_paos_ext_dense_[Qatom][v];
-                if (v_idx == -1 || u > v) continue;
+                if (v_idx == -1) continue;
 
                 if (u >= nbf || v >= nbf || fabs(DOI_uv_->get(u,v)) > T_CUT_DO_UV) {
                     riatom_to_pao_pairs_[Qatom].push_back(std::make_pair(u,v));
@@ -2171,6 +2177,9 @@ void DLPNO::compute_qab() {
     outfile->Printf("    * PAO/PAO Integral Memory After Screening: %.3f [GiB]\n\n", qab_doubles * pow(2.0, -30) * sizeof(double));
 
     timer_off("(mn|K)->(ab|K)");
+    // Subsequent gathers use the dense address tables only.
+    riatom_to_pao_pairs_.clear();
+    DOI_uv_.reset();
 }
 
 void DLPNO::compute_metric() {
