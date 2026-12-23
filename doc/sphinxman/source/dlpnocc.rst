@@ -713,20 +713,36 @@ After transforming the first and third virtual indices, each fixed
 :math:`X_{bJ}`. This gives :math:`T^{abc}` directly and avoids two
 permutations of the full tensor.
 
-**Closed-shell iterative triples.** The occupied Fock terms in Jiang
-Eq. 111 couple triplets differing by one occupied index. Assigning
-:math:`(i,j,k)` to group :math:`(i+j+k) \bmod n_{\rm occ}` separates
-every such pair, since :math:`0 < |l-k| < n_{\rm occ}` for a replacement
-:math:`k \to l`. Here :math:`n_{\rm occ}` counts active occupied orbitals.
-The group is invariant under permutations of the triplet. Threads apply
-Eq. 112 in place within each group, finishing all its updates before
-the next group starts. This fixes the order of coupled updates for
-both memory and disk storage without a second copy of the amplitudes.
+**In-place iterative (T) and (Q).** The occupied Fock terms in Jiang
+Eq. 111, their spin-resolved counterparts, and the quadruples terms in
+Algorithm 5, Eq. (62), couple blocks differing by one occupied index.
+Assign each triplet or quadruplet a color
+
+.. math::
+
+   c_{ijk} = (i+j+k) \bmod n_{\rm occ}, \qquad
+   c_{ijkl} = (i+j+k+l) \bmod n_{\rm occ}.
+
+Here :math:`n_{\rm occ}` counts active occupied orbitals (active
+:math:`\alpha` orbitals for ROHF). Permuting indices preserves the color,
+whereas replacing :math:`k \to m` changes it since
+:math:`0 < |m-k| < n_{\rm occ}`. The ROHF virtual Fock terms act within
+each spin block. Threads can therefore update all blocks of one color
+in place, completing Jiang Eq. 112 or the corresponding ROHF or (Q)
+update before starting the next color.
+
+This block Gauss--Seidel sweep stores one set of amplitudes in memory
+or on disk. It saves one TNO cube per active ROHF spin triplet and one
+rank-four QNO tensor per quadruplet compared with a two-generation
+Jacobi sweep. The coupled CCSDTQ iterations use the resulting (Q) guess
+and retain their own update scheme.
 
 The optional domain and density caches use bounded fractions of the
 memory setting and fall back to local construction. Different contraction
-orders can affect the last digits. For comparisons of iterative triples,
-use one thread and set ``T_CUT_ITER = 0`` to disable triplet freezing.
+orders can affect the last digits. The sweep order can also affect which
+blocks freeze at each iteration. To compare with Jacobi iterations, use
+one thread and disable freezing with ``T_CUT_ITER = 0`` for (T) and
+``T_CUT_ITER_Q = 0`` for (Q). Converge both energy and residuals tightly.
 
 Open-Shell References and UHF-to-QRO Transformation
 ----------------------------------------------------
@@ -773,9 +789,9 @@ for TNO construction are cached within a bounded part of the memory budget.
 With ``DLPNO_TOGGLE_MEMORY true``, triples memory estimates include resident
 orbital/amplitude data and initialization workspace; initialization may use
 fewer threads when its larger per-worker buffers would exceed the budget.
-Automatic disk selection spills W/V first, then next-T, then current-T.
-Disk-backed current/next amplitudes use alternating storage slots while
-preserving Jacobi updates, including triplets skipped by ``T_CUT_ITER``.
+Automatic disk selection moves W and V to disk first, followed by T
+if necessary. Each active spin triplet keeps a single amplitude record.
+Triplets skipped by ``T_CUT_ITER`` retain their last amplitudes.
 The ``DLPNO-ROCCSD: Compute R2``, ``RO TNO Transform``, ``RO LCCSD(T0)``, and
 ``RO LCCSD(T) Iterations`` timers distinguish the principal correlation stages.
 

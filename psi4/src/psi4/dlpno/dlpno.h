@@ -999,14 +999,7 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     std::vector<bool> is_strong_triplet_ro_;
 
     bool write_intermediates_ro_ = false;
-    // Keep the immutable current Jacobi generation independent from the
-    // storage selected for the generation under construction.  This allows
-    // current T amplitudes to remain in memory while next T is streamed to
-    // disk, avoiding repeated disk reads of Fock-coupled neighbors.
     bool write_amplitudes_ro_ = false;
-    bool write_next_amplitudes_ro_ = false;
-    // Per-block disk slot: skipped triplets keep their own current generation.
-    std::array<std::vector<char>, 4> t_disk_generation_ro_;
 
     std::array<double, 4> de_lccsd_t_screened_spin_ro_{};
     double de_lccsd_t_screened_ro_ = 0.0;
@@ -1021,7 +1014,7 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     void ro_estimate_memory();
     size_t ro_triples_fixed_memory() const;
     size_t ro_triples_init_workspace(bool correct_tno = false) const;
-    std::string ro_t_amplitude_name(TripleSpinCase spin, int index, bool next = false) const;
+    std::string ro_t_amplitude_name(TripleSpinCase spin, int index) const;
 
     double compute_ro_lccsd_t0(bool save_memory = false, std::array<double, 4>* de_tno_spin = nullptr,
                                size_t tno_cache_words = 0);

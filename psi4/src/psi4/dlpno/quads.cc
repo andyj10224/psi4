@@ -849,9 +849,8 @@ void DLPNOCCSDT_Q::estimate_memory() {
     size_t qno_basis_memory = 0;
     size_t energy_intermediate_memory = 0;
     size_t quadruples_tensor_memory = 0;
-    size_t jacobi_next_bank_memory = 0;
     size_t gamma_workspace_per_thread = 0;
-    size_t iteration_workspace_per_thread = 0;
+    size_t in_core_workspace = 0, disk_workspace = 0;
 
     size_t max_nqno = 0;
     for (const int nqno : n_qno_) max_nqno = std::max(max_nqno, static_cast<size_t>(nqno));
@@ -883,7 +882,6 @@ void DLPNOCCSDT_Q::estimate_memory() {
             4 * nqno3 + 16 * nqno * nlmo + 20 * nqno2;
         energy_intermediate_memory += energy_intermediates;
         quadruples_tensor_memory += 2 * nqno4;  // Gamma and T4
-        jacobi_next_bank_memory += nqno4;
 
         // Conservative peak for one Algorithm 2 task.  The four Gamma families
         // are now constructed and released sequentially, so use their maximum
@@ -912,11 +910,9 @@ void DLPNOCCSDT_Q::estimate_memory() {
                          std::max(gamma_contraction_workspace,
                                   energy_contraction_workspace));
 
-        // Algorithm 5 holds a mutable T4 copy and a residual in the target QNO
-        // space.  A coupled amplitude in the largest source QNO space remains
-        // live while matmul_4d_permuted() ping-pongs two mixed-dimension rank-4
-        // buffers.  This is the actual lexical lifetime of the refactored four
-        // GEMMs, rather than a fixed multiple of max(nqno^4).
+        // Algorithm 5 updates T4 in place. Only the disk path loads the target
+        // and neighboring T4 blocks into scratch. Both paths need the residual
+        // and two mixed-dimension rank-4 buffers for matmul_4d_permuted().
         const size_t old_dim = max_nqno;
         const size_t new_dim = nqno;
         const size_t old2 = old_dim * old_dim;
@@ -933,16 +929,10 @@ void DLPNOCCSDT_Q::estimate_memory() {
              2 * old_dim * new3,
              old_dim * new3 + new4,
              2 * new4});
-        const size_t transformed_neighbor_workspace =
-            old4 + old_dim * new_dim + transform_buffers;
-        const size_t residual_workspace =
-            2 * nqno4 + transformed_neighbor_workspace;
-        const size_t disk_load_workspace =
-            write_quadruples_intermediates_ ? energy_intermediates + 2 * nqno4 : 0;
-        iteration_workspace_per_thread =
-            std::max(iteration_workspace_per_thread,
-                     std::max(residual_workspace,
-                              energy_contraction_workspace + disk_load_workspace));
+        const size_t residual_workspace = nqno4 + old_dim * new_dim + transform_buffers;
+        in_core_workspace = std::max({in_core_workspace, residual_workspace, energy_contraction_workspace});
+        disk_workspace = std::max({disk_workspace, residual_workspace + nqno4 + old4,
+                                   energy_contraction_workspace + energy_intermediates + nqno4});
     }
 
     // Standalone CCSDT(Q) releases the CCSD/CCSDT residual intermediates before this stage.
@@ -982,10 +972,8 @@ void DLPNOCCSDT_Q::estimate_memory() {
         const size_t resident_memory =
             retained_lower_rank_memory + qno_basis_memory + disk_eligible_resident;
         const size_t build_peak = resident_memory + nthreads * gamma_workspace_per_thread;
-        const size_t in_core_next_generation =
-            write_quadruples_intermediates_ ? 0 : jacobi_next_bank_memory;
-        const size_t iteration_peak = resident_memory + in_core_next_generation +
-                                      nthreads * iteration_workspace_per_thread;
+        const size_t iteration_workspace_per_thread = write_quadruples_intermediates_ ? disk_workspace : in_core_workspace;
+        const size_t iteration_peak = resident_memory + nthreads * iteration_workspace_per_thread;
         outfile->Printf("\n  ==> %s <==\n\n", title);
         print_memory_line(
             algorithm_ == DLPNOMethod::CCSDTQ
@@ -997,8 +985,6 @@ void DLPNOCCSDT_Q::estimate_memory() {
                           write_quadruples_intermediates_ ? 0 : energy_intermediate_memory);
         print_memory_line("In-core Gamma and T4 tensors",
                           write_quadruples_intermediates_ ? 0 : quadruples_tensor_memory);
-        print_memory_line("In-core Jacobi next-T4 generation",
-                          write_quadruples_intermediates_ ? 0 : jacobi_next_bank_memory);
         print_memory_line("Algorithm 2 workspace per thread (" + std::to_string(nthreads) + ")",
                           gamma_workspace_per_thread);
         print_memory_line("Algorithm 5 workspace per thread (" + std::to_string(nthreads) + ")",
@@ -1015,42 +1001,6 @@ void DLPNOCCSDT_Q::estimate_memory() {
             "    Switching Gamma, T4, and reusable iterative-(Q) energy intermediates to disk...\n");
         write_quadruples_intermediates_ = true;
 
-        // The disk-backed iteration workspace includes one loaded bundle per active thread.
-        iteration_workspace_per_thread = 0;
-        for (size_t ijkl = 0; ijkl < n_lmo_quadruplets; ++ijkl) {
-            const size_t nlmo = lmoquadruplet_to_lmos_[ijkl].size();
-            const size_t nqno = n_qno_[ijkl];
-            const size_t nqno2 = nqno * nqno;
-            const size_t nqno3 = nqno2 * nqno;
-            const size_t nqno4 = nqno2 * nqno2;
-            const size_t energy_intermediates =
-                4 * nqno3 + 16 * nqno * nlmo + 20 * nqno2;
-            const size_t energy_contraction_workspace = std::max(
-                2 * nlmo * nqno3 + 5 * nqno4 + 8 * nlmo * nqno + 8 * nqno3 + 4 * nqno2,
-                fock_energy_workspace(nqno, lmoquadruplet_to_paos_[ijkl].size(), max_ntno, max_triplet_npao));
-            const size_t old_dim = max_nqno;
-            const size_t new_dim = nqno;
-            const size_t old2 = old_dim * old_dim;
-            const size_t old3 = old2 * old_dim;
-            const size_t old4 = old2 * old2;
-            const size_t new2 = new_dim * new_dim;
-            const size_t new3 = new2 * new_dim;
-            const size_t new4 = new2 * new2;
-            const size_t transform_buffers = std::max(
-                {2 * old3 * new_dim,
-                 old3 * new_dim + old2 * new2,
-                 2 * old2 * new2,
-                 old2 * new2 + old_dim * new3,
-                 2 * old_dim * new3,
-                 old_dim * new3 + new4,
-                 2 * new4});
-            const size_t residual_workspace =
-                2 * nqno4 + old4 + old_dim * new_dim + transform_buffers;
-            iteration_workspace_per_thread =
-                std::max(iteration_workspace_per_thread,
-                         std::max(residual_workspace,
-                                  energy_contraction_workspace + energy_intermediates + nqno4));
-        }
         title = "Updated DLPNO-CCSDT(Q) Memory Requirements";
     }
 
@@ -2077,18 +2027,19 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
     double e_curr = 0.0, e_prev = 0.0;
     bool e_converged = false, r_converged = false;
 
-    double f_cut = options_.get_double("F_CUT_Q");
+    const double f_cut = options_.get_double("F_CUT_Q");
     const double t_cut_iter = options_.get_double("T_CUT_ITER_Q");
 
     std::vector<double> e_ijkl_old(n_lmo_quadruplets, 0.0);
 
-    // Algorithm 5 is a Jacobi iteration: every off-diagonal Fock coupling in
-    // iteration n must read the same immutable T4 generation.  Keep distinct
-    // record labels for the disk-backed path and a second tensor bank for the
-    // in-core path.  The generations are swapped only after the OpenMP update
-    // loop has completed.
-    std::string current_t4_label = "T4";
-    std::string next_t4_label = "T4 Jacobi Next";
+    // Algorithm 5, Eq. (62): every off-diagonal Fock term replaces one
+    // occupied index. Permutations preserve the color, so coupled T4 blocks
+    // always have different colors. Keep the QNO size ordering within each color.
+    SparseMap quadruplets_by_color(naocc);
+    for (const int ijkl : sorted_quadruplets_) {
+        const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
+        quadruplets_by_color[(i + j + k + l) % naocc].push_back(ijkl);
+    }
 
     while (!(e_converged && r_converged)) {
         // RMS residual for each LMO quadruplet, used to assess convergence.
@@ -2096,132 +2047,106 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
 
         std::time_t time_start = std::time(nullptr);
 
-        std::vector<Tensor<double, 4>> next_t4_bank;
-        if (!write_quadruples_intermediates_) next_t4_bank.resize(n_lmo_quadruplets);
+#pragma omp parallel
+        {
+            for (const auto& quadruplets : quadruplets_by_color) {
+                // Finish all writes, including PSIO records, before the next color.
+#pragma omp for schedule(dynamic, 1)
+                for (int rank = 0; rank < static_cast<int>(quadruplets.size()); ++rank) {
+                    const int ijkl = quadruplets[rank];
+                    if (std::fabs(e_ijkl_[ijkl] - e_ijkl_old[ijkl]) < std::fabs(e_ijkl_old[ijkl] * t_cut_iter))
+                        continue;
 
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
-            int ijkl = sorted_quadruplets_[ijkl_sorted];
-            const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
+                    const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
+                    const int nqno_ijkl = n_qno_[ijkl];
 
-            const int nqno_ijkl = n_qno_[ijkl];
-            if (std::fabs(e_ijkl_[ijkl] - e_ijkl_old[ijkl]) <
-                std::fabs(e_ijkl_old[ijkl] * t_cut_iter)) {
-                // A skipped quadruplet is unchanged, but it must still be
-                // present in the complete next Jacobi generation.
-                if (write_quadruples_intermediates_) {
-                    auto T_ijkl = load_quadruples_tensor(current_t4_label, ijkl);
-                    save_quadruples_tensor(T_ijkl, next_t4_label, ijkl);
-                } else {
-                    next_t4_bank[ijkl] = T_iajbkcld_[ijkl];
+                    // S integrals
+                    std::vector<int> quadruplet_ext_domain;
+                    for (int m = 0; m < naocc; ++m) {
+                        const int ijkm = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(i, j, k, m, naocc));
+                        const int ijml = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(i, j, m, l, naocc));
+                        const int imkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(i, m, k, l, naocc));
+                        const int mjkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, j, k, l, naocc));
+
+                        if (l != m && ijkm != -1 && std::fabs((*F_lmo_)(l, m)) >= f_cut) {
+                            quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[ijkm]);
+                        }
+
+                        if (k != m && ijml != -1 && std::fabs((*F_lmo_)(k, m)) >= f_cut) {
+                            quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[ijml]);
+                        }
+
+                        if (j != m && imkl != -1 && std::fabs((*F_lmo_)(j, m)) >= f_cut) {
+                            quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[imkl]);
+                        }
+
+                        if (i != m && mjkl != -1 && std::fabs((*F_lmo_)(i, m)) >= f_cut) {
+                            quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[mjkl]);
+                        }
+                    }
+                    auto S_ijkl = submatrix_rows_and_cols(*S_pao_, quadruplet_ext_domain, lmoquadruplet_to_paos_[ijkl]);
+                    S_ijkl = linalg::doublet(S_ijkl, X_qno_[ijkl], false, false);
+
+                    // Algorithm 5 implements canonical Eqs. (23)-(24). Keep only the current
+                    // source and amplitude in a thread when the persistent tensors are on disk.
+                    Tensor<double, 4> R_ijkl =
+                        write_quadruples_intermediates_ ? load_quadruples_tensor("Gamma", ijkl) : gamma_ijkl_[ijkl];
+                    Tensor<double, 4> T_ijkl_disk;
+                    if (write_quadruples_intermediates_) T_ijkl_disk = load_quadruples_tensor("T4", ijkl);
+                    auto& T_ijkl = write_quadruples_intermediates_ ? T_ijkl_disk : T_iajbkcld_[ijkl];
+
+                    for (int a_ijkl = 0; a_ijkl < nqno_ijkl; ++a_ijkl) {
+                        for (int b_ijkl = 0; b_ijkl < nqno_ijkl; ++b_ijkl) {
+                            for (int c_ijkl = 0; c_ijkl < nqno_ijkl; ++c_ijkl) {
+                                for (int d_ijkl = 0; d_ijkl < nqno_ijkl; ++d_ijkl) {
+                                    (R_ijkl)(a_ijkl, b_ijkl, c_ijkl, d_ijkl) += T_ijkl(a_ijkl, b_ijkl, c_ijkl, d_ijkl) *
+                                        ((*e_qno_[ijkl])(a_ijkl) + (*e_qno_[ijkl])(b_ijkl) + (*e_qno_[ijkl])(c_ijkl) + (*e_qno_[ijkl])(d_ijkl)
+                                            - (*F_lmo_)(i, i) - (*F_lmo_)(j, j) - (*F_lmo_)(k, k) - (*F_lmo_)(l, l));
+                                } // end d_ijkl
+                            } // end c_ijkl
+                        } // end b_ijkl
+                    } // end a_ijkl
+
+                    for (int m = 0; m < naocc; ++m) {
+                        // -F_lm T_ijkm - F_km T_ijml - F_jm T_imkl - F_im T_mjkl
+                        for (int p = 3; p >= 0; --p) {
+                            std::array<int, 4> occ = {i, j, k, l};
+                            const int ip = occ[p];
+                            if (ip == m || std::fabs((*F_lmo_)(ip, m)) < f_cut) continue;
+                            occ[p] = m;
+                            const auto& [u, v, w, x] = occ;
+                            const int uvwx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(u, v, w, x, naocc));
+                            if (uvwx == -1) continue;
+                            auto paos_uvwx = index_list(quadruplet_ext_domain, lmoquadruplet_to_paos_[uvwx]);
+                            SharedMatrix S_ijkl_uvwx =
+                                linalg::doublet(submatrix_rows(*S_ijkl, paos_uvwx), X_qno_[uvwx], true, false);
+                            // A neighboring color is read-only throughout this step.
+                            Tensor<double, 4> T_disk;
+                            if (write_quadruples_intermediates_) T_disk = load_quadruples_tensor("T4", uvwx);
+                            const auto& T_uvwx = write_quadruples_intermediates_ ? T_disk : T_iajbkcld_[uvwx];
+                            auto T_ijkl_uvwx = matmul_4d_permuted(T_uvwx, S_ijkl_uvwx, n_qno_[uvwx], nqno_ijkl, u, v, w, x);
+                            T_ijkl_uvwx *= (*F_lmo_)(ip, m);
+                            R_ijkl -= T_ijkl_uvwx;
+                        }
+                    }
+
+                    // => Update T4 Amplitudes <= //
+                    for (int a_ijkl = 0; a_ijkl < nqno_ijkl; ++a_ijkl) {
+                        for (int b_ijkl = 0; b_ijkl < nqno_ijkl; ++b_ijkl) {
+                            for (int c_ijkl = 0; c_ijkl < nqno_ijkl; ++c_ijkl) {
+                                for (int d_ijkl = 0; d_ijkl < nqno_ijkl; ++d_ijkl) {
+                                    T_ijkl(a_ijkl, b_ijkl, c_ijkl, d_ijkl) -= R_ijkl(a_ijkl, b_ijkl, c_ijkl, d_ijkl) /
+                                        ((*e_qno_[ijkl])(a_ijkl) + (*e_qno_[ijkl])(b_ijkl) + (*e_qno_[ijkl])(c_ijkl) + (*e_qno_[ijkl])(d_ijkl)
+                                            - (*F_lmo_)(i, i) - (*F_lmo_)(j, j) - (*F_lmo_)(k, k) - (*F_lmo_)(l, l));
+                                } // end d_ijkl
+                            } // end c_ijkl
+                        } // end b_ijkl
+                    } // end a_ijkl
+
+                    if (write_quadruples_intermediates_) save_quadruples_tensor(T_ijkl, "T4", ijkl);
+                    R_iajbkcld_rms[ijkl] = std::sqrt(linear_algebra::dot(R_ijkl, R_ijkl)) / (nqno_ijkl * nqno_ijkl);
                 }
-                continue;
             }
-
-            // S integrals
-            std::vector<int> quadruplet_ext_domain;
-            for (int m = 0; m < naocc; ++m) {
-                const int ijkm = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(i, j, k, m, naocc));
-                const int ijml = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(i, j, m, l, naocc));
-                const int imkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(i, m, k, l, naocc));
-                const int mjkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, j, k, l, naocc));
-
-                if (l != m && ijkm != -1 && std::fabs((*F_lmo_)(l, m)) >= f_cut) {
-                    quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[ijkm]);
-                }
-
-                if (k != m && ijml != -1 && std::fabs((*F_lmo_)(k, m)) >= f_cut) {
-                    quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[ijml]);
-                }
-
-                if (j != m && imkl != -1 && std::fabs((*F_lmo_)(j, m)) >= f_cut) {
-                    quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[imkl]);
-                }
-
-                if (i != m && mjkl != -1 && std::fabs((*F_lmo_)(i, m)) >= f_cut) {
-                    quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[mjkl]);
-                }
-            }
-            auto S_ijkl = submatrix_rows_and_cols(*S_pao_, quadruplet_ext_domain, lmoquadruplet_to_paos_[ijkl]);
-            S_ijkl = linalg::doublet(S_ijkl, X_qno_[ijkl], false, false);
-
-            // Algorithm 5 implements canonical Eqs. (23)-(24). Keep only the current
-            // source and amplitude in a thread when the persistent tensors are on disk.
-            Tensor<double, 4> gamma_ijkl = write_quadruples_intermediates_
-                                                   ? load_quadruples_tensor("Gamma", ijkl)
-                                                   : gamma_ijkl_[ijkl];
-            Tensor<double, 4> T_ijkl = write_quadruples_intermediates_
-                                               ? load_quadruples_tensor(current_t4_label, ijkl)
-                                               : T_iajbkcld_[ijkl];
-            // Gamma is consumed exactly once in this task.  Move its storage
-            // into the residual instead of retaining a second nqno^4 copy.
-            Tensor<double, 4> R_ijkl = std::move(gamma_ijkl);
-
-            for (int a_ijkl = 0; a_ijkl < nqno_ijkl; ++a_ijkl) {
-                for (int b_ijkl = 0; b_ijkl < nqno_ijkl; ++b_ijkl) {
-                    for (int c_ijkl = 0; c_ijkl < nqno_ijkl; ++c_ijkl) {
-                        for (int d_ijkl = 0; d_ijkl < nqno_ijkl; ++d_ijkl) {
-                            (R_ijkl)(a_ijkl, b_ijkl, c_ijkl, d_ijkl) += T_ijkl(a_ijkl, b_ijkl, c_ijkl, d_ijkl) *
-                                ((*e_qno_[ijkl])(a_ijkl) + (*e_qno_[ijkl])(b_ijkl) + (*e_qno_[ijkl])(c_ijkl) + (*e_qno_[ijkl])(d_ijkl) 
-                                    - (*F_lmo_)(i, i) - (*F_lmo_)(j, j) - (*F_lmo_)(k, k) - (*F_lmo_)(l, l));
-                        } // end d_ijkl
-                    } // end c_ijkl
-                } // end b_ijkl
-            } // end a_ijkl
-
-            for (int m = 0; m < naocc; ++m) {
-                // -F_lm T_ijkm - F_km T_ijml - F_jm T_imkl - F_im T_mjkl
-                for (int p = 3; p >= 0; --p) {
-                    std::array<int, 4> occ = {i, j, k, l};
-                    const int ip = occ[p];
-                    if (ip == m || std::fabs((*F_lmo_)(ip, m)) < f_cut) continue;
-                    occ[p] = m;
-                    const auto& [u, v, w, x] = occ;
-                    const int uvwx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(u, v, w, x, naocc));
-                    if (uvwx == -1) continue;
-                    auto paos_uvwx = index_list(quadruplet_ext_domain, lmoquadruplet_to_paos_[uvwx]);
-                    SharedMatrix S_ijkl_uvwx =
-                        linalg::doublet(submatrix_rows(*S_ijkl, paos_uvwx), X_qno_[uvwx], true, false);
-                    // The current Jacobi generation is immutable. Read the in-core T4 by reference.
-                    Tensor<double, 4> T_disk;
-                    if (write_quadruples_intermediates_) T_disk = load_quadruples_tensor(current_t4_label, uvwx);
-                    const auto& T_uvwx = write_quadruples_intermediates_ ? T_disk : T_iajbkcld_[uvwx];
-                    auto T_ijkl_uvwx = matmul_4d_permuted(T_uvwx, S_ijkl_uvwx, n_qno_[uvwx], nqno_ijkl, u, v, w, x);
-                    T_ijkl_uvwx *= (*F_lmo_)(ip, m);
-                    R_ijkl -= T_ijkl_uvwx;
-                }
-            }
-
-            // => Update T4 Amplitudes <= //
-            for (int a_ijkl = 0; a_ijkl < nqno_ijkl; ++a_ijkl) {
-                for (int b_ijkl = 0; b_ijkl < nqno_ijkl; ++b_ijkl) {
-                    for (int c_ijkl = 0; c_ijkl < nqno_ijkl; ++c_ijkl) {
-                        for (int d_ijkl = 0; d_ijkl < nqno_ijkl; ++d_ijkl) {
-                            T_ijkl(a_ijkl, b_ijkl, c_ijkl, d_ijkl) -= R_ijkl(a_ijkl, b_ijkl, c_ijkl, d_ijkl) /
-                                ((*e_qno_[ijkl])(a_ijkl) + (*e_qno_[ijkl])(b_ijkl) + (*e_qno_[ijkl])(c_ijkl) + (*e_qno_[ijkl])(d_ijkl) 
-                                    - (*F_lmo_)(i, i) - (*F_lmo_)(j, j) - (*F_lmo_)(k, k) - (*F_lmo_)(l, l));
-                        } // end d_ijkl
-                    } // end c_ijkl
-                } // end b_ijkl
-            } // end a_ijkl
-
-            if (write_quadruples_intermediates_) {
-                save_quadruples_tensor(T_ijkl, next_t4_label, ijkl);
-            } else {
-                next_t4_bank[ijkl] = std::move(T_ijkl);
-            }
-            
-            R_iajbkcld_rms[ijkl] = std::sqrt(linear_algebra::dot(R_ijkl, R_ijkl)) / (nqno_ijkl * nqno_ijkl);
-        }
-
-        if (write_quadruples_intermediates_) {
-            std::swap(current_t4_label, next_t4_label);
-        } else {
-            T_iajbkcld_.swap(next_t4_bank);
-            // Destroy the old generation before the energy pass so the second
-            // persistent bank contributes only to the Jacobi-update peak.
-            next_t4_bank.clear();
-            next_t4_bank.shrink_to_fit();
         }
 
         // evaluate convergence
@@ -2236,7 +2161,7 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
             int ijkl = sorted_quadruplets_[ijkl_sorted];
             double e_ijkl = 0.0;
             if (write_quadruples_intermediates_) {
-                auto T_ijkl = load_quadruples_tensor(current_t4_label, ijkl);
+                auto T_ijkl = load_quadruples_tensor("T4", ijkl);
                 auto energy_intermediates = load_quadruplet_energy_intermediates(ijkl);
                 e_ijkl = compute_quadruplet_energy(ijkl, T_ijkl, energy_intermediates);
             } else {
@@ -2261,17 +2186,6 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
 
         if (iteration > max_iteration) {
             throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
-        }
-    }
-
-    // The rest of the implementation uses the canonical "T4" record name.
-    // If the converged disk generation occupies the alternate label, publish
-    // it back under that stable name before returning.
-    if (write_quadruples_intermediates_ && current_t4_label != "T4") {
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int ijkl = 0; ijkl < n_lmo_quadruplets; ++ijkl) {
-            auto T_ijkl = load_quadruples_tensor(current_t4_label, ijkl);
-            save_quadruples_tensor(T_ijkl, "T4", ijkl);
         }
     }
 

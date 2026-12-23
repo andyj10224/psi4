@@ -105,19 +105,20 @@ def test_tno_pair_span_disk(reference, geometry, triples, delta, tno_run):
     assert w.variable("DLPNO TNO TRUNCATION ERROR") == pytest.approx(delta, abs=1.e-10)
 
 
-def test_iterative_triples_threads():
+@pytest.mark.parametrize("reference,first_monomer", [
+    ("rhf", "0 1\nO 0 0 0\nH 0.96 0 0\nH -0.242 0.93 0"),
+    ("rohf", "0 2\nO 0 0 0\nH -0.242 0.93 0"),
+], ids=["water-water", "oh-water"])
+def test_iterative_triples_threads(reference, first_monomer):
     # Hold the SCF orbitals fixed and disable triplet freezing to isolate the
     # in-place Fock couplings in Jiang Eqs. 111-112.
-    mol = psi4.geometry("""0 1
-        O  0.00  0.00  0.00
-        H  0.96  0.00  0.00
-        H -0.242 0.93  0.00
+    mol = psi4.geometry(first_monomer + """
         O  2.90  0.20  0.00
         H  3.25  0.30  0.90
         H  3.24  0.90 -0.55
         symmetry c1
     """)
-    psi4.set_options(dict(basis="6-31g", reference="rhf", freeze_core=True, scf_type="df",
+    psi4.set_options(dict(basis="6-31g", reference=reference, freeze_core=True, scf_type="df",
                           t_cut_iter=0.0, t_cut_tno=1.e-7, t_cut_tno_strong_scale=1.0,
                           t_cut_tno_weak_scale=1.0, e_convergence=1.e-8,
                           r_convergence=1.e-8, d_convergence=1.e-9))
