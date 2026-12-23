@@ -1075,8 +1075,7 @@ The same option works with ``dlpno-bccdt`` after orbital convergence.
 The initial (T) calculation remains an ordinary right-hand calculation.
 All three left ranks are active even on Brueckner orbitals.
 The returned energy is the right-hand CCSDT energy.
-The CCSDT solver does not provide a density matrix or a Lambda-based
-quadruples correction.
+The CCSDT solver does not provide a density matrix.
 
 Extend the fixed-domain CCSD Lagrangian [Toth:2026:7667]_ with the
 triples terms of [Jiang:2025:2386]_, Eqs. 80, 87--90 and 99--110.
@@ -1121,6 +1120,66 @@ The largest block RMS at each rank is available as
 The change in ``DLPNO CCSDT LAMBDA PSEUDOENERGY`` must also satisfy
 |dlpno__e_convergence|. This diagnostic is excluded from the total energy.
 
+**Asymmetric perturbative quadruples**
+
+Use ``energy('dlpno-ccsdt(q)_l')`` or ``energy('dlpno-bccdt(q)_l')``
+with RHF or ROHF. These names request the coupled CCSDT Lambda solve
+automatically. The BCCDT variant first converges its orbitals and then
+solves all three left ranks once. The corresponding ``(q0)_l`` names select
+semicanonical quadruples. Ordinary ``(q)`` and ``(q0)`` retain their
+right-amplitude energy contractions.
+
+D. A. Matthews, *Non-orthogonal Spin-adaptation and Application to Coupled
+Cluster up to Quadruple Excitations* (UT Austin, 2014), Sec. 3.3,
+Eqs. (3.61)--(3.68), gives the two moments. Retaining the converged
+left state in Eq. (3.61) gives
+
+.. math::
+
+   \begin{aligned}
+   \Gamma_4 &= Q_4 [ V (T_3 + \tfrac12 T_2^2) ]_C |0\rangle, \\
+   F_4 T_4^{(C)} &= -\Gamma_4, \\
+   \Delta E_{(Q)_\Lambda} &=
+       \langle 0| [\Lambda_2 V + \Lambda_3 (F_{ov}+V)] T_4^{(C)} |0\rangle .
+   \end{aligned}
+
+Here :math:`F_4` is the virtual-minus-occupied Fock operator in the retained
+quadruples space. The diagonal approximation gives :math:`(Q0)_\Lambda`.
+The iterative correction includes the same local Fock couplings as (Q).
+The :math:`F_{ov}` term uses the bare occupied--virtual block, also on
+Brueckner orbitals. A one- or two-body operator cannot connect a quadruple
+directly to a single. Thus :math:`\Lambda_1` enters through the coupled
+solve only.
+
+The right amplitudes build the QNOs and :math:`\Gamma_4`. The energy
+uses the existing (Q) contractions with different inputs. For RHF,
+replace :math:`2T_2-T_2^t` by :math:`\Lambda_2/2`. For each sorted
+occupied triplet the solver stores a dual :math:`L_{ijk}`. The input
+to the spin-summed energy contractions is
+
+.. math::
+
+   \ell_{ijk} = \tfrac12 S_3^+
+   (1 + \delta_{ij} P_{ab} + \delta_{jk} P_{bc}) L_{ijk}, \qquad
+   S_3^+ = \tfrac14 I - \tfrac1{12}(P_{abc}+P_{acb}).
+
+The last two permutations are three-cycles. Summing equivalent columns
+removes the antisymmetric part of the dual for a repeated occupied index.
+For ROHF, the AA, AB and BB doubles enter directly. Multiply the stored
+AAA and BBB triples by six and AAB and BBA by two to undo the included
+virtual permutation factors. The five spatial quadruples templates retain
+their usual spin restrictions. Both implementations keep one extra triples
+tensor per active block and reuse the existing projected doubles cache.
+There is no left quadruples tensor.
+
+Screening and the strong/weak classification use the asymmetric energies.
+Add the screened contribution to the tight surviving (Q0) energy, then add
+the difference between iterative and semicanonical energies evaluated in
+the same iteration domains. With Schur Level I the external pair component
+remains at MP2 level. The correction is reported as ``(Q)_L CORRECTION ENERGY``
+or ``(Q0)_L CORRECTION ENERGY``. Add it once to ``CCSDT TOTAL ENERGY`` in
+the same orbitals to reproduce ``CURRENT ENERGY``.
+
 **Brueckner orbital references**
 
 The orbital reference is selected independently of the final energy with
@@ -1151,6 +1210,9 @@ not stop at a CCSD orbital optimization.
    * - ``dlpno-bccdt(q)`` (or ``dlpno-bccdt(q0)``)
      - BCCDT
      - CCSDT(Q) (or CCSDT(Q0))
+   * - ``dlpno-bccdt(q)_l`` (or ``dlpno-bccdt(q0)_l``)
+     - BCCDT
+     - CCSDT(Q)\ :sub:`L` (or CCSDT(Q0)\ :sub:`L`)
    * - ``dlpno-bccdtq``
      - BCCDTQ
      - CCSDTQ
@@ -1204,8 +1266,9 @@ quadruples residual intermediates. The perturbative quadruples correction
 includes the non-HF left-moment contraction
 :math:`\langle 0|T_3^\dagger F_{ov}T_4|0\rangle`, in addition to the
 existing two-electron contractions. This uses the same leading quadruples
-moment and local-space approximations as the HF-orbital implementation; it
-does not introduce a Lambda-based quadruples model.
+moment and local-space approximations as the HF-orbital implementation.
+The asymmetric variant uses :math:`\Lambda_3` in place of :math:`T_3^\dagger`
+in this contraction.
 
 The optimizer transports residuals into a fixed orbital frame and uses
 trust-limited steps and optional DIIS. Localized occupied orbitals are aligned
@@ -1476,7 +1539,8 @@ Practical Advice
   user-supplied higher-symmetry SCF reference wavefunction is transformed in the same way.
 
 * ROHF and high-spin UHF via QRO support iterative triples and perturbative
-  quadruples through DLPNO-CCSDT(Q) and DLPNO-BCCDT(Q).
+  quadruples through DLPNO-CCSDT(Q) and DLPNO-BCCDT(Q), including their
+  asymmetric variants.
 
 Computation Size Limits
 -----------------------

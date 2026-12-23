@@ -21,11 +21,15 @@ def test_dlpno_energy_routing():
         "dlpno-bccd(at)",
         "dlpno-ccsdt",
         "dlpno-ccsdt(q0)",
+        "dlpno-ccsdt(q0)_l",
         "dlpno-ccsdt(q)",
+        "dlpno-ccsdt(q)_l",
         "dlpno-ccsdtq",
         "dlpno-bccdt",
         "dlpno-bccdt(q0)",
+        "dlpno-bccdt(q0)_l",
         "dlpno-bccdt(q)",
+        "dlpno-bccdt(q)_l",
         "dlpno-bccdtq",
     }
     for name in triples_names:
@@ -53,6 +57,7 @@ def test_dlpno_asymmetric_triples_cbs_aliases():
     ("dlpno-bccdt", "CCSDT", "BCCDT"),
     ("dlpno-bccdt(q0)", "CCSDT(Q)", "BCCDT"),
     ("dlpno-bccdt(q)", "CCSDT(Q)", "BCCDT"),
+    ("dlpno-bccdt(q)_l", "CCSDT(Q)", "BCCDT"),
     ("dlpno-bccdtq", "CCSDTQ", "BCCDTQ"),
 ])
 def test_dlpno_brueckner_aliases(name, algorithm, orbitals):
@@ -113,10 +118,23 @@ def test_dlpno_reference_compatibility(name, orbitals, reference, valid):
             proc._validate_dlpno_reference(method, reference, method.get("use_lambda", False))
 
 
+@pytest.mark.parametrize("method", ["ccsdt", "bccdt"])
+@pytest.mark.parametrize("quadruples", ["q", "q0"])
+def test_dlpno_asymmetric_quadruples(method, quadruples):
+    name = f"dlpno-{method}({quadruples})_l"
+    settings = proc._dlpno_method_settings(name)
+    assert settings["use_lambda"]
+    assert settings["q0"] == (quadruples == "q0")
+    assert settings["reference_orbitals"] == ("BCCDT" if method == "bccdt" else "HF")
+    assert VARH[name][name] == name[6:].upper() + " TOTAL ENERGY"
+    for reference in ("RHF", "ROHF", "UHF"):
+        proc._validate_dlpno_reference(settings, reference, True)
+
+
 @pytest.mark.parametrize("reference", ["RHF", "ROHF", "UHF"])
 def test_dlpno_reject_higher_lambda(reference):
     with pytest.raises(ValidationError, match="Lambda"):
-        proc._validate_dlpno_reference(proc._dlpno_method_settings("dlpno-bccdt(q)"), reference, True)
+        proc._validate_dlpno_reference(proc._dlpno_method_settings("dlpno-bccdtq"), reference, True)
 
 
 def test_dlpno_legacy_brueckner_switch():
@@ -124,7 +142,7 @@ def test_dlpno_legacy_brueckner_switch():
     assert proc._dlpno_method_settings("dlpno-ccsdtq", "BCCDT", True)["reference_orbitals"] == "BCCDT"
 
 
-@pytest.mark.parametrize("name", ["bccdt", "bccdt(q0)", "bccdt(q)", "bccdtq"])
+@pytest.mark.parametrize("name", ["bccdt", "bccdt(q0)", "bccdt(q)", "bccdtq", "bccdt(q0)_l", "bccdt(q)_l"])
 def test_dlpno_higher_brueckner_cbs(name):
     method = "dlpno-" + name
     assert VARH[method][method] == name.upper() + " TOTAL ENERGY"

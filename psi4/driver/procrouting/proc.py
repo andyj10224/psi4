@@ -4598,6 +4598,10 @@ def _dlpno_method_settings(name, reference_orbitals="HF", legacy_brueckner=False
         ("dlpno-bccdt", "dlpno-ccsdt", False),
         ("dlpno-bccdt(q0)", "dlpno-ccsdt(q0)", False),
         ("dlpno-bccdt(q)", "dlpno-ccsdt(q)", False),
+        ("dlpno-ccsdt(q0)_l", "dlpno-ccsdt(q0)", True),
+        ("dlpno-ccsdt(q)_l", "dlpno-ccsdt(q)", True),
+        ("dlpno-bccdt(q0)_l", "dlpno-ccsdt(q0)", True),
+        ("dlpno-bccdt(q)_l", "dlpno-ccsdt(q)", True),
         ("dlpno-bccdtq", "dlpno-ccsdtq", False),
         ("dlpno-bccd(t)", "dlpno-ccsd(t)", False),
         ("dlpno-bccd(t)_l", "dlpno-ccsd(t)", True),
@@ -4636,8 +4640,8 @@ def _validate_dlpno_reference(method, reference, do_lambda=False):
     """Reject unsupported combinations before constructing the SCF reference."""
     algorithm = method["algorithm"]
     orbital_level = method["reference_orbitals"]
-    if do_lambda and algorithm not in {"CCSD", "CCSD(T)", "CCSDT"}:
-        raise ValidationError("DLPNO Lambda requires CCSD, CCSD(T) or CCSDT.")
+    if do_lambda and algorithm not in {"CCSD", "CCSD(T)", "CCSDT", "CCSDT(Q)"}:
+        raise ValidationError("DLPNO Lambda requires CCSD, CCSD(T), CCSDT or CCSDT(Q).")
     if reference == "RHF":
         return
     # UHF is transformed to quasi-restricted orbitals before entering the ROHF solver.

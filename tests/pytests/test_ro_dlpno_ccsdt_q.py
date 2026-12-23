@@ -291,7 +291,8 @@ def test_qro_dlpno_ccsdt_q(method):
     assert energy == pytest.approx(wfn.variable("CCSDT TOTAL ENERGY") + wfn.variable("(Q) CORRECTION ENERGY"), abs=1.e-10)
 
 
-def test_ro_dlpno_ccsdt_q_schur():
+@pytest.mark.parametrize("suffix", ["", "_l"])
+def test_ro_dlpno_ccsdt_q_schur(suffix):
     """Weak pairs and both PNO spaces survive the (T), iterative triples and (Q) stages."""
     mol = psi4.geometry("0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1")
     psi4.set_options(dict(ZERO_CUTOFFS, basis="6-31g", reference="rohf", freeze_core=True, scf_type="direct",
@@ -303,10 +304,43 @@ def test_ro_dlpno_ccsdt_q_schur():
         psi4.set_options(dict(low_memory_overlap=disk, write_qia_pno=disk, write_qab_pno=disk,
                               write_triples_amplitudes=disk, dlpno_ccsdt_disk_ints=disk,
                               write_quadruples_intermediates=disk))
-        energy, wfn = psi4.energy("dlpno-ccsdt(q)", molecule=mol, ref_wfn=ref, return_wfn=True)
+        energy, wfn = psi4.energy("dlpno-ccsdt(q)" + suffix, molecule=mol, ref_wfn=ref, return_wfn=True)
         weak = wfn.variable("DLPNO LMP2 WEAK PAIR ENERGY")
-        correction = wfn.variable("(Q) CORRECTION ENERGY")
+        correction = wfn.variable(f"(Q){suffix.upper()} CORRECTION ENERGY")
         assert abs(weak) > 1.e-6
         assert abs(correction) > 1.e-8
         results.append((energy, weak, correction))
     assert results[0] == pytest.approx(results[1], abs=1.e-10)
+
+
+@pytest.mark.parametrize("method,reference,geometry,expected", [
+    ("ccsdt(q)_l", "rhf", "0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5", -0.000458482962381),
+    ("ccsdt(q)_l", "rohf", "0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5", -0.000458482962381),
+    ("ccsdt(q)_l", "rohf", "0 2\nO\nH 1 0.97", -0.000206769794806),
+    ("ccsdt(q)_l", "rohf", "0 3\nN\nH 1 1.03", -0.000084853679463),
+    ("bccdt(q)_l", "rhf", "0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5", -0.000466966822862),
+    ("bccdt(q)_l", "rohf", "0 2\nO\nH 1 0.97", -0.000211493000535),
+])
+def test_dlpno_q_lambda(method, reference, geometry, expected):
+    """Matthews (2014), Eq. 3.61, independently contracted with PySCF determinant operators."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol = psi4.geometry(geometry + "\nsymmetry c1")
+    brueckner = method.startswith("b")
+    psi4.set_options(dict(ZERO_CUTOFFS, reference=reference, basis="6-31g", scf_type="direct", freeze_core=True,
+                          df_basis_cc="cc-pvdz-ri", df_basis_mp2="cc-pvdz-ri", dlpno_maxiter=100,
+                          brueckner_orbs_r_convergence=1.e-7, dlpno_ccsdt_disk_ints=brueckner,
+                          write_quadruples_intermediates=brueckner))
+    energy, wfn = psi4.energy("dlpno-" + method, molecule=mol, return_wfn=True)
+    correction = wfn.variable("(Q)_L CORRECTION ENERGY")
+    assert correction == pytest.approx(expected, abs=1.e-10)
+    assert energy == pytest.approx(wfn.variable("CCSDT TOTAL ENERGY") + correction, abs=1.e-12)
+    assert energy == pytest.approx(wfn.variable(method.upper() + " TOTAL ENERGY"), abs=1.e-12)
+    assert not wfn.has_variable("(Q) CORRECTION ENERGY")
+    for rank in (1, 2, 3):
+        assert wfn.variable(f"DLPNO LAMBDA{rank} MAX RMS") < 1.e-10
+    if brueckner:
+        assert wfn.variable("BRUECKNER ORBITAL RESIDUAL MAX") < 1.e-7
+    if reference == "rohf":
+        spin_sum = sum(wfn.variable(f"{spin} (Q)_L CORRECTION ENERGY") for spin in SPIN_CASES)
+        assert spin_sum == pytest.approx(correction, abs=1.e-12)

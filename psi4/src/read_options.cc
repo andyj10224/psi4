@@ -2745,7 +2745,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         must be at least that rank. ROHF and UHF via QRO support HF, BCCD, and BCCDT. -*/
         options.add_str("DLPNO_REFERENCE_ORBITALS", "HF", "HF BCCD BCCDT BCCDTQ");
         /*- Solve the RHF or ROHF Lambda equations at the selected DLPNO-CCSD or DLPNO-CCSDT rank.
-        Asymmetric perturbative triples enable CCSD Lambda automatically. !expert -*/
+        Asymmetric triples and quadruples select CCSD and CCSDT Lambda, respectively. !expert -*/
         options.add_bool("DLPNO_DO_LAMBDA", false);
         /*- Form the correlated DLPNO-CCSD AO OPDM for the properties driver. !expert -*/
         options.add_bool("DLPNO_DO_ONEPDM", false);

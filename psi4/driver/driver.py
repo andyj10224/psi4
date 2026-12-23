@@ -271,6 +271,7 @@ def energy(name, **kwargs):
     | dlpno-ccsdt             | local CCSDT (full triples) with pair natural orbital domains (DLPNO) :ref:`[manual] <sec:dlpnocc>`                                    |
     +-------------------------+---------------------------------------------------------------------------------------------------------------------------------------+
     | dlpno-ccsdt(q)          | local CCSDT(Q) with pair natural orbital domains (DLPNO) :ref:`[manual] <sec:dlpnocc>`                                                |
+    | dlpno-ccsdt(q)_l        | local CCSDT with asymmetric perturbative quadruples :ref:`[manual] <sec:dlpnocc>`                                                     |
     +-------------------------+---------------------------------------------------------------------------------------------------------------------------------------+
     | dlpno-ccsdtq            | local CCSDTQ (full quadruples) with pair natural orbital domains :ref:`[manual] <sec:dlpnocc>`                                        |
     +-------------------------+---------------------------------------------------------------------------------------------------------------------------------------+
@@ -287,6 +288,7 @@ def energy(name, **kwargs):
     | dlpno-bccdt             | local Brueckner CCDT with full-triples orbital optimization :ref:`[manual] <sec:dlpnocc>`                                             |
     +-------------------------+---------------------------------------------------------------------------------------------------------------------------------------+
     | dlpno-bccdt(q)          | local Brueckner CCDT with perturbative quadruples :ref:`[manual] <sec:dlpnocc>`                                                       |
+    | dlpno-bccdt(q)_l        | local Brueckner CCDT with asymmetric perturbative quadruples :ref:`[manual] <sec:dlpnocc>`                                            |
     +-------------------------+---------------------------------------------------------------------------------------------------------------------------------------+
     | dlpno-bccdt(q0)         | local Brueckner CCDT with semicanonical perturbative quadruples :ref:`[manual] <sec:dlpnocc>`                                         |
     +-------------------------+---------------------------------------------------------------------------------------------------------------------------------------+

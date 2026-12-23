@@ -565,6 +565,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     /// Solve the left-hand CCSD equations for an explicitly requested Lambda-dependent result.
     bool lambda_requested_ = false;
+    bool lambda_includes_triples() const {
+        return algorithm_ == DLPNOMethod::CCSDT || algorithm_ == DLPNOMethod::CCSDT_Q;
+    }
     /// Build the correlated one-particle density needed by the properties driver.
     bool onepdm_requested_ = false;
     /// Whether the Lambda amplitudes correspond to the current CCSD amplitudes/orbitals.
@@ -1296,6 +1299,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     std::array<std::vector<einsums::Tensor<double, 2>>, 2> T_n_ijk_spin_;
     // Einsums 2.0 clones of active T3 amplitudes T_iajbkc_clone_spin_[ts][ijk](a, b, c)
     std::array<std::vector<einsums::Tensor<double, 3>>, 4> T_iajbkc_clone_spin_;
+    std::array<std::vector<einsums::Tensor<double, 3>>, 4> L_iajbkc_q_spin_;  ///< Physical Lambda3 for (Q)_L
 
     // Write large (Q_{ijk}|m_{ijk} a_{ijk}) and (Q_{ijk}|a_{ijk} b_{ijk}) TNO integrals to disk?
     bool disk_ints_ro_ = false;
@@ -1318,7 +1322,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
 
     /// Transform a stored neighbor T3 cube into target TNO space and permute to (p, q, r) order.
     einsums::Tensor<double, 3> transform_ro_t3_neighbor(TripleSpinCase spin, int lmn, const SharedMatrix& S_target_lmn,
-                                                        int dim_target, int p, int q, int r) const;
+                                                        int dim_target, int p, int q, int r, bool left = false) const;
 
     /// Factorized cross-domain T3 contribution to rho_dbck[s1][s2][k](d, b, c) in diagonal PNO space.
     using ROTriplesDensity = std::array<std::array<std::vector<einsums::Tensor<double, 3>>, 2>, 2>;
@@ -1476,6 +1480,7 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
    protected:
     void post_ccsd_correction(DLPNOCCSDPhase phase) override;
     double compute_quadruples_correction_energy();
+    std::vector<einsums::Tensor<double, 3>> L_iajbkc_q_;  ///< Spin-desummed Lambda3 for (Q)_L
     void write_natural_orbitals(DLPNOOrbitalWriter& writer) const override;
     struct QuadrupletEnergyIntermediates {
         /// g_i'(a,b,e) = (i'a|be), Algorithm 1; used by Eq. (19), term 1, and Algorithm 4.
