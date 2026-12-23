@@ -2192,12 +2192,12 @@ DLPNOCCSDT::DLPNOCCSDT(SharedWavefunction ref_wfn, Options& options)
 DLPNOCCSDT::~DLPNOCCSDT() {}
 
 const char* DLPNOCCSDT::triples_perm_order(int i, int j, int k) {
+    if (i <= j && j <= k) return "abc";
     if (i <= k && k <= j) return "acb";
     if (j <= i && i <= k) return "bac";
     if (j <= k && k <= i) return "bca";
     if (k <= i && i <= j) return "cab";
-    if (k <= j && j <= i) return "cba";
-    return "abc";
+    return "cba";
 }
 
 Tensor<double, 3> DLPNOCCSDT::matmul_3d_einsums(const Tensor<double, 3>& A, const SharedMatrix& X, int dim_old, int dim_new) {
@@ -2982,14 +2982,27 @@ void DLPNOCCSDT::compute_lambda3(const std::vector<SharedMatrix>& lambda_ia,
     contract_triples_doubles(nullptr, lambda_ia, L_iajb, &Z_iajbkc);
     compute_R_iajbkc(Z_iajbkc, &lambda_iajbkc);
 
-    // Same redundant-direction removal as for the right triples.
+    // Same redundant-direction removal as for the right triples, plus
+    // projection onto the symmetric subspace (a <-> b for i == j, b <-> c for
+    // j == k) so reverse-mode accumulation on unique triplets stays exact.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < ijk_to_i_j_k_.size(); ++ijk) {
+        const auto [i, j, k] = ijk_to_i_j_k_[ijk];
         const int n = n_tno_[ijk];
         if (!n) continue;
         Tensor<double, 3> Z("Z_iajbkc", n, n, n);
         const size_t bytes = static_cast<size_t>(n) * n * n * sizeof(double);
         ::memcpy(Z.data(), Z_iajbkc[ijk]->get_pointer(), bytes);
+        if (i == j || j == k) {
+            Tensor<double, 3> Z_sym("Z_sym", n, n, n);
+            cg::permute("abc <- abc", 0.0, &Z_sym, 0.5, Z);
+            if (i == j) {
+                cg::permute("abc <- bac", 1.0, &Z_sym, 0.5, Z);
+            } else {
+                cg::permute("abc <- acb", 1.0, &Z_sym, 0.5, Z);
+            }
+            Z = std::move(Z_sym);
+        }
         Z = triples_spin_desummation(triples_spin_summation(Z));
         ::memcpy(Z_iajbkc[ijk]->get_pointer(), Z.data(), bytes);
     }
@@ -3835,6 +3848,16 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc,
         if (lambda_iajbkc) {
             L_ijk = Tensor<double, 3>("lambda_ijk", ntno_ijk, ntno_ijk, ntno_ijk);
             ::memcpy(L_ijk.data(), (*lambda_iajbkc)[ijk]->get_pointer(), static_cast<size_t>(ntno_ijk) * ntno_ijk * ntno_ijk * sizeof(double));
+            if (i == j || j == k) {
+                Tensor<double, 3> L_sym("L_sym", ntno_ijk, ntno_ijk, ntno_ijk);
+                cg::permute("abc <- abc", 0.0, &L_sym, 0.5, L_ijk);
+                if (i == j) {
+                    cg::permute("abc <- bac", 1.0, &L_sym, 0.5, L_ijk);
+                } else {
+                    cg::permute("abc <- acb", 1.0, &L_sym, 0.5, L_ijk);
+                }
+                L_ijk = std::move(L_sym);
+            }
             L_ijk = triples_spin_desummation(triples_spin_summation(L_ijk));
         }
         for (int idx = 0; idx < long_perms.size(); ++idx) {
@@ -4596,7 +4619,15 @@ void DLPNOCCSDT::post_ccsd_correction(DLPNOCCSDPhase phase) {
             psio_->open(PSIF_DLPNO_QIA_TNO, PSIO_OPEN_OLD);
             psio_->open(PSIF_DLPNO_QAB_TNO, PSIO_OPEN_OLD);
         }
-        solve_lambda(true);
+        try {
+            solve_lambda(true);
+        } catch (...) {
+            if (write_qia_pno_ && psio_->open_check(PSIF_DLPNO_QIA_PNO)) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
+            if (write_qab_pno_ && psio_->open_check(PSIF_DLPNO_QAB_PNO)) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
+            if (disk_ints_ && psio_->open_check(PSIF_DLPNO_QIA_TNO)) psio_->close(PSIF_DLPNO_QIA_TNO, 0);
+            if (disk_ints_ && psio_->open_check(PSIF_DLPNO_QAB_TNO)) psio_->close(PSIF_DLPNO_QAB_TNO, 0);
+            throw;
+        }
         if (write_qia_pno_) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
         if (write_qab_pno_) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
         if (disk_ints_) {
@@ -4657,19 +4688,27 @@ double DLPNOCCSDT::compute_full_triples_energy() {
         psio_->open(PSIF_DLPNO_QAB_TNO, PSIO_OPEN_NEW);
     }
 
-    timer_on("DLPNO-CCSDT : Compute Integrals");
-    compute_integrals();
-    timer_off("DLPNO-CCSDT : Compute Integrals");
+    try {
+        timer_on("DLPNO-CCSDT : Compute Integrals");
+        compute_integrals();
+        timer_off("DLPNO-CCSDT : Compute Integrals");
 
-    // Compute DLPNO-CCSDT energy
-    timer_on("DLPNO-CCSDT : LCCSDT iterations");
-    lccsdt_iterations();
-    timer_off("DLPNO-CCSDT : LCCSDT iterations");
-    if (lambda_requested_ && brueckner_reference_rank_ < 3) {
-        if (brueckner_orbs_ && !options_.get_bool("DLPNO_BRUECKNER_LAMBDA1")) {
-            throw PSIEXCEPTION("DLPNO_BRUECKNER_LAMBDA1 = false is not supported for CCSDT and higher Lambda equations.");
+        // Compute DLPNO-CCSDT energy
+        timer_on("DLPNO-CCSDT : LCCSDT iterations");
+        lccsdt_iterations();
+        timer_off("DLPNO-CCSDT : LCCSDT iterations");
+        if (lambda_requested_ && brueckner_reference_rank_ < 3) {
+            if (brueckner_orbs_ && !options_.get_bool("DLPNO_BRUECKNER_LAMBDA1")) {
+                throw PSIEXCEPTION("DLPNO_BRUECKNER_LAMBDA1 = false is not supported for CCSDT and higher Lambda equations.");
+            }
+            solve_lambda(true);
         }
-        solve_lambda(true);
+    } catch (...) {
+        if (write_qia_pno_ && psio_->open_check(PSIF_DLPNO_QIA_PNO)) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
+        if (write_qab_pno_ && psio_->open_check(PSIF_DLPNO_QAB_PNO)) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
+        if (disk_ints_ && psio_->open_check(PSIF_DLPNO_QIA_TNO)) psio_->close(PSIF_DLPNO_QIA_TNO, 0);
+        if (disk_ints_ && psio_->open_check(PSIF_DLPNO_QAB_TNO)) psio_->close(PSIF_DLPNO_QAB_TNO, 0);
+        throw;
     }
 
     const bool keep = (lambda_requested_ && brueckner_reference_rank_ == 3) || algorithm_ == DLPNOMethod::CCSDTQ;

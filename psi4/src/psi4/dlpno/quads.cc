@@ -234,10 +234,10 @@ Tensor<double, 4> DLPNOCCSDT_Q::matmul_4d(const Tensor<double, 4>& A,
 }
 
 const char* DLPNOCCSDT_Q::quadruples_perm_order(int i, int j, int k, int l) {
-    // Match the historical first-match tie-breaking over permutations 1..23
-    // (skipping identity unless strictly i < j < k < l).
+    // Check identity first so already-sorted quadruplets (including repeated
+    // indices) return "abcd" without an unnecessary virtual permutation.
     const std::array<int, 4> occ = {i, j, k, l};
-    for (size_t idx = 1; idx < quadruple_permutations_.size(); ++idx) {
+    for (size_t idx = 0; idx < quadruple_permutations_.size(); ++idx) {
         const auto [p0, p1, p2, p3] = quadruple_permutations_[idx];
         if (occ[p0] <= occ[p1] && occ[p1] <= occ[p2] && occ[p2] <= occ[p3]) {
             return quadruple_perm_labels_[idx];

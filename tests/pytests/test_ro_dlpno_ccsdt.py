@@ -132,9 +132,8 @@ def test_ro_dlpno_ccsdt_disk_ints_and_finite_pno_stability():
     assert e_pno == pytest.approx(-75.461112619567, abs=1.0e-9)
 
 
-def test_ro_dlpno_bccdt_and_default_cutoffs():
-    """Open-shell non-Brillouin ROHF DLPNO-BCCDT and default NORMAL DLPNO-CCSDT."""
-    # Exact-DF BeH/6-31g ROHF DLPNO-BCCDT (verified against rotated-orbital spin-orbital CCSDT oracle)
+def test_ro_dlpno_bccdt_beh_exact_df():
+    """Exact-DF BeH/6-31g ROHF DLPNO-BCCDT (verified against rotated-orbital spin-orbital CCSDT oracle)."""
     psi4.core.clean()
     psi4.core.clean_options()
     psi4.geometry("0 2\nBe 0 0 0\nH 0 0 1.34\nsymmetry c1")
@@ -155,23 +154,16 @@ def test_ro_dlpno_bccdt_and_default_cutoffs():
     assert wfn_beh.variable("BRUECKNER ITERATIONS") > 0
     assert wfn_beh.variable("BRUECKNER ORBITAL RESIDUAL MAX") < 1.0e-7
 
-    # Production NORMAL-tier ROHF DLPNO-CCSDT and DLPNO-BCCDT on OH/cc-pVDZ
-    psi4.core.clean()
-    psi4.core.clean_options()
-    psi4.geometry("0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1")
-    psi4.set_options(
-        dict(
-            basis="cc-pvdz",
-            reference="rohf",
-            freeze_core=True,
-            pno_convergence="normal",
-            e_convergence=1.0e-10,
-            r_convergence=1.0e-8,
-        )
-    )
-    e_oh_t = psi4.energy("dlpno-ccsdt")
-    assert e_oh_t == pytest.approx(-75.5594005691, abs=1.0e-8)
 
+@pytest.mark.parametrize(
+    "method, expected, extra_opts",
+    [
+        ("dlpno-ccsdt", -75.5594005691, {}),
+        ("dlpno-bccdt", -75.5594794659, {"brueckner_orbs_r_convergence": 1.0e-5}),
+    ],
+)
+def test_ro_dlpno_ccsdt_oh_normal_tier(method, expected, extra_opts):
+    """Production NORMAL-tier ROHF DLPNO-CCSDT and DLPNO-BCCDT on OH/cc-pVDZ."""
     psi4.core.clean()
     psi4.core.clean_options()
     psi4.geometry("0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1")
@@ -183,12 +175,13 @@ def test_ro_dlpno_bccdt_and_default_cutoffs():
             pno_convergence="normal",
             e_convergence=1.0e-10,
             r_convergence=1.0e-8,
-            brueckner_orbs_r_convergence=1.0e-5,
+            **extra_opts,
         )
     )
-    e_oh_bt, wfn_bt = psi4.energy("dlpno-bccdt", return_wfn=True)
-    assert e_oh_bt == pytest.approx(-75.5594794659, abs=1.0e-8)
-    assert wfn_bt.variable("BRUECKNER ORBITAL RESIDUAL MAX") < 1.0e-5
+    e_oh, wfn = psi4.energy(method, return_wfn=True)
+    assert e_oh == pytest.approx(expected, abs=1.0e-8)
+    if method == "dlpno-bccdt":
+        assert wfn.variable("BRUECKNER ORBITAL RESIDUAL MAX") < 1.0e-5
 
 
 def test_ro_dlpno_ccsdt_openmp_determinism():
@@ -253,28 +246,24 @@ def test_dlpno_ccsdt_lambda_empty_triplets():
     assert wfn.variable("DLPNO LAMBDA1 MAX RMS") < 1.e-10
 
 
-@pytest.mark.parametrize("ref,geom", [
-    ("rhf", "0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5"),
-    ("rohf", "0 2\nO\nH 1 0.97"),
+@pytest.mark.parametrize("ref,geom,total,pseudo", [
+    ("rhf", "0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5", -76.119700267720, -0.135359018823),
+    ("rohf", "0 2\nO\nH 1 0.97", -75.461775661715, -0.099450649126),
 ])
-def test_dlpno_ccsdt_lambda_openmp_determinism(ref, geom):
-    """Single-thread and multi-thread CCSDT Lambda must agree to tight precision."""
+def test_dlpno_ccsdt_lambda_openmp_determinism(ref, geom, total, pseudo):
+    """Multi-thread CCSDT Lambda must match the single-thread reference to tight precision."""
     orig_threads = psi4.get_num_threads()
-    results = {}
     try:
-        for nt in (1, 2):
-            psi4.core.clean()
-            psi4.core.clean_options()
-            psi4.set_num_threads(nt)
-            mol = psi4.geometry(geom + "\nsymmetry c1")
-            psi4.set_options(dict(ZERO_CUTOFFS, reference=ref, basis="6-31g", scf_type="direct",
-                                  freeze_core=True, dlpno_do_lambda=True, dlpno_maxiter=80))
-            energy, wfn = psi4.energy("dlpno-ccsdt", molecule=mol, return_wfn=True)
-            results[nt] = (energy, wfn.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY"))
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.set_num_threads(2)
+        mol = psi4.geometry(geom + "\nsymmetry c1")
+        psi4.set_options(dict(ZERO_CUTOFFS, reference=ref, basis="6-31g", scf_type="direct",
+                              freeze_core=True, dlpno_do_lambda=True, dlpno_maxiter=80))
+        energy, wfn = psi4.energy("dlpno-ccsdt", molecule=mol, return_wfn=True)
+        assert (energy, wfn.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY")) == pytest.approx((total, pseudo), abs=1.e-10)
     finally:
         psi4.set_num_threads(orig_threads)
-
-    assert results[1] == pytest.approx(results[2], abs=1.e-10)
 
 
 def test_ro_dlpno_ccsd_schur_lambda_and_option_validation():
@@ -296,3 +285,18 @@ def test_ro_dlpno_ccsd_schur_lambda_and_option_validation():
     psi4.set_options(dict(reference="rhf", basis="6-31g", dlpno_do_lambda=True))
     with pytest.raises(ValidationError, match="DLPNO_DO_LAMBDA"):
         psi4.energy("dlpno-ccsd(t)", molecule=psi4.geometry("0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5\nsymmetry c1"))
+
+
+@pytest.mark.parametrize("ref", ["rhf", "rohf"])
+def test_dlpno_ccsdt_lambda_all_electron_core_triplets(ref):
+    """All-electron RHF CCSDT Lambda with deep 1s core repeated-index triplets must match ROHF."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol = psi4.geometry("0 1\nB 0 0 0\nH 0 0 1.232\nsymmetry c1")
+    psi4.set_options(dict(ZERO_CUTOFFS, reference=ref, basis="6-31g", scf_type="direct",
+                          freeze_core=False, dlpno_schur=True, dlpno_maxiter=60,
+                          t_cut_qno=0., t_cut_quads_weak=0., t_cut_do_quads=0., t_cut_mkn_quads=0.))
+    energy, wfn = psi4.energy("dlpno-ccsdt(q)_l", molecule=mol, return_wfn=True)
+    for rank in (1, 2, 3):
+        assert wfn.variable(f"DLPNO LAMBDA{rank} MAX RMS") < 1.e-9
+    assert energy == pytest.approx(-25.172637916379, abs=1.e-9)

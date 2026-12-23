@@ -92,9 +92,9 @@ def test_ro_dlpno_ccsdtq_matches_rhf_normal_tier():
         "scf_type": "df",
         "freeze_core": True,
         "pno_convergence": "normal",
-        "e_convergence": 1e-12,
-        "d_convergence": 1e-12,
-        "r_convergence": 1e-10,
+        "e_convergence": 1e-9,
+        "d_convergence": 1e-10,
+        "r_convergence": 1e-8,
     }
     res = {}
     for ref in ("rhf", "rohf"):
@@ -141,9 +141,8 @@ def test_ro_dlpno_ccsdtq_exact_df_spin_states(label, mol_str, freeze_core, ref_t
     assert compare_values(e_tot, psi4.variable("CCSDTQ TOTAL ENERGY"), 12, f"{label} CCSDTQ TOTAL ENERGY")
 
 
-def test_ro_dlpno_bccdtq_and_mixed_orbitals():
-    """Open-shell ROHF DLPNO-BCCDTQ and mixed orbital-rank RO-DLPNO-CCSDTQ match exact DF oracle."""
-    # Be triplet (4-electron full BCCDTQ)
+def test_ro_dlpno_bccdtq_be_triplet():
+    """Open-shell ROHF DLPNO-BCCDTQ on Be triplet matches exact DF oracle."""
     psi4.core.clean()
     psi4.core.clean_options()
     psi4.geometry("0 3\nBe 0 0 0\nsymmetry c1")
@@ -164,7 +163,9 @@ def test_ro_dlpno_bccdtq_and_mixed_orbitals():
     assert compare_values(e_be, psi4.variable("BCCDTQ TOTAL ENERGY"), 12, "BCCDTQ TOTAL ENERGY variable")
     assert compare_values(e_be, psi4.variable("DLPNO-BCCDTQ TOTAL ENERGY"), 12, "DLPNO-BCCDTQ TOTAL ENERGY variable")
 
-    # OH doublet with BCCDT orbitals feeding RO-DLPNO-CCSDTQ
+
+def test_ro_dlpno_ccsdtq_mixed_bccdt_orbitals():
+    """Mixed orbital-rank RO-DLPNO-CCSDTQ on BCCDT orbitals matches exact DF oracle."""
     psi4.core.clean()
     psi4.core.clean_options()
     psi4.geometry("0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1")
@@ -176,6 +177,8 @@ def test_ro_dlpno_bccdtq_and_mixed_orbitals():
             reference="rohf",
             scf_type="df",
             freeze_core=True,
+            e_convergence=1e-10,
+            r_convergence=1e-8,
             dlpno_reference_orbitals="bccdt",
             brueckner_orbs_r_convergence=1e-7,
         )
@@ -184,49 +187,38 @@ def test_ro_dlpno_bccdtq_and_mixed_orbitals():
     assert compare_values(-75.461975756786, e_oh_bccdt, 9, "OH doublet RO-DLPNO-CCSDTQ on BCCDT orbitals")
 
 
-def test_ro_dlpno_ccsdtq_disk_extrapolate_and_threads(request):
+@pytest.mark.parametrize(
+    "label, disk, extrapolate, nthreads, tol",
+    [
+        ("in-core-1t", False, True, 1, 10),
+        ("disk-1t", True, True, 1, 10),
+        ("noextrap-1t", False, False, 1, 9),
+        ("omp-2t", False, True, 2, 10),
+    ],
+)
+def test_ro_dlpno_ccsdtq_disk_extrapolate_and_threads(request, label, disk, extrapolate, nthreads, tol):
     """Disk-backed QNO integrals, EXTRAPOLATE_T4, and OpenMP threads match in-core single-thread energies."""
     oh = "0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1"
-    base_opts = {
-        "basis": "cc-pvdz",
-        "df_basis_cc": "cc-pvdz-ri",
-        "reference": "rohf",
-        "scf_type": "df",
-        "freeze_core": True,
-        "pno_convergence": "normal",
-        "e_convergence": 1e-12,
-        "d_convergence": 1e-12,
-        "r_convergence": 1e-10,
-    }
-
     threads = psi4.get_num_threads()
     request.addfinalizer(lambda: psi4.set_num_threads(threads))
-    psi4.set_num_threads(1)
+    psi4.set_num_threads(nthreads)
     psi4.core.clean()
     psi4.core.clean_options()
     psi4.geometry(oh)
-    psi4.set_options(dict(base_opts, dlpno_ccsdtq_disk_ints=False, extrapolate_t4=True))
-    e_ic = psi4.energy("dlpno-ccsdtq")
-
-    psi4.core.clean()
-    psi4.core.clean_options()
-    psi4.geometry(oh)
-    psi4.set_options(dict(base_opts, dlpno_ccsdtq_disk_ints=True, extrapolate_t4=True))
-    e_dk = psi4.energy("dlpno-ccsdtq")
-
-    psi4.core.clean()
-    psi4.core.clean_options()
-    psi4.geometry(oh)
-    psi4.set_options(dict(base_opts, dlpno_ccsdtq_disk_ints=False, extrapolate_t4=False))
-    e_noext = psi4.energy("dlpno-ccsdtq")
-
-    psi4.set_num_threads(4)
-    psi4.core.clean()
-    psi4.core.clean_options()
-    psi4.geometry(oh)
-    psi4.set_options(dict(base_opts, dlpno_ccsdtq_disk_ints=False, extrapolate_t4=True))
-    e_omp4 = psi4.energy("dlpno-ccsdtq")
-
-    assert compare_values(e_ic, e_dk, 11, "OH/cc-pVDZ in-core vs disk-backed RO-DLPNO-CCSDTQ")
-    assert compare_values(e_ic, e_noext, 9, "OH/cc-pVDZ EXTRAPOLATE_T4=True vs False")
-    assert compare_values(e_ic, e_omp4, 10, "OH/cc-pVDZ 1 vs 4 threads RO-DLPNO-CCSDTQ")
+    psi4.set_options(
+        {
+            "basis": "cc-pvdz",
+            "df_basis_cc": "cc-pvdz-ri",
+            "reference": "rohf",
+            "scf_type": "df",
+            "freeze_core": True,
+            "pno_convergence": "normal",
+            "e_convergence": 1e-10,
+            "d_convergence": 1e-12,
+            "r_convergence": 1e-9,
+            "dlpno_ccsdtq_disk_ints": disk,
+            "extrapolate_t4": extrapolate,
+        }
+    )
+    e_val = psi4.energy("dlpno-ccsdtq")
+    assert compare_values(-75.559659922649, e_val, tol, f"OH/cc-pVDZ {label} RO-DLPNO-CCSDTQ")

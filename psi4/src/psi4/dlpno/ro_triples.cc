@@ -1340,7 +1340,10 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
                         E_T - E_T_old, max_residual,
                         static_cast<int>(std::time(nullptr) - iteration_start));
 
-        if (++iteration > max_iterations + 1) throw PSIEXCEPTION("Maximum RO-DLPNO-(T) iterations exceeded");
+        if (!(energy_converged && residual_converged) && iteration >= max_iterations) {
+            throw PSIEXCEPTION("Maximum RO-DLPNO-(T) iterations exceeded");
+        }
+        ++iteration;
     }
 
     timer_off("RO LCCSD(T) Iterations");
@@ -4893,7 +4896,15 @@ void RO_DLPNOCCSDT::post_ccsd_correction(DLPNOCCSDPhase phase) {
             psio_->open(PSIF_DLPNO_QIA_TNO, PSIO_OPEN_OLD);
             psio_->open(PSIF_DLPNO_QAB_TNO, PSIO_OPEN_OLD);
         }
-        solve_lambda(true);
+        try {
+            solve_lambda(true);
+        } catch (...) {
+            if (write_qia_pno_ && psio_->open_check(PSIF_DLPNO_QIA_PNO)) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
+            if (write_qab_pno_ && psio_->open_check(PSIF_DLPNO_QAB_PNO)) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
+            if (disk_ints_ro_ && psio_->open_check(PSIF_DLPNO_QIA_TNO)) psio_->close(PSIF_DLPNO_QIA_TNO, 0);
+            if (disk_ints_ro_ && psio_->open_check(PSIF_DLPNO_QAB_TNO)) psio_->close(PSIF_DLPNO_QAB_TNO, 0);
+            throw;
+        }
         if (write_qia_pno_) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
         if (write_qab_pno_) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
         if (disk_ints_ro_) {
@@ -4935,19 +4946,27 @@ double RO_DLPNOCCSDT::compute_ro_full_triples_energy() {
         psio_->open(PSIF_DLPNO_QAB_TNO, PSIO_OPEN_NEW);
     }
 
-    timer_on("RO-DLPNO-CCSDT : Compute Integrals");
-    ro_ccsdt_compute_integrals();
-    if (algorithm_ == DLPNOMethod::CCSDT) release_df_integrals();
-    timer_off("RO-DLPNO-CCSDT : Compute Integrals");
+    try {
+        timer_on("RO-DLPNO-CCSDT : Compute Integrals");
+        ro_ccsdt_compute_integrals();
+        if (algorithm_ == DLPNOMethod::CCSDT) release_df_integrals();
+        timer_off("RO-DLPNO-CCSDT : Compute Integrals");
 
-    timer_on("RO-DLPNO-CCSDT : RO-LCCSDT iterations");
-    ro_lccsdt_iterations();
-    timer_off("RO-DLPNO-CCSDT : RO-LCCSDT iterations");
-    if (lambda_requested_ && brueckner_reference_rank_ < 3) {
-        if (brueckner_orbs_ && !options_.get_bool("DLPNO_BRUECKNER_LAMBDA1")) {
-            throw PSIEXCEPTION("DLPNO_BRUECKNER_LAMBDA1 = false is not supported for CCSDT and higher Lambda equations.");
+        timer_on("RO-DLPNO-CCSDT : RO-LCCSDT iterations");
+        ro_lccsdt_iterations();
+        timer_off("RO-DLPNO-CCSDT : RO-LCCSDT iterations");
+        if (lambda_requested_ && brueckner_reference_rank_ < 3) {
+            if (brueckner_orbs_ && !options_.get_bool("DLPNO_BRUECKNER_LAMBDA1")) {
+                throw PSIEXCEPTION("DLPNO_BRUECKNER_LAMBDA1 = false is not supported for CCSDT and higher Lambda equations.");
+            }
+            solve_lambda(true);
         }
-        solve_lambda(true);
+    } catch (...) {
+        if (write_qia_pno_ && psio_->open_check(PSIF_DLPNO_QIA_PNO)) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
+        if (write_qab_pno_ && psio_->open_check(PSIF_DLPNO_QAB_PNO)) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
+        if (disk_ints_ro_ && psio_->open_check(PSIF_DLPNO_QIA_TNO)) psio_->close(PSIF_DLPNO_QIA_TNO, 0);
+        if (disk_ints_ro_ && psio_->open_check(PSIF_DLPNO_QAB_TNO)) psio_->close(PSIF_DLPNO_QAB_TNO, 0);
+        throw;
     }
 
     const bool keep = (lambda_requested_ && brueckner_reference_rank_ == 3) || algorithm_ == DLPNOMethod::CCSDTQ;

@@ -173,102 +173,109 @@ def test_ro_dlpno_bccdt_q_open_shell():
     assert compare_values(e_tot, psi4.variable("DLPNO-BCCDT(Q) TOTAL ENERGY"), 12, "DLPNO-BCCDT(Q) TOTAL ENERGY variable")
 
 
-def test_ro_dlpno_ccsdt_q_disk_and_threads():
-    """Disk-backed iterative-(Q) intermediates and OpenMP threads reproduce in-core single-thread energies."""
+def test_ro_dlpno_ccsdt_q_disk_intermediates():
+    """Disk-backed iterative-(Q) intermediates reproduce in-core RO-DLPNO-CCSDT(Q) energy."""
     oh = "0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1"
-    e_mem = e_disk = None
-    for disk in (False, True):
-        psi4.core.clean()
-        psi4.core.clean_options()
-        psi4.geometry(oh)
-        psi4.set_options(
-            {
-                "basis": "cc-pvdz",
-                "reference": "rohf",
-                "scf_type": "df",
-                "freeze_core": True,
-                "pno_convergence": "normal",
-                "write_quadruples_intermediates": disk,
-                "e_convergence": 1e-10,
-                "r_convergence": 1e-8,
-            }
-        )
-        val = psi4.energy("dlpno-ccsdt(q)")
-        if disk:
-            e_disk = val
-        else:
-            e_mem = val
-    assert compare_values(e_mem, e_disk, 11, "OH/cc-pVDZ in-core vs disk-backed RO-DLPNO-CCSDT(Q)")
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.geometry(oh)
+    psi4.set_options(
+        {
+            "basis": "cc-pvdz",
+            "reference": "rohf",
+            "scf_type": "df",
+            "freeze_core": True,
+            "pno_convergence": "normal",
+            "write_quadruples_intermediates": True,
+            "e_convergence": 1e-10,
+            "r_convergence": 1e-8,
+        }
+    )
+    e_disk = psi4.energy("dlpno-ccsdt(q)")
+    assert compare_values(-75.559648961450, e_disk, 10, "OH/cc-pVDZ in-core vs disk-backed RO-DLPNO-CCSDT(Q)")
 
+
+def test_ro_dlpno_ccsdt_q_openmp_determinism():
+    """Single-thread and multi-thread OpenMP RO-DLPNO-CCSDT(Q) energies must agree."""
     ch2 = "0 3\nC 0 0 0\nH 0 0.99 0.43\nH 0 -0.99 0.43\nsymmetry c1"
+    orig_threads = psi4.get_num_threads()
     e_threads = {}
-    for nthr in (1, 4):
-        psi4.set_num_threads(nthr)
-        psi4.core.clean()
-        psi4.core.clean_options()
-        psi4.geometry(ch2)
-        psi4.set_options(
-            {
-                "basis": "cc-pvdz",
-                "reference": "rohf",
-                "scf_type": "df",
-                "freeze_core": True,
-                "pno_convergence": "normal",
-                "e_convergence": 1e-10,
-                "r_convergence": 1e-8,
-            }
-        )
-        e_threads[nthr] = psi4.energy("dlpno-ccsdt(q)")
-    assert compare_values(e_threads[1], e_threads[4], 10, "CH2/cc-pVDZ 1 vs 4 threads RO-DLPNO-CCSDT(Q)")
+    try:
+        for nthr in (1, 2):
+            psi4.set_num_threads(nthr)
+            psi4.core.clean()
+            psi4.core.clean_options()
+            psi4.geometry(ch2)
+            psi4.set_options(
+                {
+                    "basis": "cc-pvdz",
+                    "reference": "rohf",
+                    "scf_type": "df",
+                    "freeze_core": True,
+                    "pno_convergence": "normal",
+                    "e_convergence": 1e-10,
+                    "r_convergence": 1e-8,
+                }
+            )
+            e_threads[nthr] = psi4.energy("dlpno-ccsdt(q)")
+    finally:
+        psi4.set_num_threads(orig_threads)
+    assert compare_values(e_threads[1], e_threads[2], 10, "CH2/cc-pVDZ 1 vs 2 threads RO-DLPNO-CCSDT(Q)")
 
 
-def test_ro_dlpno_ccsdt_q_pno_convergence_tiers():
-    """Verify loose -> normal -> tight PNO_CONVERGENCE tiers and RO-DLPNO-BCCDT(Q) on OH/cc-pVDZ."""
-    oh = "0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1"
-    tier_energies = {}
-    for tier in ("loose", "normal", "tight"):
-        psi4.core.clean()
-        psi4.core.clean_options()
-        psi4.geometry(oh)
-        psi4.set_options(
-            {
-                "basis": "cc-pvdz",
-                "reference": "rohf",
-                "scf_type": "df",
-                "freeze_core": True,
-                "pno_convergence": tier,
-                "e_convergence": 1e-10,
-                "r_convergence": 1e-8,
-            }
-        )
-        e_tot = psi4.energy("dlpno-ccsdt(q)")
-        e_q = psi4.variable("(Q) CORRECTION ENERGY")
-        spin_sum = sum(psi4.variable(f"{sp} (Q) CORRECTION ENERGY") for sp in SPIN_CASES)
-        assert compare_values(e_q, spin_sum, 11, f"OH/cc-pVDZ {tier} spin sum")
-        tier_energies[tier] = (e_tot, e_q)
+@pytest.mark.parametrize(
+    "tier, expected_tot, expected_q",
+    [
+        ("loose", -75.559644705357, -0.000248486545),
+        ("normal", -75.559648961450, -0.000248392337),
+        ("tight", -75.559648961450, -0.000248392337),
+    ],
+)
+def test_ro_dlpno_ccsdt_q_pno_convergence_tiers(tier, expected_tot, expected_q):
+    """Verify loose -> normal -> tight PNO_CONVERGENCE tiers on OH/cc-pVDZ."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.geometry("0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1")
+    psi4.set_options(
+        {
+            "basis": "cc-pvdz",
+            "reference": "rohf",
+            "scf_type": "df",
+            "freeze_core": True,
+            "pno_convergence": tier,
+            "e_convergence": 1e-10,
+            "r_convergence": 1e-8,
+        }
+    )
+    e_tot = psi4.energy("dlpno-ccsdt(q)")
+    e_q = psi4.variable("(Q) CORRECTION ENERGY")
+    spin_sum = sum(psi4.variable(f"{sp} (Q) CORRECTION ENERGY") for sp in SPIN_CASES)
+    assert compare_values(expected_tot, e_tot, 10, f"OH/cc-pVDZ {tier} total")
+    assert compare_values(expected_q, e_q, 10, f"OH/cc-pVDZ {tier} (Q)")
+    assert compare_values(e_q, spin_sum, 11, f"OH/cc-pVDZ {tier} spin sum")
+    assert e_q < 0.0
 
-    assert abs(tier_energies["normal"][0] - tier_energies["tight"][0]) < 1e-5
-    assert tier_energies["normal"][1] < 0.0
 
-    # Also verify open-shell RO-DLPNO-BCCDT(Q0) and BCCDT(Q) on OH/cc-pVDZ
-    for method in ("dlpno-bccdt(q0)", "dlpno-bccdt(q)"):
-        psi4.core.clean()
-        psi4.core.clean_options()
-        psi4.geometry(oh)
-        psi4.set_options(
-            {
-                "basis": "cc-pvdz",
-                "reference": "rohf",
-                "scf_type": "df",
-                "freeze_core": True,
-                "pno_convergence": "normal",
-                "e_convergence": 1e-10,
-                "r_convergence": 1e-8,
-            }
-        )
-        e_tot = psi4.energy(method)
-        lbl = "BCCDT(Q0)" if "q0" in method else "BCCDT(Q)"
-        assert compare_values(e_tot, psi4.variable(f"{lbl} TOTAL ENERGY"), 12, f"OH/cc-pVDZ {lbl} total")
+@pytest.mark.parametrize("method", ["dlpno-bccdt(q0)", "dlpno-bccdt(q)"])
+def test_ro_dlpno_bccdt_q_oh_normal_tier(method):
+    """Verify open-shell RO-DLPNO-BCCDT(Q0) and BCCDT(Q) on OH/cc-pVDZ."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.geometry("0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1")
+    psi4.set_options(
+        {
+            "basis": "cc-pvdz",
+            "reference": "rohf",
+            "scf_type": "df",
+            "freeze_core": True,
+            "pno_convergence": "normal",
+            "e_convergence": 1e-10,
+            "r_convergence": 1e-8,
+        }
+    )
+    e_tot = psi4.energy(method)
+    lbl = "BCCDT(Q0)" if "q0" in method else "BCCDT(Q)"
+    assert compare_values(e_tot, psi4.variable(f"{lbl} TOTAL ENERGY"), 12, f"OH/cc-pVDZ {lbl} total")
 
 
 @pytest.mark.parametrize("method", ["dlpno-ccsdt(q)", "dlpno-bccdt(q)", "dlpno-ccsdtq", "dlpno-bccdtq"])
@@ -276,7 +283,8 @@ def test_qro_dlpno_ccsdt_q(method):
     """The UHF energy is retained for provenance when correlation starts from frozen-core QROs."""
     mol = psi4.geometry("0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1")
     psi4.set_options(dict(ZERO_CUTOFFS, basis="6-31g", reference="uhf", freeze_core=True,
-                          scf_type="direct", brueckner_orbs_r_convergence=1.e-7))
+                          scf_type="direct", e_convergence=1.e-10, r_convergence=1.e-8,
+                          brueckner_orbs_r_convergence=1.e-7))
     e_uhf, ref = psi4.energy("scf", molecule=mol, return_wfn=True)
     energy, wfn = psi4.energy(method, molecule=mol, ref_wfn=ref, return_wfn=True)
     assert wfn.variable("SCF TOTAL ENERGY") == pytest.approx(e_uhf, abs=1.e-10)

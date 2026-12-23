@@ -2235,6 +2235,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                             }
                         }
                     }
+                    antisymmetrize_ro_t4_tensor(T_sq, qs);
                     enforce_qno_t4(T_sq, qs, nqno, nsomo);
 
                     if (write_quadruples_intermediates_ro_) save_ro_quadruples_tensor(T_sq, "T4", sq);
@@ -3653,6 +3654,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Shared
 
             TensorView<double, 3> R_dst(R_iajbkc[ts][ijk]->get_pointer(), Dim<3>{ntno, ntno, ntno});
             cg::permute("abc <- abc", 1.0, &R_dst, 1.0, R3_inc);
+            antisymmetrize_ro_t3(R_iajbkc[ts][ijk], spin_sss);
             triples_spin_enforcer(R_iajbkc[ts][ijk], spin_sss, i, j, k);
         }
 
@@ -3772,6 +3774,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Shared
 
             TensorView<double, 3> R_dst(R_iajbkc[ts][ijk]->get_pointer(), Dim<3>{ntno, ntno, ntno});
             cg::permute("abc <- abc", 1.0, &R_dst, 1.0, R3_inc);
+            antisymmetrize_ro_t3(R_iajbkc[ts][ijk], spin_ssb);
             triples_spin_enforcer(R_iajbkc[ts][ijk], spin_ssb, i, j, k);
         }
 
@@ -5243,6 +5246,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                 }
             }
 
+            antisymmetrize_ro_t4_tensor(R, qs);
             enforce_qno_t4(R, qs, nqno, nsomo);
             R_sq[sq] = std::move(R);
         }
@@ -5506,6 +5510,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                             }
                         }
                     }
+                    antisymmetrize_ro_t4_tensor(T_sq_ro_[sq], qs);
                     enforce_qno_t4(T_sq_ro_[sq], qs, nqno, nsomo);
 
                     R_sq_rms[sq] = rms;
@@ -5561,6 +5566,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                                 }
                             }
                         }
+                        antisymmetrize_ro_t3(T_iajbkc_spin_[ts][ijk], spin);
                         triples_spin_enforcer(T_iajbkc_spin_[ts][ijk], spin, i, j, k);
                         ::memcpy(T_iajbkc_clone_spin_[ts][ijk].data(), T_iajbkc_spin_[ts][ijk]->get_pointer(),
                                  static_cast<size_t>(ntno) * ntno * ntno * sizeof(double));
