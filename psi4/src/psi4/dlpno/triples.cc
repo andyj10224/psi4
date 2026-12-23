@@ -381,19 +381,59 @@ void DLPNOCCSD_T::sort_triplets(double e_total) {
 // The external triplet density lives in the span of the three projected pair spaces.
 // Keep the same PAO parent (including S_CUT) for both (T) and the Coulomb correction.
 void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& triplets, const SparseMap& domains,
-                     const SharedMatrix& F, int nsomo, size_t words, const std::function<SharedMatrix(int)>& build_pair_density,
-                     const std::function<double(int)>& cutoff, std::vector<SharedMatrix>& X, std::vector<SharedVector>& eps) {
+                           const SharedMatrix& F, int nsomo, size_t words,
+                           const std::function<SharedMatrix(int)>& build_pair_density,
+                           const std::function<double(int)>& cutoff, TNOParents* parents,
+                           std::vector<SharedMatrix>& X, std::vector<SharedVector>& eps) {
     const int minimum = std::max(1, options_.get_int("MIN_TNOS") - nsomo);
     const int ntriplets = triplets.size();
     X.assign(ntriplets, nullptr);
     eps.assign(ntriplets, nullptr);
+    auto external = [&](int ijk) {
+        const auto& domain = domains[ijk];
+        return std::vector<int>(domain.begin(), domain.end() - std::min<int>(nsomo, domain.size()));
+    };
+    auto canonicalize = [&](int ijk, const SharedMatrix& natural) {
+        const auto domain = external(ijk);
+        auto [rotation, energies] = canonicalizer(natural, submatrix_rows_and_cols(*F, domain, domain));
+        X[ijk] = linalg::doublet(natural, rotation);
+        eps[ijk] = energies;
+    };
+
+    // The accurate and iterative passes differ only in the occupation cutoff.
+    // Keep the leading natural orbitals before the rank-dependent Fock rotation.
+    const bool save = parents && parents->empty();
+    const size_t allowance = save && ntriplets ? words / 2 / ntriplets : 0;
+    if (save) {
+        parents->resize(ntriplets);
+        words /= 2;
+    } else if (parents) {
+        const double tight = options_.get_double("T_CUT_TNO");
+        int reused = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : reused)
+        for (int ijk = 0; ijk < ntriplets; ++ijk) {
+            const auto& [natural, occ] = (*parents)[ijk];
+            const double threshold = cutoff(ijk);
+            if (!natural || threshold < tight) continue;
+            int keep = 0;
+            for (int a = 0; a < occ->dim(); ++a)
+                if (a < minimum || std::abs(occ->get(a)) >= threshold) ++keep;
+            Dimension zero(1), selected(1);
+            selected.fill(keep);
+            canonicalize(ijk, natural->get_block({zero, natural->rowspi()}, {zero, selected}));
+            ++reused;
+        }
+        parents->clear();
+        if (reused == ntriplets) return;
+    }
+
     // Reuse frequently requested pair densities across triplets. Bound this
     // cache and build the remaining densities on demand.
     const int npairs = ij_to_i_j_.size();
     std::vector<size_t> uses(npairs, 0);
-    for (const auto& triplet : triplets) {
-        int i, j, k;
-        std::tie(i, j, k) = triplet;
+    for (int ijk = 0; ijk < ntriplets; ++ijk) {
+        if (X[ijk]) continue;
+        const auto [i, j, k] = triplets[ijk];
         ++uses[i_j_to_ij_[i][j]];
         ++uses[i_j_to_ij_[j][k]];
         ++uses[i_j_to_ij_[i][k]];
@@ -417,10 +457,6 @@ void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& triplet
         pair_densities[pair] = build_pair_density(pair);
     }
 
-    auto external = [&](int ijk) {
-        const auto& domain = domains[ijk];
-        return std::vector<int>(domain.begin(), domain.end() - std::min<int>(nsomo, domain.size()));
-    };
     auto canonical_paos = [&](int ijk) -> SharedMatrix {
         auto domain = external(ijk);
         if (domain.empty()) return nullptr;
@@ -431,6 +467,7 @@ void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& triplet
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < ntriplets; ++ijk) {
+        if (X[ijk]) continue;
         auto X_pao = frames[ijk] ? frames[ijk] : canonical_paos(ijk);
         if (!X_pao || !X_pao->ncol()) continue;
         const auto domain = external(ijk);
@@ -487,15 +524,15 @@ void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& triplet
             Y = Y->get_block({zero, Y->rowspi()}, {zero, selected});
             if (Qt) Y = linalg::doublet(Qt, Y, true, false);
             auto natural = linalg::doublet(X_pao, Y);
-            auto [rotation, energies] = canonicalizer(natural, submatrix_rows_and_cols(*F, domain, domain));
-            X[ijk] = linalg::doublet(natural, rotation);
-            eps[ijk] = energies;
+            if (save && domain.size() * keep + dim <= allowance)
+                (*parents)[ijk] = {natural, std::make_shared<Vector>(occ)};
+            canonicalize(ijk, natural);
             break;
         }
     }
 }
 
-void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs) {
+void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs, TNOParents* parents) {
     // Computes TNOs from converged LCCSD densities of triplets ij, jk, and ik
 
     timer_on("TNO transform");
@@ -514,7 +551,7 @@ void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs) {
     };
     auto cutoff = [&](int ijk) { return use_tuple_cutoffs ? tno_cutoff_[ijk] : t_cut_tno; };
     build_tnos(ijk_to_i_j_k_, lmotriplet_to_paos_, F_pao_, 0, memory_ / (20 * sizeof(double)), pair_density,
-               cutoff, X_tno_, e_tno_);
+               cutoff, parents, X_tno_, e_tno_);
     n_tno_.resize(n_lmo_triplets);
 
     if (n_lmo_triplets == 0) {
@@ -1942,7 +1979,8 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES"));
     outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", options_.get_double("T_CUT_MKN_TRIPLES"));
 
-    tno_transform(t_cut_tno);
+    TNOParents parents;
+    tno_transform(t_cut_tno, false, options_.get_bool("T0_APPROXIMATION") ? nullptr : &parents);
     // Only the accurate pass uses the mixed space. Leave screening and sorting unchanged.
     const bool full_triples_follow = algorithm_ != DLPNOMethod::CCSD_T;
     const bool correct_tno = !full_triples_follow && options_.get_bool("DLPNO_TNO_CORRECTION");
@@ -1985,7 +2023,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         outfile->Printf("     T_CUT_TNO set to %6.3e for strong triplets \n", t_cut_tno_strong);
         outfile->Printf("     T_CUT_TNO set to %6.3e for weak triplets   \n\n", t_cut_tno_weak);
 
-        tno_transform(t_cut_tno, true);
+        tno_transform(t_cut_tno, true, parents.empty() ? nullptr : &parents);
         estimate_triples_memory();
 
         auto [E_T0_crude, E_T_L0_crude] = compute_lccsd_t0(true);

@@ -432,7 +432,7 @@ void RO_DLPNOCCSD_T::ro_sort_triplets(double total_energy) {
     timer_off("RO Sort Triplets");
 }
 
-void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance) {
+void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance, TNOParents* parents) {
     timer_on("RO TNO Transform");
 
     const int naocc = nalpha_ - nfrzc();
@@ -480,7 +480,7 @@ void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance) {
     auto cutoff = [&](int ijk) { return tno_scale_ro_[ijk] * tno_tolerance; };
     std::vector<SharedVector> eps;
     build_tnos(ijk_to_i_j_k_ro_, lmotriplet_to_paos_ro_, F_pao_average, nsomo, cache_budget, build_pair_density,
-               cutoff, X_tno_ro_, eps);
+               cutoff, parents, X_tno_ro_, eps);
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < ntriplets; ++ijk) {
@@ -528,7 +528,8 @@ void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance) {
     timer_off("RO TNO Transform");
 }
 
-double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 4>* correction) {
+double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 4>* correction,
+                                             size_t parent_words) {
     timer_on("RO LCCSD(T0)");
 
     const int naocc = nalpha_ - nfrzc();
@@ -571,7 +572,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
     init_threads = std::min(omp_get_max_threads(), std::max(1, ntriplets));
 #endif
     if (toggle_memory_) {
-        size_t resident = ro_triples_fixed_memory() +
+        size_t resident = ro_triples_fixed_memory() + parent_words +
                           2 * static_cast<size_t>(naocc) * C_pao_->ncol();
         if (save_memory) {
             const size_t generations = (!write_intermediates_ro_ ? 2 : 0) + (!write_amplitudes_ro_ ? 1 : 0);
@@ -1105,8 +1106,8 @@ size_t RO_DLPNOCCSD_T::ro_triples_init_workspace(bool correct_tno) const {
         const size_t l = lmotriplet_to_lmos_ro_[ijk].size();
         // DF/metric transforms and numerator construction are separate peaks:
         // the auxiliary work arrays are released before building W/V/T.
-        const size_t integrals = q * (n * n + 3 * p + 9 * n + 6 * l) + 3 * q * q +
-                                 3 * p * p + 6 * p * n + 3 * n * n * n;
+        const size_t integrals = q * (n * (n + 1) / 2 + 3 * p + 12 * n + 9 * l) + 3 * q * q +
+                                 3 * p * p + 6 * p * n + 3 * n * n * n + n * n * (n + 1) / 2;
         // Three K_ovvv, permutation parents, W/V/T, one BLAS work cube,
         // packed local pairs, and all cached projected spin pairs. The
         // bound also covers pair-projection and singles/Fia work arrays.
@@ -1538,10 +1539,14 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
     outfile->Printf("\n   Continuing with RO triplets above %6.3e Eh...\n", options_.get_double("T_CUT_TRIPLES_WEAK"));
     ro_triples_sparsity(false);
     outfile->Printf("    Screened RO triplet contribution: %.12f\n\n", de_lccsd_t_screened_ro_);
-    ro_tno_transform(tno_cutoff);
+    TNOParents parents;
+    ro_tno_transform(tno_cutoff, options_.get_bool("T0_APPROXIMATION") ? nullptr : &parents);
+    size_t parent_words = 0;
+    for (const auto& [natural, occ] : parents)
+        if (natural) parent_words += natural->size(0) + occ->dim();
     const bool correct_tno = options_.get_bool("DLPNO_TNO_CORRECTION");
     std::array<double, 4> delta{};
-    const double accurate_t0 = compute_ro_lccsd_t0(false, correct_tno ? &delta : nullptr);
+    const double accurate_t0 = compute_ro_lccsd_t0(false, correct_tno ? &delta : nullptr, parent_words);
 
     auto sum_current_spin_energies = [&]() {
         std::array<double, 4> sums{};
@@ -1562,7 +1567,7 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
     if (!options_.get_bool("T0_APPROXIMATION")) {
         outfile->Printf("\n  ==> Computing Full Iterative RO-DLPNO-(T) <==\n\n");
         ro_sort_triplets(accurate_t0);
-        ro_tno_transform(tno_cutoff);
+        ro_tno_transform(tno_cutoff, &parents);
         ro_estimate_memory();
 
         const double loose_t0 = compute_ro_lccsd_t0(true);

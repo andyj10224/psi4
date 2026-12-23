@@ -488,9 +488,11 @@ class DLPNOMP2 : public DLPNO {
 class PSI_API DLPNOCCSD : public DLPNO {
    protected:
     using TripletMatrices = std::array<SharedMatrix, 3>;
+    using TNOParents = std::vector<std::pair<SharedMatrix, SharedVector>>;
     void build_tnos(const std::vector<std::tuple<int, int, int>>& triplets, const SparseMap& domains,
                      const SharedMatrix& F, int nsomo, size_t words, const std::function<SharedMatrix(int)>& build_pair_density,
-                     const std::function<double(int)>& cutoff, std::vector<SharedMatrix>& X, std::vector<SharedVector>& eps);
+                     const std::function<double(int)>& cutoff, TNOParents* parents,
+                     std::vector<SharedMatrix>& X, std::vector<SharedVector>& eps);
     void solve_metric(const SharedMatrix& metric, std::initializer_list<SharedMatrix*> blocks);
     std::vector<SharedMatrix> metric_cache(const SparseMap& domains, bool pairs);
     SharedMatrix tno_q_vv(const std::vector<int>& domain, const std::vector<int>& aux, const SharedMatrix& X);
@@ -927,7 +929,7 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     /// Create sparsity maps for triples
     void triples_sparsity(bool prescreening);
     /// Create TNOs (Triplet Natural Orbitals) for DLPNO-(T)
-    void tno_transform(double tno_tolerance, bool use_tuple_cutoffs = false);
+    void tno_transform(double tno_tolerance, bool use_tuple_cutoffs = false, TNOParents* parents = nullptr);
     /// Sort triplets to split between "strong" and "weak" triplets (for (T) iterations)
     void sort_triplets(double e_total);
 
@@ -1010,13 +1012,14 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
 
     void ro_triples_sparsity(bool prescreening);
     void ro_sort_triplets(double e_total);
-    void ro_tno_transform(double tno_tolerance);
+    void ro_tno_transform(double tno_tolerance, TNOParents* parents = nullptr);
     void ro_estimate_memory();
     size_t ro_triples_fixed_memory() const;
     size_t ro_triples_init_workspace(bool correct_tno = false) const;
     std::string ro_t_amplitude_name(TripleSpinCase spin, int index, bool next = false) const;
 
-    double compute_ro_lccsd_t0(bool save_memory = false, std::array<double, 4>* correction = nullptr);
+    double compute_ro_lccsd_t0(bool save_memory = false, std::array<double, 4>* correction = nullptr,
+                               size_t parent_words = 0);
     double compute_ro_t_iteration_energy();
     double ro_lccsd_t_iterations();
 
