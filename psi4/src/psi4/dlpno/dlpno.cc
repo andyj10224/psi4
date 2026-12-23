@@ -147,6 +147,7 @@ DLPNO::DLPNO(SharedWavefunction ref_wfn, Options& options) : Wavefunction(option
     common_init();
 }
 DLPNO::~DLPNO() {}
+
 void DLPNO::common_init() {
     print_ = options_.get_int("PRINT");
     debug_ = options_.get_int("DEBUG");
@@ -371,6 +372,14 @@ void DLPNO::prepare_reference() {
     reference_prepared_ = true;
 }
 
+static SharedMatrix column_block(const SharedMatrix& C, int first, int count, const std::string& name) {
+    auto block = std::make_shared<Matrix>(name, C->nrow(), count);
+    for (int mu = 0; mu < C->nrow(); ++mu) {
+        for (int p = 0; p < count; ++p) block->set(mu, p, C->get(mu, first + p));
+    }
+    return block;
+}
+
 void DLPNO::build_qro_reference() {
     if (nalpha_ < nbeta_) {
         throw PSIEXCEPTION(
@@ -422,24 +431,6 @@ void DLPNO::build_qro_reference() {
     S_half_inverse->power(-0.5);
     auto C_uno = linalg::doublet(S_half_inverse, uno_vectors, false, false);
 
-    auto column_block = [](const SharedMatrix& C, int first, int count, const std::string& name) {
-        auto block = std::make_shared<Matrix>(name, C->nrow(), count);
-        for (int mu = 0; mu < C->nrow(); ++mu) {
-            for (int p = 0; p < count; ++p) block->set(mu, p, C->get(mu, first + p));
-        }
-        return block;
-    };
-
-    auto semicanonicalize = [](const SharedMatrix& C, const SharedMatrix& F,
-                               const std::string& name) {
-        if (C->ncol() <= 1) return C->clone();
-        auto F_block = linalg::triplet(C, F, C, true, false, false);
-        auto U = std::make_shared<Matrix>(name + " eigenvectors", C->ncol(), C->ncol());
-        auto epsilon = std::make_shared<Vector>(name + " energies", C->ncol());
-        F_block->diagonalize(U, epsilon, ascending);
-        return linalg::doublet(C, U, false, false);
-    };
-
     auto C_docc = column_block(C_uno, 0, nbeta_, "QRO DOMOs");
     auto C_somo = column_block(C_uno, nbeta_, nsomo, "QRO SOMOs");
     auto C_virtual = column_block(C_uno, nalpha_, nbf - nalpha_, "QRO virtual orbitals");
@@ -449,9 +440,15 @@ void DLPNO::build_qro_reference() {
     auto F_average = Fa_uhf->clone();
     F_average->add(Fb_uhf);
     F_average->scale(0.5);
-    C_docc = semicanonicalize(C_docc, Fb_uhf, "QRO DOMO");
-    C_somo = semicanonicalize(C_somo, F_average, "QRO SOMO");
-    C_virtual = semicanonicalize(C_virtual, Fa_uhf, "QRO virtual");
+    for (const auto& [C, F] : {std::pair{&C_docc, Fb_uhf}, {&C_somo, F_average}, {&C_virtual, Fa_uhf}}) {
+        const int n = (*C)->ncol();
+        if (n <= 1) continue;
+        SharedMatrix F_block = linalg::triplet(*C, F, *C, true, false, false);
+        SharedMatrix U = std::make_shared<Matrix>(n, n);
+        auto epsilon = std::make_shared<Vector>(n);
+        F_block->diagonalize(U, epsilon, ascending);
+        *C = linalg::doublet(*C, U);
+    }
 
     auto C_qro = std::make_shared<Matrix>("Quasi-restricted orbitals", nbf, nbf);
     for (int mu = 0; mu < nbf; ++mu) {
@@ -774,6 +771,20 @@ std::pair<SharedMatrix, SharedVector> DLPNO::orthocanonicalizer(SharedMatrix S, 
     return std::make_pair(X, e);
 }
 
+void DLPNO::configure_matrix_localizer(Localizer& localizer) {
+    localizer.set_print(print_);
+    localizer.set_debug(debug_);
+    localizer.set_convergence(options_.get_double("LOCAL_CONVERGENCE"));
+    localizer.set_gradient_convergence(options_.get_double("LOCAL_GRADIENT_CONVERGENCE"));
+    localizer.set_maxiter(options_.get_int("LOCAL_MAXITER"));
+    localizer.set_use_augmented_hessian(options_.get_bool("LOCAL_USE_AUGMENTED_HESSIAN"));
+    localizer.set_augmented_hessian_start(options_.get_int("LOCAL_AH_START"));
+    localizer.set_augmented_hessian_max_rotations(options_.get_int("LOCAL_AH_MAX_ROTATIONS"));
+    localizer.set_augmented_hessian_max_subspace(options_.get_int("LOCAL_AH_MAX_SUBSPACE"));
+    localizer.set_augmented_hessian_trust_radius(options_.get_double("LOCAL_AH_TRUST_RADIUS"));
+    localizer.set_saddle_tolerance(options_.get_double("LOCAL_SADDLE_TOLERANCE"));
+}
+
 void DLPNO::setup_orbitals() {
     prepare_reference();
 
@@ -858,8 +869,13 @@ void DLPNO::setup_orbitals() {
     std::iota(do_indices.begin(), do_indices.end(), 0);
     std::iota(so_indices.begin(), so_indices.end(), nbocc);
     brueckner_localization_frame_discontinuous_ = false;
-    auto localize_block = [&](SharedMatrix L, const SharedMatrix& previous) -> SharedMatrix {
-        if (L->ncol() <= 1) return L->clone();
+    std::array<SharedMatrix, 2> C_occ;
+    for (int s = 0; s < (nsomo ? 2 : 1); ++s) {
+        const auto& indices = s == 0 ? do_indices : so_indices;
+        SharedMatrix& L = C_occ[s];
+        L = submatrix_cols(*complete_active, indices);
+        if (L->ncol() <= 1) continue;
+        SharedMatrix previous = C_lmo_previous_ ? submatrix_cols(*C_lmo_previous_, indices) : nullptr;
         // Localize active occupied orbitals.  A Brueckner rotation changes the
         // occupied subspace between macroiterations, so the previous localizer U
         // cannot be reused verbatim: it is expressed in the old unlocalized
@@ -890,20 +906,6 @@ void DLPNO::setup_orbitals() {
                 transport_sigma_min = std::min(transport_sigma_min, sigma->get(i));
             }
         }
-
-        auto configure_matrix_localizer = [this](Localizer& localizer) {
-            localizer.set_print(print_);
-            localizer.set_debug(debug_);
-            localizer.set_convergence(options_.get_double("LOCAL_CONVERGENCE"));
-            localizer.set_gradient_convergence(options_.get_double("LOCAL_GRADIENT_CONVERGENCE"));
-            localizer.set_maxiter(options_.get_int("LOCAL_MAXITER"));
-            localizer.set_use_augmented_hessian(options_.get_bool("LOCAL_USE_AUGMENTED_HESSIAN"));
-            localizer.set_augmented_hessian_start(options_.get_int("LOCAL_AH_START"));
-            localizer.set_augmented_hessian_max_rotations(options_.get_int("LOCAL_AH_MAX_ROTATIONS"));
-            localizer.set_augmented_hessian_max_subspace(options_.get_int("LOCAL_AH_MAX_SUBSPACE"));
-            localizer.set_augmented_hessian_trust_radius(options_.get_double("LOCAL_AH_TRUST_RADIUS"));
-            localizer.set_saddle_tolerance(options_.get_double("LOCAL_SADDLE_TOLERANCE"));
-        };
 
         // Choose algorithm based on user settings
         if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "BOYS") {
@@ -1036,18 +1038,8 @@ void DLPNO::setup_orbitals() {
 
         // The accepted, label- and phase-aligned LMOs define the continuation
         // target for the next Brueckner macroiteration.
-        return L;
-
-    };
-    if (!nsomo) {
-        C_lmo_ = localize_block(C_lmo_, C_lmo_previous_);
-    } else {
-        auto previous_docc = C_lmo_previous_ ? submatrix_cols(*C_lmo_previous_, do_indices) : nullptr;
-        auto previous_somo = C_lmo_previous_ ? submatrix_cols(*C_lmo_previous_, so_indices) : nullptr;
-        auto L_docc = localize_block(submatrix_cols(*complete_active, do_indices), previous_docc);
-        auto L_somo = localize_block(submatrix_cols(*complete_active, so_indices), previous_somo);
-        C_lmo_ = linalg::horzcat({L_docc, L_somo});
     }
+    C_lmo_ = nsomo ? linalg::horzcat({C_occ[0], C_occ[1]}) : C_occ[0];
     C_lmo_previous_ = C_lmo_->clone();
 
     timer_off("Local MOs");
@@ -1183,23 +1175,27 @@ void DLPNO::brueckner_rotation(const SharedMatrix &C_brueckner_ref, const Shared
 void DLPNO::lmo_canonicalize() {
     // Never mix different ROHF occupation classes during canonicalization.
     const int nbocc = nbeta_ - nfrzc(), naocc = nalpha_ - nfrzc();
-    auto canonicalize = [&](int first, int count, const SharedMatrix& F) {
+    auto F_average = F_reference_a_->clone();
+    F_average->add(F_reference_b_);
+    F_average->scale(0.5);
+    std::array<SharedMatrix, 2> C_occ;
+    for (int s = 0; s < 2; ++s) {
+        const int first = s == 0 ? 0 : nbocc;
+        const int count = s == 0 ? nbocc : naocc - nbocc;
+        const auto& F = s == 0 ? F_reference_b_ : F_average;
         std::vector<int> indices(count);
         std::iota(indices.begin(), indices.end(), first);
-        auto C = submatrix_cols(*C_lmo_, indices);
-        if (count <= 1) return C;
+        auto& C = C_occ[s];
+        C = submatrix_cols(*C_lmo_, indices);
+        if (count <= 1) continue;
         auto F_block = linalg::triplet(C, F, C, true, false, false);
         auto S_block = linalg::triplet(C, reference_wavefunction_->S(), C, true, false, false);
         SharedMatrix X;
         SharedVector e;
         std::tie(X, e) = orthocanonicalizer(S_block, F_block);
-        return linalg::doublet(C, X);
-    };
-    auto F_average = F_reference_a_->clone();
-    F_average->add(F_reference_b_);
-    F_average->scale(0.5);
-    C_lmo_ = linalg::horzcat({canonicalize(0, nbocc, F_reference_b_),
-                             canonicalize(nbocc, naocc - nbocc, F_average)});
+        C = linalg::doublet(C, X);
+    }
+    C_lmo_ = linalg::horzcat({C_occ[0], C_occ[1]});
 }
 
 void DLPNO::compute_overlap_ints() {

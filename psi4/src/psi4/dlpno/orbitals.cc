@@ -236,10 +236,13 @@ void DLPNO::write_orbitals() const {
         auto C_brueckner = Ca_->clone();
         auto epsilon = std::make_shared<Vector>(Ca_->ncol());
 
-        auto semicanonicalize = [&](int first, int count,
-                                    const SharedMatrix& F) {
-            if (count == 0) return;
-
+        // Preserve the different occupation classes.
+        const int first_mo[] = {0, nbeta_, nalpha_, Ca_->ncol()};
+        const SharedMatrix F_spin[] = {F_reference_b_, F_average, F_reference_a_};
+        for (int s = 0; s < 3; ++s) {
+            const int first = first_mo[s], count = first_mo[s + 1] - first;
+            if (!count) continue;
+            const auto& F = F_spin[s];
             std::vector<int> indices(count);
             std::iota(indices.begin(), indices.end(), first);
 
@@ -264,13 +267,7 @@ void DLPNO::write_orbitals() const {
                         mu, first + p, C_canon->get(mu, p));
                 }
             }
-        };
-
-        // Preserve the different occupation classes.
-        semicanonicalize(0, nbeta_, F_reference_b_);
-        semicanonicalize(nbeta_, nalpha_ - nbeta_, F_average);
-        semicanonicalize(nalpha_, Ca_->ncol() - nalpha_,
-                        F_reference_a_);
+        }
 
         std::vector<double> occupation(Ca_->ncol(), 0.0);
         for (int p = 0; p < nalpha_; ++p) occupation[p] += 1.0;
