@@ -613,11 +613,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
             q_ov[p] = std::make_shared<Matrix>(naux, npao);
             q_oo[p] = std::make_shared<Matrix>(naux, nlmo);
         }
-        auto q_vv = std::make_shared<Matrix>(naux, ntno * ntno);
-
-        // Reuse the PAO work buffer for every auxiliary function.  The old
-        // path allocated a new npao-by-npao matrix for every q_local.
-        auto q_vv_pao = std::make_shared<Matrix>(npao, npao);
+        auto q_vv = tno_q_vv(lmotriplet_to_paos_ro_[ijk], lmotriplet_to_ribfs_ro_[ijk], X_tno_ro_[ijk]);
         for (int q_local = 0; q_local < naux; ++q_local) {
             const int q = lmotriplet_to_ribfs_ro_[ijk][q_local];
             const int center = ribasis_->function_to_center(q);
@@ -637,23 +633,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
                                               riatom_to_paos_ext_dense_[center][u]));
                 }
             }
-
-            q_vv_pao->zero();
-            for (int u_local = 0; u_local < npao; ++u_local) {
-                const int u = lmotriplet_to_paos_ro_[ijk][u_local];
-                for (int v_local = 0; v_local < npao; ++v_local) {
-                    const int v = lmotriplet_to_paos_ro_[ijk][v_local];
-                    const int uv = riatom_to_pao_pairs_dense_[center][u][v];
-                    if (uv != -1) q_vv_pao->set(u_local, v_local, qab_[q]->get(uv, 0));
-                }
-            }
-            auto q_vv_tno =
-                linalg::triplet(X_tno_ro_[ijk], q_vv_pao, X_tno_ro_[ijk], true, false, false);
-            ::memcpy(q_vv->get_pointer() + q_local * ntno * ntno, q_vv_tno->get_pointer(),
-                     ntno * ntno * sizeof(double));
         }
-
-        q_vv_pao.reset();
         auto metric =
             submatrix_rows_and_cols(*full_metric_, lmotriplet_to_ribfs_ro_[ijk], lmotriplet_to_ribfs_ro_[ijk]);
         CoulombTNO coulomb;
@@ -661,65 +641,16 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
             coulomb = prepare_coulomb_tno(lmotriplet_to_paos_ro_[ijk], X_tno_ro_[ijk], metric, q_ov, q_oo, q_vv, true);
         for (int p = 0; p < 3; ++p) q_ov[p] = linalg::doublet(q_ov[p], X_tno_ro_[ijk]);
 
-        if (coulomb.X_pao) {
-            for (int p = 0; p < 3; ++p) coulomb.q_ov[p] = q_ov[p]->clone();
-        }
-
-        // Factor the Coulomb metric once for all three occupied rows instead
-        // of repeating the same DGESV factorization for each right-hand side.
-        auto q_ov_metric_rhs = std::make_shared<Matrix>(naux, 3 * ntno);
-        for (int q_local = 0; q_local < naux; ++q_local) {
-            for (int p = 0; p < 3; ++p) {
-                ::memcpy(q_ov_metric_rhs->get_pointer() + q_local * 3 * ntno + p * ntno,
-                         q_ov[p]->get_pointer() + q_local * ntno, ntno * sizeof(double));
-            }
-        }
-        C_DGESV_wrapper(metric->clone(), q_ov_metric_rhs);
-        std::array<SharedMatrix, 3> q_ov_metric;
-        for (int p = 0; p < 3; ++p) q_ov_metric[p] = std::make_shared<Matrix>(naux, ntno);
-        for (int q_local = 0; q_local < naux; ++q_local) {
-            for (int p = 0; p < 3; ++p) {
-                ::memcpy(q_ov_metric[p]->get_pointer() + q_local * ntno,
-                         q_ov_metric_rhs->get_pointer() + q_local * 3 * ntno + p * ntno,
-                         ntno * sizeof(double));
-            }
-        }
-
-        q_ov_metric_rhs.reset();
+        if (coulomb.X_pao) coulomb.q_ov = q_ov;
+        auto q_ov_metric = q_ov;
+        solve_metric(metric, {&q_ov_metric[0], &q_ov_metric[1], &q_ov_metric[2]});
         metric->power(0.5, 1.0e-14);
-
-        // The inverse-square-root metric transform has six right-hand-side
-        // blocks.  Solve them together so DGESV performs one factorization.
-        const int metric_rhs_stride = ntno + nlmo;
-        auto metric_rhs = std::make_shared<Matrix>(naux, 3 * metric_rhs_stride);
-        for (int q_local = 0; q_local < naux; ++q_local) {
-            for (int p = 0; p < 3; ++p) {
-                const int offset = p * metric_rhs_stride;
-                ::memcpy(metric_rhs->get_pointer() + q_local * 3 * metric_rhs_stride + offset,
-                         q_ov[p]->get_pointer() + q_local * ntno, ntno * sizeof(double));
-                ::memcpy(metric_rhs->get_pointer() + q_local * 3 * metric_rhs_stride + offset + ntno,
-                         q_oo[p]->get_pointer() + q_local * nlmo, nlmo * sizeof(double));
-            }
-        }
-        C_DGESV_wrapper(metric->clone(), metric_rhs);
-        for (int q_local = 0; q_local < naux; ++q_local) {
-            for (int p = 0; p < 3; ++p) {
-                const int offset = p * metric_rhs_stride;
-                ::memcpy(q_ov[p]->get_pointer() + q_local * ntno,
-                         metric_rhs->get_pointer() + q_local * 3 * metric_rhs_stride + offset,
-                         ntno * sizeof(double));
-                ::memcpy(q_oo[p]->get_pointer() + q_local * nlmo,
-                         metric_rhs->get_pointer() + q_local * 3 * metric_rhs_stride + offset + ntno,
-                         nlmo * sizeof(double));
-            }
-        }
-
-        metric_rhs.reset();
+        solve_metric(metric, {&q_ov[0], &q_oo[0], &q_ov[1], &q_oo[1], &q_ov[2], &q_oo[2]});
         metric.reset();
 
         // These twelve spatial integral blocks are formed once and reused by every spin case.
         std::array<SharedMatrix, 3> K_ovvv;
-        for (int p = 0; p < 3; ++p) K_ovvv[p] = linalg::doublet(q_ov_metric[p], q_vv, true, false);
+        for (int p = 0; p < 3; ++p) K_ovvv[p] = contract_vv(q_ov_metric[p], q_vv, ntno);
 
         std::array<std::array<SharedMatrix, 3>, 3> K_ooov{};
         K_ooov[0][1] = linalg::doublet(q_oo[0], q_ov[1], true, false);

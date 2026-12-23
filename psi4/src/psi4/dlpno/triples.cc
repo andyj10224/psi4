@@ -652,6 +652,43 @@ void DLPNOCCSD_T::estimate_triples_memory() {
     }
 }
 
+// (Q|bc) is symmetric even when the other leg (Q|ia) uses the larger PAO space.
+// Keep one triangle through the auxiliary contraction, with no multiplicity factor.
+SharedMatrix DLPNOCCSD::tno_q_vv(const std::vector<int>& domain, const std::vector<int>& aux, const SharedMatrix& X) {
+    const int m = X->nrow(), n = X->ncol();
+    auto q_vv = std::make_shared<Matrix>(aux.size(), n * (n + 1) / 2);
+    auto Q_uv = std::make_shared<Matrix>(m, m);
+    auto Q_ub = std::make_shared<Matrix>(m, n);
+    auto Q_bc = std::make_shared<Matrix>(n, n);
+    for (int q = 0; q < aux.size(); ++q) {
+        const auto& pairs = riatom_to_pao_pairs_dense_[ribasis_->function_to_center(aux[q])];
+        for (int u = 0; u < m; ++u) {
+            const auto& row = pairs[domain[u]];
+            for (int v = 0; v <= u; ++v) {
+                const int uv = row[domain[v]];
+                (*Q_uv)(u, v) = (*Q_uv)(v, u) = uv < 0 ? 0.0 : (*qab_[aux[q]])(uv, 0);
+            }
+        }
+        Q_ub->gemm(false, false, 1.0, Q_uv, X, 0.0);
+        Q_bc->gemm(true, false, 1.0, X, Q_ub, 0.0);
+        for (int b = 0; b < n; ++b)
+            std::copy_n(Q_bc->pointer()[b], b + 1, q_vv->pointer()[q] + b * (b + 1) / 2);
+    }
+    return q_vv;
+}
+
+SharedMatrix DLPNOCCSD::contract_vv(const SharedMatrix& q_ov, const SharedMatrix& q_vv, int n) {
+    auto packed = linalg::doublet(q_ov, q_vv, true, false);
+    auto K_ovvv = std::make_shared<Matrix>(packed->nrow(), n * n);
+    for (int a = 0; a < packed->nrow(); ++a) {
+        int bc = 0;
+        for (int b = 0; b < n; ++b)
+            for (int c = 0; c <= b; ++c)
+                (*K_ovvv)(a, b * n + c) = (*K_ovvv)(a, c * n + b) = (*packed)(a, bc++);
+    }
+    return K_ovvv;
+}
+
 // Only the unexchanged (i alpha| leg of Jiang Eq. 109 needs the larger space.
 // Rebuild the parent locally to avoid retaining an npao^2 matrix per triplet.
 DLPNOCCSD::CoulombTNO DLPNOCCSD::prepare_coulomb_tno(
@@ -695,14 +732,7 @@ DLPNOCCSD::CoulombTNO DLPNOCCSD::prepare_coulomb_tno(
         data.q_oo[p] = ro ? q_oo[p]->clone() : q_oo[p];
         data.q_ov_metric[p] = linalg::doublet(q_pao[p], X);
     }
-    SharedMatrix rhs = linalg::horzcat({data.q_ov_metric[0], data.q_ov_metric[1], data.q_ov_metric[2]});
-    C_DGESV_wrapper(metric->clone(), rhs);
-    Dimension zero(1), begin(1), end(1);
-    for (int p = 0; p < 3; ++p) {
-        begin.fill(p * m);
-        end.fill((p + 1) * m);
-        data.q_ov_metric[p] = rhs->get_block({zero, rhs->rowspi()}, {begin, end});
-    }
+    solve_metric(metric, {&data.q_ov_metric[0], &data.q_ov_metric[1], &data.q_ov_metric[2]});
     return data;
 }
 
@@ -718,7 +748,7 @@ std::pair<double, double> DLPNOCCSD::CoulombTNO::energy(
         const int j = (i + 1) % 3, k = (i + 2) % 3;
 
         // Jiang Eq. 109 with a in the PAO space. Share the integrals between W(T2) and W(Lambda2).
-        SharedMatrix K_ivvv = linalg::doublet(q_ov_metric[i], q_vv, true, false);
+        SharedMatrix K_ivvv = contract_vv(q_ov_metric[i], q_vv, n);
         K_ivvv->reshape(m * n, n);
         SharedMatrix K_iajl = linalg::doublet(q_ov_metric[i], q_oo[j], true, false);
         SharedMatrix K_iakl = linalg::doublet(q_ov_metric[i], q_oo[k], true, false);
@@ -816,7 +846,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
 #pragma omp parallel for
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         const int npao_ijk = lmotriplet_to_paos_[ijk].size();
-        const int naux_ijk = lmotriplet_to_ribfs_[ijk].size();
+        const size_t naux_ijk = lmotriplet_to_ribfs_[ijk].size();
 
         // Cost of transforming q_vv from PAO to TNO basis
         size_t cost = naux_ijk * n_tno_[ijk] * npao_ijk * npao_ijk;
@@ -829,6 +859,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         return (a.second > b.second);
     });
 
+    auto metrics = metric_cache(lmotriplet_to_ribfs_, false);
     std::vector<int> ijk_sorted_by_cost(n_lmo_triplets);
 
 #pragma omp parallel for
@@ -876,7 +907,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         auto q_jo = std::make_shared<Matrix>(naux_ijk, nlmo_ijk); // (Q_{ijk} | m_{ijk} j)
         auto q_ko = std::make_shared<Matrix>(naux_ijk, nlmo_ijk); // (Q_{ijk} | m_{ijk} k)
 
-        auto q_vv = std::make_shared<Matrix>(naux_ijk, ntno_ijk * ntno_ijk); // (Q_{ijk} | a_{ijk} b_{ijk})
+        auto q_vv = tno_q_vv(lmotriplet_to_paos_[ijk], lmotriplet_to_ribfs_[ijk], X_tno_[ijk]);
 
         for (int q_ijk = 0; q_ijk < naux_ijk; q_ijk++) {
             const int q = lmotriplet_to_ribfs_[ijk][q_ijk];
@@ -895,25 +926,6 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
                 (*q_jv)(q_ijk, u_ijk) = (*qia_[q])(riatom_to_lmos_ext_dense_[centerq][j], riatom_to_paos_ext_dense_[centerq][u]);
                 (*q_kv)(q_ijk, u_ijk) = (*qia_[q])(riatom_to_lmos_ext_dense_[centerq][k], riatom_to_paos_ext_dense_[centerq][u]);
             }
-
-            auto q_vv_tmp = std::make_shared<Matrix>(npao_ijk, npao_ijk);
-            q_vv_tmp->zero();
-
-            for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
-                int u = lmotriplet_to_paos_[ijk][u_ijk];
-                for (int v_ijk = 0; v_ijk < npao_ijk; ++v_ijk) {
-                    int v = lmotriplet_to_paos_[ijk][v_ijk];
-                    int uv_idx = riatom_to_pao_pairs_dense_[centerq][u][v];
-                    if (uv_idx == -1) continue;
-                    (*q_vv_tmp)(u_ijk, v_ijk) = (*qab_[q])(uv_idx, 0);
-                } // end v_ijk
-            } // end u_ijk
-
-            // naux_{ijk} * npao_{ijk}^{2} * ntno_{ijk} (this is the most expensive operation in this loop)
-            q_vv_tmp = linalg::triplet(X_tno_[ijk], q_vv_tmp, X_tno_[ijk], true, false, false);
-            ::memcpy(&(*q_vv)(q_ijk, 0), &(*q_vv_tmp)(0, 0), ntno_ijk * ntno_ijk * sizeof(double));
-
-            // naux_ijk * npao_ijk^2 * ntno_{ijk}
         } // end q_ijk
 
         auto A_solve = submatrix_rows_and_cols(*full_metric_, lmotriplet_to_ribfs_[ijk], lmotriplet_to_ribfs_[ijk]);
@@ -927,18 +939,12 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         q_kv = linalg::doublet(q_kv, X_tno_[ijk]); // (Q_{ijk} | k u_{ijk}) -> (Q_{ijk} | k a_{ijk})
 
         if (coulomb.X_pao) coulomb.q_ov = {q_iv, q_jv, q_kv};
-        auto q_iv_clone = q_iv->clone();
-        auto q_jv_clone = q_jv->clone();
-        auto q_kv_clone = q_kv->clone();
-
-        /* These are cloned and inverted by the full coulomb metric (not to the half power)
-            to make formation of (i a | b c)-type integrals more efficient later */
-
-        C_DGESV_wrapper(A_solve->clone(), q_iv_clone);
-        C_DGESV_wrapper(A_solve->clone(), q_jv_clone);
-        C_DGESV_wrapper(A_solve->clone(), q_kv_clone);
-
-        A_solve->power(-0.5, 1.0e-14);
+        SharedMatrix q_iv_clone = q_iv, q_jv_clone = q_jv, q_kv_clone = q_kv;
+        solve_metric(A_solve, {&q_iv_clone, &q_jv_clone, &q_kv_clone});
+        if (metrics[ijk])
+            A_solve = metrics[ijk];
+        else
+            A_solve->power(-0.5, 1.0e-14);
 
         q_iv = linalg::doublet(A_solve, q_iv);
         q_jv = linalg::doublet(A_solve, q_jv);
@@ -953,9 +959,10 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         if (thread == 0) timer_on("LCCSD(T0): Contract Integrals");
 
         // W integrals
-        auto K_ivvv = linalg::doublet(q_iv_clone, q_vv, true, false); // (i a_{ijk} | b_{ijk} d_{ijk})
-        auto K_jvvv = linalg::doublet(q_jv_clone, q_vv, true, false); // (j b_{ijk} | c_{ijk} d_{ijk})
-        auto K_kvvv = linalg::doublet(q_kv_clone, q_vv, true, false); // (k c_{ijk} | a_{ijk} d_{ijk})
+        auto K_ivvv = contract_vv(q_iv_clone, q_vv, ntno_ijk); // (i a_{ijk} | b_{ijk} d_{ijk})
+        auto K_jvvv = contract_vv(q_jv_clone, q_vv, ntno_ijk); // (j b_{ijk} | c_{ijk} d_{ijk})
+        auto K_kvvv = contract_vv(q_kv_clone, q_vv, ntno_ijk); // (k c_{ijk} | a_{ijk} d_{ijk})
+        q_vv.reset();
 
         auto K_iojv = linalg::doublet(q_io, q_jv, true, false); // (i l_{ijk} | j b_{ijk})
         auto K_joiv = linalg::doublet(q_jo, q_iv, true, false); // (j l_{ijk} | i a_{ijk})
