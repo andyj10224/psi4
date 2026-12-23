@@ -778,7 +778,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
             coulomb = prepare_coulomb_tno(lmotriplet_to_paos_ro_[ijk], X_tno_ro_[ijk], metric, q_ov, q_oo, q_vv, true);
         for (int p = 0; p < 3; ++p) q_ov[p] = linalg::doublet(q_ov[p], X_tno_ro_[ijk]);
 
-        if (coulomb.X) {
+        if (coulomb.X_pao) {
             for (int p = 0; p < 3; ++p) coulomb.q_ov[p] = q_ov[p]->clone();
         }
 
@@ -1138,7 +1138,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
             if (!active_ijk_spin_[ts][ijk]) continue;
             const auto spins = get_spin_triple(spin);
 
-            if (coulomb.X) {
+            if (coulomb.X_pao) {
                 // In the closed-shell limit AB is the spatial T2. AA and BB
                 // already contain exchange and would spoil the RHF direct term.
                 auto direct_pair = [&](int p, int q, int l) {
@@ -1299,7 +1299,7 @@ size_t RO_DLPNOCCSD_T::ro_triples_init_workspace(bool correct_tno) const {
         const size_t moments = 10 * n * n * n + (13 * l + 36) * n * n +
                                3 * p * p + 6 * p * n + 12 * l * n;
         // The optional correction keeps the raw fitting blocks through the spin loop.
-        const size_t extra = correct_tno ? q * (2 * n * n + 12 * p + 3 * l) + 6 * p * p + 2 * p * n * n : 0;
+        const size_t extra = correct_tno ? q * (n * n + 12 * p + 3 * l) + 6 * p * p + 3 * p * n * n + 2 * p * l : 0;
         maximum = std::max(maximum, std::max(integrals, moments) + extra);
     }
     return maximum;
@@ -1661,6 +1661,7 @@ void RO_DLPNOCCSD_T::post_ccsd_correction(DLPNOCCSDPhase phase) {
     compute_ro_triples_correction();
     const std::string suffix = options_.get_bool("T0_APPROXIMATION") ? "(T0)" : "(T)";
     if (phase == DLPNOCCSDPhase::FinalBrueckner) {
+        set_scalar_variable("B(T) CORRECTION ENERGY", scalar_variable("(T) CORRECTION ENERGY"));
         set_scalar_variable("BCCD" + suffix + " TOTAL ENERGY", scalar_variable("CURRENT ENERGY"));
         set_scalar_variable("BCCD" + suffix + " CORRELATION ENERGY", scalar_variable("CURRENT CORRELATION ENERGY"));
         set_scalar_variable("DLPNO-BCCD" + suffix + " TOTAL ENERGY", scalar_variable("CURRENT ENERGY"));
