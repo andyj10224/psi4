@@ -251,3 +251,48 @@ def test_dlpno_ccsdt_lambda_empty_triplets():
     assert wfn.variable("DLPNO LAMBDA3 MAX RMS") == 0.0
     assert wfn.variable("DLPNO LAMBDA2 MAX RMS") < 1.e-10
     assert wfn.variable("DLPNO LAMBDA1 MAX RMS") < 1.e-10
+
+
+@pytest.mark.parametrize("ref,geom", [
+    ("rhf", "0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5"),
+    ("rohf", "0 2\nO\nH 1 0.97"),
+])
+def test_dlpno_ccsdt_lambda_openmp_determinism(ref, geom):
+    """Single-thread and multi-thread CCSDT Lambda must agree to tight precision."""
+    orig_threads = psi4.get_num_threads()
+    results = {}
+    try:
+        for nt in (1, 2):
+            psi4.core.clean()
+            psi4.core.clean_options()
+            psi4.set_num_threads(nt)
+            mol = psi4.geometry(geom + "\nsymmetry c1")
+            psi4.set_options(dict(ZERO_CUTOFFS, reference=ref, basis="6-31g", scf_type="direct",
+                                  freeze_core=True, dlpno_do_lambda=True, dlpno_maxiter=80))
+            energy, wfn = psi4.energy("dlpno-ccsdt", molecule=mol, return_wfn=True)
+            results[nt] = (energy, wfn.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY"))
+    finally:
+        psi4.set_num_threads(orig_threads)
+
+    assert results[1] == pytest.approx(results[2], abs=1.e-10)
+
+
+def test_ro_dlpno_ccsd_schur_lambda_and_option_validation():
+    """Standalone RO-DLPNO-CCSD Lambda with DLPNO_SCHUR converges cleanly, and invalid options fail early."""
+    from psi4.driver.p4util.exceptions import ValidationError
+
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol = psi4.geometry("0 2\nO\nH 1 0.97\nsymmetry c1")
+    psi4.set_options(dict(ZERO_CUTOFFS, reference="rohf", basis="6-31g", scf_type="direct",
+                          freeze_core=True, dlpno_schur=True, t_cut_pairs=8.e-3, t_cut_pno=3.e-4,
+                          min_pnos=2, t_cut_trace=0., t_cut_energy=0., dlpno_do_lambda=True))
+    _, wfn = psi4.energy("dlpno-ccsd", molecule=mol, return_wfn=True)
+    assert wfn.variable("DLPNO LAMBDA1 MAX RMS") < 1.e-9
+    assert wfn.variable("DLPNO LAMBDA2 MAX RMS") < 1.e-9
+
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.set_options(dict(reference="rhf", basis="6-31g", dlpno_do_lambda=True))
+    with pytest.raises(ValidationError, match="DLPNO_DO_LAMBDA"):
+        psi4.energy("dlpno-ccsd(t)", molecule=psi4.geometry("0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5\nsymmetry c1"))

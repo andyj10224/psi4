@@ -37,6 +37,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <ctime>
 #include <limits>
@@ -966,6 +967,9 @@ size_t RO_DLPNOCCSD_T::ro_triples_fixed_memory() const {
     }
     for (const auto& blocks : lambda_ia_spin_) counted.insert(blocks.begin(), blocks.end());
     for (const auto& blocks : lambda_iajb_spin_) counted.insert(blocks.begin(), blocks.end());
+    if (schur_) {
+        for (const auto& blocks : lambda_iajb_large_spin_) counted.insert(blocks.begin(), blocks.end());
+    }
     counted.insert(K_iajb_.begin(), K_iajb_.end());
     counted.insert(T_iajb_.begin(), T_iajb_.end());
     counted.insert(X_pno_.begin(), X_pno_.end());
@@ -1345,12 +1349,13 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
 
 double RO_DLPNOCCSD_T::compute_energy() { return DLPNOCCSD::compute_energy(); }
 
-// Use large pair densities and doubles for (T) and (Q). Diagonal singles and
-// iterative CCSDT residuals remain in their original PNO spaces.
+// Use large pair densities, doubles, and (when active) left doubles for (T) and (Q).
+// Diagonal singles and iterative CCSDT/CCSDTQ residuals remain in their original small PNO spaces.
 void RO_DLPNOCCSD_T::swap_ro_pair_space() {
     if (!schur_) return;
     X_pno_.swap(X_pno_large_);
     T_iajb_spin_.swap(T_iajb_large_spin_);
+    if (lambda_requested_) lambda_iajb_spin_.swap(lambda_iajb_large_spin_);
     for (size_t ij = 0; ij < n_pno_.size(); ++ij) n_pno_[ij] = X_pno_[ij]->ncol();
 }
 
@@ -1364,7 +1369,7 @@ void RO_DLPNOCCSD_T::post_ccsd_correction(DLPNOCCSDPhase phase) {
     swap_ro_pair_space();
     lambda_requested_ = solve_left;
     const std::string suffix = options_.get_bool("T0_APPROXIMATION") ? "(T0)" : "(T)";
-    if (phase == DLPNOCCSDPhase::FinalBrueckner) {
+    if (phase == DLPNOCCSDPhase::FinalBrueckner && algorithm_ == DLPNOMethod::CCSD_T) {
         set_scalar_variable("B(T) CORRECTION ENERGY", scalar_variable("(T) CORRECTION ENERGY"));
         set_scalar_variable("BCCD" + suffix + " TOTAL ENERGY", scalar_variable("CCSD(T) TOTAL ENERGY"));
         set_scalar_variable("BCCD" + suffix + " CORRELATION ENERGY", scalar_variable("CCSD(T) CORRELATION ENERGY"));
@@ -1876,14 +1881,14 @@ void RO_DLPNOCCSDT::ro_ccsdt_estimate_memory() {
         contraction_workspace_per_thread = std::max(contraction_workspace_per_thread, r3_workspace);
     }
 
-    // Each DIIS entry holds R and T. Only the strong-pair T2 blocks are lifted.
+    // Each DIIS entry holds R and T strictly in the small CC PNO frame.
     size_t diis_words = 2 * triples_amplitude_memory;
     for (size_t i = 0; i < naocc; ++i) diis_words += 4 * static_cast<size_t>(n_pno_[i_j_to_ij_[i][i]]);
     for (size_t ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
         if (i_j_to_ij_strong_[i][j] == -1) continue;
-        const size_t v = n_pno_[ij], V = schur_ ? X_pno_large_[ij]->ncol() : v;
-        diis_words += 3 * (v * v + V * V);
+        const size_t v = n_pno_[ij];
+        diis_words += 6 * v * v;
     }
     const size_t diis_memory = (static_cast<size_t>(options_.get_int("DIIS_MAX_VECS")) + 1) * diis_words;
 
@@ -1903,8 +1908,16 @@ void RO_DLPNOCCSDT::ro_ccsdt_estimate_memory() {
         const size_t common_memory = base_memory + triples_amplitude_memory +
                                      inexpensive_df_memory + k_ovov_cache_memory + in_core_disk_eligible_df_memory;
         const size_t integral_peak = common_memory + nthreads * integral_workspace_per_thread;
-        const size_t iteration_peak = common_memory + triples_iteration_memory + diis_memory +
-                                      rho_intermediate_memory + nthreads * contraction_workspace_per_thread;
+        const size_t right_iteration_peak = common_memory + triples_iteration_memory + diis_memory +
+                                            rho_intermediate_memory + nthreads * contraction_workspace_per_thread;
+        // Lambda3 uses on-disk DIIS, so only Lambda3 + Z3 + current packed chunks and
+        // the cached rho_dbck_cont_lambda_ro_ + D_dbck_cont densities are resident in RAM.
+        const size_t lambda_peak =
+            lambda_requested_
+                ? common_memory + triples_iteration_memory + 4 * triples_amplitude_memory +
+                      2 * rho_intermediate_memory + nthreads * contraction_workspace_per_thread
+                : 0;
+        const size_t iteration_peak = std::max(right_iteration_peak, lambda_peak);
         required_memory = std::max(integral_peak, iteration_peak);
 
         outfile->Printf("\n  ==> %s <==\n\n", title);
@@ -2909,6 +2922,28 @@ void RO_DLPNOCCSDT::ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
 
 }
 
+#ifdef _OPENMP
+namespace {
+struct ROTriplesStripedLocks {
+    static constexpr size_t kNumLocks = 64;
+    std::array<omp_lock_t, kNumLocks> locks;
+    ROTriplesStripedLocks() {
+        for (auto& lock : locks) omp_init_lock(&lock);
+    }
+    ~ROTriplesStripedLocks() {
+        for (auto& lock : locks) omp_destroy_lock(&lock);
+    }
+    omp_lock_t* for_ptr(const void* ptr) {
+        return &locks[(reinterpret_cast<std::uintptr_t>(ptr) >> 6) % kNumLocks];
+    }
+};
+ROTriplesStripedLocks& ro_triples_striped_locks() {
+    static ROTriplesStripedLocks pool;
+    return pool;
+}
+}  // namespace
+#endif
+
 void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatrix>, 4>& R_iajbkc,
                                               const std::array<std::vector<SharedMatrix>, 4>* lambda_iajbkc) {
     const int naocc = nalpha_ - nfrzc();
@@ -2922,8 +2957,12 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatri
         linalg::triplet(C_lmo_, F_reference_b_, C_pao_, true, false, false)};
 
     // Precompute factorized cross-domain T3 contribution to rho_dbck[s1][s2][k].
-    ROTriplesDensity rho_dbck_cont;
-    for (auto& row : rho_dbck_cont) {
+    // During Lambda iterations T2 and T3 are stationary, so reuse rho_dbck_cont_lambda_ro_
+    // built once in initialize_lambda3() instead of recomputing it every iteration.
+    ROTriplesDensity rho_dbck_cont_local;
+    ROTriplesDensity D_dbck_cont;
+    auto& density_to_init = lambda_iajbkc ? D_dbck_cont : rho_dbck_cont_local;
+    for (auto& row : density_to_init) {
         for (auto& block : row) {
             block.resize(naocc);
 #pragma omp parallel for
@@ -2934,9 +2973,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatri
             }
         }
     }
-    ROTriplesDensity D_dbck_cont;
-    if (lambda_iajbkc) D_dbck_cont = rho_dbck_cont;
-    ro_ccsdt_rho_dbck_contribution(rho_dbck_cont, nullptr);
+    if (!lambda_iajbkc) ro_ccsdt_rho_dbck_contribution(rho_dbck_cont_local, nullptr);
+    const auto& rho_dbck_cont = lambda_iajbkc ? rho_dbck_cont_lambda_ro_ : rho_dbck_cont_local;
 
     // Six ordered pairs (p, q) of the triplet slots {0, 1, 2}.
     constexpr std::array<std::pair<int, int>, 6> ordered_pairs = {
@@ -3766,11 +3804,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatri
                                0.0, &D_bcde, 2.0, T3, L_ijk);
                     density[0].ladder(D_bcde, density[1]);
                 }
-                TensorView<double, 3> Z(R_iajbkc[ts][ijk]->get_pointer(), Dim<3>{ntno_ijk, ntno_ijk, ntno_ijk});
-#pragma omp critical(dlpno_lambda3)
-                {
-                    cg::permute("abc <- abc", 1.0, &Z, 1.0, work_cube);
-                }
+                DLPNOCCSDT::accumulate_lambda3_local(R_iajbkc[ts][ijk], work_cube, 1.0);
 
                 // Direct and exchange ring densities, accumulated one occupied leg at a time.
                 Tensor<double, 3> D_same("D_same", nlmo_ijk, ntno_ijk, ntno_ijk);
@@ -3896,10 +3930,16 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatri
                         enforce_tno_cube_vvv(D, sp, sp, tp, ntno_ijk, nsomo);
                         density[s].rho_particle(p, D, density[t], density);
                         const auto D_oo = DLPNOCCSDT::transform_3d_tno(D, get_S_pno(oo)->transpose(), ntno_ijk, n_pno_[oo]);
-#pragma omp critical(dlpno_rho_density)
+#ifdef _OPENMP
                         {
+                            omp_lock_t* lock = ro_triples_striped_locks().for_ptr(&D_dbck_cont[s][t][o]);
+                            omp_set_lock(lock);
                             D_dbck_cont[s][t][o] += D_oo;
+                            omp_unset_lock(lock);
                         }
+#else
+                        D_dbck_cont[s][t][o] += D_oo;
+#endif
                     }
                     for (const auto& [p, q] : ordered_pairs) {
                         const int oj = occ[p], ok = occ[q];
@@ -3963,8 +4003,16 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatri
                     if (s == 1 && u >= nbocc) continue;
                     ::memcpy(dt->get_pointer(), &dT_n(l, 0), ntno_ijk * sizeof(double));
                     const auto z = linalg::doublet(get_S_pno(i_j_to_ij_[u][u]), dt, true, false);
-#pragma omp critical(dlpno_lambda12)
+#ifdef _OPENMP
+                    {
+                        omp_lock_t* lock = ro_triples_striped_locks().for_ptr(Z_ia_[s][u].get());
+                        omp_set_lock(lock);
+                        Z_ia_[s][u]->add(z);
+                        omp_unset_lock(lock);
+                    }
+#else
                     Z_ia_[s][u]->add(z);
+#endif
                     for (int m = 0; m < nlmo_ijk; ++m) {
                         const int v = lmos_ijk[m], lm = i_j_to_ij_[u][v];
                         if (lm == -1) continue;
@@ -3979,8 +4027,17 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatri
                                 if (t == 0) dT->zero_column(0, a);
                             }
                             const auto Z = linalg::triplet(S, dT, S, true, s > t, false);
-#pragma omp critical(dlpno_lambda12)
-                            Z_iajb_[ds][s > t ? ij_to_ji_[lm] : lm]->add(Z);
+                            const int target_idx = s > t ? ij_to_ji_[lm] : lm;
+#ifdef _OPENMP
+                            {
+                                omp_lock_t* lock = ro_triples_striped_locks().for_ptr(Z_iajb_[ds][target_idx].get());
+                                omp_set_lock(lock);
+                                Z_iajb_[ds][target_idx]->add(Z);
+                                omp_unset_lock(lock);
+                            }
+#else
+                            Z_iajb_[ds][target_idx]->add(Z);
+#endif
                         }
                     }
                 }
@@ -4383,8 +4440,21 @@ void RO_DLPNOCCSDT::initialize_lambda3(std::vector<SharedMatrix>& amplitudes, st
             residuals.push_back(Z_iajbkc_[ts][ijk]);
         }
     }
-    outfile->Printf("    Lambda3 + residual + full DIIS history (excludes scratch): %9.5f [GB]\n",
-                    2.0e-9 * sizeof(double) * words * (1 + options_.get_int("DIIS_MAX_VECS")));
+    const int naocc = nalpha_ - nfrzc();
+    for (auto& row : rho_dbck_cont_lambda_ro_) {
+        for (auto& block : row) {
+            block.resize(naocc);
+#pragma omp parallel for
+            for (int k = 0; k < naocc; ++k) {
+                const int n = n_pno_[i_j_to_ij_[k][k]];
+                block[k] = Tensor<double, 3>("RO rho_dbck_cont_lambda", n, n, n);
+                block[k].zero();
+            }
+        }
+    }
+    ro_ccsdt_rho_dbck_contribution(rho_dbck_cont_lambda_ro_, nullptr);
+    outfile->Printf("    Lambda3 + residual (on-disk DIIS, excludes scratch): %9.5f [GB]\n",
+                    2.0e-9 * sizeof(double) * words);
 }
 
 double RO_DLPNOCCSDT::update_lambda3(double step) {
@@ -4697,19 +4767,18 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             timer_off("RO-DLPNO-CCSDT : R_ia");
         }
 
-        // Chunked DIIS over T1 (Alpha/Beta), strong-pair T2 (AA/AB/BB), and active T3 (AAA/AAB/BBA/BBB)
+        // Chunked DIIS over T1 (Alpha/Beta), strong-pair small-space T2 (AA/AB/BB), and active T3 (AAA/AAB/BBA/BBB).
+        // Large-space T2 is lifted after DIIS solely for the completed energy and subsequent perturbative (Q) stage.
         std::vector<SharedMatrix> T_lower, R_lower;
         for (int s = 0; s < 2; ++s) {
             T_lower.insert(T_lower.end(), T_ia_spin_[s].begin(), T_ia_spin_[s].end());
             R_lower.insert(R_lower.end(), R_ia_spin[s].begin(), R_ia_spin[s].end());
         }
         for (int ds = 0; ds < 3; ++ds) {
-            if (schur_) lift_doubles(T_iajb_spin_[ds], T_iajb_large_spin_[ds], ds);
-            const auto& T_iajb = schur_ ? T_iajb_large_spin_[ds] : T_iajb_spin_[ds];
             for (int ij = 0; ij < n_lmo_pairs; ++ij) {
                 const auto& [i, j] = ij_to_i_j_[ij];
                 if (i_j_to_ij_strong_[i][j] == -1) continue;
-                T_lower.push_back(T_iajb[ij]);
+                T_lower.push_back(T_iajb_spin_[ds][ij]);
                 R_lower.push_back(R_iajb_spin[ds][ij]);
             }
         }
@@ -4756,13 +4825,15 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
         for (const SpinCase sigma : kSpins) spin_enforcer(T_ia_spin_[static_cast<int>(sigma)], sigma);
         for (const DoubleSpinCase ds_enum : double_spins) {
             const int ds = static_cast<int>(ds_enum);
-            if (schur_) project_doubles(T_iajb_large_spin_[ds], T_iajb_spin_[ds]);
             if (ds_enum == DoubleSpinCase::AA || ds_enum == DoubleSpinCase::BB) {
                 antisymmetrize_same_spin_doubles(T_iajb_spin_[ds]);
             }
             double_spin_enforcer(T_iajb_spin_[ds], ds_enum);
         }
         restore_srolmp2_weak_amplitudes();
+        if (schur_) {
+            for (int ds = 0; ds < 3; ++ds) lift_doubles(T_iajb_spin_[ds], T_iajb_large_spin_[ds], ds);
+        }
         for (const TripleSpinCase spin : kTripleSpins) {
             const int ts = static_cast<int>(spin);
             for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
@@ -4812,6 +4883,9 @@ void RO_DLPNOCCSDT::post_ccsd_correction(DLPNOCCSDPhase phase) {
         RO_DLPNOCCSD_T::post_ccsd_correction(phase);
         compute_ro_full_triples_energy();
     } else if (lambda_requested_ && phase == DLPNOCCSDPhase::FinalBrueckner) {
+        if (!options_.get_bool("DLPNO_BRUECKNER_LAMBDA1")) {
+            throw PSIEXCEPTION("DLPNO_BRUECKNER_LAMBDA1 = false is not supported for CCSDT and higher Lambda equations.");
+        }
         // BCCDT has already converged T3 in its last orbital iteration.
         if (write_qia_pno_) psio_->open(PSIF_DLPNO_QIA_PNO, PSIO_OPEN_OLD);
         if (write_qab_pno_) psio_->open(PSIF_DLPNO_QAB_PNO, PSIO_OPEN_OLD);
@@ -4869,7 +4943,12 @@ double RO_DLPNOCCSDT::compute_ro_full_triples_energy() {
     timer_on("RO-DLPNO-CCSDT : RO-LCCSDT iterations");
     ro_lccsdt_iterations();
     timer_off("RO-DLPNO-CCSDT : RO-LCCSDT iterations");
-    if (lambda_requested_ && brueckner_reference_rank_ < 3) solve_lambda(true);
+    if (lambda_requested_ && brueckner_reference_rank_ < 3) {
+        if (brueckner_orbs_ && !options_.get_bool("DLPNO_BRUECKNER_LAMBDA1")) {
+            throw PSIEXCEPTION("DLPNO_BRUECKNER_LAMBDA1 = false is not supported for CCSDT and higher Lambda equations.");
+        }
+        solve_lambda(true);
+    }
 
     const bool keep = (lambda_requested_ && brueckner_reference_rank_ == 3) || algorithm_ == DLPNOMethod::CCSDTQ;
     if (write_qia_pno_) psio_->close(PSIF_DLPNO_QIA_PNO, keep);

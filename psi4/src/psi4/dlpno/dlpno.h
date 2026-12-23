@@ -531,7 +531,6 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::vector<SharedMatrix> U_ij_, X_pno_large_, K_iajb_large_, T_iajb_mp2_large_, T_iajb_mp2_small_;
     std::vector<SharedMatrix> T_iajb_large_, lambda_iajb_large_;
     void lift_doubles(const std::vector<SharedMatrix>& small, std::vector<SharedMatrix>& large, int spin = -1);
-    void project_doubles(const std::vector<SharedMatrix>& large, std::vector<SharedMatrix>& small);
     double large_pair_energy(int ij, const SharedMatrix& T, const SharedMatrix& ti, const SharedMatrix& tj,
                              int spin = -1) const;
     void swap_pair_space();
@@ -838,6 +837,7 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     // Ordered-pair left amplitudes in the same spatial blocks as T.
     std::array<std::vector<SharedMatrix>, 2> lambda_ia_spin_;
     std::array<std::vector<SharedMatrix>, 3> lambda_iajb_spin_;
+    std::array<std::vector<SharedMatrix>, 3> lambda_iajb_large_spin_;
     void solve_lambda(bool include_singles) override;
     // Fixed spin-adapted SROLMP2 amplitudes.  These initialize every RCCSD
     // pair and remain fixed for weak pairs, so that weak pairs can couple to
@@ -1155,6 +1155,8 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     std::vector<SharedMatrix> Z_ia_;
     std::vector<SharedMatrix> Z_iajb_;
     std::vector<einsums::Tensor<double, 2>> dT_n_ijk_;
+    // Fixed right-hand diagonal-PNO contribution to rho_k(d,b,c), cached once for Lambda iterations.
+    std::vector<einsums::Tensor<double, 3>> rho_dbck_cont_lambda_;
 
     // DF integrals in the domain of triplet ijk
     std::vector<einsums::Tensor<double, 2>> q_io_;
@@ -1259,6 +1261,9 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     static void accumulate_lambda3(const SharedMatrix& Z, const einsums::Tensor<double, 3>& density,
                                    const SharedMatrix& overlap, int i, int j, int k, double scale = 1.0,
                                    bool mixed_spin = false);
+    /// Thread-safe striped-lock accumulation of a local TNO cube into Z.
+    static void accumulate_lambda3_local(const SharedMatrix& Z, const einsums::Tensor<double, 3>& contribution,
+                                         double scale = 1.0);
     /// Shared Einsums 2.0 3D virtual-space transformation utilities reused by RO_DLPNOCCSDT.
     static einsums::Tensor<double, 3> transform_3d_tno(const einsums::Tensor<double, 3> &A, const SharedMatrix &X,
                                                        int dim_old, int dim_new) {
@@ -1338,6 +1343,8 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
 
     /// Factorized cross-domain T3 contribution to rho_dbck[s1][s2][k](d, b, c) in diagonal PNO space.
     using ROTriplesDensity = std::array<std::array<std::vector<einsums::Tensor<double, 3>>, 2>, 2>;
+    // Fixed right-hand diagonal-PNO contribution to rho_dbck[s1][s2][k], cached once for Lambda iterations.
+    ROTriplesDensity rho_dbck_cont_lambda_ro_;
     void ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
                                         std::array<std::vector<SharedMatrix>, 4>* Z_iajbkc);
     /// Add spin-integrated T3 contributions to the alpha/beta singles residuals R_ia[0..1].

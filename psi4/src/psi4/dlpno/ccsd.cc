@@ -430,9 +430,9 @@ void DLPNOCCSD::estimate_memory() {
     // T1, R1 and per-thread R1 buffers, R2 and Rn2, plus the RO T2 spin blocks.
     const size_t iteration = projected + (2 + nthreads) * spins * singles + 2 * spin_pairs * doubles +
                              (ro ? 3 * (doubles + weak_extra) : 0);
-    // Only strong-pair doubles enter DIIS. Include both flattened vectors
-    // and the two largest clones used by the DIIS dot product.
-    size_t completion = 0, extra_diis = 0;
+    // Only strong-pair doubles (always in the small CC PNO frame) enter DIIS.
+    // Include both flattened vectors and the two largest clones used by the DIIS dot product.
+    size_t completion = 0;
     if (schur_) {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
@@ -440,12 +440,11 @@ void DLPNOCCSD::estimate_memory() {
             if (i <= j) completion += V * (lmopair_to_paos_[ij].size() + v);
             completion += v * v + (2 + spin_pairs) * V * V;
             if (lambda_requested_ && R_sc_mp2_[ij]) completion += 2 * V * V;
-            if (i_j_to_ij_strong_[i][j] != -1) extra_diis += spin_pairs * (V * V - v * v);
             if (ro) eri_buffer = std::max(eri_buffer, 3 * V * lmopair_to_ribfs_[ij].size());
         }
     }
     const size_t diis_size = spins * singles + spin_pairs * strong_doubles;
-    const size_t history = (2 * diis_size + extra_diis) * std::max(0, options_.get_int("DIIS_MAX_VECS"));
+    const size_t history = 2 * diis_size * std::max(0, options_.get_int("DIIS_MAX_VECS"));
     const size_t limit = static_cast<size_t>(0.9 * memory_ / sizeof(double));
     const size_t common = df + pno + eri + amplitudes + completion;
 
@@ -473,7 +472,7 @@ void DLPNOCCSD::estimate_memory() {
         const size_t integral_peak = common + stored + metric + nthreads * eri_buffer;
         const size_t overlap_peak = common + stored + cached + nthreads * overlap_buffer;
         const size_t iteration_peak = baseline + iteration + history + ro_lambda +
-                                      std::max(workspace, 4 * diis_size + 3 * extra_diis);
+                                      std::max(workspace, 4 * diis_size);
         const size_t peak = std::max({integral_peak, overlap_peak, iteration_peak});
         if (peak >= ccsd_peak_memory_doubles_) continue;
         low_memory_overlap_ = direct;
@@ -509,7 +508,7 @@ void DLPNOCCSD::estimate_memory() {
     print_memory_line("Iterations / DIIS history (maximum)", history);
     print_memory_line("Iterations / Fock or residual workspace", ccsd_iteration_workspace_doubles_);
     print_memory_line("  Disk read buffers included in contractions", nthreads * reload);
-    print_memory_line("Iterations / DIIS packing and dot products", 4 * diis_size + 3 * extra_diis);
+    print_memory_line("Iterations / DIIS packing and dot products", 4 * diis_size);
     outfile->Printf("\n    Peaks include only the workspace needed at each stage.\n");
     print_memory_line("Integral build peak", build);
     print_memory_line("Overlap build peak", project);
@@ -1150,15 +1149,6 @@ void DLPNOCCSD::lift_doubles(const std::vector<SharedMatrix>& small, std::vector
                 for (int b = 0; b < L->ncol(); ++b)
                     (*large[ij])(a, b) += (*L)(a, b) - (same ? (*L)(b, a) : 0.0);
         }
-    }
-}
-
-void DLPNOCCSD::project_doubles(const std::vector<SharedMatrix>& large, std::vector<SharedMatrix>& small) {
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < small.size(); ++ij) {
-        const auto& [i, j] = ij_to_i_j_[ij];
-        if (i_j_to_ij_strong_[i][j] != -1)
-            small[ij] = linalg::triplet(U_ij_[ij], large[ij], U_ij_[ij], true, false, false);
     }
 }
 
@@ -3174,8 +3164,8 @@ void DLPNOCCSD::lccsd_iterations() {
 
         }
 
-        // DIIS Extrapolation
-        if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
+        // DIIS Extrapolation (strictly in the small CC PNO space; large-space T2 is lifted after DIIS
+        // solely for the completed energy and subsequent perturbative (T)/(Q) stages).
         std::vector<SharedMatrix> T_vecs;
         T_vecs.reserve(T_ia_.size() + T_iajb_.size());
         T_vecs.insert(T_vecs.end(), T_ia_.begin(), T_ia_.end());
@@ -3187,7 +3177,7 @@ void DLPNOCCSD::lccsd_iterations() {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto [i, j] = ij_to_i_j_[ij];
             if (i_j_to_ij_strong_[i][j] == -1) continue;
-            T_vecs.push_back(schur_ ? T_iajb_large_[ij] : T_iajb_[ij]);
+            T_vecs.push_back(T_iajb_[ij]);
             R_vecs.push_back(R_iajb[ij]);
         }
 
@@ -3203,7 +3193,7 @@ void DLPNOCCSD::lccsd_iterations() {
         diis.extrapolate(T_vecs_flat.get());
 
         copy_flat_mats(T_vecs_flat, T_vecs);
-        if (schur_) project_doubles(T_iajb_large_, T_iajb_);
+        if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
 
         // Update symmetrized doubles amplitude
         // Tt_iajb (or U_iajb)
@@ -6375,7 +6365,8 @@ void RO_DLPNOCCSD::lccsd_iterations() {
             double_spin_enforcer(T_iajb_spin_[ds], double_sigma);
         }
 
-        // DIIS Extrapolation
+        // DIIS Extrapolation (strictly in the small CC PNO space; large-space T2 is lifted after DIIS
+        // solely for the completed energy and subsequent perturbative (T)/(Q) stages).
         std::vector<SharedMatrix> T_vecs;
         T_vecs.reserve(T_ia_spin_[0].size() + T_ia_spin_[1].size() +
                        T_iajb_spin_[0].size() + T_iajb_spin_[1].size() + T_iajb_spin_[2].size());
@@ -6387,13 +6378,11 @@ void RO_DLPNOCCSD::lccsd_iterations() {
                        R_iajb_spin[0].size() + R_iajb_spin[1].size() + R_iajb_spin[2].size());
         R_vecs.insert(R_vecs.end(), R_ia_spin[0].begin(), R_ia_spin[0].end());
         R_vecs.insert(R_vecs.end(), R_ia_spin[1].begin(), R_ia_spin[1].end());
-        if (schur_)
-            for (int ds = 0; ds < 3; ++ds) lift_doubles(T_iajb_spin_[ds], T_iajb_large_spin_[ds], ds);
         for (int ds = 0; ds < 3; ++ds) {
             for (int ij = 0; ij < n_lmo_pairs; ++ij) {
                 const auto [i, j] = ij_to_i_j_[ij];
                 if (i_j_to_ij_strong_[i][j] == -1) continue;
-                T_vecs.push_back(schur_ ? T_iajb_large_spin_[ds][ij] : T_iajb_spin_[ds][ij]);
+                T_vecs.push_back(T_iajb_spin_[ds][ij]);
                 R_vecs.push_back(R_iajb_spin[ds][ij]);
             }
         }
@@ -6411,9 +6400,6 @@ void RO_DLPNOCCSD::lccsd_iterations() {
 
         copy_flat_mats(T_vecs_flat, T_vecs);
 
-        if (schur_)
-            for (int ds = 0; ds < 3; ++ds) project_doubles(T_iajb_large_spin_[ds], T_iajb_spin_[ds]);
-
         // DIIS combines flattened matrices without knowing the ROHF masks.
         // Reimpose them so invalid SOMO amplitudes cannot leak back in.
         for (const SpinCase sigma : singles_spin_cases) {
@@ -6426,6 +6412,8 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         // that DIIS will leave a weak-pair vector bit-for-bit fixed.  Restore
         // the SROLMP2 blocks after every extrapolation.
         restore_srolmp2_weak_amplitudes();
+        if (schur_)
+            for (int ds = 0; ds < 3; ++ds) lift_doubles(T_iajb_spin_[ds], T_iajb_large_spin_[ds], ds);
 
         // evaluate convergence using current amplitudes and residuals
         e_prev = e_curr;

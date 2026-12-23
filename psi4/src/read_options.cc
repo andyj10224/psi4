@@ -2800,8 +2800,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("DLPNO_T1_DAMPING", 0.0);
         /*- How much to damp T2 updates in DLPNO-CCSD -*/
         options.add_double("DLPNO_T2_DAMPING", 0.0);
-        /*- Include Lambda1 in RHF and ROHF Brueckner Lambda calculations.
-            Set false for the Lambda2-only approximation. !expert -*/
+        /*- Include Lambda1 in RHF and ROHF Brueckner Lambda calculations at CCSD or CCSD(T)_L rank.
+            Set false for the Lambda2-only approximation (forbidden at CCSDT rank and higher). !expert -*/
         options.add_bool("DLPNO_BRUECKNER_LAMBDA1", true);
         /*- How much to damp the lambda updates, recommend 0.3 for hard to converge cases !expert -*/
         options.add_double("DLPNO_LAMBDA_DAMPING", 0.0);
@@ -2898,10 +2898,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             MP2-completed doubles in the first-stage PNO space. -*/
         options.add_bool("DLPNO_SCHUR", false);
         /*- Maximum number of weak occupied pair positions in a retained
-            quadruplet when DLPNO_SCHUR is enabled. -*/
+            quadruplet when DLPNO_SCHUR is enabled (automatically set to 6 under DLPNO_SCHUR
+            unless explicitly overridden). -*/
         options.add_int("QUADS_MAX_WEAK_PAIRS", 6);
 
-        /*- Maximum number of weak pairs in (ij, jk, ik) to consider when forming triplet ijk !expert -*/
+        /*- Maximum number of weak pairs in (ij, jk, ik) to consider when forming triplet ijk.
+            Automatically set to 3 when DLPNO_SCHUR is enabled unless explicitly overridden. !expert -*/
         options.add_int("TRIPLES_MAX_WEAK_PAIRS", 1);
         /*- Legacy multiplier that sets the strong-triplet iterative-(T) cutoff relative to
             T_CUT_TNO when T_CUT_TNO_STRONG is not explicitly set. Prefer the absolute option

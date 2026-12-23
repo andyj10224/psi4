@@ -179,6 +179,14 @@ void DLPNO::common_init() {
     T_CUT_MKN_ = options_.get_double("T_CUT_MKN");
     T_CUT_PAIRS_ = options_.get_double("T_CUT_PAIRS");
     schur_ = options_.get_bool("DLPNO_SCHUR");
+    if (schur_) {
+        if (!options_["TRIPLES_MAX_WEAK_PAIRS"].has_changed()) {
+            options_.set_int("DLPNO", "TRIPLES_MAX_WEAK_PAIRS", 3);
+        }
+        if (!options_["QUADS_MAX_WEAK_PAIRS"].has_changed()) {
+            options_.set_int("DLPNO", "QUADS_MAX_WEAK_PAIRS", 6);
+        }
+    }
     T_CUT_PAIRS_MP2_ = options_.get_double("T_CUT_PAIRS_MP2");
     T_CUT_PRE_ = options_.get_double("T_CUT_PRE");
 

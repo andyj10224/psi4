@@ -140,6 +140,20 @@ def test_dlpno_reject_higher_lambda(reference):
         proc._validate_dlpno_reference(proc._dlpno_method_settings("dlpno-bccdtq"), reference, True)
 
 
+@pytest.mark.parametrize("name", ["dlpno-ccsdt", "dlpno-bccdt", "dlpno-ccsdt(q)_l", "dlpno-bccdt(q)_l"])
+def test_dlpno_forbid_brueckner_lambda1_false_at_ccsdt_and_higher(name):
+    method = proc._dlpno_method_settings(name)
+    with pytest.raises(ValidationError, match="DLPNO_BRUECKNER_LAMBDA1"):
+        proc._validate_dlpno_reference(method, "RHF", do_lambda=True, brueckner_lambda1=False)
+
+
+@pytest.mark.parametrize("name", ["dlpno-bccd", "dlpno-bccd(t)_l"])
+def test_dlpno_allow_brueckner_lambda1_false_at_ccsd(name):
+    method = proc._dlpno_method_settings(name)
+    proc._validate_dlpno_reference(method, "RHF", do_lambda=True, brueckner_lambda1=False)
+    proc._validate_dlpno_reference(method, "ROHF", do_lambda=True, brueckner_lambda1=False)
+
+
 def test_dlpno_legacy_brueckner_switch():
     assert proc._dlpno_method_settings("dlpno-ccsd", legacy_brueckner=True)["reference_orbitals"] == "BCCD"
     assert proc._dlpno_method_settings("dlpno-ccsdtq", "BCCDT", True)["reference_orbitals"] == "BCCDT"

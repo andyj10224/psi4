@@ -293,13 +293,17 @@ def test_qro_dlpno_ccsdt_q(method):
     assert energy == pytest.approx(wfn.variable("CCSDT TOTAL ENERGY") + correction, abs=1.e-10)
 
 
+@pytest.mark.parametrize("reference,geom", [
+    ("rhf", "0 1\nO 0 0 0\nH 0 0.757 0.586\nH 0 -0.757 0.586\nsymmetry c1"),
+    ("rohf", "0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1"),
+])
 @pytest.mark.parametrize("suffix", ["(q)", "(q)_l", "q"])
-def test_ro_dlpno_ccsdt_q_schur(suffix):
+def test_ro_dlpno_ccsdt_q_schur(reference, geom, suffix):
     """Weak pairs and both PNO spaces survive through perturbative and iterative quadruples."""
-    mol = psi4.geometry("0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1")
-    psi4.set_options(dict(ZERO_CUTOFFS, basis="6-31g", reference="rohf", freeze_core=True, scf_type="direct",
+    mol = psi4.geometry(geom)
+    psi4.set_options(dict(ZERO_CUTOFFS, basis="6-31g", reference=reference, freeze_core=True, scf_type="direct",
                           dlpno_schur=True, t_cut_pairs=8.e-3, t_cut_pno=3.e-4, min_pnos=2,
-                          t_cut_trace=0., t_cut_energy=0., triples_max_weak_pairs=3, quads_max_weak_pairs=6))
+                          t_cut_trace=0., t_cut_energy=0.))
     _, ref = psi4.energy("scf", molecule=mol, return_wfn=True)
     results = []
     for disk in (False, True):

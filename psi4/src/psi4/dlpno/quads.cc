@@ -2094,6 +2094,7 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
         set_scalar_variable("DLPNO QNO TRUNCATION ERROR", de_qno_);
     }
 
+    if (lambda_requested_) L_iajbkc_q_.clear();
     print_results();
 
     swap_pair_space();
@@ -2596,12 +2597,22 @@ void DLPNOCCSDTQ::estimate_memory() {
 void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
     timer_on("XPNO transform");
 
+    // When DLPNO_SCHUR is active, form the extended pair densities from the
+    // larger (T_CUT_PNO_MP2) pair amplitudes and PNOs to minimize information loss.
+    swap_pair_space();
+
     const int naocc = nalpha_ - nfrzc();
     const int nbf = basisset_->nbf();
     const int n_lmo_pairs = ij_to_i_j_.size();
     int min_pnos = options_.get_int("MIN_PNOS");
     double xpno_diag_scale = options_.get_double("T_CUT_XPNO_DIAG_SCALE");
     double xpno_occ_tolerance = options_.get_double("T_CUT_TRACE_XPNO");
+
+    std::vector<SharedMatrix> D_ij_list(n_lmo_pairs);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        D_ij_list[ij] = tno_pair_density(ij);
+    }
 
     lmopair_to_paos_ext_.resize(n_lmo_pairs);
     X_xpno_.resize(n_lmo_pairs);
@@ -2669,53 +2680,11 @@ void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
             int mk = i_j_to_ij_[m][k], ml = i_j_to_ij_[m][l], nk = i_j_to_ij_[n][k], nl = i_j_to_ij_[n][l];
             if (mk == -1 || ml == -1 || nk == -1 || nl == -1) continue;
 
-            // kl
-            auto D_kl = linalg::doublet(Tt_iajb_[kl], T_iajb_[kl], false, true);
-            D_kl->add(linalg::doublet(Tt_iajb_[kl], T_iajb_[kl], true, false));
-            if (k == l) D_kl->scale(0.5);
-            auto S_kl = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_[kl]);
-            S_kl = linalg::triplet(X_pao_kl_ext, S_kl, X_pno_[kl], true, false, false);
-            D_kl_sum->add(linalg::triplet(S_kl, D_kl, S_kl, false, false, true));
-
-            // mn
-            auto D_mn = linalg::doublet(Tt_iajb_[mn], T_iajb_[mn], false, true);
-            D_mn->add(linalg::doublet(Tt_iajb_[mn], T_iajb_[mn], true, false));
-            if (m == n) D_mn->scale(0.5);
-            auto S_mn = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_[mn]);
-            S_mn = linalg::triplet(X_pao_kl_ext, S_mn, X_pno_[mn], true, false, false);
-            D_kl_sum->add(linalg::triplet(S_mn, D_mn, S_mn, false, false, true));
-
-            // mk
-            auto D_mk = linalg::doublet(Tt_iajb_[mk], T_iajb_[mk], false, true);
-            D_mk->add(linalg::doublet(Tt_iajb_[mk], T_iajb_[mk], true, false));
-            if (m == k) D_mk->scale(0.5);
-            auto S_mk = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_[mk]);
-            S_mk = linalg::triplet(X_pao_kl_ext, S_mk, X_pno_[mk], true, false, false);
-            D_kl_sum->add(linalg::triplet(S_mk, D_mk, S_mk, false, false, true));
-
-            // ml
-            auto D_ml = linalg::doublet(Tt_iajb_[ml], T_iajb_[ml], false, true);
-            D_ml->add(linalg::doublet(Tt_iajb_[ml], T_iajb_[ml], true, false));
-            if (m == l) D_ml->scale(0.5);
-            auto S_ml = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_[ml]);
-            S_ml = linalg::triplet(X_pao_kl_ext, S_ml, X_pno_[ml], true, false, false);
-            D_kl_sum->add(linalg::triplet(S_ml, D_ml, S_ml, false, false, true));
-
-            // nk
-            auto D_nk = linalg::doublet(Tt_iajb_[nk], T_iajb_[nk], false, true);
-            D_nk->add(linalg::doublet(Tt_iajb_[nk], T_iajb_[nk], true, false));
-            if (n == k) D_nk->scale(0.5);
-            auto S_nk = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_[nk]);
-            S_nk = linalg::triplet(X_pao_kl_ext, S_nk, X_pno_[nk], true, false, false);
-            D_kl_sum->add(linalg::triplet(S_nk, D_nk, S_nk, false, false, true));
-
-            // nl
-            auto D_nl = linalg::doublet(Tt_iajb_[nl], T_iajb_[nl], false, true);
-            D_nl->add(linalg::doublet(Tt_iajb_[nl], T_iajb_[nl], true, false));
-            if (n == l) D_nl->scale(0.5);
-            auto S_nl = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_[nl]);
-            S_nl = linalg::triplet(X_pao_kl_ext, S_nl, X_pno_[nl], true, false, false);
-            D_kl_sum->add(linalg::triplet(S_nl, D_nl, S_nl, false, false, true));
+            for (const int pid : {kl, mn, mk, ml, nk, nl}) {
+                auto S_pq = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_[pid]);
+                S_pq = linalg::triplet(X_pao_kl_ext, S_pq, X_pno_[pid], true, false, false);
+                D_kl_sum->add(linalg::triplet(S_pq, D_ij_list[pid], S_pq, false, false, true));
+            }
 
             const int mnkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, k, l, naocc));
             if (mnkl != -1) nvir_ijkl_avg += n_qno_[mnkl];
@@ -2790,6 +2759,8 @@ void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
             trace_xpno[lk] = trace_xpno[kl];
         } // end if (k < l)
     }
+
+    swap_pair_space();
 
     // Print out PNO domain information
     int xpno_count_total = 0, xpno_count_min = nbf, xpno_count_max = 0;
@@ -4532,15 +4503,11 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
 
         } // end miter
 
-        // DIIS Extrapolation
-        // Keep the modest T1/T2 data in one item and split the T3 and optional T4
-        // banks into bounded vectors. The complete list is still one mathematical
-        // DIIS vector: PyDIIS sums every item dot product and applies one coefficient
-        // set to all items.
+        // DIIS Extrapolation (strictly in the small CC PNO space; large-space T2 is lifted after DIIS
+        // solely for the completed energy).
         std::vector<SharedMatrix> T_lower;
         T_lower.reserve(T_ia_.size() + T_iajb_.size());
         T_lower.insert(T_lower.end(), T_ia_.begin(), T_ia_.end());
-        if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
 
         std::vector<SharedMatrix> R_lower;
         R_lower.reserve(R_ia.size() + R_iajb.size());
@@ -4548,7 +4515,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
             if (schur_ && i_j_to_ij_weak_[i][j] != -1) continue;
-            T_lower.push_back(schur_ ? T_iajb_large_[ij] : T_iajb_[ij]);
+            T_lower.push_back(T_iajb_[ij]);
             R_lower.push_back(R_iajb[ij]);
         }
 
@@ -4589,7 +4556,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
         diis.extrapolate_from_list(T_diis_items);
 
         copy_flat_mats(T_lower_flat, T_lower);
-        if (schur_) project_doubles(T_iajb_large_, T_iajb_);
+        if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
         copy_flat_mats_chunked(T3_chunks, T_iajbkc_);
         if (extrapolate_t4_) copy_rank4_diis_chunks(T4_chunks, T_iajbkcld_);
 

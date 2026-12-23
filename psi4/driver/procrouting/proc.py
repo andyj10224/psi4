@@ -4631,12 +4631,17 @@ def _dlpno_method_settings(name, reference_orbitals="HF", legacy_brueckner=False
     return method
 
 
-def _validate_dlpno_reference(method, reference, do_lambda=False):
+def _validate_dlpno_reference(method, reference, do_lambda=False, brueckner_lambda1=True):
     """Reject unsupported combinations before constructing the SCF reference."""
     algorithm = method["algorithm"]
     orbital_level = method["reference_orbitals"]
     if do_lambda and algorithm not in {"CCSD", "CCSD(T)", "CCSDT", "CCSDT(Q)"}:
         raise ValidationError("DLPNO Lambda requires CCSD, CCSD(T), CCSDT or CCSDT(Q).")
+    if do_lambda and not brueckner_lambda1 and algorithm in {"CCSDT", "CCSDT(Q)", "CCSDTQ"}:
+        raise ValidationError(
+            "DLPNO_BRUECKNER_LAMBDA1 = false is not supported for CCSDT or higher Lambda equations; "
+            "Lambda1 is required whenever Lambda3 is solved."
+        )
     if reference == "RHF":
         return
     # UHF is transformed to quasi-restricted orbitals before entering the ROHF solver.
@@ -4662,6 +4667,8 @@ def run_dlpno(name, **kwargs):
         ["DLPNO", "DLPNO_REFERENCE_ORBITALS"],
         ["DLPNO", "DLPNO_DO_LAMBDA"],
         ["DLPNO", "DLPNO_DO_ONEPDM"],
+        ["DLPNO", "TRIPLES_MAX_WEAK_PAIRS"],
+        ["DLPNO", "QUADS_MAX_WEAK_PAIRS"],
     )
 
     timer_started = False
@@ -4681,9 +4688,16 @@ def run_dlpno(name, **kwargs):
         if do_onepdm and core.get_global_option("REFERENCE") != "RHF":
             raise ValidationError("DLPNO OPDM requires RHF.")
         do_lambda = method.get("use_lambda", False) or do_onepdm
+        user_do_lambda = core.get_option("DLPNO", "DLPNO_DO_LAMBDA")
         if method["algorithm"] in {"CCSD", "CCSDT", "CCSDTQ"}:
-            do_lambda = do_lambda or core.get_option("DLPNO", "DLPNO_DO_LAMBDA")
-        _validate_dlpno_reference(method, core.get_global_option("REFERENCE"), do_lambda)
+            do_lambda = do_lambda or user_do_lambda
+        elif user_do_lambda and not do_lambda:
+            raise ValidationError(
+                f"DLPNO_DO_LAMBDA = true is not supported with {method['banner']}; "
+                "select the explicit asymmetric method name (e.g., dlpno-ccsd(t)_l or dlpno-ccsdt(q)_l)."
+            )
+        brueckner_lambda1 = core.get_option("DLPNO", "DLPNO_BRUECKNER_LAMBDA1")
+        _validate_dlpno_reference(method, core.get_global_option("REFERENCE"), do_lambda, brueckner_lambda1)
         core.set_local_option("DLPNO", "DLPNO_REFERENCE_ORBITALS", method["reference_orbitals"])
         if do_brueckner and core.get_global_option("SCF_TYPE") == "PK":
             core.set_global_option("SCF_TYPE", "DIRECT")
@@ -4691,6 +4705,11 @@ def run_dlpno(name, **kwargs):
         core.set_local_option("DLPNO", "DLPNO_BRUECKNER_ORBS", do_brueckner)
         core.set_local_option("DLPNO", "DLPNO_DO_LAMBDA", do_lambda)
         core.set_local_option("DLPNO", "DLPNO_DO_ONEPDM", do_onepdm)
+        if core.get_option("DLPNO", "DLPNO_SCHUR"):
+            if not core.has_option_changed("DLPNO", "TRIPLES_MAX_WEAK_PAIRS"):
+                core.set_local_option("DLPNO", "TRIPLES_MAX_WEAK_PAIRS", 3)
+            if not core.has_option_changed("DLPNO", "QUADS_MAX_WEAK_PAIRS"):
+                core.set_local_option("DLPNO", "QUADS_MAX_WEAK_PAIRS", 6)
 
         # Every DLPNO implementation currently expects a C1 reference because its sparse
         # orbital, pair, triplet, and quadruplet domains do not carry irrep block structure.
