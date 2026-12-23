@@ -172,6 +172,18 @@ void DLPNOCCSD::project_pno_row(int ij, const std::vector<std::pair<int, SharedM
     if (targets.empty()) return;
     std::vector<int> domain;
     for (const auto& [mn, block] : targets) domain = merge_lists(domain, lmopair_to_paos_[mn]);
+    size_t workers = 1;
+#ifdef _OPENMP
+    workers = omp_get_num_threads();
+#endif
+    // Avoid a large union buffer on memory-constrained jobs.
+    if (domain.size() * (lmopair_to_paos_[ij].size() + n_pno_[ij]) > memory_ / (20 * workers * sizeof(double))) {
+        for (const auto& [mn, block] : targets) {
+            auto S = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[mn]);
+            *block = linalg::triplet(X_pno_[ij], S, X_pno_[mn], true, false, false);
+        }
+        return;
+    }
     auto S = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], domain);
     auto S_ij = linalg::doublet(X_pno_[ij], S, true, false);
     for (const auto& [mn, block] : targets) {
@@ -554,6 +566,14 @@ double DLPNOCCSD::compute_mp2_singles_energy(int i, const SharedMatrix& X_virtua
 }
 
 // Only the selected rows and columns enter the pair energy test (Jiang Eq. 61).
+// Form X^T (i_qa^T j_qa) X in the lower-cost order for both spin cases.
+static SharedMatrix pair_exchange(const SharedMatrix& i_qa, const SharedMatrix& j_qa, const SharedMatrix& X) {
+    const size_t m = X->nrow(), q = i_qa->nrow(), d = X->ncol();
+    if (q * d * (2 * m + d) < m * (q * m + m * d + d * d))
+        return linalg::doublet(linalg::doublet(i_qa, X), linalg::doublet(j_qa, X), true, false);
+    return linalg::triplet(X, linalg::doublet(i_qa, j_qa, true, false), X, true, false, false);
+}
+
 // Grow the transformed prefix geometrically and add each new row and column once.
 static double pno_energy_increment(int a, const std::vector<int>& previous, const SharedMatrix& X,
                                    const SharedMatrix& K, const SharedMatrix& U, SharedMatrix& K_pno,
@@ -649,15 +669,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 
         const auto [X_pao_ij, e_pao_ij] = frames[ij].first ? frames[ij] : canonical_paos(ij);
 
-        // Form X^T (i_qa^T j_qa) X in the lower-cost order.
-        const size_t m = npao_ij, q = naux_ij, d = X_pao_ij->ncol();
-        SharedMatrix K_pao_ij;
-        if (q * d * (2 * m + d) < m * (q * m + m * d + d * d)) {
-            K_pao_ij = linalg::doublet(linalg::doublet(i_qa, X_pao_ij), linalg::doublet(j_qa, X_pao_ij), true, false);
-        } else {
-            auto K_ij = linalg::doublet(i_qa, j_qa, true, false);
-            K_pao_ij = linalg::triplet(X_pao_ij, K_ij, X_pao_ij, true, false, false);
-        }
+        auto K_pao_ij = pair_exchange(i_qa, j_qa, X_pao_ij);
 
         // number of PAOs in the domain after removing linear dependencies
         int npao_can_ij = X_pao_ij->ncol();
@@ -4207,15 +4219,7 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
         C_DGESV_wrapper(A_solve, i_qa);
         const auto [X_pao_ij, e_pao_ij] = frames[ij].first ? frames[ij] : canonical_paos(ij);
 
-        // Form X^T (i_qa^T j_qa) X in the lower-cost order.
-        const size_t m = npao_ij, q = naux_ij, d = X_pao_ij->ncol();
-        SharedMatrix K_pao_ij;
-        if (q * d * (2 * m + d) < m * (q * m + m * d + d * d)) {
-            K_pao_ij = linalg::doublet(linalg::doublet(i_qa, X_pao_ij), linalg::doublet(j_qa, X_pao_ij), true, false);
-        } else {
-            auto K_ij = linalg::doublet(i_qa, j_qa, true, false);
-            K_pao_ij = linalg::triplet(X_pao_ij, K_ij, X_pao_ij, true, false, false);
-        }
+        auto K_pao_ij = pair_exchange(i_qa, j_qa, X_pao_ij);
 
         auto T_pao_ij = K_pao_ij->clone();
         for (int a = 0; a < T_pao_ij->nrow(); ++a) {

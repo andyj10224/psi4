@@ -412,13 +412,14 @@ class DLPNO : public Wavefunction {
     /// Compute approximate MP2 pair energies for distant LMOs using dipole integrals (EQ 17)
     void compute_dipole_ints();
 
+    SharedMatrix lmo_populations_;  ///< Rebuilt with each new set of localized orbitals
+    SharedMatrix lmo_populations(bool ro_triples = false) const;
+
     /// Use dipole and overlap integrals to assess sparsity relationships between LMOs and estimate
     /// energy contribution of weakly interacting LMO pairs. Additionally, the overlap integrals
     /// and LMO sparsity are used to construct domains of PAOs, RI basis functions, and orbital
     /// basis functions for each LMO. These domains are necessary for efficient evaluation of
     /// three-index integrals.
-    SharedMatrix lmo_populations_;  ///< Rebuilt with each new set of localized orbitals
-    SharedMatrix lmo_populations(bool ro_triples = false) const;
     void prep_sparsity(bool initial, bool final);
 
     /// Compute the auxiliary metric
@@ -493,6 +494,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
                      const SharedMatrix& F, int nsomo, size_t words, const std::function<SharedMatrix(int)>& build_pair_density,
                      const std::function<double(int)>& cutoff, TNOParents* parents,
                      std::vector<SharedMatrix>& X, std::vector<SharedVector>& eps);
+    void release_df_integrals();
     void solve_metric(const SharedMatrix& metric, std::initializer_list<SharedMatrix*> blocks);
     std::vector<SharedMatrix> metric_cache(const SparseMap& domains, bool pairs);
     SharedMatrix tno_q_vv(const std::vector<int>& domain, const std::vector<int>& aux, const SharedMatrix& X);
