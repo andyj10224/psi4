@@ -439,9 +439,7 @@ void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance) {
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
     const int ntriplets = ijk_to_i_j_k_ro_.size();
-    const int min_tnos = options_.get_int("MIN_TNOS");
 
-    X_tno_ro_.assign(ntriplets, nullptr);
     n_tno_ro_.assign(ntriplets, 0);
     for (auto& fock : F_tno_spin_) fock.assign(ntriplets, nullptr);
 
@@ -471,125 +469,28 @@ void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance) {
         return density;
     };
 
-    // Reuse frequently requested pair densities across triplets. Bound this
-    // optional cache to 5% of the memory budget (and available headroom);
-    // uncached pairs use the identical on-demand construction below.
-    const int npairs = ij_to_i_j_.size();
-    std::vector<size_t> uses(npairs, 0);
-    for (const auto& triplet : ijk_to_i_j_k_ro_) {
-        int i, j, k;
-        std::tie(i, j, k) = triplet;
-        ++uses[i_j_to_ij_[i][j]];
-        ++uses[i_j_to_ij_[j][k]];
-        ++uses[i_j_to_ij_[i][k]];
-    }
-    std::vector<int> ranked_pairs;
-    for (int pair = 0; pair < npairs; ++pair) if (uses[pair] > 1) ranked_pairs.push_back(pair);
-    std::stable_sort(ranked_pairs.begin(), ranked_pairs.end(),
-                     [&](int left, int right) { return uses[left] > uses[right]; });
     const size_t budget = static_cast<size_t>(0.9 * memory_ / sizeof(double));
     const size_t fixed = ro_triples_fixed_memory();
     size_t cache_budget = fixed < budget ? std::min(static_cast<size_t>(memory_ / (20 * sizeof(double))),
                                                     (budget - fixed) / 2) : 0;
-    std::vector<int> cached_pairs;
-    for (int pair : ranked_pairs) {
-        const size_t words = static_cast<size_t>(n_pno_[pair]) * n_pno_[pair];
-        if (words > cache_budget) continue;
-        cached_pairs.push_back(pair);
-        cache_budget -= words;
-    }
-    std::vector<SharedMatrix> pair_densities(npairs);
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int index = 0; index < static_cast<int>(cached_pairs.size()); ++index) {
-        const int pair = cached_pairs[index];
-        pair_densities[pair] = build_pair_density(pair);
-    }
-
     auto F_pao_average = F_pao_a_->clone();
     F_pao_average->add(F_pao_b_);
     F_pao_average->scale(0.5);
 
+    auto cutoff = [&](int ijk) { return tno_scale_ro_[ijk] * tno_tolerance; };
+    std::vector<SharedVector> eps;
+    build_tnos(ijk_to_i_j_k_ro_, lmotriplet_to_paos_ro_, F_pao_average, nsomo, cache_budget, build_pair_density,
+               cutoff, X_tno_ro_, eps);
+
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < ntriplets; ++ijk) {
-        int i, j, k;
-        std::tie(i, j, k) = ijk_to_i_j_k_ro_[ijk];
         const auto& domain = lmotriplet_to_paos_ro_[ijk];
         const int npao = domain.size();
         const int nexternal_pao = npao - nsomo;
 
-        auto retain_somo_block = [&]() {
-            if (nsomo == 0 || npao < nsomo) return;
-            auto X_tno = std::make_shared<Matrix>(npao, nsomo);
-            for (int s = 0; s < nsomo; ++s) X_tno->set(npao - nsomo + s, s, 1.0);
-            X_tno_ro_[ijk] = X_tno;
-            n_tno_ro_[ijk] = nsomo;
-            const std::array<SharedMatrix, 2> F_pao_spin = {F_pao_a_, F_pao_b_};
-            for (SpinCase sigma : kSpins) {
-                const int s = static_cast<int>(sigma);
-                auto F_domain = submatrix_rows_and_cols(*F_pao_spin[s], domain, domain);
-                F_tno_spin_[s][ijk] = linalg::triplet(X_tno, F_domain, X_tno, true, false, false);
-                matrix_spin_enforcer_vv(F_tno_spin_[s][ijk], sigma);
-            }
-        };
-
-        if (nexternal_pao <= 0) {
-            retain_somo_block();
-            continue;
-        }
-
-        const std::vector<int> external_domain(domain.begin(), domain.begin() + nexternal_pao);
-        auto S_external = submatrix_rows_and_cols(*S_pao_, external_domain, external_domain);
-        auto F_external = submatrix_rows_and_cols(*F_pao_average, external_domain, external_domain);
-
-        SharedMatrix X_canonical_pao;
-        SharedVector e_canonical_pao;
-        std::tie(X_canonical_pao, e_canonical_pao) = orthocanonicalizer(S_external, F_external);
-        auto F_canonical_pao = linalg::triplet(X_canonical_pao, F_external, X_canonical_pao, true, false, false);
-        const int ncanonical = X_canonical_pao->ncol();
-        if (ncanonical == 0) {
-            retain_somo_block();
-            continue;
-        }
-
-        auto project_pair_density = [&](int pair) {
-            auto density = pair_densities[pair] ? pair_densities[pair] : build_pair_density(pair);
-            auto S_pair_external = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[pair], external_domain);
-            S_pair_external = linalg::doublet(S_pair_external, X_canonical_pao);
-            auto S_pno_external = linalg::doublet(X_pno_[pair], S_pair_external, true, false);
-            return linalg::triplet(S_pno_external, density, S_pno_external, true, false, false);
-        };
-
-        const int ij = i_j_to_ij_[i][j];
-        const int jk = i_j_to_ij_[j][k];
-        const int ik = i_j_to_ij_[i][k];
-        auto triplet_density = project_pair_density(ij);
-        triplet_density->add(project_pair_density(jk));
-        triplet_density->add(project_pair_density(ik));
-        triplet_density->scale(1.0 / 3.0);
-
-        auto X_density = std::make_shared<Matrix>(ncanonical, ncanonical);
-        auto occupations = std::make_shared<Vector>(ncanonical);
-        triplet_density->diagonalize(*X_density, *occupations, descending);
-
-        const int min_external = std::max(1, min_tnos - nsomo);
-        int nexternal_tno = 0;
-        for (int a = 0; a < ncanonical; ++a) {
-            if (std::fabs(occupations->get(a)) >= tno_scale_ro_[ijk] * tno_tolerance || a < min_external)
-                ++nexternal_tno;
-        }
-        nexternal_tno = std::min(ncanonical, std::max(1, nexternal_tno));
-
-        Dimension zero(1);
-        Dimension selected_dimension(1);
-        selected_dimension.fill(nexternal_tno);
-        auto X_selected = X_density->get_block({zero, X_density->rowspi()}, {zero, selected_dimension});
-
-        SharedMatrix canonical_rotation;
-        SharedVector selected_energies;
-        std::tie(canonical_rotation, selected_energies) = canonicalizer(X_selected, F_canonical_pao);
-        X_selected = linalg::doublet(X_selected, canonical_rotation);
-        auto X_external_tno = linalg::doublet(X_canonical_pao, X_selected);
-
+        if (nexternal_pao < 0 || (!X_tno_ro_[ijk] && !nsomo)) continue;
+        auto X_external_tno = X_tno_ro_[ijk];
+        const int nexternal_tno = X_external_tno ? X_external_tno->ncol() : 0;
         const int ntno = nexternal_tno + nsomo;
         auto X_tno = std::make_shared<Matrix>(npao, ntno);
         for (int u = 0; u < nexternal_pao; ++u) {

@@ -487,6 +487,9 @@ class DLPNOMP2 : public DLPNO {
 class PSI_API DLPNOCCSD : public DLPNO {
    protected:
     using TripletMatrices = std::array<SharedMatrix, 3>;
+    void build_tnos(const std::vector<std::tuple<int, int, int>>& triplets, const SparseMap& domains,
+                     const SharedMatrix& F, int nsomo, size_t words, const std::function<SharedMatrix(int)>& build_pair_density,
+                     const std::function<double(int)>& cutoff, std::vector<SharedMatrix>& X, std::vector<SharedVector>& eps);
     struct CoulombTNO {
         SharedMatrix X_pao, X_tno, S_pao_tno, q_vv;
         TripletMatrices q_ov_metric, q_ov, q_oo;

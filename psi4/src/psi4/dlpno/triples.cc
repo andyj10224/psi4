@@ -47,6 +47,7 @@
 #include "psi4/libqt/qt.h"
 
 #include <ctime>
+#include <limits>
 #include <algorithm>
 #include <array>
 #include <unordered_map>
@@ -377,6 +378,123 @@ void DLPNOCCSD_T::sort_triplets(double e_total) {
     timer_off("Sort Triplets");
 }
 
+// The external triplet density lives in the span of the three projected pair spaces.
+// Keep the same PAO parent (including S_CUT) for both (T) and the Coulomb correction.
+void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& triplets, const SparseMap& domains,
+                     const SharedMatrix& F, int nsomo, size_t words, const std::function<SharedMatrix(int)>& build_pair_density,
+                     const std::function<double(int)>& cutoff, std::vector<SharedMatrix>& X, std::vector<SharedVector>& eps) {
+    const int minimum = std::max(1, options_.get_int("MIN_TNOS") - nsomo);
+    const int ntriplets = triplets.size();
+    X.assign(ntriplets, nullptr);
+    eps.assign(ntriplets, nullptr);
+    // Reuse frequently requested pair densities across triplets. Bound this
+    // cache and build the remaining densities on demand.
+    const int npairs = ij_to_i_j_.size();
+    std::vector<size_t> uses(npairs, 0);
+    for (const auto& triplet : triplets) {
+        int i, j, k;
+        std::tie(i, j, k) = triplet;
+        ++uses[i_j_to_ij_[i][j]];
+        ++uses[i_j_to_ij_[j][k]];
+        ++uses[i_j_to_ij_[i][k]];
+    }
+    std::vector<int> ranked_pairs;
+    for (int pair = 0; pair < npairs; ++pair) if (uses[pair] > 1) ranked_pairs.push_back(pair);
+    std::stable_sort(ranked_pairs.begin(), ranked_pairs.end(),
+                     [&](int left, int right) { return uses[left] > uses[right]; });
+    size_t cache_budget = words / 2;
+    std::vector<int> cached_pairs;
+    for (int pair : ranked_pairs) {
+        const size_t words = static_cast<size_t>(n_pno_[pair]) * n_pno_[pair];
+        if (words > cache_budget) continue;
+        cached_pairs.push_back(pair);
+        cache_budget -= words;
+    }
+    std::vector<SharedMatrix> pair_densities(npairs);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int index = 0; index < static_cast<int>(cached_pairs.size()); ++index) {
+        const int pair = cached_pairs[index];
+        pair_densities[pair] = build_pair_density(pair);
+    }
+
+    auto external = [&](int ijk) {
+        const auto& domain = domains[ijk];
+        return std::vector<int>(domain.begin(), domain.end() - std::min<int>(nsomo, domain.size()));
+    };
+    auto canonical_paos = [&](int ijk) -> SharedMatrix {
+        auto domain = external(ijk);
+        if (domain.empty()) return nullptr;
+        auto S_ijk = submatrix_rows_and_cols(*S_pao_, domain, domain);
+        return orthocanonicalizer(S_ijk, submatrix_rows_and_cols(*F, domain, domain)).first;
+    };
+    auto frames = domain_cache(domains, words / 2, canonical_paos);
+
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ijk = 0; ijk < ntriplets; ++ijk) {
+        auto X_pao = frames[ijk] ? frames[ijk] : canonical_paos(ijk);
+        if (!X_pao || !X_pao->ncol()) continue;
+        const auto domain = external(ijk);
+        const auto [i, j, k] = triplets[ijk];
+        const std::array<int, 3> pairs = {i_j_to_ij_[i][j], i_j_to_ij_[j][k], i_j_to_ij_[i][k]};
+        TripletMatrices S, D;
+        int rows = 0;
+        for (int p = 0; p < 3; ++p) {
+            const int pair = pairs[p];
+            D[p] = pair_densities[pair] ? pair_densities[pair] : build_pair_density(pair);
+            auto overlap = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[pair], domain);
+            auto S_pno = linalg::doublet(X_pno_[pair], overlap, true, false);
+            S[p] = linalg::doublet(S_pno, X_pao);
+            rows += S[p]->nrow();
+        }
+
+        // The row-major stack of overlaps is the column-major transpose required by LAPACK.
+        const int n = X_pao->ncol();
+        const double threshold = cutoff(ijk);
+        SharedMatrix Qt;
+        if (rows >= minimum && rows < n && threshold > 0.0) {
+            Qt = linalg::vertcat({S[0], S[1], S[2]});
+            std::vector<double> tau(rows), work(64 * rows);
+            if (C_DGEQRF(n, rows, Qt->get_pointer(), n, tau.data(), work.data(), work.size()) ||
+                C_DORGQR(n, rows, rows, Qt->get_pointer(), n, tau.data(), work.data(), work.size()))
+                Qt.reset();
+        }
+
+        for (;;) {
+            const int dim = Qt ? rows : n;
+            auto density = std::make_shared<Matrix>(dim, dim);
+            for (int p = 0; p < 3; ++p) {
+                auto P = Qt ? linalg::doublet(S[p], Qt, false, true) : S[p];
+                density->add(linalg::triplet(P, D[p], P, true, false, false));
+            }
+            density->scale(1.0 / 3.0);
+            auto Y = std::make_shared<Matrix>(dim, dim);
+            Vector occ(dim);
+            density->diagonalize(*Y, occ, descending);
+            int keep = 0;
+            const double tol = 64 * n * std::numeric_limits<double>::epsilon() * std::max(1.0, std::abs(occ.get(0)));
+            bool resolved = threshold > tol && occ.get(dim - 1) >= -tol;
+            for (int a = 0; a < dim; ++a) {
+                if (a < minimum || std::abs(occ.get(a)) >= threshold) ++keep;
+                if (std::abs(occ.get(a) - threshold) <= tol) resolved = false;
+            }
+            // A forced null-space vector or an unresolved boundary needs the full parent.
+            if (Qt && (!resolved || occ.get(keep - 1) - (keep < dim ? occ.get(keep) : 0.0) <= tol)) {
+                Qt.reset();
+                continue;
+            }
+            Dimension zero(1), selected(1);
+            selected.fill(keep);
+            Y = Y->get_block({zero, Y->rowspi()}, {zero, selected});
+            if (Qt) Y = linalg::doublet(Qt, Y, true, false);
+            auto natural = linalg::doublet(X_pao, Y);
+            auto [rotation, energies] = canonicalizer(natural, submatrix_rows_and_cols(*F, domain, domain));
+            X[ijk] = linalg::doublet(natural, rotation);
+            eps[ijk] = energies;
+            break;
+        }
+    }
+}
+
 void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs) {
     // Computes TNOs from converged LCCSD densities of triplets ij, jk, and ik
 
@@ -384,18 +502,19 @@ void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs) {
 
     int naocc = nalpha_ - nfrzc();
     int n_lmo_triplets = ijk_to_i_j_k_.size();
-    const int MIN_TNOS = options_.get_int("MIN_TNOS");
-
     if (use_tuple_cutoffs && tno_cutoff_.size() != n_lmo_triplets) {
         throw PSIEXCEPTION("Triplet-specific TNO cutoffs were not initialized before the iterative (T) transform.");
     }
 
-    X_tno_.clear();
-    e_tno_.clear();
-    n_tno_.clear();
-
-    X_tno_.resize(n_lmo_triplets);
-    e_tno_.resize(n_lmo_triplets);
+    auto pair_density = [&](int ij) {
+        auto D = linalg::doublet(Tt_iajb_[ij], T_iajb_[ij], false, true);
+        D->add(linalg::doublet(Tt_iajb_[ij], T_iajb_[ij], true, false));
+        if (ij_to_i_j_[ij].first == ij_to_i_j_[ij].second) D->scale(0.5);
+        return D;
+    };
+    auto cutoff = [&](int ijk) { return use_tuple_cutoffs ? tno_cutoff_[ijk] : t_cut_tno; };
+    build_tnos(ijk_to_i_j_k_, lmotriplet_to_paos_, F_pao_, 0, memory_ / (20 * sizeof(double)), pair_density,
+               cutoff, X_tno_, e_tno_);
     n_tno_.resize(n_lmo_triplets);
 
     if (n_lmo_triplets == 0) {
@@ -404,117 +523,9 @@ void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs) {
         return;
     }
 
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-        int i, j, k;
-        std::tie(i, j, k) = ijk_to_i_j_k_[ijk];
-        int ij = i_j_to_ij_[i][j], jk = i_j_to_ij_[j][k], ik = i_j_to_ij_[i][k];
-
-        // number of PAOs in the triplet domain (before removing linear dependencies)
-        int npao_ijk = lmotriplet_to_paos_[ijk].size();
-
-        // number of auxiliary basis in the domain
-        int naux_ijk = lmotriplet_to_ribfs_[ijk].size();
-
-        //                                          //
-        // ==> Canonicalize PAOs of triplet ijk <== //
-        //                                          //
-
-        auto S_pao_ijk = submatrix_rows_and_cols(*S_pao_, lmotriplet_to_paos_[ijk], lmotriplet_to_paos_[ijk]);
-        auto F_pao_ijk = submatrix_rows_and_cols(*F_pao_, lmotriplet_to_paos_[ijk], lmotriplet_to_paos_[ijk]);
-
-        SharedMatrix X_pao_ijk;
-        SharedVector e_pao_ijk;
-        std::tie(X_pao_ijk, e_pao_ijk) = orthocanonicalizer(S_pao_ijk, F_pao_ijk);
-
-        F_pao_ijk = linalg::triplet(X_pao_ijk, F_pao_ijk, X_pao_ijk, true, false, false);
-
-        // number of PAOs in the domain after removing linear dependencies
-        int npao_can_ijk = X_pao_ijk->ncol();
-
-        // S_ijk partially transformed overlap matrix
-        std::vector<int> triples_ext_domain = merge_lists(lmo_to_paos_[i], merge_lists(lmo_to_paos_[j], lmo_to_paos_[k]));
-        auto S_ijk = submatrix_rows_and_cols(*S_pao_, triples_ext_domain, lmotriplet_to_paos_[ijk]);
-        S_ijk = linalg::doublet(S_ijk, X_pao_ijk, false, false);
-
-
-        //                                           //
-        // ==> Canonical PAOs  to Canonical TNOs <== //
-        //                                           //
-
-        size_t nvir_ijk = F_pao_ijk->nrow();
-
-        // Construct pair densities from amplitudes
-        auto D_ij = linalg::doublet(Tt_iajb_[ij], T_iajb_[ij], false, true);
-        D_ij->add(linalg::doublet(Tt_iajb_[ij], T_iajb_[ij], true, false));
-        if (i == j) D_ij->scale(0.5);
-
-        auto D_jk = linalg::doublet(Tt_iajb_[jk], T_iajb_[jk], false, true);
-        D_jk->add(linalg::doublet(Tt_iajb_[jk], T_iajb_[jk], true, false));
-        if (j == k) D_jk->scale(0.5);
-
-        auto D_ik = linalg::doublet(Tt_iajb_[ik], T_iajb_[ik], false, true);
-        D_ik->add(linalg::doublet(Tt_iajb_[ik], T_iajb_[ik], true, false));
-        if (i == k) D_ik->scale(0.5);
-
-        // Project pair densities into combined PAO space of ijk
-        std::vector<int> ij_index = index_list(triples_ext_domain, lmopair_to_paos_[ij]);
-        auto S_ij = linalg::doublet(X_pno_[ij], submatrix_rows(*S_ijk, ij_index), true, false);
-        D_ij = linalg::triplet(S_ij, D_ij, S_ij, true, false, false);
-
-        std::vector<int> jk_index = index_list(triples_ext_domain, lmopair_to_paos_[jk]);
-        auto S_jk = linalg::doublet(X_pno_[jk], submatrix_rows(*S_ijk, jk_index), true, false);
-        D_jk = linalg::triplet(S_jk, D_jk, S_jk, true, false, false);
-
-        std::vector<int> ik_index = index_list(triples_ext_domain, lmopair_to_paos_[ik]);
-        auto S_ik = linalg::doublet(X_pno_[ik], submatrix_rows(*S_ijk, ik_index), true, false);
-        D_ik = linalg::triplet(S_ik, D_ik, S_ik, true, false, false);
-
-        // Construct triplet density from pair densities
-        auto D_ijk = D_ij->clone();
-        D_ijk->add(D_jk);
-        D_ijk->add(D_ik);
-        D_ijk->scale(1.0 / 3.0);
-
-        // Diagonalization of triplet density gives TNOs (in basis of LMO's virtual domain)
-        // as well as TNO occ numbers
-        auto X_tno_ijk = std::make_shared<Matrix>("eigenvectors", nvir_ijk, nvir_ijk);
-        Vector tno_occ("eigenvalues", nvir_ijk);
-        D_ijk->diagonalize(*X_tno_ijk, tno_occ, descending);
-
-        const double tno_cutoff = use_tuple_cutoffs ? tno_cutoff_[ijk] : t_cut_tno;
-
-        int nvir_ijk_final = 0;
-        for (size_t a = 0; a < nvir_ijk; ++a) {
-            if (fabs(tno_occ.get(a)) >= tno_cutoff || a < MIN_TNOS) {
-                nvir_ijk_final++;
-            }
-        }
-
-        nvir_ijk_final = std::max(1, nvir_ijk_final);
-
-        Dimension zero(1);
-        Dimension dim_final(1);
-        dim_final.fill(nvir_ijk_final);
-
-        // This transformation gives orbitals that are orthonormal but not canonical
-        X_tno_ijk = X_tno_ijk->get_block({zero, X_tno_ijk->rowspi()}, {zero, dim_final});
-        tno_occ = tno_occ.get_block({zero, dim_final});
-
-        SharedMatrix tno_canon;
-        SharedVector e_tno_ijk;
-        std::tie(tno_canon, e_tno_ijk) = canonicalizer(X_tno_ijk, F_pao_ijk);
-
-        X_tno_ijk = linalg::doublet(X_tno_ijk, tno_canon, false, false);
-        X_tno_ijk = linalg::doublet(X_pao_ijk, X_tno_ijk, false, false);
-
-        X_tno_[ijk] = X_tno_ijk;
-        e_tno_[ijk] = e_tno_ijk;
-        n_tno_[ijk] = X_tno_ijk->ncol();
-    }
-
     int tno_count_total = 0, tno_count_min = C_pao_->ncol(), tno_count_max = 0;
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+        n_tno_[ijk] = X_tno_[ijk]->ncol();
         tno_count_total += n_tno_[ijk];
         tno_count_min = std::min(tno_count_min, n_tno_[ijk]);
         tno_count_max = std::max(tno_count_max, n_tno_[ijk]);
