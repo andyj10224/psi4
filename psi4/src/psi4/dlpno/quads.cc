@@ -3080,7 +3080,7 @@ Tensor<double, 4> DLPNOCCSDTQ::quadruples_spin_desummation(const Tensor<double, 
     return desummed;
 }
 
-std::vector<SharedVector> DLPNOCCSDTQ::flatten_rank4_diis_chunks(
+std::vector<SharedVector> DLPNO::flatten_rank4_diis_chunks(
     const std::vector<Tensor<double, 4>>& rank4_tensors, const std::string& label) const {
     std::vector<std::pair<const double*, size_t>> blocks;
     blocks.reserve(rank4_tensors.size());
@@ -3092,7 +3092,7 @@ std::vector<SharedVector> DLPNOCCSDTQ::flatten_rank4_diis_chunks(
     return flatten_diis_blocks(blocks, label);
 }
 
-void DLPNOCCSDTQ::copy_rank4_diis_chunks(
+void DLPNO::copy_rank4_diis_chunks(
     const std::vector<SharedVector>& chunks, std::vector<Tensor<double, 4>>& rank4_tensors) const {
     std::vector<std::pair<double*, size_t>> blocks;
     blocks.reserve(rank4_tensors.size());

@@ -431,6 +431,21 @@ collectively form one DIIS error or amplitude vector, without introducing an
 additional approximation, while avoiding the signed-integer dimension limit
 of an individual Psi4 ``Vector``.
 
+The ROHF solver shares a SOMO-augmented QNO basis across the allowed
+AAAA, AAAB, AABB, BBBA and BBBB spin cases of each spatial quadruplet.
+The iterative (Q) amplitudes initialize :math:`T_4`. Each coupled iteration
+feeds :math:`T_4` back into the doubles and triples residuals and tests all
+four residual ranks and the energy for convergence. The reported
+``Q CORRECTION ENERGY`` is the difference between CCSDTQ and CCSDT in
+the same orbitals. It already includes the QNO truncation correction.
+
+When |dlpno__dlpno_toggle_memory| is enabled, the ROHF memory estimate
+includes the lower-rank workspace and the buffers used to pack the current
+DIIS entry. If the estimate exceeds 90% of the memory budget, the solver
+first moves the largest QNO integrals to disk, then streams the XPNO
+projections and finally omits :math:`T_4` from DIIS if needed. The
+:math:`T_4` equations and convergence thresholds are unchanged.
+
 An example input file for a DLPNO-CCSDTQ computation is::
 
    memory 2 GB
@@ -755,7 +770,10 @@ The usual tuple screens still apply. In the ROHF CCSDT iterations, the
 triples contribution to the doubles residual stays in the smaller PNO
 space. The three spin blocks of the updated doubles use the same MP2
 completion, DIIS and correlation energy expression as in ROHF CCSD.
-The subsequent (Q) calculation uses the completed doubles.
+The subsequent (Q) calculation uses the completed doubles. In ROHF
+CCSDTQ the :math:`T_4` contribution to the doubles residual also stays
+in the smaller space. The same completion and projection steps apply
+after the coupled doubles update.
 
 **Stationarity of the closed-shell pair amplitudes.**
 With |dlpno__dlpno_schur| and Lambda enabled, the RHF CC adjoint transposes
@@ -907,12 +925,14 @@ projected virtual space all use this common basis.
      - CCSD, CCSD(T), CCSDT, CCSDT(Q), CCSDTQ
      - BCCD, BCCD(T), BCCD(T)_L, BCCDT, BCCDT(Q), BCCDTQ
    * - ROHF or UHF via QRO
-     - CCSD, CCSD(T), CCSDT, CCSDT(Q)
-     - BCCD, BCCD(T), BCCD(T)_L, BCCDT, BCCDT(Q)
+     - CCSD, CCSD(T), CCSDT, CCSDT(Q), CCSDTQ
+     - BCCD, BCCD(T), BCCD(T)_L, BCCDT, BCCDT(Q), BCCDTQ
 
 The Lambda triples correction is also available with HF orbitals.
 For example, use ``energy('dlpno-ccsd(t)_l')`` or ``energy('dlpno-bccd(t)_l')``.
-The one-particle density remains restricted to RHF.
+Both rows also support (T0) for CCSD, and (Q0), (Q0)_L and (Q)_L
+for CCSDT and BCCDT. The Lambda equations extend through triples.
+The one-particle density remains restricted to RHF CCSD and BCCD.
 
 
 The QRO construction follows Neese [Neese:2006:10213]_ and the open-shell
@@ -1318,7 +1338,11 @@ are published as ``BRUECKNER MAX SPIN-SUM SINGLES``,
 individual alpha and beta singles need not vanish. For ``dlpno-bccdt`` and
 ``dlpno-bccdt(q)`` the same rotation uses singles from the iterative CCSDT
 solve at each macroiteration. The (Q) correction is evaluated once after
-orbital convergence. Fully iterative quadruples require RHF.
+orbital convergence. For ``dlpno-bccdtq`` the solver converges all four
+amplitude ranks at each orbital step. The rotation uses the singles
+from this coupled solution. For a single CCSDTQ evaluation after
+BCCDT orbital optimization, use ``dlpno-ccsdtq`` with
+``DLPNO_REFERENCE_ORBITALS BCCDT``.
 
 Orbital Localization
 ~~~~~~~~~~~~~~~~~~~~
@@ -1406,8 +1430,9 @@ blocks separately without changing the returned wavefunction. Only
 spaces retained by the final screening and
 truncation are exported, including the weak-pair spaces still stored by the
 solver. No spaces are constructed for screened-out tuples just for plotting.
-For ROHF, PNO/TNO files include the appended SOMOs used as beta virtuals;
-oriented ROHF triplets retain their individual filenames. RHF permutation
+For ROHF, PNO/TNO/QNO files include the appended SOMOs used as beta virtuals;
+oriented ROHF triplets retain their individual filenames. Each ROHF spatial
+quadruplet has one QNO file for all its spin cases. RHF permutation
 duplicates are omitted.
 
 These are the semicanonical orbital sets used by the calculation, after
@@ -1417,7 +1442,7 @@ occupations 2, 1, or 0, with one ``Alpha`` record per spatial orbital. ``Ene``
 entries contain semicanonical energies for PNOs, RHF TNOs/QNOs, and
 Brueckner MOs. The Brueckner blocks use :math:`F^\beta`,
 :math:`(F^\alpha + F^\beta)/2`, and :math:`F^\alpha`, respectively.
-LMOs and ROHF TNOs use diagonal expectations of the spin-averaged Fock
+LMOs and ROHF TNOs/QNOs use diagonal expectations of the spin-averaged Fock
 matrix. Thus, the local-space files describe
 orbitals for visualization, not a density matrix or a restart wavefunction.
 

@@ -4640,7 +4640,7 @@ def _validate_dlpno_reference(method, reference, do_lambda=False):
     if reference == "RHF":
         return
     # UHF is transformed to quasi-restricted orbitals before entering the ROHF solver.
-    if reference in {"ROHF", "UHF"} and algorithm in {"CCSD", "CCSD(T)", "CCSDT", "CCSDT(Q)"}:
+    if reference in {"ROHF", "UHF"} and algorithm in {"CCSD", "CCSD(T)", "CCSDT", "CCSDT(Q)", "CCSDTQ"}:
         return
     raise ValidationError(f"{method['banner']} with {orbital_level} orbitals is not available for {reference}.")
 
@@ -4681,7 +4681,7 @@ def run_dlpno(name, **kwargs):
         if do_onepdm and core.get_global_option("REFERENCE") != "RHF":
             raise ValidationError("DLPNO OPDM requires RHF.")
         do_lambda = method.get("use_lambda", False) or do_onepdm
-        if method["algorithm"] in {"CCSD", "CCSDT"}:
+        if method["algorithm"] in {"CCSD", "CCSDT", "CCSDTQ"}:
             do_lambda = do_lambda or core.get_option("DLPNO", "DLPNO_DO_LAMBDA")
         _validate_dlpno_reference(method, core.get_global_option("REFERENCE"), do_lambda)
         core.set_local_option("DLPNO", "DLPNO_REFERENCE_ORBITALS", method["reference_orbitals"])
