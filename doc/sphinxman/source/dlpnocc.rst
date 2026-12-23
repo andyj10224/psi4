@@ -752,13 +752,59 @@ The perturbative triples and quadruples stages use completed doubles.
 To allow every retained pair position to be weak, set
 |dlpno__triples_max_weak_pairs| to 3 and |dlpno__quads_max_weak_pairs| to 6.
 The usual tuple screens still apply. The ROHF implementation ends at (T).
-For closed-shell Lambda, the weak targets of [Toth:2026:7667]_ drive a
-projected MP2 transpose solve. The printed screened and dipole responses
-are directional diagnostics with frozen projectors and MP2 complements.
-They are excluded from the energy. Fixed-space finite differences on the
-water dimer showed residual discrepancies in both directions. These
-responses are approximate. One-particle density requests are
-unsupported with this model.
+
+**Stationarity of the closed-shell pair amplitudes.**
+With |dlpno__dlpno_schur| and Lambda enabled, the CC adjoint transposes
+the actual residual contractions of [Jiang:2024:082502]_, Eqs. 70--102,
+using the spin convention of [Toth:2026:7667]_. The transpose retains
+every intermediate pair projection. In a truncated space,
+:math:`S_{ij,kl} S_{kl,mn}` generally differs from :math:`S_{ij,mn}`.
+Only strong doubles multiply the CC doubles residuals. The derivative
+with respect to a weak CC input drives the MP2 adjoint instead.
+
+Let :math:`M` denote the first PNO-LMP2 solution, :math:`L^L=2K^L-(K^L)^T`,
+and :math:`g_s` twice the ordered-pair derivative of the CC Lagrangian
+with respect to the small-space weak input, including its energy term.
+With :math:`P=UU^T`, solve :math:`A_{II}^T Z=-B` with
+
+.. math::
+
+   B_{ij} = 2 (L^L - P L^L P) +
+   \begin{cases}
+       0 & ij\ \mathrm{strong},\\
+       U g_s U^T & ij\ \mathrm{weak}.
+   \end{cases}
+
+The two Fock sums are self-adjoint in the ordered-pair metric. The solve
+reuses the PNO-LMP2 overlap, denominator and DIIS code. The large left
+doubles for asymmetric triples are :math:`Z + U\Lambda_s U^T` for strong
+pairs and :math:`Z` for weak pairs, before the triples spin conversion.
+This entails one additional large-space MP2 solve. The CC adjoint
+releases its DIIS history and CC intermediates before that solve.
+
+The two diagonal outer blocks can be eliminated analytically. For an
+amplitude source scale, keep the energy integrals fixed. Write
+:math:`b=A_{IC}t_C` and :math:`\dot t_C=-D_C^{-1}A_{CD}t_D`.
+The derivatives reported as ``DLPNO LAMBDA SC-LMP2 RESPONSE`` and
+``DLPNO LAMBDA DIPOLE RESPONSE`` are, respectively,
+
+.. math::
+
+   E_C + \tfrac12 Z:b,\qquad
+   E_D + L_C:\dot t_C + \tfrac12 Z:(A_{IC}\dot t_C).
+
+The first scale multiplies the entire screened-pair driving term,
+including its dipole part. The second scales the distant driving term.
+Both contractions use the upper triangle with the ordered-pair weights.
+The ``DLPNO WEAK LAMBDA`` quantities separately isolate the projected
+weak route at fixed strong MP2 amplitudes and fixed complements. None
+of the derivatives is added to the energy.
+
+Stationarity applies to the CCSD energy with fixed orbitals, domains,
+ranks, and PNO projectors. In Lambda2-only mode singles are fixed as well.
+It does not include orbital or projector response, changes in the pair
+list, or derivatives of the perturbative triples correction. One-particle
+density requests remain unsupported with this model.
 
 **Triplet natural orbitals.** Let :math:`X` be the orthocanonical PAO
 frame of triplet :math:`ijk` after linear-dependence removal. For each

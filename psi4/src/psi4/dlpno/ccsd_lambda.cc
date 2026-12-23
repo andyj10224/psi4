@@ -76,10 +76,10 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     const size_t naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
     size_t singles = 0, doubles = 0, beta = 0, F_vv = 0, gamma_delta = 0;
-    size_t vvv = 0, ov = 0, delta_imae = 0, F_knia = 0;
+    size_t vvv = 0, ov = 0, delta_imae = 0, F_knia = 0, projected_t1 = 0;
     size_t overlap_buffer = 0, alpha_buffer = 0, df_buffer = 0;
 
-#pragma omp parallel for reduction(+ : singles, doubles, beta, F_vv, gamma_delta, vvv, ov, delta_imae, F_knia) \
+#pragma omp parallel for reduction(+ : singles, doubles, beta, F_vv, gamma_delta, vvv, ov, delta_imae, F_knia, projected_t1) \
     reduction(max : overlap_buffer, alpha_buffer, df_buffer)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
@@ -95,15 +95,20 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
 
         // Memory estimate for K_{ma_{ii}}^{e_{mi} f_{mi}} and M, J, L (Eqs. 59, 61, 64, 73)
         // and K_{e_{mn} i}^{m n} and M, J, K (Eqs. 60, 62, 63, 74).
-        if (include_singles) {
+        if (include_singles && schur_) projected_t1 += nlmo_ij * npno_ij;
+        if (include_singles && !schur_) {
             vvv += 4 * npno_jj * npno_ij * npno_ij;
             ov += 4 * nlmo_ij * npno_ij;
             delta_imae += npno_ii * npno_jj;
         }
         std::vector<int> paos;
         for (const int n : lmopair_to_lmos_[ij]) {
-            gamma_delta += npno_ij * (n_pno_[i_j_to_ij_[j][n]] + n_pno_[i_j_to_ij_[n][i]]);
-            if (include_singles) F_knia += n_pno_[i_j_to_ij_[n][n]];
+            if (schur_) {
+                if (i_j_to_ij_strong_[i][j] >= 0) gamma_delta += 2 * npno_ij * n_pno_[i_j_to_ij_[j][n]];
+            } else {
+                gamma_delta += npno_ij * (n_pno_[i_j_to_ij_[j][n]] + n_pno_[i_j_to_ij_[n][i]]);
+            }
+            if (include_singles && !schur_) F_knia += n_pno_[i_j_to_ij_[n][n]];
             if (low_memory_overlap_) paos = merge_lists(paos, lmo_to_paos_[n]);
         }
         // Disk-backed QIA and QAB are unpacked into per-thread matrices.
@@ -124,10 +129,12 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
             response += v * v;
         }
     }
-    const size_t lambda1 = vvv + ov + delta_imae + F_knia;
+    const size_t lambda1 = vvv + ov + delta_imae + F_knia + projected_t1;
     const size_t fixed = beta + gamma_delta + F_vv + naocc * naocc;
     // Lambda2, barred Lambda2, both residual blocks, rho^VV and rho^OO.
-    const size_t iter = 5 * doubles + naocc * naocc + singles + (include_singles ? (1 + nthreads) * singles : 0);
+    // In the exact transpose these become Lambda2, L2, dU, dGamma, dDelta and dFkj.
+    const size_t iter = 5 * doubles + naocc * naocc + singles +
+                        (include_singles ? singles + (schur_ ? doubles : nthreads * singles) : 0);
     const size_t vectors = 2 * (doubles + (include_singles ? singles : 0));
     const size_t diis = vectors * options_.get_int("DIIS_MAX_VECS");
     const size_t scratch = nthreads * (alpha_buffer + overlap_buffer + df_buffer);
@@ -138,7 +145,7 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     outfile->Printf("  ==> Lambda DLPNO-CCSD Memory Estimate <==\n\n");
     outfile->Printf("    S(ij,kl) overlaps                 : %s\n", low_memory_overlap_ ? "semi-direct" : "stored");
     outfile->Printf("    Lambda1 intermediates             : %9.5f [GB]\n", lambda1 * gb);
-    outfile->Printf("      Three-virtual blocks            : %9.5f [GB]\n", vvv * gb);
+    if (!schur_) outfile->Printf("      Three-virtual blocks            : %9.5f [GB]\n", vvv * gb);
     outfile->Printf("    Fock, beta, gamma and delta       : %9.5f [GB]\n", fixed * gb);
     outfile->Printf("    Amplitudes, residuals and density : %9.5f [GB]\n", iter * gb);
     if (schur_) outfile->Printf("    Weak Lambda2 and singles source   : %9.5f [GB]\n", response * gb);
@@ -222,7 +229,7 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
 
     print_lambda_intermediate("T1-dressed integrals and Fock", "42-52", "70, 91-101", time_start);
 
-    if (include_singles) compute_lambda1_intermediates();
+    if (include_singles && !schur_) compute_lambda1_intermediates();
 
     time_start = std::chrono::steady_clock::now();
 
@@ -271,6 +278,35 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
     print_lambda_intermediate("F''(i,m)", "80", "86", time_start);
 
     time_start = std::chrono::steady_clock::now();
+
+    if (schur_) {
+        // Preserve the exact right-hand projection order for C and D
+        // (Jiang Eqs. 78--79). These products are fixed during the adjoint solve.
+        gamma_ij_n_.resize(n_lmo_pairs);
+        delta_ij_n_.resize(n_lmo_pairs);
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto& [i, j] = ij_to_i_j_[ij];
+            if (i_j_to_ij_strong_[i][j] == -1) continue;
+            const int o = lmopair_to_lmos_[ij].size();
+            gamma_ij_n_[ij].resize(o);
+            delta_ij_n_[ij].resize(o);
+            for (int m = 0; m < o; ++m) {
+                const int k = lmopair_to_lmos_[ij][m];
+                const int ki = i_j_to_ij_[k][i], ik = ij_to_ji_[ki];
+                const int kj = i_j_to_ij_[k][j], jk = ij_to_ji_[kj];
+                auto G = linalg::triplet(S_PNO(ij, ki), gamma[ki], S_PNO(ki, kj));
+                G->add(J_ikac_non_proj_[ij][m]);
+                gamma_ij_n_[ij][m] = G;
+                auto D = linalg::triplet(S_PNO(ij, ik), delta[ik], S_PNO(ik, jk));
+                D->axpy(2.0, K_iakc_non_proj_[ij][m]);
+                D->subtract(J_ikac_non_proj_[ij][m]);
+                delta_ij_n_[ij][m] = D;
+            }
+        }
+        print_lambda_intermediate("Local C and D contractions", "transpose", "78-79", time_start);
+        return;
+    }
 
     // Combine Eqs. 82 and 83 with the higher-order doubles-residual intermediates
     // (Toth Eqs. 103 and 105) before contracting with Lambda2 in Eqs. 106 and 107.
@@ -1312,6 +1348,329 @@ void DLPNOCCSD::clear_lambda_intermediates() {
     K_ijmb_bar_.clear();
 }
 
+// Several ij residuals contribute to one kl multiplier. Keep the projections
+// thread-local and synchronize only the final accumulation into the target.
+static void add_adjoint(const SharedMatrix& target, const SharedMatrix& term, double scale = 1.0) {
+#pragma omp critical(dlpno_adjoint)
+    target->axpy(scale, term);
+}
+
+// Transpose the actual local contractions in Jiang Eqs. 70--102. In a
+// truncated space S(ij,kl) S(kl,mn) need not equal S(ij,mn). Reordering
+// these projections as in a canonical Lambda factorization changes J^T.
+// The ordered-pair Lagrangian is E + Lambda1.R1 + 1/2 sum_ij Lambda2_ij.R2_ij.
+// A weak T is a source in R1 and R2, but has no CC doubles equation.
+void DLPNOCCSD::schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<SharedMatrix>& L_iajb) {
+    const int npair = ij_to_i_j_.size(), naocc = i_j_to_ij_.size();
+    const bool singles = !L_ia.empty();
+    std::vector<SharedMatrix> dU(npair), dGamma(npair), dDelta(npair), dTn(npair), dFab(npair);
+    auto dFkj = std::make_shared<Matrix>(naocc, naocc);
+
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < npair; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        const int v = n_pno_[ij];
+        L_iajb[ij]->copy(L_iajb_[ij]);  // Eq. 102, U^T L_large U
+        dU[ij] = std::make_shared<Matrix>(v, v);
+        dGamma[ij] = std::make_shared<Matrix>(v, v);
+        dDelta[ij] = std::make_shared<Matrix>(v, v);
+        if (!singles) continue;
+        dTn[ij] = std::make_shared<Matrix>(lmopair_to_lmos_[ij].size(), v);
+        dFab[ij] = std::make_shared<Matrix>(v, v);
+        if (i != j) continue;
+        L_ia[i]->copy(linalg::doublet(Fab_[ij], lambda_ia_[i], true, false));
+    }
+
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < npair; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        if (i_j_to_ij_strong_[i][j] == -1) continue;
+        const int ji = ij_to_ji_[ij], v = n_pno_[ij], o = lmopair_to_lmos_[ij].size();
+        const auto& lambda = lambda_iajb_[ij];
+        const auto& T = T_iajb_[ij];
+        const auto& F = F_vv_double_tilde_[i <= j ? ij : ji];
+
+        // B and E (Eqs. 77, 80, 82, 85). Keep both ordered orientations
+        // of the symmetric terms with weight 1/2, including diagonal pairs.
+        auto dF = linalg::doublet(lambda, T, false, true);
+        if (singles) dFab[ij]->add(dF);
+        add_adjoint(L_iajb[ij], linalg::doublet(F, lambda, true, false));
+        auto dBeta = std::make_shared<Matrix>(o, o);
+        std::vector<int> paos;
+        const auto S_ij = half_transform_overlap(ij, paos);
+        for (int k = 0; k < o; ++k) {
+            for (int l = 0; l < o; ++l) {
+                const int kl = i_j_to_ij_[lmopair_to_lmos_[ij][k]][lmopair_to_lmos_[ij][l]];
+                if (kl < 0 || !n_pno_[kl]) continue;
+                const auto S = S_PNO(ij, kl, S_ij, paos);
+                const auto lambda_kl = linalg::triplet(S, lambda, S, true, false, false);
+                dBeta->set(k, l, lambda_kl->vector_dot(T_iajb_[kl]));
+                add_adjoint(L_iajb[kl], lambda_kl, 0.5 * beta_[ij]->get(k, l));
+                const auto dUK = linalg::triplet(S, dF, S, true, false, false);
+                add_adjoint(dU[kl], linalg::doublet(dUK, K_iajb_[kl]), -1.0);
+            }
+        }
+
+        // Eqs. 75, 76, 82, 91--93. Qac' = Qac - Tn^T Qmc.
+        const auto Qma = QIA_PNO(ij), Qab = QAB_PNO(ij);
+        SharedMatrix dQa, dQk;
+        const int i_ij = lmopair_to_lmos_dense_[ij][i];
+        if (singles) {
+            dQa = linalg::doublet(i_Qa_t1_[ji], lambda, false, true);
+            dQk = linalg::doublet(i_Qk_t1_[ji], dBeta, false, true);
+            dQk->subtract(linalg::doublet(dQa, T_n_ij_[ij], false, true));
+            dTn[ij]->subtract(linalg::doublet(i_Qk_t1_[ij], dQa, true, false));
+        }
+        auto dT = std::make_shared<Matrix>(v, v);
+        for (int q = 0; q < Qma.size(); ++q) {
+            auto Q = Qab[q]->clone();
+            Q->subtract(linalg::doublet(T_n_ij_[ij], Qma[q], true, false));
+            dT->add(linalg::triplet(Q, lambda, Q, true, false, false));
+            dT->add(linalg::triplet(Qma[q], dBeta, Qma[q], true, false, false));
+            if (!singles) continue;
+            auto dQ = linalg::triplet(lambda, Q, T, false, false, true);
+            dQ->add(linalg::triplet(lambda, Q, T, true, false, false));
+            dTn[ij]->axpy(-0.5, linalg::doublet(Qma[q], dQ, false, true));
+            for (int a = 0; a < v; ++a) {
+                for (int k = 0; k < o; ++k) (*dTn[ij])(i_ij, a) += (*dQk)(q, k) * (*Qma[q])(k, a);
+                for (int b = 0; b < v; ++b) (*dTn[ij])(i_ij, a) += (*dQa)(q, b) * (*Qab[q])(b, a);
+            }
+        }
+        add_adjoint(L_iajb[ij], dT, 0.5);
+
+        // C and D (Eqs. 78--79). The permutation in Rn_ij + Rn_ji^T
+        // cancels the ordered-pair factor for these nonsymmetric terms.
+        auto dC = lambda->transpose();
+        dC->axpy(0.5, lambda);
+        for (int k_ij = 0; k_ij < o; ++k_ij) {
+            const int k = lmopair_to_lmos_[ij][k_ij];
+            const int ki = i_j_to_ij_[k][i], ik = ij_to_ji_[ki];
+            const int kj = i_j_to_ij_[k][j], jk = ij_to_ji_[kj];
+            const auto S = S_PNO(kj, ij);
+            const auto G = gamma_ij_n_[ij][k_ij], D = delta_ij_n_[ij][k_ij];
+            add_adjoint(L_iajb[kj], linalg::triplet(S, dC, G, false, true, false), -1.0);
+            add_adjoint(dU[jk], linalg::triplet(S, lambda, D, false, true, false), 0.5);
+            const auto dG = linalg::triplet(dC, S, T_iajb_[kj], false, true, false);
+            const auto dD = linalg::triplet(lambda, S, Tt_iajb_[jk], false, true, false);
+            add_adjoint(dGamma[ki], linalg::triplet(S_PNO(ki, ij), dG, S_PNO(kj, ki)), -1.0);
+            add_adjoint(dDelta[ik], linalg::triplet(S_PNO(ik, ij), dD, S_PNO(jk, ik)), 0.5);
+        }
+
+        // G (Eq. 81) also visits ik when kj has no pair domain.
+        for (const int k : lmopair_to_lmos_[i_j_to_ij_[i][i]]) {
+            const int ik = i_j_to_ij_[i][k];
+            const auto S = S_PNO(ij, ik);
+            const auto dT_ik = linalg::triplet(S, lambda, S, true, false, false);
+            add_adjoint(L_iajb[ik], dT_ik, -F_im_double_tilde_->get(k, j));
+            const double value = dT_ik->vector_dot(T_iajb_[ik]);
+#pragma omp atomic update
+            (*dFkj)(k, j) -= value;
+        }
+    }
+
+    // Eqs. 87--88 share the contraction in Eq. 86. Combine them before
+    // differentiation: F_ai - sum_l t_l (F''_li - F'_li)
+    // = Fbar_ai + Fbar_ab t_i - sum_l t_l F''_li.
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < npair; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        const int ji = ij_to_ji_[ij], ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
+        const int v = n_pno_[ij], o = lmopair_to_lmos_[ij].size();
+        SharedMatrix dF_ic;
+        if (singles) {
+            const auto lambda_j = linalg::doublet(S_PNO(ij, jj), lambda_ia_[j]);
+            dF_ic = linalg::doublet(Tt_iajb_[ji], lambda_j, true, false);
+            (*dFkj)(i, j) -= lambda_ia_[j]->vector_dot(linalg::doublet(S_PNO(jj, ii), T_ia_[i]));
+
+            // Eq. 88, (ic|da) Lambda_j^a. Eq. 90, U_ji F_ic.
+            auto K = K_ivvv_[ij]->clone();
+            K->reshape(v * v, v);
+            auto dU_ij = linalg::doublet(K, lambda_j);
+            dU_ij->reshape(v, v);
+            add_adjoint(dU[ij], dU_ij);
+            add_adjoint(dU[ji], linalg::doublet(lambda_j, Fkc_[ij], false, true));
+
+            // Eq. 89. Project Lambda_n directly into ij before contracting.
+            auto lambda_n = std::make_shared<Matrix>(o, v);
+            for (int m = 0; m < o; ++m) {
+                const int n = lmopair_to_lmos_[ij][m];
+                const auto row = linalg::doublet(S_PNO(ij, i_j_to_ij_[n][n]), lambda_ia_[n]);
+                for (int a = 0; a < v; ++a) (*lambda_n)(m, a) = (*row)(a, 0);
+            }
+            auto K_injc = K_mibj_[ij]->clone();
+            K_injc->add(linalg::doublet(T_n_ij_[ij], K_iajb_[ij]));
+            add_adjoint(dU[ij], linalg::doublet(lambda_n, K_injc, true, false), -1.0);
+            dTn[ij]->subtract(linalg::triplet(lambda_n, Tt_iajb_[ij], K_iajb_[ij], false, false, true));
+
+            // Eqs. 83a,b and 84a,b share (ib|ac) in the ij frame.
+            dTn[ij]->subtract(linalg::doublet(J_ijmb_[ij], dGamma[ij], false, true));
+            auto M = K_mibj_[ji]->clone();
+            M->scale(2.0);
+            M->subtract(J_ijmb_[ji]);
+            dTn[ij]->subtract(linalg::doublet(M, dDelta[ji], false, true));
+            auto dK = dGamma[ij]->clone();
+            dK->subtract(dDelta[ji]);
+            dK->reshape(v * v, 1);
+            auto dt_j = linalg::doublet(K_ivvv_[ij], dK);
+            auto dK_ca = dDelta[ji]->transpose();
+            dK_ca->reshape(v * v, 1);
+            dt_j->axpy(2.0, linalg::doublet(K, dK_ca, true, false));
+            const int j_ij = lmopair_to_lmos_dense_[ij][j];
+            for (int a = 0; a < v; ++a) (*dTn[ij])(j_ij, a) += (*dt_j)(a, 0);
+        }
+
+        for (int m = 0; m < o; ++m) {
+            const int l = lmopair_to_lmos_[ij][m];
+            const int il = i_j_to_ij_[i][l], li = ij_to_ji_[il], lj = i_j_to_ij_[l][j], jl = ij_to_ji_[lj];
+            const auto S_il = S_PNO(ij, il), S_lj = S_PNO(ij, lj);
+            // Eqs. 83d, 84d and 86. The intermediate frame il must survive.
+            const auto dG = linalg::triplet(S_lj, dGamma[ij], S_il, true, false, false);
+            const auto dD = linalg::triplet(S_lj, dDelta[ji], S_il, true, false, false);
+            add_adjoint(L_iajb[lj], linalg::triplet(dG, K_iajb_[il], S_PNO(il, lj), false, true, false), -0.5);
+            add_adjoint(dU[jl], linalg::triplet(dD, L_iajb_[li], S_PNO(li, jl), false, true, false), 0.5);
+            const auto S = S_PNO(li, lj);
+            add_adjoint(dU[lj], linalg::triplet(S, K_iajb_[li], S, true, false, false), dFkj->get(i, j));
+            if (!singles) continue;
+
+            // Eqs. 83c and 84c, t_l in ij and t_j in il.
+            const auto t_l = submatrix_rows(*T_n_ij_[ij], {m})->transpose();
+            const auto t_j = linalg::doublet(S_PNO(il, jj), T_ia_[j]);
+            const auto G = linalg::triplet(dGamma[ij], S_il, K_iajb_[il], false, false, true);
+            const auto D = linalg::triplet(dDelta[ji], S_il, L_iajb_[li], false, false, true);
+            G->add(D);
+            const auto dt_l = linalg::doublet(G, t_j);
+            for (int a = 0; a < v; ++a) (*dTn[ij])(m, a) -= (*dt_l)(a, 0);
+            add_adjoint(L_ia[j], linalg::triplet(S_PNO(jj, il), G, t_l, false, true, false), -1.0);
+
+            // Eq. 95, F_ic(ij) += S(ij,il) L_il S(il,ll) t_l.
+            const int ll = i_j_to_ij_[l][l];
+            const auto dF_il = linalg::doublet(S_il, dF_ic, true, false);
+            add_adjoint(L_ia[l], linalg::triplet(S_PNO(ll, il), L_iajb_[il], dF_il, false, true, false));
+        }
+    }
+
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < npair; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        const int ji = ij_to_ji_[ij];
+        // U = 2T - T^T. The final ij + ji^T sum gives the raw Lambda2 residual.
+        L_iajb[ij]->axpy(2.0, dU[ij]);
+        L_iajb[ij]->subtract(dU[ij]->transpose());
+        if (!singles) continue;
+
+        // Fock dressing (Eqs. 94--101).
+        const int o = lmopair_to_lmos_[ij].size(), v = n_pno_[ij];
+        auto& dt = dTn[ij];
+        dt->axpy(2.0 * dFkj->get(i, j), J_ijmb_[ij]);
+        dt->axpy(-dFkj->get(i, j), K_mibj_[ji]);
+        auto dFkc = linalg::doublet(T_n_ij_[ij], dFab[ij]);
+        dFkc->scale(-1.0);
+        dt->subtract(linalg::doublet(Fkc_bar_[i <= j ? ij : ji], dFab[ij], false, true));
+        if (i == j) {
+            const auto& lambda = lambda_ia_[i];
+            dFab[ij]->add(linalg::doublet(lambda, T_ia_[i], false, true));
+            // Fab_ already contains -Tn^T Fbar_kc. Restore that part of Fbar_ab.
+            auto dT_i = linalg::triplet(Fkc_bar_[ij], T_n_ij_[ij], lambda, true, false, false);
+            for (int m = 0; m < o; ++m) {
+                const int k = lmopair_to_lmos_[ij][m];
+                for (int a = 0; a < v; ++a) {
+                    (*dt)(m, a) -= F_im_double_tilde_->get(k, i) * (*lambda)(a, 0);
+                    (*dFkc)(m, a) += dFkj->get(k, i) * (*T_ia_[i])(a, 0);
+                    (*dT_i)(a, 0) += dFkj->get(k, i) * (*Fkc_bar_[ij])(m, a);
+                }
+            }
+            add_adjoint(L_ia[i], dT_i);
+        }
+        const auto Qma = QIA_PNO(ij), Qab = QAB_PNO(ij);
+        for (int q = 0; q < Qma.size(); ++q) {
+            double coulomb = dFkc->vector_dot(Qma[q]) + dFab[ij]->vector_dot(Qab[q]);
+            if (i == j) {
+                const auto dQ = linalg::doublet(Qab[q], lambda_ia_[i], true, false);
+                for (int a = 0; a < v; ++a) {
+                    coulomb += (*lambda_ia_[i])(a, 0) * (*i_Qa_ij_[ij])(q, a);
+                    for (int m = 0; m < o; ++m) (*dt)(m, a) -= (*i_Qk_ij_[ij])(q, m) * (*dQ)(a, 0);
+                }
+            }
+            dt->axpy(2.0 * coulomb, Qma[q]);
+            dt->subtract(linalg::triplet(Qma[q], dFkc, Qma[q], false, true, false));
+            dt->subtract(linalg::triplet(Qma[q], dFab[ij], Qab[q], false, true, false));
+        }
+        // Reverse Eq. 70 last, after all contractions into the pair frame.
+        for (int m = 0; m < o; ++m) {
+            const int n = lmopair_to_lmos_[ij][m];
+            const auto row = submatrix_rows(*dt, {m});
+            add_adjoint(L_ia[n], linalg::doublet(S_PNO(ij, i_j_to_ij_[n][n]), row, true, true));
+        }
+    }
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < npair; ++ij) {
+        const int ji = ij_to_ji_[ij];
+        if (ij > ji) continue;
+        L_iajb[ij]->add(L_iajb[ji]->transpose());
+        if (ij != ji) L_iajb[ji]->copy(L_iajb[ij]->transpose());
+    }
+}
+
+// M is the coupled first-stage PNO-LMP2 solution (strong AND weak).
+// T_L = M + U (T_s - U^T M U) U^T on strong pairs, T_L = M on weak pairs.
+// Solve A^T Z = -2 dL_CC/dM in the same ordered-pair metric as Lambda2.
+void DLPNOCCSD::solve_mp2_adjoint(const std::vector<SharedMatrix>& dL_dT) {
+    const int npair = ij_to_i_j_.size();
+    std::vector<SharedMatrix> source(npair);
+    lambda_iajb_large_.resize(npair);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < npair; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        const auto& K = K_iajb_large_[ij];
+        const auto& U = U_ij_[ij];
+        source[ij] = K->clone();
+        source[ij]->scale(4.0);
+        source[ij]->axpy(-2.0, K->transpose());
+        // Subtract the retained energy derivative on every pair. On weak
+        // pairs restore the full derivative of the CC Lagrangian w.r.t. T_s.
+        auto retained = L_iajb_[ij]->clone();
+        retained->scale(-2.0);
+        if (i_j_to_ij_weak_[i][j] >= 0) retained->add(dL_dT[ij]);
+        source[ij]->add(linalg::triplet(U, retained, U, false, false, true));
+        lambda_iajb_large_[ij] = std::make_shared<Matrix>(K->nrow(), K->ncol());
+    }
+    pno_lmp2_iterations(source);
+
+    // Eliminate the diagonal screened and dipole adjoints by back substitution:
+    // D_C Z_C = -2 L_C - A_IC^T Z, D_D Z_D = -2 L_D - A_CD^T Z_C.
+    // Contract before applying the transpose. D_C^{-1} and D_D^{-1} have
+    // already been applied to the two directions in dress_screened_pair.
+    // This includes every path through M without storing distant pair tensors.
+    double sc = 0.0, dipole = 0.0;
+    for (int ij = 0; ij < npair; ++ij) {
+        if (!R_sc_mp2_[ij]) continue;
+        const auto& [i, j] = ij_to_i_j_[ij];
+        const double weight = i == j ? 0.5 : 1.0;
+        sc += weight * lambda_iajb_large_[ij]->vector_dot(R_sc_mp2_[ij]);
+        dipole += weight * lambda_iajb_large_[ij]->vector_dot(dR_sc_mp2_[ij]);
+    }
+    // Scale the right-hand driving terms, holding the energy integrals fixed.
+    // Both direct terms are already present in the energy. Do not add them again.
+    sc += de_lmp2_eliminated_;
+    dipole += de_dipole_ + scalar_variable("DLPNO DIPOLE TO SC-LMP2 ENERGY");
+    set_scalar_variable("DLPNO LAMBDA SC-LMP2 RESPONSE", sc);
+    set_scalar_variable("DLPNO LAMBDA DIPOLE RESPONSE", dipole);
+    outfile->Printf("    Fixed-domain SC-LMP2 source derivative     = %16.9e\n", sc);
+    outfile->Printf("    Fixed-domain dipole source derivative      = %16.9e\n", dipole);
+
+    // The completed left doubles are dual to the first-frame amplitude:
+    // Z + U Lambda_s U^T on strong pairs, Z alone on weak pairs.
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < npair; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        const auto& U = U_ij_[ij];
+        if (i_j_to_ij_strong_[i][j] >= 0)
+            lambda_iajb_large_[ij]->add(linalg::triplet(U, lambda_iajb_[ij], U, false, false, true));
+        else
+            lambda_iajb_[ij] = linalg::triplet(U, lambda_iajb_large_[ij], U, true, false, false);
+    }
+}
+
 void DLPNOCCSD::solve_lambda(bool include_singles) {
 
     // Solve dL_CCSD/dT = 0 for the left amplitudes after the right-hand CCSD
@@ -1339,7 +1698,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     // => Initialize Residuals and Amplitudes <= //
 
     std::vector<SharedMatrix> L_ia(include_singles ? naocc : 0);
-    std::vector<SharedMatrix> Ln_iajb(n_lmo_pairs);
+    std::vector<SharedMatrix> Ln_iajb(schur_ ? 0 : n_lmo_pairs);
     std::vector<SharedMatrix> L_iajb(n_lmo_pairs);
 
     // => Initialize Singles and Doubles Residuals and Amplitudes <= //
@@ -1362,7 +1721,9 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < naocc; ++i) {
             const int ii = i_j_to_ij_[i][i];
-            dE_ia[i] = std::make_shared<Matrix>(n_pno_[ii], 1);
+            const auto F = submatrix_rows_and_cols(*F_lmo_pao_, {i}, lmopair_to_paos_[ii]);
+            dE_ia[i] = linalg::doublet(F, X_pno_[ii])->transpose();
+            dE_ia[i]->scale(2.0);
             for (const int j : lmopair_to_lmos_[ii]) {
                 const int ij = i_j_to_ij_[i][j], jj = i_j_to_ij_[j][j];
                 const auto S_i = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ii]);
@@ -1373,8 +1734,6 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                 L->scale(2.0);
                 L->subtract(K_iajb_large_[ij]->transpose());
                 dE_ia[i]->axpy(2.0, linalg::triplet(Si, L, linalg::doublet(Sj, T_ia_[j]), true, false, false));
-                const auto T_j = linalg::doublet(S_PNO(ij, jj), T_ia_[j]);
-                dE_ia[i]->axpy(-2.0, linalg::triplet(S_PNO(ii, ij), L_iajb_[ij], T_j));
             }
         }
     }
@@ -1384,14 +1743,14 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         lambda_iajb_[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
-        lambda_iajb_bar_[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
+        if (!schur_) lambda_iajb_bar_[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
         L_iajb[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
-        Ln_iajb[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
+        if (!schur_) Ln_iajb[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
     }
 
     // => Thread buffers <= //
 
-    std::vector<std::vector<SharedMatrix>> L_ia_buffer(include_singles ? nthreads : 0);
+    std::vector<std::vector<SharedMatrix>> L_ia_buffer(include_singles && !schur_ ? nthreads : 0);
     for (auto& buffer : L_ia_buffer) {
         buffer.resize(naocc);
         for (int i = 0; i < naocc; ++i) {
@@ -1408,7 +1767,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         lambda_vecs = lambda_ia_;
         L_vecs = L_ia;
     }
-    // The CC blocks follow Toth et al., JCTC 22, 7667 (2026).
+    // The conventional CC blocks follow Toth et al., JCTC 22, 7667 (2026).
     // In the triangular approximation the weak equations are MP2 equations.
     // Keep their multipliers out of J_CC^T Lambda. The weak target of the
     // ordinary CC transpose contraction supplies dE/dT_w + J_sw^T Lambda_s.
@@ -1439,11 +1798,14 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 
         const auto time_start = std::chrono::steady_clock::now();
 
-        // Density intermediates entering both residuals (Toth Eqs. 53--54).
-        form_goo();
-
-        // Lambda-doubles residual (Toth Eqs. 75 and 86--91).
-        compute_L_iajb(L_iajb, Ln_iajb, include_singles);
+        if (schur_) {
+            schur_cc_adjoint(L_ia, L_iajb);
+        } else {
+            // Density intermediates entering both residuals (Toth Eqs. 53--54).
+            form_goo();
+            // Lambda-doubles residual (Toth Eqs. 75 and 86--91).
+            compute_L_iajb(L_iajb, Ln_iajb, include_singles);
+        }
 
         // Add A_ww^T Lambda_w. The real symmetric Fock matrix and the two
         // transposed overlaps give the same action as the PNO-LMP2 residual.
@@ -1497,11 +1859,12 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         }
 
         if (include_singles) {
-            // Lambda2 has changed, so rebuild Eqs. 53--54 before Lambda1.
-            form_goo();
-
-            // Lambda-singles residual (Toth Eqs. 58 and 67--72).
-            compute_L_ia(L_ia, L_ia_buffer);
+            if (!schur_) {
+                // Lambda2 has changed, so rebuild Eqs. 53--54 before Lambda1.
+                form_goo();
+                // Lambda-singles residual (Toth Eqs. 58 and 67--72).
+                compute_L_ia(L_ia, L_ia_buffer);
+            }
 
             // Track the largest occupied-domain RMS as the Lambda1 metric.
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1549,9 +1912,11 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         e_curr = include_singles ? singles_fock_energy(lambda_ia_) : 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : e_curr)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            lambda_iajb_bar_[ij]->copy(lambda_iajb_[ij]);
-            lambda_iajb_bar_[ij]->scale(0.5);
-            lambda_iajb_bar_[ij]->add(lambda_iajb_[ij]->transpose());
+            if (!schur_) {
+                lambda_iajb_bar_[ij]->copy(lambda_iajb_[ij]);
+                lambda_iajb_bar_[ij]->scale(0.5);
+                lambda_iajb_bar_[ij]->add(lambda_iajb_[ij]->transpose());
+            }
 
             e_curr += 0.5 * K_iajb_[ij]->vector_dot(lambda2[ij]);
         }
@@ -1585,19 +1950,25 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         double sc_response = 0.0, dipole_response = 0.0;
         for (const auto& [i, j] : ij_to_i_j_weak_) {
             const int ij = i_j_to_ij_[i][j];
-            if (!R_sc_weak_[ij]) continue;
-            sc_response += lambda2[ij]->vector_dot(R_sc_weak_[ij]);
-            dipole_response += lambda2[ij]->vector_dot(dR_sc_weak_[ij]);
+            if (!R_sc_mp2_[ij]) continue;
+            const auto Z = linalg::triplet(U_ij_[ij], lambda2[ij], U_ij_[ij], false, false, true);
+            sc_response += Z->vector_dot(R_sc_mp2_[ij]);
+            dipole_response += Z->vector_dot(dR_sc_mp2_[ij]);
         }
         set_scalar_variable("DLPNO WEAK LAMBDA SC-LMP2 RESPONSE", sc_response);
         set_scalar_variable("DLPNO WEAK LAMBDA DIPOLE RESPONSE", dipole_response);
         outfile->Printf("    Weak Lambda response to the SC-LMP2 source = %16.9e\n", sc_response);
         outfile->Printf("    Weak Lambda response through dipole pairs  = %16.9e\n", dipole_response);
-        R_sc_weak_.clear();
-        dR_sc_weak_.clear();
+        // Re-evaluate the weak CC source at the final extrapolate, without
+        // A_ww^T Lambda_w. Release the CC intermediates before MP2 DIIS.
+        diis.reset_subspace();
+        schur_cc_adjoint(L_ia, L_iajb);
+        clear_lambda_intermediates();
+        solve_mp2_adjoint(L_iajb);
+        R_sc_mp2_.clear();
+        dR_sc_mp2_.clear();
     }
-    lambda_iajb_ = std::move(lambda2);
-    clear_lambda_intermediates();
+    if (!schur_) clear_lambda_intermediates();
     lambda_solved_ = true;
 }
 

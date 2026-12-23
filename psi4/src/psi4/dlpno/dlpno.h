@@ -509,8 +509,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
     // Frozen SC-LMP2 sources are indexed by the original crude pair map.
     SparseMap sc_pairs_, sc_paos_;
     std::vector<SharedMatrix> T_sc_uv_;
-    // Frozen source directions for the projected weak-pair adjoint (RHF).
-    std::vector<SharedMatrix> dT_sc_uv_, R_sc_weak_, dR_sc_weak_;
+    // Frozen source directions in the first PNO frame (RHF).
+    std::vector<SharedMatrix> dT_sc_uv_, R_sc_mp2_, dR_sc_mp2_;
+    std::vector<SharedVector> e_pno_large_;
     std::vector<double> de_sc_dipole_;
     bool need_pair_integrals(int i, int j) const;
     void dress_screened_pair(int ij, const SharedMatrix& X, const SharedVector& eps, const SharedMatrix& T);
@@ -684,7 +685,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     /// Half-transform the PAO overlap once per target pair for Jiang Eqs. 77, 85 and the Lambda equations.
     SharedMatrix half_transform_overlap(int ij, std::vector<int>& paos) const;
     SharedMatrix S_PNO(int ij, int kl, const SharedMatrix& S_ij, const std::vector<int>& paos);
-    void project_pno_row(int ij, const std::vector<std::pair<int, SharedMatrix*>>& overlaps) const;
+    void project_pno_row(int ij, const std::vector<SharedMatrix>& X,
+                         const std::vector<std::pair<int, SharedMatrix*>>& overlaps) const;
 
     /// Cache only repeated ordered domains within the memory budget. The caller builds uncached blocks.
     SparseMap repeated_domains(const SparseMap& domains, size_t words, bool pairs) const;
@@ -708,7 +710,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
                                       const SharedVector& epsilon_virtual) const;
 
     /// Runs preceeding DLPNO-MP2 computation before DLPNO-CCSD iterations
-    std::vector<double> pno_lmp2_iterations();
+    std::vector<double> pno_lmp2_iterations(const std::vector<SharedMatrix>& adjoint_source = {});
     /// Recompute PNOs after DLPNO-MP2 converges
     void recompute_pnos();
 
@@ -781,6 +783,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     /// Compute the Lambda doubles residual (Toth Eq. 75, 86--91).
     void compute_L_iajb(std::vector<SharedMatrix>& L_iajb, std::vector<SharedMatrix>& Ln_iajb, bool include_singles);
     /// Solve the Lambda equations for the current converged right-hand CCSD state.
+    void schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<SharedMatrix>& L_iajb);
+    void solve_mp2_adjoint(const std::vector<SharedMatrix>& dL_dT);
     void solve_lambda(bool include_singles);
     /// Form local blocks of the unrelaxed correlated one-particle density matrix (Toth Eqs. A2--A5).
     void compute_opdm();

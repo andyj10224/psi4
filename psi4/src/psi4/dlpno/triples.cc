@@ -1865,13 +1865,14 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
 
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            auto lambda_buffer_a = lambda_iajb_[ij]->clone();
+            auto& lambda2 = schur_ ? lambda_iajb_large_[ij] : lambda_iajb_[ij];
+            auto lambda_buffer_a = lambda2->clone();
             lambda_buffer_a->scale(1.0 / 3.0);
-            auto lambda_buffer_b = lambda_iajb_[ij]->transpose();
+            auto lambda_buffer_b = lambda2->transpose();
             lambda_buffer_b->scale(1.0 / 6.0);
 
-            lambda_iajb_[ij] = lambda_buffer_a;
-            lambda_iajb_[ij]->add(lambda_buffer_b);
+            lambda2 = lambda_buffer_a;
+            lambda2->add(lambda_buffer_b);
         }
     }
 

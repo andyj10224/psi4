@@ -237,13 +237,26 @@ def test_schur_pairs(reference, first_monomer):
     keys = ["DLPNO DIPOLE TO SC-LMP2 ENERGY", "DLPNO SC-LMP2 SOURCE NORM",
             "DLPNO LMP2 WEAK PAIR ENERGY", "(T) CORRECTION ENERGY"]
     if rhf:
-        keys += ["DLPNO WEAK LAMBDA SC-LMP2 RESPONSE", "DLPNO WEAK LAMBDA DIPOLE RESPONSE",
-                 "A-(T) CORRECTION ENERGY"]
+        # Centered CCSD energy differences at fixed domains, h = 0.1. For the
+        # weak-only directions displace the sole independent weak pair by
+        # -h D_w^{-1} U^T b U. For the full directions re-solve all MP2 pairs
+        # and include the explicit screened and distant energy derivatives.
+        derivatives = {
+            "DLPNO WEAK LAMBDA SC-LMP2 RESPONSE": -5.93628258e-6,
+            "DLPNO WEAK LAMBDA DIPOLE RESPONSE": -3.36417827e-8,
+            "DLPNO LAMBDA SC-LMP2 RESPONSE": -4.33047961e-4,
+            "DLPNO LAMBDA DIPOLE RESPONSE": -2.14097043e-4,
+        }
+        keys += [*derivatives, "A-(T) CORRECTION ENERGY"]
     for disk in (False, True):
         psi4.set_options(dict(low_memory_overlap=disk, write_qia_pno=disk, write_qab_pno=disk))
         energy, wfn = psi4.energy(method, molecule=mol, ref_wfn=ref, return_wfn=True)
         values = [energy] + [wfn.variable(key) for key in keys]
         assert all(abs(value) > 1.e-12 for value in values)
+        if rhf:
+            for key, fd in derivatives.items():
+                assert wfn.variable(key) == pytest.approx(fd, abs=2.e-11, rel=1.e-5)
+            assert wfn.variable("DLPNO MP2 ADJOINT MAX RMS") < 1.e-10
         if disk:
             assert values == pytest.approx(stored, abs=1.e-9, rel=0.)
         else:
