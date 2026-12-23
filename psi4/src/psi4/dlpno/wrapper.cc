@@ -47,14 +47,13 @@ SharedWavefunction dlpno(SharedWavefunction ref_wfn, Options& options) {
     if (orbital_rank > energy_rank)
         throw PSIEXCEPTION("DLPNO_REFERENCE_ORBITALS cannot exceed the final iterative CC rank.");
     const bool lambda = options.get_bool("DLPNO_DO_LAMBDA") || options.get_bool("DLPNO_DO_ONEPDM");
+    const bool open_shell = reference == "ROHF" || reference == "UHF";
     if (options.get_bool("DLPNO_DO_ONEPDM") && reference != "RHF")
         throw PSIEXCEPTION("DLPNO OPDM requires RHF.");
-    if (lambda && ((reference != "RHF" && reference != "ROHF") || energy_rank != 2))
-        throw PSIEXCEPTION("DLPNO Lambda requires RHF or ROHF CCSD or CCSD(T).");
-    if (reference == "ROHF" && (orbital_rank > 2 || energy_rank != 2))
-        throw PSIEXCEPTION("ROHF DLPNO supports CCSD/CCSD(T) with HF or BCCD orbitals; BCCDT/BCCDTQ require RHF.");
-    if (reference == "UHF" && orbital_rank)
-        throw PSIEXCEPTION("DLPNO Brueckner optimization requires RHF or ROHF; the UHF-QRO route supports HF orbitals only.");
+    if (lambda && energy_rank != 2)
+        throw PSIEXCEPTION("DLPNO Lambda requires CCSD or CCSD(T).");
+    if (open_shell && (orbital_rank > 3 || energy_rank > 3))
+        throw PSIEXCEPTION("DLPNO-CCSDTQ and BCCDTQ orbitals require RHF.");
 
     std::shared_ptr<Wavefunction> dlpno;
     if (reference == "RHF") {
@@ -73,25 +72,27 @@ SharedWavefunction dlpno(SharedWavefunction ref_wfn, Options& options) {
             dlpno = std::make_shared<DLPNOCCSDTQ>(ref_wfn, options);
 #else
         } else if (algorithm == "CCSDT" || algorithm == "CCSDT(Q)" || algorithm == "CCSDTQ") {
-            throw PSIEXCEPTION("DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require Psi4 built with Einsums support (ENABLE_Einsums=ON).");
+            throw PSIEXCEPTION("DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require Psi4 built with Einsums 2.0 support (ENABLE_Einsums=ON).");
 #endif
         } else {
             throw PSIEXCEPTION("Requested DLPNO method is not available: " + algorithm);
         }
-    } else if (reference == "ROHF") {
+    } else if (open_shell) {
         if (algorithm == "CCSD") {
             dlpno = std::make_shared<RO_DLPNOCCSD>(ref_wfn, options);
         } else if (algorithm == "CCSD(T)") {
             dlpno = std::make_shared<RO_DLPNOCCSD_T>(ref_wfn, options);
+#ifdef USING_Einsums
+        } else if (algorithm == "CCSDT") {
+            dlpno = std::make_shared<RO_DLPNOCCSDT>(ref_wfn, options);
+        } else if (algorithm == "CCSDT(Q)") {
+            dlpno = std::make_shared<RO_DLPNOCCSDT_Q>(ref_wfn, options);
+#else
+        } else if (algorithm == "CCSDT" || algorithm == "CCSDT(Q)") {
+            throw PSIEXCEPTION("ROHF DLPNO-CCSDT and DLPNO-CCSDT(Q) require Psi4 built with Einsums 2.0 support (ENABLE_Einsums=ON).");
+#endif
         } else {
             throw PSIEXCEPTION("Requested DLPNO method is not yet available for ROHF reference!");
-        }
-    } else if (reference == "UHF") {
-        if (algorithm == "CCSD") {
-            dlpno = std::make_shared<RO_DLPNOCCSD>(ref_wfn, options);
-        } else {
-            throw PSIEXCEPTION(
-                "UHF references are supported only for DLPNO-CCSD through the UHF -> QRO transformation.");
         }
     } else {
         throw PSIEXCEPTION("Requested DLPNO reference is not supported.\n");

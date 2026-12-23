@@ -361,6 +361,7 @@ void DLPNO::prepare_reference() {
     if (options_.get_str("REFERENCE") == "UHF") {
         build_qro_reference();
     } else {
+        C_reference_core_ = reference_wavefunction_->Ca_subset("AO", "FROZEN_OCC");
         C_reference_occ_ = reference_wavefunction_->Ca_subset("AO", "OCC");
         C_reference_active_a_ = reference_wavefunction_->Ca_subset("AO", "ACTIVE_OCC");
         C_reference_active_b_ = reference_wavefunction_->Cb_subset("AO", "ACTIVE_OCC");
@@ -384,7 +385,7 @@ static SharedMatrix column_block(const SharedMatrix& C, int first, int count, co
 void DLPNO::build_qro_reference() {
     if (nalpha_ < nbeta_) {
         throw PSIEXCEPTION(
-            "The UHF -> QRO DLPNO-CCSD path requires nalpha >= nbeta. "
+            "The UHF -> QRO DLPNO path requires nalpha >= nbeta. "
             "Reverse the spin convention of the reference determinant.");
     }
 
@@ -414,7 +415,7 @@ void DLPNO::build_qro_reference() {
     set_scalar_variable("QRO UHF SPIN DENSITY NORM", spin_density_norm);
     if (nsomo == 0 && spin_density_norm > 1.0e-6) {
         throw PSIEXCEPTION(
-            "UHF -> QRO DLPNO-CCSD does not support broken-symmetry singlet references. "
+            "UHF -> QRO DLPNO does not support broken-symmetry singlet references. "
             "Use a high-spin UHF reference, a collapsed UHF singlet, or an RHF/ROHF reference.");
     }
 
@@ -459,6 +460,7 @@ void DLPNO::build_qro_reference() {
             C_qro->set(mu, nalpha_ + a, C_virtual->get(mu, a));
     }
 
+    C_reference_core_ = column_block(C_qro, 0, nfrzc, "Frozen QROs");
     C_reference_occ_ = column_block(C_qro, 0, nalpha_, "QRO alpha occupied orbitals");
     C_reference_active_a_ =
         column_block(C_qro, nfrzc, nalpha_ - nfrzc, "Active QRO alpha occupied orbitals");
@@ -525,8 +527,8 @@ void DLPNO::build_qro_reference() {
 
     outfile->Printf("\n  ==> UHF -> Quasi-Restricted Orbital Transformation <==\n\n");
     outfile->Printf("    The UHF natural orbitals are being transformed to a common QRO basis.\n");
-    outfile->Printf("    DLPNO-CCSD will use the QRO determinant and its spin Fock matrices.\n");
-    outfile->Printf("    The reported total energy is E(QRO reference) + E(CCSD correlation).\n\n");
+    outfile->Printf("    DLPNO will use the QRO determinant and its spin Fock matrices.\n");
+    outfile->Printf("    Brueckner optimization, if requested, starts from this determinant.\n\n");
     outfile->Printf("    Input UHF SCF energy:       %20.12f\n", input_scf_energy_);
     outfile->Printf("    QRO determinant energy:     %20.12f\n", reference_energy_);
     outfile->Printf("    QRO - UHF energy:           %20.12f\n", reference_energy_ - input_scf_energy_);
@@ -910,7 +912,7 @@ void DLPNO::setup_orbitals() {
                 mbis_density->add(linalg::doublet(C_docc, C_docc, false, true));
                 mbis_density->scale(0.5);
             }
-            auto C_core = reference_wavefunction_->Ca_subset("AO", "FROZEN_OCC");
+            const auto& C_core = C_reference_core_;
             if (C_core->ncol() > 0) mbis_density->add(linalg::doublet(C_core, C_core, false, true));
 
             PopulationAnalysisCalc mbis(reference_wavefunction_);
@@ -926,7 +928,7 @@ void DLPNO::setup_orbitals() {
             // unchanged frozen core to the current (possibly Brueckner-rotated)
             // active occupied space without admitting core/valence rotations to
             // the fourth-power IBO optimization.
-            auto C_core = reference_wavefunction_->Ca_subset("AO", "FROZEN_OCC");
+            const auto& C_core = C_reference_core_;
             const int nfrozen = C_core->ncol();
             auto C_occupied_reference = std::make_shared<Matrix>(
                 "Complete occupied reference for IAO construction", nbf, nfrozen + complete_active->ncol());
@@ -1038,7 +1040,7 @@ void DLPNO::setup_orbitals() {
     C_pao_->identity();
     C_pao_->subtract(linalg::triplet(C_lmo_, C_lmo_, reference_wavefunction_->S(), false, true, false));
     if (ncore_ == 0) {
-        auto C_core = reference_wavefunction_->Ca_subset("AO", "FROZEN_OCC");
+        const auto& C_core = C_reference_core_;
         C_pao_->subtract(linalg::triplet(C_core, C_core, reference_wavefunction_->S(), false, true, false));
     }
     S_pao_ = linalg::triplet(C_pao_, reference_wavefunction_->S(), C_pao_, true, false, false);
@@ -1109,7 +1111,7 @@ void DLPNO::brueckner_rotation(const SharedMatrix &C_brueckner_ref, const Shared
     // Kb independently; the RHF limit then reduces to H + 2J - K.
     timer_on("Rebuilding Fock matrix");
     const int nbocc = nbeta_ - nfrzc();
-    SharedMatrix C_core = reference_wavefunction_->Ca_subset("AO", "FROZEN_OCC");
+    const auto& C_core = C_reference_core_;
     std::vector<int> docc(nbocc);
     std::iota(docc.begin(), docc.end(), 0);
     C_reference_active_a_ = C_lmo_->clone();

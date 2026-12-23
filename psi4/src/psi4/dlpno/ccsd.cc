@@ -3961,7 +3961,7 @@ void DLPNOCCSD::print_ccsd_results(double t1diag) const {
     outfile->Printf("    %-38s %20.12f\n",
                     ro ? "Total RO-DLPNO-CCSD Correlation Energy" : "Total DLPNO-CCSD Correlation Energy", e_corr);
     outfile->Printf("\n  @Total %sDLPNO-CCSD Energy: %16.12f\n", ro ? "Restricted-Open-Shell " : "", reference_energy_ + e_corr);
-    if (qro_reference_)
+    if (qro_reference_ && !brueckner_orbs_)
         outfile->Printf("    (QRO reference %16.12f + correlation %16.12f)\n", reference_energy_, e_corr);
     outfile->Printf("    *** A thousand hallelujahs!!!\n\n");
 }
@@ -3983,9 +3983,9 @@ void RO_DLPNOCCSD::print_header() {
     outfile->Printf("  Reference                    : %s\n",
                     qro_reference_ ? "UHF -> QRO" : "ROHF");
     if (qro_reference_) {
-        outfile->Printf("  Correlation reference energy : QRO determinant\n");
+        outfile->Printf("  Initial determinant           : QRO\n");
         outfile->Printf("  Input UHF SCF energy          : %20.12f\n", input_scf_energy_);
-        outfile->Printf("  QRO reference energy          : %20.12f\n", reference_energy_);
+        outfile->Printf("  QRO reference energy          : %20.12f\n", scalar_variable("QRO REFERENCE ENERGY"));
     }
     outfile->Printf("  PNO selector                 : spin-independent SROMP2\n");
     outfile->Printf("  SOMO treatment               : appended to every pair space\n");
@@ -4005,7 +4005,7 @@ void RO_DLPNOCCSD::print_header() {
     outfile->Printf("   -----------------------------------------------------------------------------\n\n");
 }
 
-void RO_DLPNOCCSD::print_results() {
+double RO_DLPNOCCSD::ro_t1_diagnostic() const {
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
@@ -4043,9 +4043,11 @@ void RO_DLPNOCCSD::print_results() {
         }
     }
 
-    const double t1diag = (n_active_electrons > 0)
-                              ? 0.5 * std::sqrt(t1diag_norm / n_active_electrons)
-                              : 0.0;
+    return n_active_electrons > 0 ? 0.5 * std::sqrt(t1diag_norm / n_active_electrons) : 0.0;
+}
+
+void RO_DLPNOCCSD::print_results() {
+    const double t1diag = ro_t1_diagnostic();
     set_scalar_variable("CC T1 DIAGNOSTIC", t1diag);
     print_ccsd_results(t1diag);
 }
@@ -6002,6 +6004,62 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<SharedMatrix>, 3>& R_ia
     timer_off("DLPNO-ROCCSD: Compute R2");
 } // end void
 
+// Return the total correlation energy and its weak-pair contribution for both CCSD and CCSDT.
+std::pair<double, double> RO_DLPNOCCSD::ro_correlation_energy(
+    const std::array<std::vector<SharedMatrix>, 2>& Fia_energy_spin) {
+    const int naocc = nalpha_ - nfrzc();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    double e_curr = 0.0, e_weak = 0.0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : e_curr, e_weak)
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
+
+        double e_ij = 0.0;
+
+        // The amplitudes are already spin-enforced
+
+        for (const DoubleSpinCase double_sigma : {DoubleSpinCase::AA, DoubleSpinCase::AB, DoubleSpinCase::BB}) {
+            auto [sigma1, sigma2] = get_spin_pair(double_sigma);
+            const int ds = static_cast<int>(double_sigma);
+            const int s1 = static_cast<int>(sigma1), s2 = static_cast<int>(sigma2);
+
+            if (schur_) {
+                e_ij += large_pair_energy(ij, T_iajb_large_spin_[ds][ij], T_ia_spin_[s1][i], T_ia_spin_[s2][j], ds);
+                continue;
+            }
+            auto S_ij_ii_s1 = spin_pno_overlap(ij, ii, sigma1);
+            auto S_ij_jj_s2 = spin_pno_overlap(ij, jj, sigma2);
+            auto T_i = linalg::doublet(S_ij_ii_s1, T_ia_spin_[s1][i]);
+            auto T_j = linalg::doublet(S_ij_jj_s2, T_ia_spin_[s2][j]);
+            auto t1t1 = linalg::doublet(T_i, T_j, false, true);
+
+            auto g_iajb = K_iajb_[ij]->clone();
+            if (s1 == s2) {
+                g_iajb->subtract(K_iajb_[ij]->transpose());
+                e_ij += 0.25 * T_iajb_spin_[ds][ij]->vector_dot(g_iajb);
+                e_ij += 0.50 * t1t1->vector_dot(g_iajb);
+            } else {
+                e_ij += T_iajb_spin_[ds][ij]->vector_dot(g_iajb);
+                e_ij += t1t1->vector_dot(g_iajb);
+            }
+        }
+
+        // Update energies
+        e_curr += e_ij;
+        if (i_j_to_ij_strong_[i][j] == -1) e_weak += e_ij;
+    }
+
+    // Authoritative roccsd.py lines 306--307: sum_sigma f(ia) t(i,a).
+    for (const SpinCase sigma : {SpinCase::Alpha, SpinCase::Beta}) {
+        const int s = static_cast<int>(sigma);
+        for (int i = 0; i < naocc; ++i) {
+            e_curr += Fia_energy_spin[s][i]->vector_dot(T_ia_spin_[s][i]);
+        }
+    }
+    return {e_curr, e_weak};
+}
+
 void RO_DLPNOCCSD::lccsd_iterations() {
 
     const int n_lmo_pairs = ij_to_i_j_.size();
@@ -6373,56 +6431,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         e_prev = e_curr;
 
         times.record(times.update);
-        e_curr = 0.0, e_weak = 0.0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : e_curr, e_weak)
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            const auto& [i, j] = ij_to_i_j_[ij];
-            int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
-
-            double e_ij = 0.0;
-
-            // The amplitudes are already spin-enforced
-
-            for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
-                auto [sigma1, sigma2] = get_spin_pair(double_sigma);
-                const int ds = static_cast<int>(double_sigma);
-                const int s1 = static_cast<int>(sigma1), s2 = static_cast<int>(sigma2);
-
-                if (schur_) {
-                    e_ij += large_pair_energy(ij, T_iajb_large_spin_[ds][ij], T_ia_spin_[s1][i], T_ia_spin_[s2][j], ds);
-                    continue;
-                }
-                auto S_ij_ii_s1 = spin_pno_overlap(ij, ii, sigma1);
-                auto S_ij_jj_s2 = spin_pno_overlap(ij, jj, sigma2);
-                auto T_i = linalg::doublet(S_ij_ii_s1, T_ia_spin_[s1][i]);
-                auto T_j = linalg::doublet(S_ij_jj_s2, T_ia_spin_[s2][j]);
-                auto t1t1 = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
-                C_DGER(n_pno_[ij], n_pno_[ij], 1.0, T_i->get_pointer(), 1,
-                       T_j->get_pointer(), 1, t1t1->get_pointer(), n_pno_[ij]);
-
-                auto g_iajb = K_iajb_[ij]->clone();
-                if (s1 == s2) {
-                    g_iajb->subtract(K_iajb_[ij]->transpose());
-                    e_ij += 0.25 * T_iajb_spin_[ds][ij]->vector_dot(g_iajb);
-                    e_ij += 0.50 * t1t1->vector_dot(g_iajb);
-                } else {
-                    e_ij += T_iajb_spin_[ds][ij]->vector_dot(g_iajb);
-                    e_ij += t1t1->vector_dot(g_iajb);
-                }
-            }
-
-            // Update energies
-            e_curr += e_ij;
-            if (i_j_to_ij_strong_[i][j] == -1) e_weak += e_ij;
-        }
-
-        // Authoritative roccsd.py lines 306--307: sum_sigma f(ia) t(i,a).
-        for (const SpinCase sigma : singles_spin_cases) {
-            const int s = static_cast<int>(sigma);
-            for (int i = 0; i < naocc; ++i) {
-                e_curr += Fia_energy_spin[s][i]->vector_dot(T_ia_spin_[s][i]);
-            }
-        }
+        std::tie(e_curr, e_weak) = ro_correlation_energy(Fia_energy_spin);
         times.record(times.energy);
         double r_curr1 = *max_element(R_ia_rms.begin(), R_ia_rms.end());
         double r_curr2 = *max_element(R_iajb_rms.begin(), R_iajb_rms.end());
@@ -6559,10 +6568,11 @@ double RO_DLPNOCCSD::compute_dlpno_ccsd_energy() {
     lccsd_iterations();
     timer_off("LCCSD");
 
-    // Bye bye (Q_ij | m_ij a_ij) integrals. You won't be missed
-    psio_->close(PSIF_DLPNO_QIA_PNO, lambda_requested_ && write_qia_pno_);
-    // Bye bye (Q_ij | a_ij b_ij) integrals. You won't be missed
-    psio_->close(PSIF_DLPNO_QAB_PNO, lambda_requested_ && write_qab_pno_);
+    // Lambda and iterative triples both reuse the disk-backed PNO integrals.
+    const bool keep_pno_integrals = lambda_requested_ || algorithm_ == DLPNOMethod::CCSDT ||
+                                    algorithm_ == DLPNOMethod::CCSDT_Q;
+    psio_->close(PSIF_DLPNO_QIA_PNO, keep_pno_integrals && write_qia_pno_);
+    psio_->close(PSIF_DLPNO_QAB_PNO, keep_pno_integrals && write_qab_pno_);
 
     print_results();
 

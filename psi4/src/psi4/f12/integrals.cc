@@ -807,7 +807,7 @@ void MP2F12::form_df_teints(const std::string& int_type, einsums::Tensor<double,
 //* Disk Algorithm (CONV/DF) *//
 ////////////////////////////////
 
-void DiskMP2F12::set_ERI(einsums::DiskView<double, 2, 4>& ERI_Slice, einsums::TensorView<double, 2>& Slice) {
+void DiskMP2F12::set_ERI(einsums::DiskView<double, 2>& ERI_Slice, einsums::TensorView<double, 2>& Slice) {
     using namespace einsums;
 
     const auto dim1 = Slice.dim(0);

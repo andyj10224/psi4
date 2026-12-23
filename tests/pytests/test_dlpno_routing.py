@@ -83,18 +83,26 @@ def test_dlpno_invalid_orbital_rank(name, orbitals):
         proc._dlpno_method_settings(name, orbitals)
 
 
-@pytest.mark.parametrize("name, orbitals, reference, valid", [
-    ("dlpno-bccd", "HF", "ROHF", True),
-    ("dlpno-bccd(t)", "HF", "ROHF", True),
-    ("dlpno-ccsd(t)", "HF", "ROHF", True),
-    ("dlpno-ccsdtq", "BCCDT", "ROHF", False),
-    ("dlpno-bccdt", "HF", "ROHF", False),
-    ("dlpno-ccsd(t)_l", "HF", "ROHF", True),
-    ("dlpno-bccd(at)", "HF", "ROHF", True),
-    ("dlpno-ccsd(at)", "HF", "UHF", False),
-    ("dlpno-ccsd", "HF", "UHF", True),
-    ("dlpno-bccd", "HF", "UHF", False),
-    ("dlpno-ccsd(t)", "HF", "UHF", False),
+@pytest.mark.parametrize("reference", ["ROHF", "UHF"])
+@pytest.mark.parametrize("name, orbitals, valid", [
+    ("dlpno-bccd", "HF", True),
+    ("dlpno-bccd(t)", "HF", True),
+    ("dlpno-ccsd(t)", "HF", True),
+    ("dlpno-ccsdt", "HF", True),
+    ("dlpno-ccsdt", "BCCD", True),
+    ("dlpno-bccdt", "HF", True),
+    ("dlpno-ccsdt(q0)", "HF", True),
+    ("dlpno-ccsdt(q)", "HF", True),
+    ("dlpno-ccsdt(q)", "BCCD", True),
+    ("dlpno-bccdt(q0)", "HF", True),
+    ("dlpno-bccdt(q)", "HF", True),
+    ("dlpno-ccsdtq", "BCCDT", False),
+    ("dlpno-bccdtq", "HF", False),
+    ("dlpno-ccsd(t)_l", "HF", True),
+    ("dlpno-bccd(t)_l", "HF", True),
+    ("dlpno-bccd(at)", "HF", True),
+    ("dlpno-ccsd", "HF", True),
+    ("dlpno-mp2", "HF", False),
 ])
 def test_dlpno_reference_compatibility(name, orbitals, reference, valid):
     method = proc._dlpno_method_settings(name, orbitals)
@@ -103,6 +111,12 @@ def test_dlpno_reference_compatibility(name, orbitals, reference, valid):
     else:
         with pytest.raises(ValidationError):
             proc._validate_dlpno_reference(method, reference, method.get("use_lambda", False))
+
+
+@pytest.mark.parametrize("reference", ["RHF", "ROHF", "UHF"])
+def test_dlpno_reject_higher_lambda(reference):
+    with pytest.raises(ValidationError, match="Lambda"):
+        proc._validate_dlpno_reference(proc._dlpno_method_settings("dlpno-bccdt(q)"), reference, True)
 
 
 def test_dlpno_legacy_brueckner_switch():

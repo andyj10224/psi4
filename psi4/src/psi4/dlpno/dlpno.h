@@ -51,11 +51,9 @@
 #include <vector>
 
 #ifdef USING_Einsums
+#include "Einsums/ComputeGraph.hpp"
 #include "Einsums/Tensor.hpp"
-#include "Einsums/TensorAlgebra.hpp"
 #include "Einsums/LinearAlgebra.hpp"
-#include "Einsums/Profile.hpp"
-#include "Einsums/TensorUtilities/RMSD.hpp"
 #endif
 
 namespace psi {
@@ -226,7 +224,8 @@ class DLPNO : public Wavefunction {
     double input_scf_energy_ = 0.0;
     /// Determinant energy used to normal order the correlation problem (SCF for RHF/ROHF, QRO for UHF).
     double reference_energy_ = 0.0;
-    /// Common alpha-occupied, active-alpha, and active-beta orbital spaces used by the local machinery.
+    /// Common frozen-core, alpha-occupied, active-alpha, and active-beta orbital spaces used by the local machinery.
+    SharedMatrix C_reference_core_;
     SharedMatrix C_reference_occ_;
     SharedMatrix C_reference_active_a_;
     SharedMatrix C_reference_active_b_;
@@ -865,6 +864,7 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     /// Restore fixed weak amplitudes after DIIS, which otherwise has no
     /// knowledge of the strong/weak distinction.
     void restore_srolmp2_weak_amplitudes();
+    std::pair<double, double> ro_correlation_energy(const std::array<std::vector<SharedMatrix>, 2>& Fia_energy_spin);
 
     /// extend PAO and PNO rank for each pair by nsomo (for open-shell case)... that is, by nalpha - nbeta
     /// see: https://doi.org/10.1063/1.4981521
@@ -916,6 +916,7 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
 
     /// Print the ROHF/SROMP2 method header and orbital-space dimensions.
     void print_header();
+    double ro_t1_diagnostic() const;
     /// Print spin-resolved diagnostics and final ROHF-DLPNO-CCSD energies.
     void print_results();
 
@@ -1051,6 +1052,7 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
 
     std::array<double, 4> de_lccsd_t_screened_spin_ro_{};
     double de_lccsd_t_screened_ro_ = 0.0;
+    double de_tno_ro_ = 0.0;
     double e_lccsd_t_ro_ = 0.0;
     double E_T_ro_ = 0.0;
 
@@ -1073,6 +1075,7 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     void triples_spin_enforcer(SharedMatrix& X, TripleSpinCase spin, int i, int j, int k);
 
     void post_ccsd_correction(DLPNOCCSDPhase phase) override;
+    void swap_ro_pair_space();
     double compute_ro_triples_correction();
     void write_natural_orbitals(DLPNOOrbitalWriter& writer) const override;
     void ro_print_header();
@@ -1143,9 +1146,11 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     void load_qab_tno(int ijk);
 
     /// Helper function for transforming amplitudes from one TNO space to another
-    einsums::Tensor<double, 3> matmul_3d_einsums(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new);
-    /// Helper function for transforming amplitudes from one TNO space to another (one index only)
-    einsums::Tensor<double, 3> matmul_3d_index(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int index);
+    static einsums::Tensor<double, 3> matmul_3d_einsums(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new);
+    /// Transform all three virtual indices and apply P_(i,j,k)
+    static einsums::Tensor<double, 3> matmul_3d_permuted(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new, int i, int j, int k);
+    /// Return the source-axis label ordering ("abc", ..., "cba") for P_(i,j,k)
+    static const char* triples_perm_order(int i, int j, int k);
     /// Apply the direct or conjugate triples permutation operators, manuscript Eqs. (81)-(86) or (91)-(96)
     einsums::Tensor<double, 3> triples_permuter_einsums(const einsums::Tensor<double, 3> &X, int i, int j, int k, bool reverse=false);
     /// Spin-sum a triples orbital tensor following Matthews and Stanton, JCP 142, 064108 (2015)
@@ -1173,6 +1178,200 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     ~DLPNOCCSDT() override;
 
     double compute_energy() override;
+
+    /// Shared Einsums 2.0 3D virtual-space transformation utilities reused by RO_DLPNOCCSDT.
+    static einsums::Tensor<double, 3> transform_3d_tno(const einsums::Tensor<double, 3> &A, const SharedMatrix &X,
+                                                       int dim_old, int dim_new) {
+        return matmul_3d_einsums(A, X, dim_old, dim_new);
+    }
+    static einsums::Tensor<double, 3> transform_3d_tno_permuted(const einsums::Tensor<double, 3> &A,
+                                                                const SharedMatrix &X, int dim_old, int dim_new,
+                                                                int i, int j, int k) {
+        return matmul_3d_permuted(A, X, dim_old, dim_new, i, j, k);
+    }
+};
+
+// Spin-integrated open-shell ROHF DLPNO-CCSDT using the same T1-dressed
+// factorization as closed-shell DLPNOCCSDT (Jiang et al., JCTC 21, 2386, 2025)
+// over SOMO-augmented common spatial PNO/TNO bases, supporting general
+// non-Brillouin references (ROHF DLPNO-BCCDT and future ROHF DLPNO-BCCDT(Q)).
+class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
+   protected:
+    double compute_orbital_reference_energy() override;
+    void post_ccsd_correction(DLPNOCCSDPhase phase) override;
+    double compute_ro_full_triples_energy();
+
+    // Shared spin-independent spatial DF integrals in the common RO TNO domain of triplet ijk
+    std::vector<einsums::Tensor<double, 2>> q_io_ro_;
+    std::vector<einsums::Tensor<double, 2>> q_jo_ro_;
+    std::vector<einsums::Tensor<double, 2>> q_ko_ro_;
+
+    std::vector<einsums::Tensor<double, 2>> q_iv_ro_;
+    std::vector<einsums::Tensor<double, 2>> q_jv_ro_;
+    std::vector<einsums::Tensor<double, 2>> q_kv_ro_;
+
+    std::vector<einsums::Tensor<double, 3>> q_ov_ro_;
+    std::vector<einsums::Tensor<double, 3>> q_vv_ro_;
+
+    // Cached spatial (ia|jb), (ia|kb), and (ja|kb) TNO exchange matrices reused by T3 -> R1 and T3 -> R2
+    std::vector<std::array<einsums::Tensor<double, 2>, 3>> K_ovov_tno_cache_ro_;
+
+    // Spin-resolved projected singles amplitudes T_n_ijk[sigma][ijk](l_ijk, a_ijk)
+    std::array<std::vector<einsums::Tensor<double, 2>>, 2> T_n_ijk_spin_;
+    // Einsums 2.0 clones of active T3 amplitudes T_iajbkc_clone_spin_[ts][ijk](a, b, c)
+    std::array<std::vector<einsums::Tensor<double, 3>>, 4> T_iajbkc_clone_spin_;
+
+    // Write large (Q_{ijk}|m_{ijk} a_{ijk}) and (Q_{ijk}|a_{ijk} b_{ijk}) TNO integrals to disk?
+    bool disk_ints_ro_ = false;
+    // Damping ratio applied when a residual RMS increases during microiterations
+    double damping_ratio_ro_ = 0.0;
+    // Triplet indices sorted in descending order of TNO count for OpenMP load balance
+    std::vector<int> sorted_triplets_ro_;
+    int nthread_ro_ = 1;
+    // Raw iterative strong-pair RO-LCCSDT correlation energy in the T_CUT_TNO_FULL space
+    double e_lccsdt_ro_ = 0.0;
+
+    // Persistent resident memory and peak workspace estimates (in doubles) for future RO_DLPNOCCSDT_Q
+    size_t ro_ccsdt_resident_memory_doubles_ = 0;
+    size_t ro_ccsdt_iteration_workspace_doubles_ = 0;
+
+    /// Load disk-backed (Q_{ijk}|m_{ijk} a_{ijk}) integrals into q_ov_ro_[ijk].
+    void load_qia_tno_ro(int ijk);
+    /// Load disk-backed (Q_{ijk}|a_{ijk} b_{ijk}) integrals into q_vv_ro_[ijk].
+    void load_qab_tno_ro(int ijk);
+
+    /// Transform a stored neighbor T3 cube into target TNO space and permute to (p, q, r) order.
+    einsums::Tensor<double, 3> transform_ro_t3_neighbor(TripleSpinCase spin, int lmn, const SharedMatrix& S_target_lmn,
+                                                        int dim_target, int p, int q, int r) const;
+
+    /// Factorized cross-domain T3 contribution to rho_dbck[s1][s2][k](d, b, c) in diagonal PNO space.
+    std::array<std::array<std::vector<einsums::Tensor<double, 3>>, 2>, 2> ro_ccsdt_rho_dbck_contribution();
+    /// Add spin-integrated T3 contributions to the alpha/beta singles residuals R_ia[0..1].
+    void ro_ccsdt_compute_R_ia(std::array<std::vector<SharedMatrix>, 2>& R_ia,
+                               std::array<std::vector<std::vector<SharedMatrix>>, 2>& R_ia_buffer);
+    /// Add spin-integrated T3 contributions to the AA/AB/BB doubles residuals R_iajb[0..2].
+    void ro_ccsdt_compute_R_iajb(std::array<std::vector<SharedMatrix>, 3>& R_iajb,
+                                 std::array<std::vector<SharedMatrix>, 3>& Rn_iajb,
+                                 std::array<std::vector<std::vector<SharedMatrix>>, 3>& R_iajb_buffer);
+    /// Form spin-integrated T3 residuals R_iajbkc[AAA/AAB/BBA/BBB] for all active triplets.
+    void ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatrix>, 4>& R_iajbkc);
+
+    void ro_ccsdt_print_header();
+    void ro_ccsdt_estimate_memory();
+    void ro_ccsdt_compute_integrals();
+    void ro_lccsdt_iterations();
+    void ro_ccsdt_print_results();
+
+   public:
+    RO_DLPNOCCSDT(SharedWavefunction ref_wfn, Options& options);
+    ~RO_DLPNOCCSDT() override;
+
+    double compute_energy() override;
+};
+
+/// Five spin cases of spin-integrated open-shell quadruples amplitudes T4(i,j,k,l; a,b,c,d).
+/// Storage conventions:
+///   AAAA / BBBB : i < j < k < l, antisymmetric in (a,b,c,d)
+///   AAAB / BBBA : i < j < k (spin sigma), l (spin bar{sigma}), antisymmetric in (a,b,c)
+///   AABB        : i < j (alpha), k < l (beta), antisymmetric in (a,b) and in (c,d)
+enum class QuadrupleSpinCase : int { AAAA = 0, AAAB = 1, AABB = 2, BBBA = 3, BBBB = 4 };
+
+// Spin-integrated open-shell ROHF DLPNO-CCSDT(Q) and ROHF DLPNO-BCCDT(Q).
+// Shares ONE SOMO-augmented QNO domain per spatial quadruplet (p <= q <= r <= s) across all
+// five spin cases, mirroring closed-shell DLPNOCCSDT_Q (Jiang, Schaefer, and Turney,
+// J. Chem. Phys. 162, 144102, 2025; DOI: 10.1063/5.0257672) and RO_DLPNOCCSD_T / RO_DLPNOCCSDT.
+class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
+   protected:
+    void post_ccsd_correction(DLPNOCCSDPhase phase) override;
+    double compute_ro_quadruples_correction_energy();
+
+    struct ROSpinQuadruplet {
+        QuadrupleSpinCase spin;
+        int domain;                  ///< Shared spatial quadruplet domain index q_dom
+        std::array<int, 4> occ;      ///< Canonical occupied LMO indices (i, j, k, l)
+        std::array<int, 4> dom_pos;  ///< Positions in ijkl_to_i_j_k_l_ro_[domain] matching occ[0..3]
+    };
+
+    /// Reusable Algorithm 1 spatial DF and projected-T2 energy bundle, stored ONCE per spatial domain.
+    struct ROQuadrupletEnergyIntermediates {
+        /// Spatial (p_a c | d e) = (i'a|be) for the four domain occupied positions p_0..p_3.
+        std::array<einsums::Tensor<double, 3>, 4> K_iabe;
+        /// Spatial (p_a c | p_b m) = (i'a|j'm) for all 16 ordered pairs (p_a, p_b).
+        std::array<einsums::Tensor<double, 2>, 16> K_iajm;
+        /// Spatial (p_a c | p_b d) = (i'a|j'b) for the 10 upper-triangular positional pairs.
+        std::array<einsums::Tensor<double, 2>, 10> K_iajb;
+        /// Spin-resolved projected T2[s1][s2][a*4+b](c,d) in the shared domain QNO basis.
+        /// Indexed by ds = 0 (AA), 1 (AB), 2 (BB) and ordered domain pair a*4 + b.
+        std::array<std::array<einsums::Tensor<double, 2>, 16>, 3> T2_qno;
+    };
+
+    // Shared spatial quadruplet domains (p <= q <= r <= s, no triple repeats, at least one valid spin case)
+    SparseMap lmoquadruplet_to_ribfs_ro_;
+    SparseMap lmoquadruplet_to_lmos_ro_;
+    SparseMap lmoquadruplet_to_paos_ro_;
+    std::unordered_map<size_t, int> i_j_k_l_to_ijkl_ro_;
+    std::vector<std::tuple<int, int, int, int>> ijkl_to_i_j_k_l_ro_;
+    std::vector<int> sorted_quadruplets_ro_;
+
+    // Shared SOMO-augmented QNO basis and spin-dependent virtual Fock matrices per spatial domain
+    std::vector<SharedMatrix> X_qno_ro_;
+    std::array<std::vector<SharedMatrix>, 2> F_qno_spin_;
+    std::vector<int> n_qno_ro_;
+    std::vector<double> e_ijkl_ro_;            ///< Total (Q0)/(Q) energy per spatial domain (for screening/sorting)
+    std::vector<double> qno_cutoff_ro_;        ///< Per-domain QNO cutoff for iterative (Q)
+    std::vector<bool> is_strong_quadruplet_ro_;
+
+    // Unique oriented spin quadruplets mapped onto the shared spatial domains
+    std::vector<ROSpinQuadruplet> spin_quadruplets_;
+    std::vector<std::vector<int>> domain_to_spin_quads_;
+    std::array<std::unordered_map<size_t, int>, 5> spin_quad_map_;
+    std::vector<double> e_sq_ro_;              ///< Current (Q0)/(Q) energy per oriented spin quadruplet
+    std::array<double, 5> e_spin_ro_{};        ///< Final (Q0)/(Q) energy breakdown by spin case
+
+    // Persistent iterative-(Q) tensors (in-core or backed by PSIF_DLPNO_QUADS)
+    std::vector<einsums::Tensor<double, 4>> gamma_sq_ro_;
+    std::vector<einsums::Tensor<double, 4>> T_sq_ro_;
+    std::vector<ROQuadrupletEnergyIntermediates> quadruplet_energy_intermediates_ro_;
+    bool write_quadruples_intermediates_ro_ = false;
+
+    // Final RO-DLPNO-CCSDT(Q) energy components
+    double de_lccsdt_q_screened_ro_ = 0.0;
+    std::array<double, 5> de_lccsdt_q_screened_spin_ro_{};
+    double e_lccsdt_q_ro_ = 0.0;
+    double E_Q_ro_ = 0.0;
+
+    /// Build shared spatial quadruplet domains and active oriented spin quadruplets.
+    void ro_quadruples_sparsity(bool prescreening);
+    /// Partition surviving spatial domains into strong (90% energy) and weak for iterative (Q).
+    void ro_sort_quadruplets();
+    /// Construct ONE shared SOMO-augmented QNO basis per spatial quadruplet domain.
+    void ro_qno_transform(double qno_tolerance, bool use_tuple_cutoffs = false);
+    /// Estimate resident and per-thread peaks for iterative RO-(Q) and select disk backing.
+    void ro_q_estimate_memory();
+
+    /// Save/load rank-four spin-quadruplet tensors and per-domain energy bundles via PSIO.
+    void save_ro_quadruples_tensor(const einsums::Tensor<double, 4>& tensor, const std::string& label, int sq);
+    einsums::Tensor<double, 4> load_ro_quadruples_tensor(const std::string& label, int sq);
+    void save_ro_quadruplet_energy_intermediates(const ROQuadrupletEnergyIntermediates& intermediates, int q_dom);
+    ROQuadrupletEnergyIntermediates load_ro_quadruplet_energy_intermediates(int q_dom);
+
+    /// Build Gamma4 and semicanonical T4 across all active spin quadruplets in one pass over shared domains.
+    double ro_compute_gamma_ijkl(bool store_amplitudes = false);
+    /// Evaluate E_[Q] + E_Q6v + E_Q6o + E_Fov for all spin quadruplets sharing spatial domain q_dom.
+    double ro_compute_domain_energy(int q_dom, const ROQuadrupletEnergyIntermediates& intermediates,
+                                    const std::array<SharedMatrix, 2>& F_lmo_pao_spin,
+                                    const std::vector<einsums::Tensor<double, 4>>* T4_override = nullptr);
+    /// Iterate the non-semicanonical open-shell T4 equations using full spin-dependent F_qno and F_lmo.
+    double ro_lccsdt_q_iterations();
+
+    void ro_q_print_header();
+    void ro_q_print_results();
+
+   public:
+    RO_DLPNOCCSDT_Q(SharedWavefunction ref_wfn, Options& options);
+    ~RO_DLPNOCCSDT_Q() override;
+
+    double compute_energy() override;
 };
 
 // Equations and algorithms for DLPNOCCSDT_Q refer to Jiang, Schaefer, and Turney,
@@ -1193,7 +1392,7 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
         std::array<einsums::Tensor<double, 2>, 10> U_iajb;
     };
 
-    // All 24 permutations of four occupied-orbital positions.
+    // All 24 permutations of four occupied-orbital positions and their Einsums 2.0 index labels.
     constexpr static std::array<std::tuple<int, int, int, int>, 24> quadruple_permutations_ = {std::make_tuple(0, 1, 2, 3), std::make_tuple(0, 1, 3, 2), 
         std::make_tuple(0, 2, 1, 3), std::make_tuple(0, 2, 3, 1), std::make_tuple(0, 3, 1, 2), std::make_tuple(0, 3, 2, 1), 
         std::make_tuple(1, 0, 2, 3), std::make_tuple(1, 0, 3, 2), std::make_tuple(1, 2, 0, 3), std::make_tuple(1, 2, 3, 0), 
@@ -1201,6 +1400,11 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
         std::make_tuple(2, 1, 0, 3), std::make_tuple(2, 1, 3, 0), std::make_tuple(2, 3, 0, 1), std::make_tuple(2, 3, 1, 0), 
         std::make_tuple(3, 0, 1, 2), std::make_tuple(3, 0, 2, 1), std::make_tuple(3, 1, 0, 2), std::make_tuple(3, 1, 2, 0), 
         std::make_tuple(3, 2, 0, 1), std::make_tuple(3, 2, 1, 0)};
+    constexpr static std::array<const char*, 24> quadruple_perm_labels_ = {
+        "abcd", "abdc", "acbd", "acdb", "adbc", "adcb",
+        "bacd", "badc", "bcad", "bcda", "bdac", "bdca",
+        "cabd", "cadb", "cbad", "cbda", "cdab", "cdba",
+        "dabc", "dacb", "dbac", "dbca", "dcab", "dcba"};
 
     // Packed upper triangle of the four occupied positions. Pair tensors use
     // X_ij(a,b) = X_ji(b,a), so ten components replace the former 4 x 4 arrays.
@@ -1247,15 +1451,6 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     /// Sort quadruplets to split between "strong" and "weak" quadruplets (for (Q) iterations)
     void sort_quadruplets();
 
-    /// Transform all four virtual indices between QNO spaces (semidirect overlaps, Eqs. (58)-(61)).
-    einsums::Tensor<double, 4> matmul_4d(const einsums::Tensor<double, 4>& A,
-                                         const SharedMatrix& X, int dim_old, int dim_new);
-    /// Transform in canonical storage order and apply the occupied-column
-    /// permutation only in the smaller target space, avoiding a permuted
-    /// dim_old^4 input copy while keeping all four contractions as GEMMs.
-    einsums::Tensor<double, 4> matmul_4d_permuted(
-        const einsums::Tensor<double, 4>& A, const SharedMatrix& X, int dim_old,
-        int dim_new, int i, int j, int k, int l);
     /// Apply the occupied/QNO permutation maps of Eqs. (51)-(55).
     einsums::Tensor<double, 4> quadruples_permuter(const einsums::Tensor<double, 4>& X, int i, int j, int k, int l);
 
@@ -1267,8 +1462,7 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
 
     /// Accumulate the adjoint permutations for a family of Eq. (19) or the J contribution to R4.
     void add_quadruple_permutations(einsums::Tensor<double, 4>& result, const einsums::Tensor<double, 4>& X,
-                                    einsums::Tensor<double, 4>& Xperm, const std::vector<int>& ijkl_list,
-                                    size_t occupied_key, int term);
+                                    const std::array<int, 4>& ijkl_list, size_t occupied_key, int term);
 
     /// Form Gamma and semicanonical T4 (canonical Eqs. (19)-(20), DLPNO Algorithms 1-2)
     /// and return the semicanonical (Q0) energy of Eqs. (25)-(26).
@@ -1287,6 +1481,18 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     void print_results();
 
    public:
+    /// Transform all four virtual indices between QNO spaces (semidirect overlaps, Eqs. (58)-(61)).
+    static einsums::Tensor<double, 4> matmul_4d(const einsums::Tensor<double, 4>& A,
+                                                const SharedMatrix& X, int dim_old, int dim_new);
+    /// Transform in canonical storage order and apply the occupied-column
+    /// permutation only in the smaller target space, avoiding a permuted
+    /// dim_old^4 input copy while keeping all four contractions as GEMMs.
+    static einsums::Tensor<double, 4> matmul_4d_permuted(
+        const einsums::Tensor<double, 4>& A, const SharedMatrix& X, int dim_old,
+        int dim_new, int i, int j, int k, int l);
+    /// Return the source-axis label ordering ("abcd", ..., "dcba") for P_(i,j,k,l).
+    static const char* quadruples_perm_order(int i, int j, int k, int l);
+
     DLPNOCCSDT_Q(SharedWavefunction ref_wfn, Options& options);
     ~DLPNOCCSDT_Q() override;
 

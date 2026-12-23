@@ -573,8 +573,8 @@ void DiskMP2F12::form_V_X(einsums::DiskTensor<double, 4> *VX, einsums::DiskTenso
             FG_F2_IJ.set_read_only(true);  // Term 1
 
             auto VX_IJ = (*VX)(I, J, All, All);
-            VX_IJ(I, J) = FG_F2_IJ(I, J) - tmp1;
-            if (I != J) VX_IJ(J, I) = FG_F2_IJ(J, I) - tmp2;
+            VX_IJ(I, J) = FG_F2_IJ(I, J) - static_cast<double>(tmp1);
+            if (I != J) VX_IJ(J, I) = FG_F2_IJ(J, I) - static_cast<double>(tmp2);
         }
     }
 }
@@ -660,8 +660,8 @@ void DiskMP2F12::form_B(einsums::DiskTensor<double, 4> *B, einsums::DiskTensor<d
 
                 auto B_IJ = (*B)(I, J, All, All);
                 auto B_JI = (*B)(J, I, All, All);
-                B_IJ(I, J) = B_JI(J, I) = Uf_IJ(I, J) + tmp1;
-                if (I != J) B_IJ(J, I) = B_JI(I, J) = Uf_IJ(J, I) + tmp2;
+                B_IJ(I, J) = B_JI(J, I) = Uf_IJ(I, J) + static_cast<double>(tmp1);
+                if (I != J) B_IJ(J, I) = B_JI(I, J) = Uf_IJ(J, I) + static_cast<double>(tmp2);
             }
         }
     }

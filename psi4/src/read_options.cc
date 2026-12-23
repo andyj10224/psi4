@@ -2738,7 +2738,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_int("EP2_MAXITER", 20);
     }
     if (name == "DLPNO" || options.read_globals()) {
-        /*- MODULEDESCRIPTION Performs DLPNO-MP2, DLPNO-CCSD, DLPNO-CCSD(T), DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ computations for RHF reference wavefunctions. -*/
+        /*- MODULEDESCRIPTION Performs DLPNO-MP2 and coupled-cluster calculations through DLPNO-CCSDTQ for RHF. ROHF and UHF transformed to QROs support coupled cluster through DLPNO-CCSDT(Q), including Brueckner orbitals. -*/
 
         /*- SUBSECTION General Options -*/
 
@@ -2829,7 +2829,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str("DLPNO_ALGORITHM", "CCSD(T)", "MP2 CCSD CCSD(T) CCSDT CCSDT(Q) CCSDTQ");
         /*- Orbital reference for DLPNO energies. BCCD, BCCDT and BCCDTQ optimize the
         singles condition at the corresponding iterative rank. The final energy
-        must be at least that rank. ROHF supports only HF and BCCD. -*/
+        must be at least that rank. ROHF and UHF via QRO support HF, BCCD, and BCCDT. -*/
         options.add_str("DLPNO_REFERENCE_ORBITALS", "HF", "HF BCCD BCCDT BCCDTQ");
         /*- Solve the RHF or ROHF DLPNO-CCSD Lambda equations. Asymmetric triples enable this automatically. !expert -*/
         options.add_bool("DLPNO_DO_LAMBDA", false);
@@ -2891,7 +2891,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Occupation number threshold for removing TNOs -*/
         options.add_double("T_CUT_TNO", 1e-9);
         /*- Add the experimental mixed PAO/TNO direct correction to DLPNO-(T0) and (T)
-            for RHF and ROHF, including asymmetric triples for RHF. !expert -*/
+            for RHF and ROHF, including asymmetric triples for both references. !expert -*/
         options.add_bool("DLPNO_TNO_CORRECTION", false);
         /*- Experimental one-way dipole and screened pair couplings with
             MP2-completed doubles in the first-stage PNO space. -*/
