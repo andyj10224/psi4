@@ -1216,6 +1216,11 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     void save_quadruplet_energy_intermediates(const QuadrupletEnergyIntermediates& intermediates, int ijkl);
     QuadrupletEnergyIntermediates load_quadruplet_energy_intermediates(int ijkl);
 
+    /// Accumulate the adjoint permutations for a family of Eq. (19) or the J contribution to R4.
+    void add_quadruple_permutations(einsums::Tensor<double, 4>& result, const einsums::Tensor<double, 4>& X,
+                                    einsums::Tensor<double, 4>& Xperm, const std::vector<int>& ijkl_list,
+                                    size_t occupied_key, int term);
+
     /// Form Gamma and semicanonical T4 (canonical Eqs. (19)-(20), DLPNO Algorithms 1-2)
     /// and return the semicanonical (Q0) energy of Eqs. (25)-(26).
     double compute_gamma_ijkl(bool store_amplitudes=false);
