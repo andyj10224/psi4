@@ -627,6 +627,81 @@ monomer.
    requirements should be interpreted as order-of-magnitude planning data for
    these settings and this hardware, not as universal performance guarantees.
 
+Reuse of local domains and triples intermediates
+------------------------------------------------
+
+The closed- and open-shell energy algorithms reuse Mulliken populations
+for each fixed set of localized orbitals. A Brueckner orbital update
+requires new populations. Independent dipole domains and auxiliary-center
+PAO pair lists are built in parallel.
+
+**Density fitting and pairs.** For an AO list :math:`A`, the fit
+:math:`S_{AA} C^{\mathrm{fit}}_{A i} = (S C)_{A i}` is solved once for
+the union of occupied columns requested by centers with that list.
+When the PAO-side AO list covers :math:`A`, the first occupied transform
+for :math:`(Q|iu)` also supplies the columns needed for :math:`(Q|ij)`.
+Missing blocks and blocks with changed AO or occupied lists are rebuilt.
+
+Identical ordered PAO domains can share canonical frames within a pass.
+The semicanonical exchange build chooses the cheaper order of the virtual
+transformations. The PNO energy test grows the transformed prefix in
+blocks and adds each retained row and column once. Each PNO overlap row
+uses one left transformation on the union of partner domains, reverting
+to individual products for large work buffers. Strong pairs share the
+first virtual transformation between the pair and extended domains.
+The mixed exchange integral uses only the PAOs of the coupled pair.
+Frozen weak pairs retain their MP2 amplitudes and are omitted from CCSD
+DIIS. In the closed-shell singles dressing, the product of the pair
+interaction and projected singles in Eq. 95 of Jiang *et al.* is formed
+once per pair. Both orientations of the occupied intermediate in Eq. 82
+are retained when solving the Lambda equations.
+
+**Triplet natural orbitals.** Let :math:`X` be the orthocanonical PAO
+frame of triplet :math:`ijk` after linear-dependence removal. For each
+pair :math:`p` in :math:`(ij,jk,ik)`, let :math:`P_p` denote its PNO
+coefficients and :math:`B_p=P_p^T S_{p,ijk}X`. The triplet density is
+
+.. math::
+
+   D_{ijk} = \tfrac{1}{3}\sum_p B_p^T D_p B_p .
+
+Repeated pairs contribute with their full multiplicity. Frequently used
+pair densities are cached. When the sum of the three pair ranks is
+smaller than the PAO rank, a thin QR factorization of
+:math:`[B_{ij}^T\ B_{jk}^T\ B_{ik}^T]` gives a basis :math:`Q` containing
+the range of the density. The smaller eigenproblem uses :math:`Q^T D_{ijk} Q`.
+Its selected eigenvectors are lifted through :math:`XQ` and the Fock
+matrix is diagonalized in the retained space. A zero cutoff, a required
+null-space direction, or an unresolved selection boundary uses the full
+PAO eigenproblem. The RO calculation uses the spin-traced density and
+restores the explicit SOMO block after selecting external orbitals.
+
+Before the Fock rotation, the accurate (T0) pass can retain natural
+orbitals and their occupations. A nested iterative (T) space uses the
+corresponding prefix with its own Fock rotation. A tighter cutoff or
+a cache miss triggers a fresh density build. The optional Coulombic
+TNO truncation correction still expands one leg in the original PAO
+parent on the accurate pass. Both spectator indices remain in TNOs.
+
+**Integrals and moments.** Local metric solves combine right-hand sides.
+The pair and closed-shell triples builds can reuse inverse square roots
+for identical ordered auxiliary lists. The symmetric block :math:`(Q|bc)`
+stores :math:`n(n+1)/2` columns through the auxiliary contraction. Each
+entry is copied to both virtual orders without a factor of two.
+Pair lists supply the occupied neighbors of a triplet. The closed-shell
+build evaluates each distinct occupied ordering once and contracts
+the local occupied index using stacked projected pairs. The ordinary
+and asymmetric energy moments include their spin sums before storage,
+so subsequent energy evaluations need one dot product per moment.
+The residual still uses the original numerator. Terminal iterative (T)
+calculations release the fitting blocks after initialization. Higher-rank
+methods retain them.
+
+The optional domain and density caches use bounded fractions of the
+memory setting and fall back to local construction. Different contraction
+orders can affect the last digits. For comparisons of iterative triples,
+use one thread and set ``T_CUT_ITER = 0`` to disable triplet freezing.
+
 Open-Shell References and UHF-to-QRO Transformation
 ----------------------------------------------------
 
