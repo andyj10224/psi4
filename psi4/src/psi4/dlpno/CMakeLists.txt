@@ -11,7 +11,7 @@ list(APPEND sources
   )
 
 if(TARGET Einsums::Einsums)
-    list(APPEND sources quads.cc)
+    list(APPEND sources quads.cc ro_quads.cc)
 endif()
 
 psi4_add_module(bin dlpno sources)
