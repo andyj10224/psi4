@@ -46,7 +46,7 @@
 #include "psi4/libpsi4util/process.h"
 #include "psi4/libqt/qt.h"
 
-#include <ctime>
+#include <chrono>
 #include <algorithm>
 
 #ifdef _OPENMP
@@ -72,98 +72,75 @@ namespace dlpno {
  * row a and flattened column (b * nvirtual + c).
  */
 
-void DLPNOCCSD::estimate_lambda_memory() {
-
+void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const {
+    const size_t naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
+    size_t singles = 0, doubles = 0, beta = 0, F_vv = 0, gamma_delta = 0;
+    size_t vvv = 0, ov = 0, delta_imae = 0, F_knia = 0;
+    size_t overlap_buffer = 0, alpha_buffer = 0, df_buffer = 0;
 
-    outfile->Printf(" ==> Lambda DLPNO-CCSD Memory Estimate <== \n\n");
-
-    size_t delta_imae_size = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : delta_imae_size)
-    for (int im = 0; im < n_lmo_pairs; ++im) {
-        const auto& [i, m] = ij_to_i_j_[im];
-        int ii = i_j_to_ij_[i][i], mm = i_j_to_ij_[m][m];
-
-        delta_imae_size += n_pno_[ii] * n_pno_[mm];
-    } // end im
-
-    // Memory Estimate for K_{ma_{ii}}^{e_{mi} f_{mi}} intermediate
-    size_t K_maef_dt_size = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : K_maef_dt_size)
-    for (int mi = 0; mi < n_lmo_pairs; ++mi) {
-        const auto& [m, i] = ij_to_i_j_[mi];
-        int ii = i_j_to_ij_[i][i];
-
-        K_maef_dt_size += n_pno_[ii] * n_pno_[mi] * n_pno_[mi];
-    } // end mi
-
-    // Memory Estimate for K_{e_{mn} i}^{m n} intermediate
-    size_t K_eimn_dt_size = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : K_eimn_dt_size)
-    for (int mn = 0; mn < n_lmo_pairs; ++mn) {
-        
-        const int nlmo_mn = lmopair_to_lmos_[mn].size();
-        K_eimn_dt_size += nlmo_mn * n_pno_[mn];
-    } // end mn
-
-    size_t M_kace_bar_size = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : M_kace_bar_size)
-    for (int ki = 0; ki < n_lmo_pairs; ++ki) {
-        const auto& [k, i] = ij_to_i_j_[ki];
-        int ii = i_j_to_ij_[i][i];
-        
-        M_kace_bar_size += n_pno_[ki] * n_pno_[ki] * n_pno_[ii];
-    } // end ki
-
-    size_t M_mkic_bar_size = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : M_mkic_bar_size)
-    for (int mk = 0; mk < n_lmo_pairs; ++mk) {
-        
-        const int nlmo_mk = lmopair_to_lmos_[mk].size();
-        M_mkic_bar_size += nlmo_mk * n_pno_[mk];
-    } // end mk
-
-    size_t F_knia_hat_size = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : F_knia_hat_size)
-    for (int kn = 0; kn < n_lmo_pairs; ++kn) {
-        
-
-        for (const int i : lmopair_to_lmos_[kn]) {
-            int ii = i_j_to_ij_[i][i];
-
-            F_knia_hat_size += n_pno_[ii];
-        } // end i
-    } // end kn
-
-    size_t L_ieab_bar_size = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : L_ieab_bar_size)
+#pragma omp parallel for reduction(+ : singles, doubles, beta, F_vv, gamma_delta, vvv, ov, delta_imae, F_knia) \
+    reduction(max : overlap_buffer, alpha_buffer, df_buffer)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        int jj = i_j_to_ij_[j][j];
+        const size_t npno_ij = n_pno_[ij], nlmo_ij = lmopair_to_lmos_[ij].size();
+        const size_t npno_ii = n_pno_[i_j_to_ij_[i][i]], npno_jj = n_pno_[i_j_to_ij_[j][j]];
+        if (i == j) singles += npno_ii;
+        doubles += npno_ij * npno_ij;
+        beta += nlmo_ij * nlmo_ij;
+        if (i <= j) {
+            F_vv += npno_ij * npno_ij;
+            alpha_buffer = std::max(alpha_buffer, nlmo_ij * nlmo_ij);
+        }
 
-        L_ieab_bar_size += n_pno_[jj] * n_pno_[ij] * n_pno_[ij];
-    } // end ij
-    
-    size_t K_mbij_bar_size = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : K_mbij_bar_size)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        // Memory estimate for K_{ma_{ii}}^{e_{mi} f_{mi}} and M, J, L (Eqs. 59, 61, 64, 73)
+        // and K_{e_{mn} i}^{m n} and M, J, K (Eqs. 60, 62, 63, 74).
+        if (include_singles) {
+            vvv += 4 * npno_jj * npno_ij * npno_ij;
+            ov += 4 * nlmo_ij * npno_ij;
+            delta_imae += npno_ii * npno_jj;
+        }
+        std::vector<int> paos;
+        for (const int n : lmopair_to_lmos_[ij]) {
+            gamma_delta += npno_ij * (n_pno_[i_j_to_ij_[j][n]] + n_pno_[i_j_to_ij_[n][i]]);
+            if (include_singles) F_knia += n_pno_[i_j_to_ij_[n][n]];
+            if (low_memory_overlap_) paos = merge_lists(paos, lmo_to_paos_[n]);
+        }
+        // Disk-backed QIA and QAB are unpacked into per-thread matrices.
+        const size_t naux_ij = lmopair_to_ribfs_[ij].size();
+        const size_t qia = write_qia_pno_ ? naux_ij * nlmo_ij * npno_ij : 0;
+        const size_t qab = write_qab_pno_ ? naux_ij * npno_ij * npno_ij : 0;
+        df_buffer = std::max(df_buffer, std::max(2 * qia, qia + 2 * qab));
+        // S(PAO,PAO) and S(PAO,ij) during the half transformation.
+        overlap_buffer = std::max(overlap_buffer, paos.size() * (lmopair_to_paos_[ij].size() + npno_ij));
+    }
 
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
-
-        K_mbij_bar_size += nlmo_ij * n_pno_[ij];
-    } // end ij
+    // Ordered pairs. Lambda1 remains allocated as zero for Lambda2-only triples.
+    const size_t lambda1 = vvv + ov + delta_imae + F_knia;
+    const size_t fixed = beta + gamma_delta + F_vv + naocc * naocc;
+    // Lambda2, barred Lambda2, both residual blocks, rho^VV and rho^OO.
+    const size_t iter = 5 * doubles + naocc * naocc + singles + (include_singles ? (1 + nthreads) * singles : 0);
+    const size_t vectors = 2 * (doubles + (include_singles ? singles : 0));
+    const size_t diis = vectors * options_.get_int("DIIS_MAX_VECS");
+    const size_t scratch = nthreads * (alpha_buffer + overlap_buffer + df_buffer);
+    const size_t total = lambda1 + fixed + iter + diis + std::max(vectors, scratch);
 
     // 1 GB = 1000^3 = 10^9 Bytes
-    const double DOUBLES_TO_GB = pow(10.0, -9) * sizeof(double);
-    size_t total_size = delta_imae_size + K_maef_dt_size + K_eimn_dt_size + 2 * M_kace_bar_size + 2 * M_mkic_bar_size + F_knia_hat_size + L_ieab_bar_size + K_mbij_bar_size;
-
-    outfile->Printf("     delta_{im}^{a_{ii} e_{mm}}   : %8.3f [GB]\n", delta_imae_size * DOUBLES_TO_GB);
-    outfile->Printf("    (a_{ii}, b_{ij}, c_{ij})-like : %8.3f [GB]\n", (K_maef_dt_size + 2 * M_kace_bar_size + L_ieab_bar_size) * DOUBLES_TO_GB);
-    outfile->Printf("    (k_{ij}, a_{ij})-like         : %8.3f [GB]\n", (K_eimn_dt_size + 2 * M_mkic_bar_size + K_mbij_bar_size) * DOUBLES_TO_GB);
-    outfile->Printf("    F_knia_hat                    : %8.3f [GB]\n", F_knia_hat_size * DOUBLES_TO_GB);
-    outfile->Printf("    Total Memory Required         : %8.3f [GB]\n\n", total_size * DOUBLES_TO_GB);
-
-} // end function
+    constexpr double gb = sizeof(double) * 1.e-9;
+    outfile->Printf("  ==> Lambda DLPNO-CCSD Memory Estimate <==\n\n");
+    outfile->Printf("    S(ij,kl) overlaps                 : %s\n", low_memory_overlap_ ? "semi-direct" : "stored");
+    outfile->Printf("    Lambda1 intermediates             : %9.5f [GB]\n", lambda1 * gb);
+    outfile->Printf("      Three-virtual blocks            : %9.5f [GB]\n", vvv * gb);
+    outfile->Printf("    Fock, beta, gamma and delta       : %9.5f [GB]\n", fixed * gb);
+    outfile->Printf("    Amplitudes, residuals and density : %9.5f [GB]\n", iter * gb);
+    outfile->Printf("    In-core DIIS history (full)       : %9.5f [GB]\n", diis * gb);
+    outfile->Printf("    Flattened DIIS vectors            : %9.5f [GB]\n", vectors * gb);
+    outfile->Printf("    Alpha and overlap setup           : %9.5f [GB]\n", nthreads * (alpha_buffer + overlap_buffer) * gb);
+    outfile->Printf("    Disk integral buffers             : %9.5f [GB]\n", nthreads * df_buffer * gb);
+    outfile->Printf("    Additional Lambda storage         : %9.5f [GB]\n", total * gb);
+    outfile->Printf("    Includes the larger of DIIS packing and workspace for %d threads.\n", nthreads);
+    outfile->Printf("    Excludes resident CCSD data, other temporaries and allocator overhead.\n\n");
+}
 
 void DLPNOCCSD::form_goo() {
     // Lambda-density contractions rho^OO and rho^VV (Toth Eqs. 53 and 54).
@@ -183,7 +160,7 @@ void DLPNOCCSD::form_goo() {
 
         double rho_nk = 0.0;
         for (const int m : lmopair_to_lmos_[nk]) {
-            int mn = i_j_to_ij_[m][n], mk = i_j_to_ij_[m][k];
+            const int mn = i_j_to_ij_[m][n], mk = i_j_to_ij_[m][k];
 
             // Transform amplitude from domain of mk to mn [S(e_{mn}, e_{mk}) T_{mk}^{e_{mk} f_{mk}} S(f_{mk}, f_{mn})]
             auto T_mk_to_mn = linalg::triplet(S_PNO(mn, mk), T_iajb_[mk], S_PNO(mk, mn)); // (e_{mn}, f_{mn})
@@ -203,88 +180,198 @@ void DLPNOCCSD::form_goo() {
     } // end
 }
 
-void DLPNOCCSD::compute_lambda_intermediates() {
+static void print_lambda_intermediate(const char* name, const char* toth, const char* jiang,
+                                      std::chrono::steady_clock::time_point start) {
+    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+    outfile->Printf("    %-31s %-21s %-18s %9.3f\n", name, toth, jiang, elapsed.count());
+}
+
+void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
 
     // Build the reusable tensors entering the stationary Lambda equations.
-    // Published equation map: Toth Eqs. 33--34, 57, 59--64, 73--74,
+    // Published equation map: Toth Eqs. 57, 59--66, 73--74, 76--83,
     // 103, and 105. beta/gamma/delta and the doubly transformed Fock
     // matrices are shared with the right-hand implementation (Jiang
     // Eqs. 82--86). Keeping this map here makes the residual routines below
     // readable without relying on the order in which storage is allocated.
 
-    outfile->Printf("   ==> Computing Lambda Intermediates <== \n\n");
+    outfile->Printf("  ==> Lambda DLPNO-CCSD Intermediates <==\n\n");
+    outfile->Printf("    %-31s %-21s %-18s %9s\n", "Intermediate", "Toth 2026 Eq.", "Jiang 2024 Eq.", "Time (s)");
+    outfile->Printf("    ----------------------------------------------------------------------------------\n");
 
-    // Number of active occupied orbitals
-    const int naocc = nalpha_ - nfrzc();
     // Number of surviving pairs after DLPNO screening
     const int n_lmo_pairs = ij_to_i_j_.size();
 
-    outfile->Printf("   T1-dressing integrals and Fock matrices from converged T1...");
+    const auto start = std::chrono::steady_clock::now();
+    auto time_start = start;
 
-    std::time_t time_start = std::time(nullptr);
-
-    // Step 1: Create T_n intermediate (Jiang Eq. 70)
-    // T_{n_{ij}}^{a_{ij}} = S(a_{ij}, a_{nn}) T_{n}^{a_{nn}}
-    // n_{ij} is all n such that in and jn form valid pairs
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
-        const int npno_ij = n_pno_[ij];
-        
-        T_n_ij_[ij] = std::make_shared<Matrix>(nlmo_ij, npno_ij);
-
-        for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
-            int n = lmopair_to_lmos_[ij][n_ij];
-            int nn = i_j_to_ij_[n][n];
-
-            // (a_{ij}, a_{nn}) (a_{nn}, 1) -> (a_{ij}, 1)
-            auto T_n_temp = linalg::doublet(S_PNO(ij, nn), T_ia_[n], false, false);
-            
-            for (int a_ij = 0; a_ij < npno_ij; ++a_ij) {
-                (*T_n_ij_[ij])(n_ij, a_ij) = (*T_n_temp)(a_ij, 0);
-            } // end a_ij
-        } // end n_ij
-    } // end ij
+    project_t1();  // Jiang Eq. 70
 
     // Step 2: T1-dress integrals and Fock matrices
     t1_ints();
     t1_fock();
 
-    std::time_t time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("T1-dressed integrals and Fock", "42-52", "70, 91-101", time_start);
 
-    outfile->Printf("   Computing beta, gamma, and delta from converged T2...");
+    if (include_singles) compute_lambda1_intermediates();
 
-    time_start = std::time(nullptr);
-    
+    time_start = std::chrono::steady_clock::now();
+
     beta_ = compute_beta();
-    gamma_ = compute_gamma();
-    delta_ = compute_delta();
+    const auto gamma = compute_gamma();
+    const auto delta = compute_delta();
 
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("beta, gamma, delta", "76-78", "82-84", time_start);
 
-    outfile->Printf("   Forming K_maef_dt...");
+    time_start = std::chrono::steady_clock::now();
 
-    time_start = std::time(nullptr);
-    
+    // Reuse the right-hand doubly transformed virtual Fock matrix (Jiang Eq. 85).
+    F_vv_double_tilde_.resize(n_lmo_pairs);
+
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+
+        if (i > j) continue; // Only compute for upper triangle pairs, since F_vv_double_tilde_[ij] = F_vv_double_tilde_[ji]
+
+        F_vv_double_tilde_[ij] = Fab_[ij]->clone();
+        std::vector<int> pair_ext_domain;
+        const auto S_ij = half_transform_overlap(ij, pair_ext_domain);
+
+        for (const int k : lmopair_to_lmos_[ij]) {
+
+            for (const int l : lmopair_to_lmos_[ij]) {
+                const int kl = i_j_to_ij_[k][l];
+                if (kl == -1) continue;
+
+                const auto S_ij_kl = S_PNO(ij, kl, S_ij, pair_ext_domain);
+                const auto U_K_kl = linalg::doublet(Tt_iajb_[kl], K_iajb_[kl], false, true);
+                F_vv_double_tilde_[ij]->subtract(linalg::triplet(S_ij_kl, U_K_kl, S_ij_kl, false, false, true));
+
+            } // end l
+        } // end k
+    } // end ij
+
+    print_lambda_intermediate("F''(a,b)", "79", "85", time_start);
+
+    time_start = std::chrono::steady_clock::now();
+
+    // Reuse the right-hand doubly transformed occupied Fock matrix (Jiang Eq. 86).
+    F_im_double_tilde_ = compute_Fkj_double_tilde();
+
+    print_lambda_intermediate("F''(i,m)", "80", "86", time_start);
+
+    time_start = std::chrono::steady_clock::now();
+
+    // Combine Eqs. 82 and 83 with the higher-order doubles-residual intermediates
+    // (Toth Eqs. 103 and 105) before contracting with Lambda2 in Eqs. 106 and 107.
+    gamma_ij_n_.resize(n_lmo_pairs);
+    delta_ij_n_.resize(n_lmo_pairs);
+
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+
+        const int nlmo_ij = lmopair_to_lmos_[ij].size();
+
+        gamma_ij_n_[ij].resize(nlmo_ij);
+        delta_ij_n_[ij].resize(nlmo_ij);
+
+        for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
+            const int n = lmopair_to_lmos_[ij][n_ij];
+            const int jn = i_j_to_ij_[j][n];
+
+            gamma_ij_n_[ij][n_ij] = std::make_shared<Matrix>(n_pno_[jn], n_pno_[ij]);
+            gamma_ij_n_[ij][n_ij]->zero();
+
+            for (const int k : lmopair_to_lmos_[ij]) {
+                const int kn = i_j_to_ij_[k][n], ik = i_j_to_ij_[i][k];
+                if (kn == -1) continue;
+
+                auto T_kn = linalg::triplet(S_PNO(jn, kn), T_iajb_[kn], S_PNO(kn, ik));
+                auto K_ik = linalg::doublet(K_iajb_[ik], S_PNO(ik, ij));
+
+                gamma_ij_n_[ij][n_ij]->add(linalg::doublet(T_kn, K_ik));
+
+            } // end k
+
+            // Toth Eq. 88a. Add the non-projected integral contribution before contracting
+            // with the barred Lambda doubles. Eq. 88b subtracts half of Eq. 103 here.
+            const int nj = ij_to_ji_[jn], in = i_j_to_ij_[i][n];
+            const int i_nj = lmopair_to_lmos_dense_[nj][i];
+            auto gamma_ij_n = linalg::triplet(S_PNO(nj, in), gamma[in], S_PNO(in, ij));
+            gamma_ij_n->add(J_ikac_non_proj_[nj][i_nj]);
+            gamma_ij_n->axpy(-0.5, gamma_ij_n_[ij][n_ij]);
+            gamma_ij_n_[ij][n_ij] = gamma_ij_n;
+        } // end n_ij
+
+        for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
+            const int n = lmopair_to_lmos_[ij][n_ij];
+            const int ni = i_j_to_ij_[n][i];
+
+            delta_ij_n_[ij][n_ij] = std::make_shared<Matrix>(n_pno_[ni], n_pno_[ij]);
+            delta_ij_n_[ij][n_ij]->zero();
+
+            for (const int k : lmopair_to_lmos_[ij]) {
+                const int nk = i_j_to_ij_[n][k], kj = i_j_to_ij_[k][j];
+                if (nk == -1) continue;
+
+                auto U_nk = linalg::triplet(S_PNO(ni, nk), Tt_iajb_[nk], S_PNO(nk, kj));
+                auto L_kj = linalg::doublet(L_iajb_[kj], S_PNO(kj, ij));
+
+                delta_ij_n_[ij][n_ij]->add(linalg::doublet(U_nk, L_kj));
+            } // end k
+
+            // Toth Eq. 89a and its higher-order partner, Toth Eq. 89b (half of Eq. 105).
+            const int nj = i_j_to_ij_[n][j], j_ni = lmopair_to_lmos_dense_[ni][j];
+            /// [ij][k_ij] => (i a_{ij} | k c_{kj})
+            /// [ij][k_ij] => (i k | a_{ij} c_{kj})
+
+            /// [ni][j_ni] => (n a_{ni} | j c_{ji})
+
+            /// (n f_{ni} | j b_{ij})
+            // Clone because the following spin adaptation must not mutate the
+            // stored non-projected integral block.
+            auto delta_ij_n = K_iakc_non_proj_[ni][j_ni]->clone();
+            delta_ij_n->scale(2.0);
+            /// (n j | f_{ni} b_{ij})
+            delta_ij_n->subtract(J_ikac_non_proj_[ni][j_ni]);
+            delta_ij_n->add(linalg::triplet(S_PNO(ni, nj), delta[nj], S_PNO(nj, ij))); // (f_{ni}, b_{ij})
+            delta_ij_n->axpy(0.5, delta_ij_n_[ij][n_ij]);
+            delta_ij_n_[ij][n_ij] = delta_ij_n;
+        }
+    } // end ij
+
+    print_lambda_intermediate("gamma(ij,n), delta(ij,n)", "82, 83, 103, 105", "-", time_start);
+    outfile->Printf("    ----------------------------------------------------------------------------------\n");
+    print_lambda_intermediate("Total build time", "", "", start);
+    outfile->Printf("\n");
+    if (include_singles) outfile->Printf("    F-hat(fc,ia) (Eq. 65) is contracted directly in Eq. 68a.\n");
+    outfile->Printf("    Each iteration forms rho(OO), rho(VV), barred Lambda2 and alpha (Eqs. 53-55, 81).\n");
+}
+
+// Toth Eqs. 57, 59--66 and the Lambda1 terms of Eq. 75 (Eqs. 73--74).
+void DLPNOCCSD::compute_lambda1_intermediates() {
+    const int naocc = i_j_to_ij_.size();
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    auto time_start = std::chrono::steady_clock::now();
+
     // Toth Eq. 59 (\widetilde{\widetilde{K}}_{m a_{ii}}^{e_{mi} f_{mi}})
     K_maef_dt_.resize(n_lmo_pairs);
-    
-#pragma omp parallel for
+
+#pragma omp parallel for schedule(dynamic, 1)
     for (int mi = 0; mi < n_lmo_pairs; ++mi) {
         const auto& [m, i] = ij_to_i_j_[mi];
-        int ii = i_j_to_ij_[i][i];
+        const int ii = i_j_to_ij_[i][i];
 
         const int naux_mi = lmopair_to_ribfs_[mi].size();
         const int nlmo_mi = lmopair_to_lmos_[mi].size();
         const int npno_mi = n_pno_[mi];
 
-        auto q_vo_t1 = i_Qa_t1_[mi];
-        auto q_oo_t1 = i_Qk_t1_[mi];
-        auto q_ov = QIA_PNO(mi);
-        auto q_vv = QAB_PNO(mi);
+        const auto& q_vo_t1 = i_Qa_t1_[mi];
+        const auto& q_oo_t1 = i_Qk_t1_[mi];
+        const auto q_ov = QIA_PNO(mi);
+        const auto q_vv = QAB_PNO(mi);
 
         K_maef_dt_[mi] = std::make_shared<Matrix>(npno_mi, npno_mi * npno_mi); // (a_{mi}, e_{mi} f_{mi}) -> (a_{ii}, e_{mi} f_{mi}) later
         K_maef_dt_[mi]->zero();
@@ -298,77 +385,70 @@ void DLPNOCCSD::compute_lambda_intermediates() {
             for (int a_mi = 0; a_mi < n_pno_[mi]; ++a_mi) {
                 for (int e_mi = 0; e_mi < n_pno_[mi]; ++e_mi) {
                     for (int f_mi = 0; f_mi < n_pno_[mi]; ++f_mi) {
-                        double val = K_maef_dt_[mi]->get(a_mi, e_mi * n_pno_[mi] + f_mi) + q_vv_t1->get(f_mi, a_mi) * q_vo_t1->get(q_mi, e_mi);
-                        K_maef_dt_[mi]->set(a_mi, e_mi * n_pno_[mi] + f_mi, val);
-                        // (*K_maef_dt_[mi])(a_mi, e_mi * n_pno_[mi] + f_mi) += (*q_vv_t1)(f_mi, a_mi) * (*q_vo_t1)(q_mi, e_mi);
+                        (*K_maef_dt_[mi])(a_mi, e_mi * n_pno_[mi] + f_mi) += (*q_vv_t1)(f_mi, a_mi) * (*q_vo_t1)(q_mi, e_mi);
                     } // end f_mi
                 } // end e_mi
             } // end a_ii
         } // end q_mi
 
+        std::vector<int> pair_ext_domain;
+        const auto S_mi = half_transform_overlap(mi, pair_ext_domain);
+        // Toth Eq. 59b: +(S T_kl S)^{e_mi f_mi}\widetilde{B}^{Q_mi}_{k_mi m}
+        // B^{Q_mi}_{l_mi a_mi}S^{a_mi}_{a_ii}
+        for (int k_mi = 0; k_mi < nlmo_mi; ++k_mi) {
+            const int k = lmopair_to_lmos_[mi][k_mi];
+
+            // \widetilde{B}^{Q_{mi}}_{k_{mi} m} B^{Q_{mi}}_{l_{mi} a_{mi}}
+            auto g_tilde_kmla = std::make_shared<Matrix>(nlmo_mi, npno_mi);
+            for (int q_mi = 0; q_mi < naux_mi; ++q_mi)
+                g_tilde_kmla->axpy((*q_oo_t1)(q_mi, k_mi), q_ov[q_mi]);
+
+            for (int l_mi = 0; l_mi < nlmo_mi; ++l_mi) {
+                const int l = lmopair_to_lmos_[mi][l_mi], kl = i_j_to_ij_[k][l];
+                if (kl == -1 || n_pno_[kl] == 0) continue;
+                const auto S_mi_kl = S_PNO(mi, kl, S_mi, pair_ext_domain);
+                const auto T_kl_to_mi = linalg::triplet(S_mi_kl, T_iajb_[kl], S_mi_kl, false, false, true);
+
+                for (int a_mi = 0; a_mi < npno_mi; ++a_mi) {
+                    const double g_kmla = (*g_tilde_kmla)(l_mi, a_mi);
+                    for (int e_mi = 0; e_mi < npno_mi; ++e_mi) {
+                        for (int f_mi = 0; f_mi < npno_mi; ++f_mi)
+                            (*K_maef_dt_[mi])(a_mi, e_mi * npno_mi + f_mi) += g_kmla * (*T_kl_to_mi)(e_mi, f_mi);
+                    }
+                }
+            } // end l_mi
+        } // end k_mi
+
+        // Project the common free index of Eqs. 59a and 59b once:
+        // (S^{a_{ii}}_{a_{mi}}) * B^{Q_{mi}}_{l_{mi}a_{mi}} -> (a_{ii}, 1)
         K_maef_dt_[mi] = linalg::doublet(S_PNO(ii, mi), K_maef_dt_[mi]); // (a_{mi}, e_{mi} f_{mi}) -> (a_{ii}, e_{mi} f_{mi})
 
         for (int k_mi = 0; k_mi < nlmo_mi; ++k_mi) {
-            int k = lmopair_to_lmos_[mi][k_mi];
-            int k_ii = lmopair_to_lmos_dense_[ii][k];
-            int mk = i_j_to_ij_[m][k];
+            const int k = lmopair_to_lmos_[mi][k_mi];
+            const int k_ii = lmopair_to_lmos_dense_[ii][k];
+            const int mk = i_j_to_ij_[m][k];
 
             // Toth Eq. 59c: -(S T_mk S)^{e_mi f_mi} \overline{F}_{k_ii a_ii}
 
-            auto T_mk_to_mi = linalg::triplet(S_PNO(mi, mk), T_iajb_[mk], S_PNO(mk, mi));
+            const auto S_mi_mk = S_PNO(mi, mk);
+            const auto T_mk_to_mi = linalg::triplet(S_mi_mk, T_iajb_[mk], S_mi_mk, false, false, true);
 
             for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
                 for (int e_mi = 0; e_mi < n_pno_[mi]; ++e_mi) {
                     for (int f_mi = 0; f_mi < n_pno_[mi]; ++f_mi) {
-                        double val = K_maef_dt_[mi]->get(a_ii, e_mi * npno_mi + f_mi) - Fkc_bar_[ii]->get(k_ii, a_ii) * T_mk_to_mi->get(e_mi, f_mi);
-                        K_maef_dt_[mi]->set(a_ii, e_mi * npno_mi + f_mi, val);
+                        (*K_maef_dt_[mi])(a_ii, e_mi * npno_mi + f_mi) -=
+                            (*Fkc_bar_[ii])(k_ii, a_ii) * (*T_mk_to_mi)(e_mi, f_mi);
+                        // Earlier draft (the repeated Fock factor is absent in Eq. 59c):
                         // (*K_maef_dt_[mi])(a_ii, e_mi * npno_mi + f_mi) -= (*Fkc_bar_[ii])(k_ii, a_ii) * (*T_mk_to_mi)(e_mi, f_mi) * (*Fkc_bar_[ii])(k_ii, a_ii);
                     } // end f_mi
                 } // end e_mi
             } // end a_ii
-
-            for (int l_mi = 0; l_mi < nlmo_mi; ++l_mi) {
-                int l = lmopair_to_lmos_[mi][l_mi];
-                int kl = i_j_to_ij_[k][l];
-                if (kl == -1) continue; // checks to make sure kl is a pair
-
-                // Toth Eq. 59b: +(S T_kl S)^{e_mi f_mi}\widetilde{B}^{Q_mi}_{k_mi m}
-                // B^{Q_mi}_{l_mi a_mi}S^{a_mi}_{a_ii}
-                auto T_kl_to_mi = linalg::triplet(S_PNO(mi, kl), T_iajb_[kl], S_PNO(kl, mi));
-
-                // \widetilde{B}^{Q_{mi}}_{k_{mi} m} B^{Q_{mi}}_{l_{mi} a_{mi}}
-                auto g_tilde_kmla_slice = std::make_shared<Matrix>(n_pno_[mi], 1);
-                g_tilde_kmla_slice->zero();
-
-                for (int q_mi = 0; q_mi < naux_mi; ++q_mi) {
-                    // (S^{a_{ii}}_{a_{mi}}) * B^{Q_{mi}}_{l_{mi}a_{mi}} -> (a_{ii}, 1)
-                    for (int a_mi = 0; a_mi < n_pno_[mi]; ++a_mi) {
-                        double val = g_tilde_kmla_slice->get(a_mi, 0) + q_ov[q_mi]->get(l_mi, a_mi) * q_oo_t1->get(q_mi, k_mi);
-                        g_tilde_kmla_slice->set(a_mi, 0, val);
-                    } // end a_mi
-                } // end q_mi
-
-                g_tilde_kmla_slice = linalg::doublet(S_PNO(ii, mi), g_tilde_kmla_slice); // (a_{mi}, 1) -> (a_{ii}, 1)
-
-                for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
-                    for (int e_mi = 0; e_mi < n_pno_[mi]; ++e_mi) {
-                        for (int f_mi = 0; f_mi < n_pno_[mi]; ++f_mi) {
-                                double val = K_maef_dt_[mi]->get(a_ii, e_mi * npno_mi + f_mi) + T_kl_to_mi->get(e_mi, f_mi) * g_tilde_kmla_slice->get(a_ii, 0);
-                                K_maef_dt_[mi]->set(a_ii, e_mi * npno_mi + f_mi, val);
-                        } // end f_mi
-                    } // end e_mi
-                } // end a_ii
-
-            } // end l_mi
         } // end k_mi
     } // end mi
 
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("K''(ma,ef)", "59", "-", time_start);
 
-    outfile->Printf("   Forming K_eimn_dt...");
-
-    time_start = std::time(nullptr);
+    time_start = std::chrono::steady_clock::now();
 
     // Toth Eq. 60: \widetilde{\widetilde{K}}_{e_mn i}^{mn}
 
@@ -376,14 +456,14 @@ void DLPNOCCSD::compute_lambda_intermediates() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int mn = 0; mn < n_lmo_pairs; ++mn) {
         const auto& [m, n] = ij_to_i_j_[mn];
-        int nm = ij_to_ji_[mn];
+        const int nm = ij_to_ji_[mn];
 
         const int naux_mn = lmopair_to_ribfs_[mn].size();
 
-        auto q_vv = QAB_PNO(mn);
-        auto q_ov = QIA_PNO(mn);
-        auto q_vo_t1 = i_Qa_t1_[mn];
-        auto q_oo_t1 = i_Qk_t1_[nm];
+        const auto q_vv = QAB_PNO(mn);
+        const auto q_ov = QIA_PNO(mn);
+        const auto& q_vo_t1 = i_Qa_t1_[mn];
+        const auto& q_oo_t1 = i_Qk_t1_[nm];
 
         // Toth Eq. 60a: +\widetilde{B}^{Q_mn}_{e_mn m}\widetilde{B}^{Q_mn}_{i_mn n}
         K_eimn_dt_[mn] = linalg::doublet(q_vo_t1, q_oo_t1, true, false); // (Q, e) (Q, i) -> (e, i)
@@ -397,16 +477,13 @@ void DLPNOCCSD::compute_lambda_intermediates() {
         } // end q_mn
 
         // Toth Eq. 60c: +T_mn^{e_mn c_mn}\overline{F}_{i_mn c_mn}
-        int mn_idx = (m < n) ? mn : nm;
+        const int mn_idx = (m < n) ? mn : nm;
         K_eimn_dt_[mn]->add(linalg::doublet(T_iajb_[mn], Fkc_bar_[mn_idx], false, true)); // (e, c) (i, c) -> (e, i)
     } // end mn
 
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("K''(ei,mn)", "60", "-", time_start);
 
-    outfile->Printf("   Forming M_kace_bar_...");
-
-    time_start = std::time(nullptr);
+    time_start = std::chrono::steady_clock::now();
 
     // Toth Eq. 61: \overline{M}_{k a_ii}^{c_ki e_ki}
     M_kace_bar_.resize(n_lmo_pairs);
@@ -414,11 +491,10 @@ void DLPNOCCSD::compute_lambda_intermediates() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ki = 0; ki < n_lmo_pairs; ++ki) {
         const auto& [k, i] = ij_to_i_j_[ki];
-        int ii = i_j_to_ij_[i][i];
+        const int ii = i_j_to_ij_[i][i];
 
-        
         M_kace_bar_[ki] = std::make_shared<Matrix>(n_pno_[ki], n_pno_[ki] * n_pno_[ki]);
-        
+
         for (int a_ki = 0; a_ki < n_pno_[ki]; ++a_ki) {
             for (int c_ki = 0; c_ki < n_pno_[ki]; ++c_ki) {
                 for (int e_ki = 0; e_ki < n_pno_[ki]; ++e_ki) {
@@ -433,9 +509,9 @@ void DLPNOCCSD::compute_lambda_intermediates() {
         M_kace_bar_[ki] = linalg::doublet(S_PNO(ii, ki), M_kace_bar_[ki]);
 
         for (const int l : lmopair_to_lmos_[ki]) {
-            int lk = i_j_to_ij_[l][k], ll = i_j_to_ij_[l][l];
+            const int lk = i_j_to_ij_[l][k], ll = i_j_to_ij_[l][l];
 
-            auto L_lk_to_ii_ki = linalg::triplet(S_PNO(ii, lk), L_iajb_[lk], S_PNO(lk, ki));
+            auto L_lk_to_ii_ki = linalg::triplet(S_PNO(lk, ii), L_iajb_[lk], S_PNO(lk, ki), true, false, false);
             auto T_l_ki = linalg::doublet(S_PNO(ki, ll), T_ia_[l]);
 
             for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
@@ -452,12 +528,9 @@ void DLPNOCCSD::compute_lambda_intermediates() {
 
     } // end ki
 
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("M-bar(ka,ce)", "61", "-", time_start);
 
-    outfile->Printf("   Forming M_mkic_bar...");
-
-    time_start = std::time(nullptr);
+    time_start = std::chrono::steady_clock::now();
 
     // Toth Eq. 62: \overline{M}_{mk}^{i c_mk}
     M_mkic_bar_.resize(n_lmo_pairs);
@@ -465,7 +538,7 @@ void DLPNOCCSD::compute_lambda_intermediates() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int mk = 0; mk < n_lmo_pairs; ++mk) {
         const auto& [m, k] = ij_to_i_j_[mk];
-        int mm = i_j_to_ij_[m][m];
+        const int mm = i_j_to_ij_[m][m];
 
         const int nlmo_mk = lmopair_to_lmos_[mk].size();
 
@@ -474,27 +547,24 @@ void DLPNOCCSD::compute_lambda_intermediates() {
         M_mkic_bar_[mk]->subtract(J_ijmb_[mk]);
 
         for (int i_mk = 0; i_mk < nlmo_mk; ++i_mk) {
-            int i = lmopair_to_lmos_[mk][i_mk];
-            int ik = i_j_to_ij_[i][k];
+            const int i = lmopair_to_lmos_[mk][i_mk];
+            const int ik = i_j_to_ij_[i][k];
 
             auto T_m_ik = linalg::doublet(S_PNO(ik, mm), T_ia_[m]); // (f_ik, 1)
 
-            auto temp_m = linalg::triplet(T_m_ik, L_iajb_[ik], S_PNO(ik, mk), true, false, false);
+            const auto M_ic_mk = linalg::triplet(T_m_ik, L_iajb_[ik], S_PNO(ik, mk), true, false, false);
 
             for (int c_mk = 0; c_mk < n_pno_[mk]; ++c_mk) {
-                double val = temp_m->get(0, c_mk) + M_mkic_bar_[mk]->get(i_mk, c_mk);
+                double val = M_ic_mk->get(0, c_mk) + M_mkic_bar_[mk]->get(i_mk, c_mk);
                 M_mkic_bar_[mk]->set(i_mk, c_mk, val);
-                // (*M_mkic_bar_[mk])(i_mk, c_mk) += (*temp_m)(0, c_mk);
+                // (*M_mkic_bar_[mk])(i_mk, c_mk) += (*M_ic_mk)(0, c_mk);
             }
         } // end i_mk
     } // end mk
 
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("M-bar(mk,ic)", "62", "-", time_start);
 
-    outfile->Printf("   Forming J_kmic_bar...");
-
-    time_start = std::time(nullptr);
+    time_start = std::chrono::steady_clock::now();
 
     // Toth Eq. 63: \overline{J}_{km}^{i c_km}
     // \overline{J}_{km}^{ic} = (km | i c_{km}) + \widetilde{T}_{m}^{f_{ki}} (k f_{ki} | i c_{ki})
@@ -504,13 +574,13 @@ void DLPNOCCSD::compute_lambda_intermediates() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int km = 0; km < n_lmo_pairs; ++km) {
         const auto& [k, m] = ij_to_i_j_[km];
-        int mm = i_j_to_ij_[m][m];
+        const int mm = i_j_to_ij_[m][m];
 
         J_kmic_bar_[km] = J_ijmb_[km]->clone();
 
         for (int i_km = 0; i_km < lmopair_to_lmos_[km].size(); ++i_km) {
-            int i = lmopair_to_lmos_[km][i_km];
-            int ki = i_j_to_ij_[k][i];
+            const int i = lmopair_to_lmos_[km][i_km];
+            const int ki = i_j_to_ij_[k][i];
 
             auto T_m_ki = linalg::doublet(S_PNO(ki, mm), T_ia_[m]);
             auto J_kmic_temp = linalg::triplet(T_m_ki, K_iajb_[ki], S_PNO(ki, km), true, false, false); // a column vector of dimension (1, n_pno_[km])
@@ -523,11 +593,9 @@ void DLPNOCCSD::compute_lambda_intermediates() {
         } // end i_km
     } // end km
 
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("J-bar(km,ic)", "63", "-", time_start);
 
-    outfile->Printf("   Forming J_kaec_bar...");
-    time_start = std::time(nullptr);
+    time_start = std::chrono::steady_clock::now();
 
     // Toth Eq. 64: \overline{J}_{k a_ii}^{e_ki c_ki}
     // \overline{J}_{ka_{ii}}^{e_{ki}c_{ki}} = S^{a_{ii}}_{a_{ki}} (ka_{ki}|e_{ki}c_{ki}) -
@@ -537,16 +605,16 @@ void DLPNOCCSD::compute_lambda_intermediates() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ki = 0; ki < n_lmo_pairs; ++ki) {
         const auto& [k, i] = ij_to_i_j_[ki];
-        int ii = i_j_to_ij_[i][i];
+        const int ii = i_j_to_ij_[i][i];
 
         J_kaec_bar_[ki] = linalg::doublet(S_PNO(ii, ki), K_ivvv_[ki]); // (a, e * c)
 
         for (const int l : lmopair_to_lmos_[ki]) {
-            int kl = i_j_to_ij_[k][l], ll = i_j_to_ij_[l][l];
+            const int kl = i_j_to_ij_[k][l], ll = i_j_to_ij_[l][l];
 
             // S_{a_{ii}}^{a_{kl}} (k a_{kl} | l c_{kl}) S_{c_{kl}}^{c_{ki}}
-            auto K_kl_to_ii_ki = linalg::triplet(S_PNO(ii, kl), K_iajb_[kl], S_PNO(kl, ki));
-            auto T_l_ki = linalg::doublet(S_PNO(ki, ll), T_ia_[l]); // \widetilde{T}_{l}^{e_{ki}} (Jiang Eq. 70?)
+            auto K_kl_to_ii_ki = linalg::triplet(S_PNO(kl, ii), K_iajb_[kl], S_PNO(kl, ki), true, false, false);
+            auto T_l_ki = linalg::doublet(S_PNO(ki, ll), T_ia_[l]); // \widetilde{T}_{l}^{e_{ki}} (Jiang Eq. 70)
 
             for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
                 for (int e_ki = 0; e_ki < n_pno_[ki]; ++e_ki) {
@@ -560,10 +628,9 @@ void DLPNOCCSD::compute_lambda_intermediates() {
         } // end l
     } // end for ki
 
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("J-bar(ka,ec)", "64", "-", time_start);
 
-    // Toth Eq. 33. This explicit three-virtual intermediate and its matching
+    // Toth Eq. 65 (previous code label: Eq. 33). This three-virtual intermediate and its matching
     // residual contraction are retained below as documentation but disabled;
     // the active factorized Eq. 68a contraction avoids storing it.
     /*
@@ -588,9 +655,9 @@ void DLPNOCCSD::compute_lambda_intermediates() {
         // TODO: Add tilde to B^{Q}_{fc} term
         for (int q_mn = 0; q_mn < naux_mn; ++q_mn) {
             auto q_vv = qab_mn[q_mn]->clone(); // (npno_mn, npno_mn)
-            auto q_ov = qia_mn[q_mn]->clone(); // (nlmo_mn, npno_mn)
+            const auto& q_ov = qia_mn[q_mn]; // (nlmo_mn, npno_mn)
 
-            // This performs a "T1-dressing" on Qvv, 
+            // This performs a "T1-dressing" on Qvv,
             // B^{Q_{mn}}_{f_{mn}c_{mn}} -= \widetilde{T}_{k_{mn}}^{f_{mn}} B^{Q_{mn}}_{k_{mn}c_{mn}}
             q_vv->subtract(linalg::doublet(T_n_ij_[mn], q_ov, true, false));
 
@@ -599,7 +666,7 @@ void DLPNOCCSD::compute_lambda_intermediates() {
                     for (int f_mn = 0; f_mn < npno_mn; ++f_mn) {
                         for (int c_mn = 0; c_mn < npno_mn; ++c_mn) {
                             double val = 2.0 * q_vv->get(f_mn, c_mn) * q_ov->get(i_mn, a_mn) - q_vv->get(f_mn, a_mn) * q_ov->get(i_mn, c_mn);
-                            F_fcia_temp->set(i_mn * npno_mn + a_mn, f_mn * npno_mn + c_mn, 
+                            F_fcia_temp->set(i_mn * npno_mn + a_mn, f_mn * npno_mn + c_mn,
                                                 F_fcia_temp->get(i_mn * npno_mn + a_mn, f_mn * npno_mn + c_mn) + val);
                         } // end c_mn
                     } // end f_mn
@@ -612,8 +679,8 @@ void DLPNOCCSD::compute_lambda_intermediates() {
 
         // Package it up into F_fcia_hat_[mn][i_mn]
         for (int i_mn = 0; i_mn < nlmo_mn; ++i_mn) {
-            int i = lmopair_to_lmos_[mn][i_mn];
-            int ii = i_j_to_ij_[i][i];
+            const int i = lmopair_to_lmos_[mn][i_mn];
+            const int ii = i_j_to_ij_[i][i];
 
             // This is the slice of F_fcia_temp corresponding to the current i_mn
             F_fcia_hat_[mn][i_mn] = submatrix_rows(*F_fcia_temp, std::vector<int>(1, i_mn)); // (1, a_mn * f_mn * c_mn)
@@ -623,14 +690,13 @@ void DLPNOCCSD::compute_lambda_intermediates() {
     } // end mn
      */
 
-    outfile->Printf("   Forming F_knia_hat...");
-    time_start = std::time(nullptr);
+    time_start = std::chrono::steady_clock::now();
 
-    // Toth Eq. 34a
+    // Toth Eq. 66a (previous code label: Eq. 34a)
     F_knia_hat_.resize(n_lmo_pairs);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int kn = 0; kn < n_lmo_pairs; ++kn) {
-        int nk = ij_to_ji_[kn];
+        const int nk = ij_to_ji_[kn];
 
         const int nlmo_kn = lmopair_to_lmos_[kn].size();
         const int npno_kn = n_pno_[kn];
@@ -642,59 +708,54 @@ void DLPNOCCSD::compute_lambda_intermediates() {
         F_knia_temp->subtract(K_mibj_[nk]); // (i_kn, a_kn)
 
         for (int i_kn = 0; i_kn < nlmo_kn; ++i_kn) {
-            int i = lmopair_to_lmos_[kn][i_kn];
-            int ii = i_j_to_ij_[i][i];
+            const int i = lmopair_to_lmos_[kn][i_kn];
+            const int ii = i_j_to_ij_[i][i];
 
             F_knia_hat_[kn][i_kn] = submatrix_rows(*F_knia_temp, std::vector<int>(1, i_kn)); // (1, a_kn)
             F_knia_hat_[kn][i_kn]->reshape(npno_kn, 1); // (a_kn, 1)
-            F_knia_hat_[kn][i_kn] = linalg::doublet(S_PNO(ii, kn), F_knia_hat_[kn][i_kn]); // (a_ii, 1)
+            F_knia_hat_[kn][i_kn] = linalg::doublet(S_PNO(kn, ii), F_knia_hat_[kn][i_kn], true, false); // (a_ii, 1)
         } // end i_kn
     } // end kn
 
-    // Toth Eq. 34b
+    // Toth Eq. 66b (previous code label: Eq. 34b). Sum Q before projecting a_nn to a_ii.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int n = 0; n < naocc; ++n) {
-        int nn = i_j_to_ij_[n][n];
+        const int nn = i_j_to_ij_[n][n];
 
         const int naux_nn = lmopair_to_ribfs_[nn].size(); // Number of auxiliary functions in domain of nn
         const int nlmo_nn = lmopair_to_lmos_[nn].size(); // Number of LMOs in domain of pair nn
         const int npno_nn = n_pno_[nn];
 
-        auto qov_nn = QIA_PNO(nn); // naux_nn * (nlmo_nn, npno_nn)
-
+        const auto qov_nn = QIA_PNO(nn); // naux_nn * (nlmo_nn, npno_nn)
+        auto B_Qk = std::make_shared<Matrix>(naux_nn, nlmo_nn);
         for (int q_nn = 0; q_nn < naux_nn; ++q_nn) {
-            auto qov = qov_nn[q_nn]->clone(); // (nlmo_nn, npno_nn)
-            auto qov_contracted = linalg::doublet(qov, T_ia_[n], false, false); // (nlmo_nn, npno_nn) * (npno_nn, 1) -> (nlmo_nn, 1)
+            const auto B_k = linalg::doublet(qov_nn[q_nn], T_ia_[n]); // (k, c) (c, 1) -> (k, 1)
+            for (int k_nn = 0; k_nn < nlmo_nn; ++k_nn) (*B_Qk)(q_nn, k_nn) = (*B_k)(k_nn, 0);
+        }
 
-            for (int k_nn = 0; k_nn < nlmo_nn; ++k_nn) {
-                int k = lmopair_to_lmos_[nn][k_nn];
-                int kn = i_j_to_ij_[k][n];
+        for (int k_nn = 0; k_nn < nlmo_nn; ++k_nn) {
+            const int k = lmopair_to_lmos_[nn][k_nn], kn = i_j_to_ij_[k][n];
+            auto F_knia = std::make_shared<Matrix>(nlmo_nn, npno_nn);
+            for (int q_nn = 0; q_nn < naux_nn; ++q_nn) {
+                const auto& B_ia = qov_nn[q_nn];
+                F_knia->axpy(2.0 * (*B_Qk)(q_nn, k_nn), B_ia);
                 for (int i_nn = 0; i_nn < nlmo_nn; ++i_nn) {
-                    int i = lmopair_to_lmos_[nn][i_nn];
-                    int ii = i_j_to_ij_[i][i];
-                    int i_kn = lmopair_to_lmos_dense_[kn][i]; // Index of i in the domain of kn
-                    if (i_kn == -1) continue; // If i is not in the domain of kn, skip
-
-                    auto F_knia_temp = std::make_shared<Matrix>("F_knia_temp", npno_nn, 1);
-
-                    for (int a_nn = 0; a_nn < npno_nn; ++a_nn) {
-                        double val = 2.0 * qov_contracted->get(k_nn, 0) * qov->get(i_nn, a_nn) - 
-                            qov_contracted->get(i_nn, 0) * qov->get(k_nn, a_nn);
-                        F_knia_temp->set(a_nn, 0, F_knia_temp->get(a_nn, 0) + val);
-                    }
-
-                    F_knia_hat_[kn][i_kn]->add(linalg::doublet(S_PNO(ii, nn), F_knia_temp)); // (a_ii, 1)
-                } // end i_nn
-            } // end k_nn
-        } // q_nn
-
+                    for (int a_nn = 0; a_nn < npno_nn; ++a_nn)
+                        (*F_knia)(i_nn, a_nn) -= (*B_Qk)(q_nn, i_nn) * (*B_ia)(k_nn, a_nn);
+                }
+            }
+            for (int i_kn = 0; i_kn < lmopair_to_lmos_[kn].size(); ++i_kn) {
+                const int i = lmopair_to_lmos_[kn][i_kn], ii = i_j_to_ij_[i][i];
+                const int i_nn = lmopair_to_lmos_dense_[nn][i];
+                const auto F_kni = submatrix_rows(*F_knia, {i_nn});
+                F_knia_hat_[kn][i_kn]->add(linalg::doublet(S_PNO(ii, nn), F_kni, false, true));
+            }
+        } // end k_nn
     } // end n
 
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("F-hat(kn,ia)", "66", "-", time_start);
 
-    outfile->Printf("   Forming L_ieab_bar_ and K_ijmb_bar_...");
-    time_start = std::time(nullptr);
+    time_start = std::chrono::steady_clock::now();
 
     L_ieab_bar_.resize(n_lmo_pairs);
     K_ijmb_bar_.resize(n_lmo_pairs);
@@ -702,7 +763,7 @@ void DLPNOCCSD::compute_lambda_intermediates() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        int jj = i_j_to_ij_[j][j];
+        const int jj = i_j_to_ij_[j][j];
 
         const int npno_ij = n_pno_[ij];
 
@@ -723,11 +784,11 @@ void DLPNOCCSD::compute_lambda_intermediates() {
         L_ieab_bar_[ij] = linalg::doublet(S_PNO(jj, ij), L_ieab_bar_[ij]); // (e_ij, a_ij * b_ij) -> (e_jj, a_ij * b_ij)
 
         for (const int l : lmopair_to_lmos_[ij]) {
-            int il = i_j_to_ij_[i][l], ll = i_j_to_ij_[l][l];
+            const int il = i_j_to_ij_[i][l], ll = i_j_to_ij_[l][l];
 
             auto T_l_j = linalg::doublet(S_PNO(jj, ll), T_ia_[l]); // (e_ll, 1) -> (e_jj, 1)
             auto L_il_to_ij = linalg::triplet(S_PNO(ij, il), L_iajb_[il], S_PNO(il, ij)); // (a_ij, b_ij)
-            
+
             for (int e_jj = 0; e_jj < n_pno_[jj]; ++e_jj) {
                 for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
                     for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
@@ -744,267 +805,86 @@ void DLPNOCCSD::compute_lambda_intermediates() {
         K_ijmb_bar_[ij]->add(linalg::doublet(T_n_ij_[ij], K_iajb_[ij])); // (m, e) (e, b) -> (m, b)
     } // end ij
 
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("L-bar(ie,ab), K-bar(ij,mb)", "73, 74", "-", time_start);
 
-    outfile->Printf("   Forming delta_imae_tilde ...");
-    time_start = std::time(nullptr);
+    time_start = std::chrono::steady_clock::now();
 
     // Toth Eq. 57: \widetilde{\delta}_{im}^{a_ii e_mm}. The following
     // contractions form its integral, singles-dressed, and doubles-dressed terms.
     delta_imae_tilde_.resize(n_lmo_pairs);
 
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int im = 0; im < n_lmo_pairs; ++im) {
-        const auto& [i, m] = ij_to_i_j_[im];
-        int ii = i_j_to_ij_[i][i], mm = i_j_to_ij_[m][m];
-        int i_mm = lmopair_to_lmos_dense_[mm][i]; // Index of LMO (occupied) i in the domain of mm
+    for (int m = 0; m < naocc; ++m) {
+        const int mm = i_j_to_ij_[m][m];
+        const int npno_mm = n_pno_[mm], nlmo_mm = lmopair_to_lmos_[mm].size();
 
-
-        // The relavent density-fitted two-electron integrals needed
-        auto Qov = QIA_PNO(mm); // (Q_{mm} | i_{mm} a_{mm})
-        auto Qvv = QAB_PNO(mm); // (Q_{mm} | a_{mm} e_{mm})
-        auto Qme = i_Qa_ij_[mm]; // \tilde(Q_{mm} | m e_{mm})
-        auto Qmi = i_Qk_ij_[mm]; // \tilde(Q_{mm} | m i_{mm})
+        // Read the density-fitted integrals once for all i in the domain of mm.
+        const auto Qov = QIA_PNO(mm); // (Q_{mm} | i_{mm} a_{mm})
+        const auto Qvv = QAB_PNO(mm); // (Q_{mm} | a_{mm} e_{mm})
+        auto Qme = i_Qa_ij_[mm]->clone(); // (Q_{mm} | m e_{mm})
+        auto Qmi = i_Qk_ij_[mm]->clone(); // (Q_{mm} | m i_{mm})
 
         // Toth Eq. 57, bare-integral contribution:
         // S(a_ii, a_mm) M_im^{a_mm e_mm}.
-        
-        auto M_imae_tilde = std::make_shared<Matrix>(n_pno_[mm], n_pno_[mm]);
-        M_imae_tilde->zero();
-        
         // M_{im}^{a_{mm}e_{mm}} = 2(ia_{mm}|me_{mm}) - (im|a_{mm}e_{mm})
-        for (int q_mm = 0; q_mm < lmopair_to_ribfs_[mm].size(); ++q_mm) {
-            for (int a_mm = 0; a_mm < n_pno_[mm]; ++a_mm) {
-                for (int e_mm = 0; e_mm < n_pno_[mm]; ++e_mm) {
-                    double val = 2.0 * Qov[q_mm]->get(i_mm, a_mm) * Qme->get(q_mm, e_mm)
-                                    - Qmi->get(q_mm, i_mm) * Qvv[q_mm]->get(a_mm, e_mm);
-                    M_imae_tilde->set(a_mm, e_mm, M_imae_tilde->get(a_mm, e_mm) + val);
-                } // end e_mm
-            } // end a_mm
-        } // end q_mm
-
-        M_imae_tilde = linalg::doublet(S_PNO(ii, mm), M_imae_tilde);
-
         // Toth Eq. 57, first singles-dressed contribution:
         // S(a_ii, a_mm) M_{i f_mm}^{a_mm e_mm} T_m^{f_mm}.
-
         // M_{if_{mm}}^{a_{mm}e_{mm}} = 2 (ia_{mm} | f_{mm} e_{mm}) - (if_{mm} | a_{mm} e_{mm}) (24c)
-        auto M_ifae = std::make_shared<Matrix>(n_pno_[mm], n_pno_[mm] * n_pno_[mm]);
-
-        for (int q_mm = 0; q_mm < lmopair_to_ribfs_[mm].size(); ++q_mm) {
-            for (int f_mm = 0; f_mm < n_pno_[mm]; ++f_mm) {
-                for (int a_mm = 0; a_mm < n_pno_[mm]; ++a_mm) {
-                    for (int e_mm = 0; e_mm < n_pno_[mm]; ++e_mm) {
-                        double val = 2.0 * Qov[q_mm]->get(i_mm, a_mm) * Qvv[q_mm]->get(f_mm, e_mm)
-                                        - Qov[q_mm]->get(i_mm, f_mm) * Qvv[q_mm]->get(a_mm, e_mm);
-                        M_ifae->set(f_mm, a_mm * n_pno_[mm] + e_mm, M_ifae->get(f_mm, a_mm * n_pno_[mm] + e_mm) + val);
-                    } // end e_mm
-                } // end a_mm
-            } // end f_mm
-        } // end q_mm
-        M_ifae = linalg::doublet(T_ia_[m], M_ifae, true, false); // (f_mm, 1) x (f_mm, a_mm * e_mm) -> (1, a_mm * e_mm) 
-        M_ifae->reshape(n_pno_[mm], n_pno_[mm]); // (1, a_mm * e_mm) -> (a_mm, e_mm)
-        M_imae_tilde->add(linalg::doublet(S_PNO(ii, mm), M_ifae)); // (a_ii, a_mm) x (a_mm, e_mm) -> (a_ii, e_mm)
-
-        // Toth Eq. 57, bilinear-singles contribution:
-        // -\widetilde{T}_k^{e_mm} L_{ik}^{a_mm f_mm} S^{a_mm}_{a_ii} T_m^{f_mm}.
-
-        // L_{ik}^{a_{mm}f_{mm}} = 2(ia_{mm} | kf_{mm})  - (if_{mm} | ka_{mm})
-        for (const int k : lmopair_to_lmos_[im]) {
-            int k_mm = lmopair_to_lmos_dense_[mm][k];
-
-            // \widetilde{T}^{e_{mm}}_k
-            auto T_k_m = submatrix_rows(*T_n_ij_[mm], std::vector<int>(1, k_mm)); // (1, e_mm)
-
-            auto L_ikaf = std::make_shared<Matrix>(n_pno_[mm], n_pno_[mm]);
-            L_ikaf->zero();
-
-            for (int q_mm = 0; q_mm < lmopair_to_ribfs_[mm].size(); ++q_mm) {
-                for (int a_mm = 0; a_mm < n_pno_[mm]; ++a_mm) {
-                    for (int f_mm = 0; f_mm < n_pno_[mm]; ++f_mm) {
-                        double val = 2.0 * Qov[q_mm]->get(i_mm, a_mm) * Qov[q_mm]->get(k_mm, f_mm)
-                            - Qov[q_mm]->get(i_mm, f_mm) * Qov[q_mm]->get(k_mm, a_mm);
-                        
-                        L_ikaf->set(a_mm, f_mm, L_ikaf->get(a_mm, f_mm) + val);
-                    } // end f_mm
-                } // end a_mm
-            } // end q_mm
-
-            // S_{a_{ii}}^{a_{mm}} L^{a_{mm}f_{mm}}_{ik}  T^{f_{mm}}_m
-            L_ikaf = linalg::triplet(S_PNO(ii, mm), L_ikaf, T_ia_[m]); // (a_ii, a_mm) x (a_mm, f_mm) x (f_mm, 1) -> (a_ii, 1)
-
-            for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
-                for (int e_mm = 0; e_mm < n_pno_[mm]; ++e_mm) {
-                    double val = L_ikaf->get(a_ii, 0) * T_k_m->get(0, e_mm);
-                    M_imae_tilde->set(a_ii, e_mm, M_imae_tilde->get(a_ii, e_mm) - val);
-                } // end e_mm
-            } // end a_ii
-        } // end k
-
-        // Toth Eq. 57, doubles-dressed contribution:
-        // S^{a_ii}_{a_ik} L_{ik}^{a_ik c_ik} S^{c_ik}_{c_km}
-        // U_{km}^{c_km e_km} S^{e_km}_{e_mm}.
-
-        // Compute delta_imae_tilde
-        delta_imae_tilde_[im] = M_imae_tilde->clone();
-
-        for (const int k : lmopair_to_lmos_[im]) {
-            int ik = i_j_to_ij_[i][k], km = i_j_to_ij_[k][m];
-            
-            auto delta_imae_tilde_temp = linalg::triplet(L_iajb_[ik], S_PNO(ik, km), Tt_iajb_[km]);
-            delta_imae_tilde_[im]->add(linalg::triplet(S_PNO(ii, ik), delta_imae_tilde_temp, S_PNO(km, mm)));
+        // (f_mm, 1) x (f_mm, a_mm * e_mm) -> (1, a_mm * e_mm) -> (a_mm, e_mm)
+        // Contract f_mm first, avoiding the three-virtual M_ifae intermediate.
+        // The resulting \tilde(Q_{mm} | m e_{mm}) and \tilde(Q_{mm} | m i_{mm})
+        // dress only the occupied m index.
+        for (int q_mm = 0; q_mm < Qov.size(); ++q_mm) {
+            const auto Qfe_T = linalg::doublet(Qvv[q_mm], T_ia_[m], true, false);
+            const auto Qif_T = linalg::doublet(Qov[q_mm], T_ia_[m]);
+            for (int e_mm = 0; e_mm < npno_mm; ++e_mm) (*Qme)(q_mm, e_mm) += (*Qfe_T)(e_mm, 0);
+            for (int i_mm = 0; i_mm < nlmo_mm; ++i_mm) (*Qmi)(q_mm, i_mm) += (*Qif_T)(i_mm, 0);
         }
-        
-    } // end im
 
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int mk = 0; mk < n_lmo_pairs; ++mk) {
-        const auto& [m, k] = ij_to_i_j_[mk];
-        int mm = i_j_to_ij_[m][m], kk = i_j_to_ij_[k][k];
-        const int nlmo_mk = lmopair_to_lmos_[mk].size();
+        for (int i_mm = 0; i_mm < nlmo_mm; ++i_mm) {
+            const int i = lmopair_to_lmos_[mm][i_mm];
+            const int im = i_j_to_ij_[i][m], ii = i_j_to_ij_[i][i];
+            auto M_imae = std::make_shared<Matrix>(npno_mm, npno_mm);
+            for (int q_mm = 0; q_mm < Qov.size(); ++q_mm) {
+                M_imae->axpy(-(*Qmi)(q_mm, i_mm), Qvv[q_mm]);
+                for (int a_mm = 0; a_mm < npno_mm; ++a_mm) {
+                    const double B_ia = (*Qov[q_mm])(i_mm, a_mm);
+                    for (int e_mm = 0; e_mm < npno_mm; ++e_mm)
+                        (*M_imae)(a_mm, e_mm) += 2.0 * B_ia * (*Qme)(q_mm, e_mm);
+                }
+            }
+            auto& delta_im = delta_imae_tilde_[im];
+            delta_im = linalg::doublet(S_PNO(ii, mm), M_imae);
 
-        // Toth Eq. 57, second singles-dressed contribution:
-        // -\widetilde{T}_k^{e_mm} N_{mk}^{i a_mk} S(a_mk, a_ii).
+            for (const int k : lmopair_to_lmos_[im]) {
+                const int ik = i_j_to_ij_[i][k], km = i_j_to_ij_[k][m];
+                const int k_mm = lmopair_to_lmos_dense_[mm][k], i_km = lmopair_to_lmos_dense_[km][i];
 
-        // T_k_m = \widetilde{T}_{k}^{e_{mm}}
-        auto T_k_m = linalg::doublet(S_PNO(mm, kk), T_ia_[k]); // (e_{mm}, 1)
+                // Toth Eq. 57, second singles-dressed contribution:
+                // -\widetilde{T}_k^{e_mm} N_{mk}^{i a_mk} S(a_mk, a_ii).
+                // N_{mk}^{ia_{mk}} = 2 (mk | ia_{mk}) - (mi | ka_{mk})
+                // Toth Eq. 57, bilinear-singles contribution:
+                // -\widetilde{T}_k^{e_mm} L_{ik}^{a_mm f_mm} S^{a_mm}_{a_ii} T_m^{f_mm}.
+                // L_{ik}^{a_{mm}f_{mm}} = 2(ia_{mm} | kf_{mm}) - (if_{mm} | ka_{mm})
+                // S_{a_{ii}}^{a_{mm}} L^{a_{mm}f_{mm}}_{ik} T^{f_{mm}}_m is the second term of Eq. 66.
+                // Both terms are -F-hat(km,ia) T_k_m by Eq. 66, with
+                // T_k_m = \widetilde{T}_{k}^{e_{mm}} and J_mk = J_km.
+                const auto& F_kmi = F_knia_hat_[km][i_km];
+                for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
+                    for (int e_mm = 0; e_mm < npno_mm; ++e_mm)
+                        (*delta_im)(a_ii, e_mm) -= (*F_kmi)(a_ii, 0) * (*T_n_ij_[mm])(k_mm, e_mm);
+                }
 
-        auto N_mkia = J_ijmb_[mk]->clone(); // (i_{mk}, a_{mk})
-        N_mkia->scale(2.0);
-        N_mkia->subtract(K_mibj_[mk]); // (i_{mk}, a_{mk})
-
-        // N_{mk}^{ia_{mk}} = 2 (mk | ia_{mk}) - (mi | ka_{mk})
-        for (int i_mk = 0; i_mk < nlmo_mk; ++i_mk) {
-            int i = lmopair_to_lmos_[mk][i_mk];
-            int ii = i_j_to_ij_[i][i], im = i_j_to_ij_[i][m];
-            
-            auto N_mkia_slice = submatrix_rows(*N_mkia, std::vector<int>(1, i_mk))->transpose();
-            N_mkia_slice = linalg::doublet(S_PNO(ii, mk), N_mkia_slice);
-
-            for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
-                for (int e_mm = 0; e_mm < n_pno_[mm]; ++e_mm) {
-#pragma omp atomic
-                    (*delta_imae_tilde_[im])(a_ii, e_mm) -= N_mkia_slice->get(a_ii, 0) * T_k_m->get(e_mm, 0);
-                } // end e_mm
-            } // end a_ii
-        } // end k_im
-    }
-
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
-
-    outfile->Printf("   Forming F_vv_double_tilde...");
-    time_start = std::time(nullptr);
-
-    // Reuse the right-hand doubly transformed virtual Fock matrix (Jiang Eq. 85).
-    F_vv_double_tilde_.resize(n_lmo_pairs);
-
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        const auto& [i, j] = ij_to_i_j_[ij];
-
-        if (i > j) continue; // Only compute for upper triangle pairs, since F_vv_double_tilde_[ij] = F_vv_double_tilde_[ji]
-
-
-        F_vv_double_tilde_[ij] = Fab_[ij]->clone();
-
-        for (const int k : lmopair_to_lmos_[ij]) {
-    
-            for (const int l : lmopair_to_lmos_[ij]) {
-                int kl = i_j_to_ij_[k][l];
-                if (kl == -1) continue;
-
-                auto F_vv_double_tilde_temp = linalg::doublet(Tt_iajb_[kl], K_iajb_[kl], false, true);
-                F_vv_double_tilde_[ij]->subtract(linalg::triplet(S_PNO(ij, kl), F_vv_double_tilde_temp, S_PNO(kl, ij)));
-
-            } // end l
-        } // end k
-    } // end ij
-
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
-
-    outfile->Printf("   Forming F_im_double_tilde...");
-    time_start = std::time(nullptr);
-    
-    // Reuse the right-hand doubly transformed occupied Fock matrix (Jiang Eq. 86).
-    F_im_double_tilde_ = Fkj_->clone();
-
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int im = 0; im < n_lmo_pairs; ++im) {
-        const auto& [i, m] = ij_to_i_j_[im];
-
-        
-        for (const int l : lmopair_to_lmos_[im]) {
-            int li = i_j_to_ij_[l][i], lm = i_j_to_ij_[l][m];
-
-            auto U_lm_to_li = linalg::triplet(S_PNO(li, lm), Tt_iajb_[lm], S_PNO(li, lm), false, false, true);
-            double val = F_im_double_tilde_->get(i, m) + U_lm_to_li->vector_dot(K_iajb_[li]);
-            F_im_double_tilde_->set(i, m, val);
-        } // end l
-    } // end im
-
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
-
-    outfile->Printf("   Forming gamma_double_tilde and delta_double_tilde...");
-    time_start = std::time(nullptr);
-
-    // Higher-order doubles-residual intermediates (Toth Eqs. 103 and 105).
-    gamma_double_tilde_.resize(n_lmo_pairs);
-    delta_double_tilde_.resize(n_lmo_pairs);
-
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        const auto& [i, j] = ij_to_i_j_[ij];
-
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
-
-        gamma_double_tilde_[ij].resize(nlmo_ij);
-        delta_double_tilde_[ij].resize(nlmo_ij);
-
-        for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
-            int n = lmopair_to_lmos_[ij][n_ij];
-            int jn = i_j_to_ij_[j][n];
-
-            gamma_double_tilde_[ij][n_ij] = std::make_shared<Matrix>(n_pno_[jn], n_pno_[ij]);
-            gamma_double_tilde_[ij][n_ij]->zero();
-
-            for (const int k : lmopair_to_lmos_[ij]) {
-                int kn = i_j_to_ij_[k][n], ik = i_j_to_ij_[i][k];
-                if (kn == -1) continue;
-
-                auto T_kn = linalg::triplet(S_PNO(jn, kn), T_iajb_[kn], S_PNO(kn, ik));
-                auto K_ik = linalg::doublet(K_iajb_[ik], S_PNO(ik, ij));
-
-                gamma_double_tilde_[ij][n_ij]->add(linalg::doublet(T_kn, K_ik));
-                
+                // Toth Eq. 57, doubles-dressed contribution:
+                // S^{a_ii}_{a_ik} L_{ik}^{a_ik c_ik} S^{c_ik}_{c_km}
+                // U_{km}^{c_km e_km} S^{e_km}_{e_mm}.
+                const auto L_U = linalg::triplet(L_iajb_[ik], S_PNO(ik, km), Tt_iajb_[km]);
+                delta_im->add(linalg::triplet(S_PNO(ii, ik), L_U, S_PNO(km, mm)));
             } // end k
+        } // end i_mm
+    } // end m
 
-        } // end n_ij
-
-        for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
-            int n = lmopair_to_lmos_[ij][n_ij];
-            int ni = i_j_to_ij_[n][i];
-
-            delta_double_tilde_[ij][n_ij] = std::make_shared<Matrix>(n_pno_[ni], n_pno_[ij]);
-            delta_double_tilde_[ij][n_ij]->zero();
-            
-            for (const int k : lmopair_to_lmos_[ij]) {
-                int nk = i_j_to_ij_[n][k], kj = i_j_to_ij_[k][j];
-                if (nk == -1) continue;
-
-                auto U_nk = linalg::triplet(S_PNO(ni, nk), Tt_iajb_[nk], S_PNO(nk, kj));
-                auto L_kj = linalg::doublet(L_iajb_[kj], S_PNO(kj, ij));
-
-                delta_double_tilde_[ij][n_ij]->add(linalg::doublet(U_nk, L_kj));
-            } // end k
-        }
-    } // end ij
-
-    time_stop = std::time(nullptr);
-    outfile->Printf("   %3d seconds\n\n", (int) time_stop - (int) time_start);
+    print_lambda_intermediate("delta-tilde(im,ae)", "57", "-", time_start);
 }
 
 void DLPNOCCSD::compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::vector<SharedMatrix>> &L_ia_buffer) {
@@ -1018,17 +898,9 @@ void DLPNOCCSD::compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::v
     const int naocc = nalpha_ - nfrzc();
     const int n_lmo_pairs = ij_to_i_j_.size();
 
-    // Thread and OMP Parallel Info
-    int nthreads = 1;
-#ifdef _OPENMP
-    nthreads = Process::environment.get_n_threads();
-#endif
-
     // Zero out buffers
-    for (int thread = 0; thread < nthreads; ++thread) {
-        for (int i = 0; i < naocc; ++i) {
-            L_ia_buffer[thread][i]->zero();
-        }
+    for (const auto& buffer : L_ia_buffer) {
+        for (const auto& L_i : buffer) L_i->zero();
     }
 
     // Fkc already contains the bare f_ia and the contraction of L_ik with T_k (Jiang Eq. 95).
@@ -1037,9 +909,9 @@ void DLPNOCCSD::compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::v
     // \lambda_i^{e_ii}\widetilde{\widetilde{F}}_{e_ii a_ii} (Toth Eq. 58c)
 #pragma omp parallel for schedule(dynamic, 1)
     for (int i = 0; i < naocc; ++i) {
-        int ii = i_j_to_ij_[i][i];
+        const int ii = i_j_to_ij_[i][i];
 
-        L_ia[i] = Fkc_[ii]->clone();
+        L_ia[i]->copy(Fkc_[ii]);
         L_ia[i]->scale(2.0);
         L_ia[i]->add(linalg::doublet(F_vv_double_tilde_[ii], lambda_ia_[i], true, false)); // (e, a) x (e, 1) -> (a, 1)
     } // end for
@@ -1047,7 +919,7 @@ void DLPNOCCSD::compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::v
 #pragma omp parallel for schedule(dynamic, 1)
     for (int im = 0; im < n_lmo_pairs; ++im) {
         const auto& [i, m] = ij_to_i_j_[im];
-        int ii = i_j_to_ij_[i][i], mm = i_j_to_ij_[m][m], mi = i_j_to_ij_[m][i];
+        const int ii = i_j_to_ij_[i][i], mm = i_j_to_ij_[m][m], mi = i_j_to_ij_[m][i];
 
         int thread = 0;
 #ifdef _OPENMP
@@ -1061,14 +933,14 @@ void DLPNOCCSD::compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::v
         auto lambda_m_to_i = linalg::doublet(S_PNO(ii, mm), lambda_ia_[m]);
         lambda_m_to_i->scale(F_im_double_tilde_->get(i, m));
         L_ia_buffer[thread][i]->subtract(lambda_m_to_i);
-        
+
         // l_i^{a_ii} += \widetilde{\widetilde{K}}_{m a_ii}^{e_mi f_mi}
         //                  \widetilde{\lambda}_{mi}^{e_mi f_mi} (Toth Eq. 67a)
         auto lambda_mi_slice = lambda_iajb_[mi]->clone();
         lambda_mi_slice->reshape(n_pno_[mi] * n_pno_[mi], 1);
         L_ia_buffer[thread][i]->add(linalg::doublet(K_maef_dt_[mi], lambda_mi_slice)); // (a_{ii}, e_{mi} * f_{mi}) (e_{mi} * f_{mi}, 1)
     } // end im
-    
+
 #pragma omp parallel for schedule(dynamic, 1)
     for (int mn = 0; mn < n_lmo_pairs; ++mn) {
         const auto& [m, n] = ij_to_i_j_[mn];
@@ -1078,61 +950,53 @@ void DLPNOCCSD::compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::v
         thread = omp_get_thread_num();
 #endif
 
-	    int naux_mn = lmopair_to_ribfs_[mn].size();
+	    const int naux_mn = lmopair_to_ribfs_[mn].size();
 
         auto qia_mn = QIA_PNO(mn); // naux_mn * (nlmo_mn, npno_mn)
         auto qab_mn = QAB_PNO(mn); // naux_mn * (npno_mn, npno_mn)
 
         // l_i^{a_ii} -= \widetilde{\widetilde{K}}_{e_mn i}^{mn}
         //                  \widetilde{\lambda}_{mn}^{e_mn a_mn}S_{a_mn}^{a_ii} (Toth Eq. 67b)
-        auto L1_temp = linalg::doublet(K_eimn_dt_[mn], lambda_iajb_[mn], true, false); // (e_{mn}, i_{mn}) x (e_{mn}, a_{mn}) -> (i_{mn}, a_{mn})
-
-        for (int i_mn = 0; i_mn < lmopair_to_lmos_[mn].size(); ++i_mn) {
-            int i = lmopair_to_lmos_[mn][i_mn];
-            int ii = i_j_to_ij_[i][i];
-            auto L1_temp_slice = submatrix_rows(*L1_temp, std::vector<int>(1, i_mn));
-            L_ia_buffer[thread][i]->subtract(linalg::doublet(S_PNO(ii, mn), L1_temp_slice, false, true)); // (a_{ii}, a_{mn}) x (1, a_{mn}) -> (a_{ii}, 1)
-        }
+        auto L_ia_mn = linalg::doublet(K_eimn_dt_[mn], lambda_iajb_[mn], true, false); // (e, i) (e, a) -> (i, a)
+        L_ia_mn->scale(-1.0);
 
         // rho^VV contribution to l_i^{a_ii} (Toth Eq. 68a).
         for (int q_mn = 0; q_mn < naux_mn; ++q_mn) {
             auto q_vv = qab_mn[q_mn]->clone(); // (npno_mn, npno_mn)
-            auto q_ov = qia_mn[q_mn]->clone(); // (nlmo_mn, npno_mn)
+            const auto& q_ov = qia_mn[q_mn]; // (nlmo_mn, npno_mn)
 
-            // This performs a "T1-dressing" on Qvv, 
+            // This performs a "T1-dressing" on Qvv,
             // B^{Q_{mn}}_{f_{mn}c_{mn}} -= \widetilde{T}_{k_{mn}}^{f_{mn}} B^{Q_{mn}}_{k_{mn}c_{mn}}
             q_vv->subtract(linalg::doublet(T_n_ij_[mn], q_ov, true, false));
 
-            auto Gvv_temp = q_ov->clone();
-            Gvv_temp->scale(2.0 * rho_vv_[mn]->vector_dot(q_vv));
-            Gvv_temp->subtract(linalg::triplet(q_ov, rho_vv_[mn], q_vv, false, true, false)); // (i, c) (f, c) (f, a) -> (i, a)
-
-            for (int i_mn = 0; i_mn < lmopair_to_lmos_[mn].size(); ++i_mn) {
-                int i = lmopair_to_lmos_[mn][i_mn];
-                int ii = i_j_to_ij_[i][i];
-
-                auto Gvv_slice = submatrix_rows(*Gvv_temp, std::vector<int>(1, i_mn)); // (1, a)
-                L_ia_buffer[thread][i]->add(linalg::doublet(S_PNO(ii, mn), Gvv_slice, false, true));
-            } // end i_mn
+            L_ia_mn->axpy(2.0 * rho_vv_[mn]->vector_dot(q_vv), q_ov);
+            L_ia_mn->subtract(linalg::triplet(q_ov, rho_vv_[mn], q_vv, false, true, false)); // (i, c) (f, c) (f, a) -> (i, a)
         } // end q_mn
 
         // -rho^OO_nm \hat{F}_{mn}^{i a_ii} contribution (Toth Eq. 68b).
         for (int i_mn = 0; i_mn < lmopair_to_lmos_[mn].size(); ++i_mn) {
-            int i = lmopair_to_lmos_[mn][i_mn];
+            const int i = lmopair_to_lmos_[mn][i_mn];
 
             /*
             auto Gvv_temp = linalg::doublet(F_fcia_hat_[mn][i_mn], Gvv_slice, false, false); // (a_ii, f_mn * c_mn) (f_mn * c_mn, 1) -> (a_ii, 1)
             L_ia_buffer[thread][i]->add(Gvv_temp);
             */
 
-            auto F_mnia_slice = F_knia_hat_[mn][i_mn]->clone(); // (a_ii, 1)
-            F_mnia_slice->scale(rho_oo_->get(n, m)); // Needs to be (n, m) not mn
-            L_ia_buffer[thread][i]->subtract(F_mnia_slice);
+            // S(ii,mn) = S(mn,ii)^T. The latter is stored even in semi-direct mode.
+            const int ii = i_j_to_ij_[i][i];
+            const auto L_i_mn = submatrix_rows(*L_ia_mn, {i_mn});
+            L_ia_buffer[thread][i]->add(linalg::doublet(S_PNO(mn, ii), L_i_mn, true, true));
+            L_ia_buffer[thread][i]->axpy(-rho_oo_->get(n, m), F_knia_hat_[mn][i_mn]); // Needs to be (n, m) not mn
         }
     } // end mn
 
     /* \textcolor{blue}{\begin{equation}
         l^{a_{ii}}_{i} \mathrel{+}= [S^{a_{ii}}_{a_{km}}S^{a_{km}}_{a_{mn}}\overline{\lambda}^{a_{mn}f_{mn}}_{mn}S^{f_{kn}}_{f_{mn}}]T^{f_{kn}c_{kn}}_{kn}S^{c_{km}}_{c_{kn}}\overline{J}^{ic_{km}}_{km} (Toth Eq. 69)
+        \end{equation}}
+    */
+    /*
+        \textcolor{blue}{\begin{equation}
+            l^{a_{ii}}_i \mathrel{-}= \frac{1}{2}[S^{a_{ii}}_{a_{mk}}(S^{a_{mk}}_{a_{mn}}\widetilde{\lambda}^{a_{mn}f_{mn}}_{mn}S^{f_{mn}}_{f_{nk}})]u^{f_{nk}c_{nk}}_{nk}S^{c_{nk}}_{c_{mk}}\overline{M}^{ic_{mk}}_{mk} (Toth Eq. 72)
         \end{equation}}
     */
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1144,27 +1008,43 @@ void DLPNOCCSD::compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::v
         thread = omp_get_thread_num();
 #endif
 
+        // i belongs to the domain of mk and hence mm, but need not belong to mn.
+        // Sum over k before projecting the common free index a_mn to a_ii.
+        const int mm = i_j_to_ij_[m][m];
+        auto L_ia_mn = std::make_shared<Matrix>(lmopair_to_lmos_[mm].size(), n_pno_[mn]);
         for (const int k : lmopair_to_lmos_[mn]) {
-            int km = i_j_to_ij_[k][m], kn = i_j_to_ij_[k][n];
-            auto gus = linalg::doublet(lambda_iajb_bar_[mn], S_PNO(mn, kn));
-            auto L1_temp = linalg::triplet(gus, T_iajb_[kn], S_PNO(kn, km));
+            const int km = i_j_to_ij_[k][m], kn = i_j_to_ij_[k][n];
+            const int mk = ij_to_ji_[km], nk = ij_to_ji_[kn];
+            const auto lambda_bar_mn_kn = linalg::doublet(lambda_iajb_bar_[mn], S_PNO(mn, kn));
+            const auto lambda_T = linalg::triplet(lambda_bar_mn_kn, T_iajb_[kn], S_PNO(kn, km));
 
             // Contract with the \overline{J} intermediate from Toth Eq. 63.
-            L1_temp = linalg::doublet(L1_temp, J_kmic_bar_[km], false, true); // (a, c) * (i, c)
-            
-            for (int i_km = 0; i_km < lmopair_to_lmos_[km].size(); ++i_km) {
-                int i = lmopair_to_lmos_[km][i_km];
-                int ii = i_j_to_ij_[i][i];
-                auto L1_temp_slice = submatrix_cols(*L1_temp, std::vector<int>(1, i_km));
-                L_ia_buffer[thread][i]->add(linalg::doublet(S_PNO(ii, mn), L1_temp_slice));
-            } // end for
+            auto L_ia_km = linalg::doublet(J_kmic_bar_[km], lambda_T, false, true); // (i, c) (a, c) -> (i, a)
 
-        } // end for
-    } // end for
+            // Toth Eq. 72 with the \overline{M} intermediate from Eq. 62.
+            const auto lambda_mn_nk = linalg::doublet(lambda_iajb_[mn], S_PNO(mn, nk));
+            const auto lambda_U = linalg::triplet(lambda_mn_nk, Tt_iajb_[nk], S_PNO(nk, mk));
+            L_ia_km->axpy(-0.5, linalg::doublet(M_mkic_bar_[mk], lambda_U, false, true));
+
+            for (int i_km = 0; i_km < lmopair_to_lmos_[km].size(); ++i_km) {
+                const int i = lmopair_to_lmos_[km][i_km], i_mm = lmopair_to_lmos_dense_[mm][i];
+                for (int a_mn = 0; a_mn < n_pno_[mn]; ++a_mn)
+                    (*L_ia_mn)(i_mm, a_mn) += (*L_ia_km)(i_km, a_mn);
+            }
+        }
+        for (const int i : lmopair_to_lmos_[mm]) {
+            const int ii = i_j_to_ij_[i][i], i_mm = lmopair_to_lmos_dense_[mm][i];
+            const auto L_i_mn = submatrix_rows(*L_ia_mn, {i_mm});
+            if (lmopair_to_lmos_dense_[mn][i] != -1)
+                L_ia_buffer[thread][i]->add(linalg::doublet(S_PNO(mn, ii), L_i_mn, true, true));
+            else
+                L_ia_buffer[thread][i]->add(linalg::doublet(S_PNO(ii, mn), L_i_mn, false, true));
+        }
+    } // end mn
 
     // l_i^{a_ii} -= (S \overline{\lambda}_{in} S) T_kn S \overline{J}_{k a_ii}
     // (Toth Eq. 70; \overline{J} is defined in Toth Eq. 64).
-#pragma omp parallel for schedule(dynamic, 1) 
+#pragma omp parallel for schedule(dynamic, 1)
     for (int in = 0; in < n_lmo_pairs; ++in) {
         const auto& [i, n] = ij_to_i_j_[in];
 
@@ -1174,16 +1054,16 @@ void DLPNOCCSD::compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::v
 #endif
 
         for (const int k : lmopair_to_lmos_[in]) {
-            int kn = i_j_to_ij_[k][n], in = i_j_to_ij_[i][n], ki = i_j_to_ij_[k][i];
-            auto L1_temp = linalg::triplet(S_PNO(ki, in), lambda_iajb_bar_[in], S_PNO(in, kn));
-            L1_temp = linalg::triplet(L1_temp, T_iajb_[kn], S_PNO(kn, ki));
+            const int kn = i_j_to_ij_[k][n], ki = i_j_to_ij_[k][i];
+            auto lambda_bar_T = linalg::triplet(S_PNO(ki, in), lambda_iajb_bar_[in], S_PNO(in, kn));
+            lambda_bar_T = linalg::triplet(lambda_bar_T, T_iajb_[kn], S_PNO(kn, ki));
 
-            L1_temp->reshape(n_pno_[ki] * n_pno_[ki], 1);
-            L1_temp = linalg::doublet(J_kaec_bar_[ki], L1_temp); // (a, e * c) (e * c, 1) => (a, 1)
-            L_ia_buffer[thread][i]->subtract(L1_temp);
+            lambda_bar_T->reshape(n_pno_[ki] * n_pno_[ki], 1);
+            const auto J_lambda_T = linalg::doublet(J_kaec_bar_[ki], lambda_bar_T); // (a, e * c) (e * c, 1) => (a, 1)
+            L_ia_buffer[thread][i]->subtract(J_lambda_T);
         } // end k
     } // end in
-        
+
     /*
     \textcolor{blue}{\begin{equation}
         l^{a_{ii}}_i \mathrel{+}= \frac{1}{2} \widetilde{\lambda}_{in}^{e_{in}f_{in}} [S^{e_{in}}_{e_{ik}}(S^{c_{nk}}_{c_{ik}}u^{f_{nk}c_{nk}}_{nk}S^{f_{in}}_{f_{nk}})]\overline{M}^{c_{ki}e_{ki}}_{ka_{ii}} (Toth Eq. 71)
@@ -1199,128 +1079,83 @@ void DLPNOCCSD::compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::v
 #endif
 
         for (const int k : lmopair_to_lmos_[in]) {
-            int nk = i_j_to_ij_[n][k], in = i_j_to_ij_[i][n], ki = i_j_to_ij_[k][i];
-            auto L1_temp = linalg::triplet(S_PNO(ki, in), lambda_iajb_[in], S_PNO(in, nk)); // (e_{ki}, e_{in}) (e_{in}, f_{in}) (f_{in}, f_{nk}) -> (e_{ki}, f_{nk})
-            L1_temp = linalg::triplet(L1_temp, Tt_iajb_[nk], S_PNO(nk, ki));
+            const int nk = i_j_to_ij_[n][k], ki = i_j_to_ij_[k][i];
+            auto lambda_U = linalg::triplet(S_PNO(ki, in), lambda_iajb_[in], S_PNO(in, nk)); // (e_{ki}, e_{in}) (e_{in}, f_{in}) (f_{in}, f_{nk}) -> (e_{ki}, f_{nk})
+            lambda_U = linalg::triplet(lambda_U, Tt_iajb_[nk], S_PNO(nk, ki));
 
-            L1_temp->transpose_this(); // (e, c) -> (c, e)
-            L1_temp->reshape(n_pno_[ki] * n_pno_[ki], 1);
-            L1_temp = linalg::doublet(M_kace_bar_[ki], L1_temp); // (a, c * e) (c * e, 1) => (a, 1) (steak sauce)
-            L1_temp->scale(0.5);
-            L_ia_buffer[thread][i]->add(L1_temp);
+            lambda_U->transpose_this(); // (e, c) -> (c, e)
+            lambda_U->reshape(n_pno_[ki] * n_pno_[ki], 1);
+            const auto M_lambda_U = linalg::doublet(M_kace_bar_[ki], lambda_U); // (a, c * e) (c * e, 1) => (a, 1) (steak sauce)
+            L_ia_buffer[thread][i]->axpy(0.5, M_lambda_U);
         } // end k
     } // end in
 
-    /*
-        \textcolor{blue}{\begin{equation}
-            l^{a_{ii}}_i \mathrel{-}= \frac{1}{2}[S^{a_{ii}}_{a_{mk}}(S^{a_{mk}}_{a_{mn}}\widetilde{\lambda}^{a_{mn}f_{mn}}_{mn}S^{f_{mn}}_{f_{nk}})]u^{f_{nk}c_{nk}}_{nk}S^{c_{nk}}_{c_{mk}}\overline{M}^{ic_{mk}}_{mk} (Toth Eq. 72)
-        \end{equation}}
-    */
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int mn = 0; mn < n_lmo_pairs; ++mn) {
-        const auto& [m, n] = ij_to_i_j_[mn];
-
-        int thread = 0;
-#ifdef _OPENMP
-        thread = omp_get_thread_num();
-#endif
-
-        for (const int k : lmopair_to_lmos_[mn]) {
-            int nk = i_j_to_ij_[n][k], mk = i_j_to_ij_[m][k];
-            auto L1_temp = linalg::doublet(lambda_iajb_[mn], S_PNO(mn, nk)); // (a, f)
-            L1_temp = linalg::triplet(L1_temp, Tt_iajb_[nk], S_PNO(nk, mk)); // (a, f) (f, c) -> (a, c)
-
-            for (int i_mk = 0; i_mk < lmopair_to_lmos_[mk].size(); ++i_mk) {
-                int i = lmopair_to_lmos_[mk][i_mk];
-                int ii = i_j_to_ij_[i][i];
-                auto M_temp = submatrix_rows(*M_mkic_bar_[mk], std::vector<int>(1, i_mk));
-                M_temp = linalg::triplet(S_PNO(ii, mn), L1_temp, M_temp, false, false, true);
-                M_temp->scale(-0.5);
-                L_ia_buffer[thread][i]->add(M_temp);
-            } // end i_mk
-        } // end k
-    } // end mn
-
     // Add L_ia_buffers to L_ia
+#pragma omp parallel for
     for (int i = 0; i < naocc; ++i) {
-        for (int thread = 0; thread < nthreads; ++thread) {
-            L_ia[i]->add(L_ia_buffer[thread][i]);
-        } // end thread
+        for (const auto& buffer : L_ia_buffer) L_ia[i]->add(buffer[i]);
     } // end int i
 
     timer_off("DLPNO-CCSD Lambda : Compute L1");
 }
 
-std::vector<SharedMatrix> DLPNOCCSD::compute_alpha_ijkl() {
-    timer_on("DLPNO-CCSD Lambda : alpha ijkl");
-
-    const int n_lmo_pairs = ij_to_i_j_.size();
-
-    std::vector<SharedMatrix> alpha_ijkl(n_lmo_pairs);
-
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        const auto& [i, j] = ij_to_i_j_[ij];
-
-        if (i > j) continue;
-
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
-        alpha_ijkl[ij] = std::make_shared<Matrix>("alpha_ijkl", nlmo_ij, nlmo_ij);
-
-        // alpha_{ij}^{kl} = \lambda_{ij}^{e_ij f_ij}
-        // (S_{e_kl}^{e_ij} T_{kl}^{e_kl f_kl} S_{f_kl}^{f_ij}) (Toth Eq. 81)
-        for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-            int k = lmopair_to_lmos_[ij][k_ij];
-            for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
-                int l = lmopair_to_lmos_[ij][l_ij];
-                int kl = i_j_to_ij_[k][l];
-                if (kl == -1) continue;
-                auto T_kl_to_ij = linalg::triplet(S_PNO(ij, kl), T_iajb_[kl], S_PNO(kl, ij));
-                double val = T_kl_to_ij->vector_dot(lambda_iajb_[ij]);
-                alpha_ijkl[ij]->set(k_ij, l_ij, val);
-            } // end l_ij
-        } // end k_ij
-    }
-
-    timer_off("DLPNO-CCSD Lambda : alpha ijkl");
-
-    return alpha_ijkl;
-}
-
-void DLPNOCCSD::compute_L_iajb(std::vector<SharedMatrix>& L_iajb, std::vector<SharedMatrix>& Ln_iajb) {
+void DLPNOCCSD::compute_L_iajb(std::vector<SharedMatrix>& L_iajb, std::vector<SharedMatrix>& Ln_iajb,
+                               bool include_singles) {
 
     // Assemble the ordered-pair Lambda-doubles stationarity residual. Ln_ij
     // holds the nonsymmetric contribution in Toth Eq. 75; the final loop adds
-    // Ln_ij + (Ln_ji)^T. The expensive pair-symmetric contractions below are
+    // Ln_ij + (Ln_ji)^T (Toth Eq. 92). The expensive pair-symmetric contractions below are
     // the grouped contributions in Toth Eqs. 86--91.
 
     timer_on("DLPNO-CCSD Lambda : Compute L2");
 
     const int n_lmo_pairs = ij_to_i_j_.size();
 
-    // Zero out residuals
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        L_iajb[ij]->zero();
-        Ln_iajb[ij]->zero();
-    } // end for
-
-    auto alpha_ijkl = compute_alpha_ijkl();
-
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        int ji = ij_to_ji_[ij], ii = i_j_to_ij_[i][i];
+        const int ji = ij_to_ji_[ij], ii = i_j_to_ij_[i][i];
 
         const int naux_ij = lmopair_to_ribfs_[ij].size();
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
         const int npno_ij = n_pno_[ij];
 
-        Ln_iajb[ij] = L_iajb_[ij]->clone();
+        Ln_iajb[ij]->copy(L_iajb_[ij]);
 
         // Pair-symmetric terms need be formed only for one orientation; their
-        // transpose is accumulated into the reverse ordered pair at each step.
+        // transpose supplies the reverse ordered pair before adding Ln (Toth Eqs. 108--112).
         if (i <= j) {
+            L_iajb[ij]->zero();
+            auto alpha_ij = std::make_shared<Matrix>("alpha_ijkl", nlmo_ij, nlmo_ij);
+            auto rho_vv_ij = std::make_shared<Matrix>(npno_ij, npno_ij);
+            std::vector<int> pair_ext_domain;
+            const auto S_ij = half_transform_overlap(ij, pair_ext_domain);
+
+            // Use S(ij,kl) and its transpose for all three projections.
+            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
+                const int k = lmopair_to_lmos_[ij][k_ij];
+                for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
+                    const int l = lmopair_to_lmos_[ij][l_ij];
+                    const int kl = i_j_to_ij_[k][l];
+                    if (kl == -1 || n_pno_[kl] == 0) continue;
+                    const auto S_ij_kl = S_PNO(ij, kl, S_ij, pair_ext_domain);
+
+                    // alpha_{ij}^{kl} = \lambda_{ij}^{e_ij f_ij}
+                    // (S_{e_kl}^{e_ij} T_{kl}^{e_kl f_kl} S_{f_kl}^{f_ij}) (Toth Eq. 81)
+                    const auto T_kl_to_ij = linalg::triplet(S_ij_kl, T_iajb_[kl], S_ij_kl, false, false, true);
+                    alpha_ij->set(k_ij, l_ij, T_kl_to_ij->vector_dot(lambda_iajb_[ij]));
+
+                    // Projected Lambda-doubles/beta contraction (Toth Eq. 87;
+                    // beta is the right-hand intermediate of Jiang Eq. 82).
+                    const int i_kl = lmopair_to_lmos_dense_[kl][i], j_kl = lmopair_to_lmos_dense_[kl][j];
+                    const auto lambda_kl_to_ij = linalg::triplet(S_ij_kl, lambda_iajb_[kl], S_ij_kl, false, false, true);
+                    L_iajb[ij]->axpy(beta_[kl]->get(i_kl, j_kl), lambda_kl_to_ij);
+
+                    // rho^VV is defined in Eq. 54 and projected from every overlapping pair (Toth Eq. 90).
+                    rho_vv_ij->add(linalg::triplet(S_ij_kl, rho_vv_[kl], S_ij_kl, false, false, true));
+                } // end l_ij
+            } // end k_ij
+
             // Necessary three-center integrals
             auto qma_ij = QIA_PNO(ij); // naux_ij * (nlmo_ij, npno_ij)
             auto qab_ij = QAB_PNO(ij); // naux_ij * (npno_ij, npno_ij)
@@ -1334,155 +1169,85 @@ void DLPNOCCSD::compute_L_iajb(std::vector<SharedMatrix>& L_iajb, std::vector<Sh
 
                 // l_ij^{a_ij b_ij} += \widetilde{\lambda}_ij^{e_ij f_ij}
                 //     \widetilde{B}^{Q_ij}_{e_ij a_ij}\widetilde{B}^{Q_ij}_{f_ij b_ij} (Toth Eq. 86a).
-                auto L_temp = linalg::triplet(Qab_t1, lambda_iajb_[ij], Qab_t1, true, false, false); // (e, a) (e, f) (f, b)
+                auto A_ij = linalg::triplet(Qab_t1, lambda_iajb_[ij], Qab_t1, true, false, false); // (e, a) (e, f) (f, b)
                 // l_ij^{a_ij b_ij} += B^{Q_ij}_{k_ij a_ij}B^{Q_ij}_{l_ij b_ij}
                 //     alpha_ij^{k_ij l_ij} (Toth Eq. 86b; alpha is Eq. 81).
-                L_temp->add(linalg::triplet(qma_ij[q_ij], alpha_ijkl[ij], qma_ij[q_ij], true, false, false)); // (k, a) (k, l) (l, b)
+                A_ij->add(linalg::triplet(qma_ij[q_ij], alpha_ij, qma_ij[q_ij], true, false, false)); // (k, a) (k, l) (l, b)
 
-                L_iajb[ij]->add(L_temp);
-                if (i != j) L_iajb[ji]->add(L_temp->transpose());
+                L_iajb[ij]->add(A_ij);
             } // end q_ij
 
-            // Projected Lambda-doubles/beta contraction (Toth Eq. 87;
-            // beta is the right-hand intermediate of Jiang Eq. 82).
-            for (const int m : lmopair_to_lmos_[ij]) {
-                for (const int n : lmopair_to_lmos_[ij]) {
-                    int mn = i_j_to_ij_[m][n];
-                    if (mn == -1) continue;
-                    int i_mn = lmopair_to_lmos_dense_[mn][i], j_mn = lmopair_to_lmos_dense_[mn][j];
+            // Virtual-Fock and rho^VV contributions (Toth Eq. 90).
+            auto E_ij = linalg::doublet(lambda_iajb_[ij], F_vv_double_tilde_[ij], false, false); // (a, f) (f, b) -> (a, b)
+            E_ij->add(linalg::doublet(F_vv_double_tilde_[ij], lambda_iajb_[ij], true, false)); // (f, a) (f, b) -> (a, b)
 
-                    auto lambda_mn_to_ij = linalg::triplet(S_PNO(ij, mn), lambda_iajb_[mn], S_PNO(mn, ij));
-                    lambda_mn_to_ij->scale(beta_[mn]->get(i_mn, j_mn));
-                    L_iajb[ij]->add(lambda_mn_to_ij);
-                    if (i != j) L_iajb[ji]->add(lambda_mn_to_ij->transpose());
-                } // end n
-            } // end m
+            E_ij->subtract(linalg::doublet(rho_vv_ij, L_iajb_[ij])); // (a, c) (c, b) -> (a, b)
+            E_ij->subtract(linalg::doublet(L_iajb_[ij], rho_vv_ij, false, true)); // (a, c) (b, c) -> (a, b)
 
-            // Virtual-Fock and rho^VV contributions (Toth Eq. 90; rho^VV is
-            // defined in Eq. 54 and projected from every overlapping pair).
-            auto E_temp = linalg::doublet(lambda_iajb_[ij], F_vv_double_tilde_[ij], false, false); // (a, f) (f, b) -> (a, b)
-            E_temp->add(linalg::doublet(F_vv_double_tilde_[ij], lambda_iajb_[ij], true, false)); // (f, a) (f, b) -> (a, b)
-
-            auto rho_vv_cont = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
-            rho_vv_cont->zero();
-            
-            for (const int m : lmopair_to_lmos_[ij]) {
-                for (const int n : lmopair_to_lmos_[ij]) {
-                    int mn = i_j_to_ij_[m][n];
-                    if (mn == -1) continue;
-
-                    rho_vv_cont->add(linalg::triplet(S_PNO(ij, mn), rho_vv_[mn], S_PNO(mn, ij)));
-                } // end n
-            } // end m
-            E_temp->subtract(linalg::doublet(rho_vv_cont, L_iajb_[ij])); // (a, c) (c, b) -> (a, b)
-            E_temp->subtract(linalg::doublet(L_iajb_[ij], rho_vv_cont, false, true)); // (a, c) (b, c) -> (a, b)
-
-            L_iajb[ij]->add(E_temp);
-            if (i != j) L_iajb[ji]->add(E_temp->transpose());
+            L_iajb[ij]->add(E_ij);
+            if (i != j) L_iajb[ji]->copy(L_iajb[ij]->transpose());
         } // end i <= j
 
-        // Lambda-singles contribution to the nonsymmetric residual in Toth
-        // Eq. 75, using \overline{L} from Eq. 73.
-        auto L_temp = linalg::doublet(lambda_ia_[j], L_ieab_bar_[ij], true, false); // (e, 1) (e, a * b) -> (1, a * b)
-        L_temp->reshape(n_pno_[ij], n_pno_[ij]);
-        Ln_iajb[ij]->add(L_temp);
+        if (include_singles) {
+            // Lambda-singles contribution to the nonsymmetric residual in Toth
+            // Eq. 75, using \overline{L} from Eq. 73.
+            auto L_ij_singles = linalg::doublet(lambda_ia_[j], L_ieab_bar_[ij], true, false); // (e, 1) (e, a * b) -> (1, a * b)
+            L_ij_singles->reshape(n_pno_[ij], n_pno_[ij]);
+            Ln_iajb[ij]->add(L_ij_singles);
 
-        // Lambda-singles/\overline{K} contribution to Toth Eq. 75;
-        // \overline{K}_ij^{m b_ij} is defined in Eq. 74.
-        for (int m_ij = 0; m_ij < nlmo_ij; ++m_ij) {
-            int m = lmopair_to_lmos_[ij][m_ij];
-            int mm = i_j_to_ij_[m][m];
+            // Lambda-singles/\overline{K} contribution to Toth Eq. 75;
+            // \overline{K}_ij^{m b_ij} is defined in Eq. 74.
+            for (int m_ij = 0; m_ij < nlmo_ij; ++m_ij) {
+                const int m = lmopair_to_lmos_[ij][m_ij];
+                const int mm = i_j_to_ij_[m][m];
 
-            auto lambda_m_ij = linalg::doublet(S_PNO(ij, mm), lambda_ia_[m]);
+                auto lambda_m_ij = linalg::doublet(S_PNO(ij, mm), lambda_ia_[m]);
+                for (int a_ij = 0; a_ij < npno_ij; ++a_ij) {
+                    for (int b_ij = 0; b_ij < npno_ij; ++b_ij) {
+                        double val = Ln_iajb[ij]->get(a_ij, b_ij) - 2.0 * lambda_m_ij->get(a_ij, 0) * K_ijmb_bar_[ij]->get(m_ij, b_ij)
+                                        + lambda_m_ij->get(b_ij, 0) * K_ijmb_bar_[ij]->get(m_ij, a_ij);
+                        Ln_iajb[ij]->set(a_ij, b_ij, val);
+                    } // end b_ij
+                } // end a_ij
+            } // end m_ij
+
+            // Lambda-singles/Fock contribution to the nonsymmetric residual in
+            // Toth Eq. 75; the explicit 2-P_ab action is applied elementwise.
+            auto lambda_i = linalg::doublet(S_PNO(ij, ii), lambda_ia_[i]);
             for (int a_ij = 0; a_ij < npno_ij; ++a_ij) {
                 for (int b_ij = 0; b_ij < npno_ij; ++b_ij) {
-                    double val = Ln_iajb[ij]->get(a_ij, b_ij) - 2.0 * lambda_m_ij->get(a_ij, 0) * K_ijmb_bar_[ij]->get(m_ij, b_ij)
-                                    + lambda_m_ij->get(b_ij, 0) * K_ijmb_bar_[ij]->get(m_ij, a_ij);
+                    double val = Ln_iajb[ij]->get(a_ij, b_ij) + 2.0 * lambda_i->get(a_ij, 0) * Fkc_[ji]->get(b_ij, 0)
+                                    - lambda_i->get(b_ij, 0) * Fkc_[ji]->get(a_ij, 0);
                     Ln_iajb[ij]->set(a_ij, b_ij, val);
                 } // end b_ij
             } // end a_ij
-        } // end m_ij
-
-        // Lambda-singles/Fock contribution to the nonsymmetric residual in
-        // Toth Eq. 75; the explicit 2-P_ab action is applied elementwise.
-        auto lambda_i = linalg::doublet(S_PNO(ij, ii), lambda_ia_[i]);
-        for (int a_ij = 0; a_ij < npno_ij; ++a_ij) {
-            for (int b_ij = 0; b_ij < npno_ij; ++b_ij) {
-                double val = Ln_iajb[ij]->get(a_ij, b_ij) + 2.0 * lambda_i->get(a_ij, 0) * Fkc_[ji]->get(b_ij, 0)
-                                - lambda_i->get(b_ij, 0) * Fkc_[ji]->get(a_ij, 0);
-                Ln_iajb[ij]->set(a_ij, b_ij, val);
-            } // end b_ij
-        } // end a_ij
-
-        for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
-            int n = lmopair_to_lmos_[ij][n_ij];
-            int in = i_j_to_ij_[i][n], jn = i_j_to_ij_[j][n], nj = i_j_to_ij_[n][j];
-            int i_nj = lmopair_to_lmos_dense_[nj][i];
-
-            // Barred-Lambda/gamma contraction (Toth Eq. 88a).
-            auto lambda_bar_temp = linalg::doublet(S_PNO(ij, jn), lambda_iajb_bar_[jn]);
-            auto gamma_temp = linalg::triplet(S_PNO(nj, in), gamma_[in], S_PNO(in, ij));
-            // Add the non-projected integral contribution before contracting
-            // with the barred Lambda doubles.
-            gamma_temp->add(J_ikac_non_proj_[nj][i_nj]);
-            gamma_temp = linalg::doublet(lambda_bar_temp, gamma_temp);
-            Ln_iajb[ij]->subtract(gamma_temp);
-
-            // Higher-order correction to the same contraction (Toth Eq. 88b),
-            // preassembled in gamma_double_tilde_ (Eq. 103).
-            gamma_temp = gamma_double_tilde_[ij][n_ij]->clone();
-            gamma_temp->scale(0.5);
-            Ln_iajb[ij]->add(linalg::triplet(S_PNO(ij, jn), lambda_iajb_bar_[jn], gamma_temp));
-        } // end n_ij
-        
-        for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
-            int n = lmopair_to_lmos_[ij][n_ij];
-            int nj = i_j_to_ij_[n][j], in = i_j_to_ij_[i][n], ni = i_j_to_ij_[n][i];
-            int j_ni = lmopair_to_lmos_dense_[ni][j];
-
-            // Lambda-doubles/delta contribution (Toth Eq. 89a); the following
-            // additions explicitly apply its 2-P_ab spin adaptation.
-            auto delta_temp = linalg::doublet(S_PNO(ij, in), lambda_iajb_[in]);
-            /// [ij][k_ij] => (i a_{ij} | k c_{kj}) 
-            /// [ij][k_ij] => (i k | a_{ij} c_{kj})
-
-            /// [ni][j_ni] => (n a_{ni} | j c_{ji})
-
-            /// (n f_{ni} | j b_{ij})
-            // Clone because the following spin adaptation must not mutate the
-            // stored non-projected integral block.
-            auto M_iakc_temp = K_iakc_non_proj_[ni][j_ni]->clone();
-            M_iakc_temp->scale(2.0);
-            /// (n j | f_{ni} b_{ij})
-            M_iakc_temp->subtract(J_ikac_non_proj_[ni][j_ni]);
-            M_iakc_temp->add(linalg::triplet(S_PNO(ni, nj), delta_[nj], S_PNO(nj, ij))); // (f_{ni}, b_{ij})
-            delta_temp = linalg::doublet(delta_temp, M_iakc_temp);
-            
-            Ln_iajb[ij]->add(delta_temp);
-            delta_temp->scale(-0.5);
-            Ln_iajb[ij]->add(delta_temp->transpose());
-
-            // Higher-order partner, Toth Eq. 89b, using the Eq. 105
-            // delta_double_tilde_ intermediate.
-            delta_temp = delta_double_tilde_[ij][n_ij]->clone();
-            delta_temp->scale(0.5);
-            
-            delta_temp = linalg::triplet(S_PNO(ij, in), lambda_iajb_[in], delta_temp);
-            Ln_iajb[ij]->add(delta_temp);
-            delta_temp->scale(-0.5);
-            Ln_iajb[ij]->add(delta_temp->transpose());
         }
+
+        for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
+            const int n = lmopair_to_lmos_[ij][n_ij];
+            const int in = i_j_to_ij_[i][n], jn = i_j_to_ij_[j][n];
+
+            // Barred-Lambda/gamma contraction (Toth Eqs. 88a and 88b).
+            Ln_iajb[ij]->subtract(linalg::triplet(S_PNO(ij, jn), lambda_iajb_bar_[jn], gamma_ij_n_[ij][n_ij]));
+
+            // Lambda-doubles/delta contribution (Toth Eqs. 89a and 89b);
+            // the following additions explicitly apply its 2-P_ab spin adaptation.
+            const auto L_ij_delta = linalg::triplet(S_PNO(ij, in), lambda_iajb_[in], delta_ij_n_[ij][n_ij]);
+            Ln_iajb[ij]->add(L_ij_delta);
+            Ln_iajb[ij]->axpy(-0.5, L_ij_delta->transpose());
+        } // end n_ij
 
         // Occupied-Fock and rho^OO contributions (Toth Eq. 91; rho^OO is
         // defined in Eq. 53). Both source-pair tensors are projected to ij.
         for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
-            int n = lmopair_to_lmos_[ij][n_ij];
-            int in = i_j_to_ij_[i][n];
-            auto lambda_in_to_ij = linalg::triplet(S_PNO(ij, in), lambda_iajb_[in], S_PNO(in, ij));
+            const int n = lmopair_to_lmos_[ij][n_ij];
+            const int in = i_j_to_ij_[i][n];
+            const auto S_ij_in = S_PNO(ij, in);
+            auto lambda_in_to_ij = linalg::triplet(S_ij_in, lambda_iajb_[in], S_ij_in, false, false, true);
             lambda_in_to_ij->scale(F_im_double_tilde_->get(j, n));
             Ln_iajb[ij]->subtract(lambda_in_to_ij);
 
-            auto L_in_to_ij = linalg::triplet(S_PNO(ij, in), L_iajb_[in], S_PNO(in, ij));
+            auto L_in_to_ij = linalg::triplet(S_ij_in, L_iajb_[in], S_ij_in, false, false, true);
             L_in_to_ij->scale(rho_oo_->get(j, n));
             Ln_iajb[ij]->subtract(L_in_to_ij);
         } // end n_ij
@@ -1490,8 +1255,8 @@ void DLPNOCCSD::compute_L_iajb(std::vector<SharedMatrix>& L_iajb, std::vector<Sh
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        int ji = ij_to_ji_[ij];
-        
+        const int ji = ij_to_ji_[ij];
+
         L_iajb[ij]->add(Ln_iajb[ij]);
         L_iajb[ij]->add(Ln_iajb[ji]->transpose());
     }
@@ -1504,15 +1269,26 @@ void DLPNOCCSD::reset_lambda_state() {
 
     lambda_ia_.clear();
     lambda_iajb_.clear();
+    clear_lambda_intermediates();
+    Doo_.reset();
+    Dov_.clear();
+    Dvv_singles_.clear();
+    Dvv_pair_.clear();
+
+    if (has_array_variable("DLPNO-CCSD AO OPDM")) {
+        del_array_variable("DLPNO-CCSD AO OPDM");
+    }
+}
+
+// Triples and properties need the converged amplitudes, not the residual intermediates.
+void DLPNOCCSD::clear_lambda_intermediates() {
     lambda_iajb_bar_.clear();
     delta_imae_tilde_.clear();
     F_im_double_tilde_.reset();
     F_vv_double_tilde_.clear();
     beta_.clear();
-    gamma_.clear();
-    delta_.clear();
-    gamma_double_tilde_.clear();
-    delta_double_tilde_.clear();
+    gamma_ij_n_.clear();
+    delta_ij_n_.clear();
     rho_oo_.reset();
     rho_vv_.clear();
     F_fcia_hat_.clear();
@@ -1525,14 +1301,6 @@ void DLPNOCCSD::reset_lambda_state() {
     J_kaec_bar_.clear();
     L_ieab_bar_.clear();
     K_ijmb_bar_.clear();
-    Doo_.reset();
-    Dov_.clear();
-    Dvv_singles_.clear();
-    Dvv_pair_.clear();
-
-    if (has_array_variable("DLPNO-CCSD AO OPDM")) {
-        del_array_variable("DLPNO-CCSD AO OPDM");
-    }
 }
 
 void DLPNOCCSD::solve_lambda(bool include_singles) {
@@ -1540,8 +1308,6 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     // Solve dL_CCSD/dT = 0 for the left amplitudes after the right-hand CCSD
     // amplitudes have converged. Lambda1 stays zero in the Lambda2-only variant.
     reset_lambda_state();
-    estimate_lambda_memory();
-    compute_lambda_intermediates();
 
     const int n_lmo_pairs = ij_to_i_j_.size();
     const int naocc = nalpha_ - nfrzc();
@@ -1552,19 +1318,20 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     nthreads = Process::environment.get_n_threads();
 #endif
 
+    estimate_lambda_memory(include_singles, nthreads);
+    compute_lambda_intermediates(include_singles);
+
     outfile->Printf("\n  ==> Lambda DLPNO-CCSD <==\n\n");
     outfile->Printf("    Left amplitudes: %s\n", include_singles ? "Lambda1 + Lambda2" : "Lambda2 only");
     outfile->Printf("    E_CONVERGENCE = %.2e\n", options_.get_double("E_CONVERGENCE"));
     outfile->Printf("    R_CONVERGENCE = %.2e\n\n", options_.get_double("R_CONVERGENCE"));
-    outfile->Printf("                            Corr. Energy    Delta E     Max L1     Max L2     Time (s)\n");
+    outfile->Printf("                            Pseudoenergy    Delta E     Max RMS1   Max RMS2   Time (s)\n");
 
     // => Initialize Residuals and Amplitudes <= //
 
-    std::vector<SharedMatrix> L_ia(naocc);
-    std::vector<SharedMatrix> L_ia_prev(naocc);
+    std::vector<SharedMatrix> L_ia(include_singles ? naocc : 0);
     std::vector<SharedMatrix> Ln_iajb(n_lmo_pairs);
     std::vector<SharedMatrix> L_iajb(n_lmo_pairs);
-    std::vector<SharedMatrix> L_iajb_prev(n_lmo_pairs);
 
     // => Initialize Singles and Doubles Residuals and Amplitudes <= //
     lambda_ia_.resize(naocc);
@@ -1573,36 +1340,46 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int i = 0; i < naocc; ++i) {
-        int ii = i_j_to_ij_[i][i];
+        const int ii = i_j_to_ij_[i][i];
         lambda_ia_[i] = std::make_shared<Matrix>(n_pno_[ii], 1);
-        L_ia[i] = std::make_shared<Matrix>(n_pno_[ii], 1);
-        L_ia_prev[i] = std::make_shared<Matrix>(n_pno_[ii], 1);
+        if (include_singles) L_ia[i] = std::make_shared<Matrix>(n_pno_[ii], 1);
     }
 
     // => Initialize Doubles Residuals and Amplitudes <= //
-    
+
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         lambda_iajb_[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
         lambda_iajb_bar_[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
         L_iajb[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
         Ln_iajb[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
-        L_iajb_prev[ij] = std::make_shared<Matrix>(n_pno_[ij], n_pno_[ij]);
     }
 
     // => Thread buffers <= //
 
-    std::vector<std::vector<SharedMatrix>> L_ia_buffer(nthreads);
-    for (int thread = 0; thread < nthreads; ++thread) {
-        L_ia_buffer[thread].resize(naocc);
+    std::vector<std::vector<SharedMatrix>> L_ia_buffer(include_singles ? nthreads : 0);
+    for (auto& buffer : L_ia_buffer) {
+        buffer.resize(naocc);
         for (int i = 0; i < naocc; ++i) {
-            int ii = i_j_to_ij_[i][i];
-            L_ia_buffer[thread][i] = std::make_shared<Matrix>(n_pno_[ii], 1);
+            const int ii = i_j_to_ij_[i][i];
+            buffer[i] = std::make_shared<Matrix>(n_pno_[ii], 1);
         } // end i
     } // end thread
 
-    int iteration = 1, max_iteration = options_.get_int("DLPNO_MAXITER");
-    double damping = options_.get_double("DLPNO_LAMBDA_DAMPING");
+    // Pulay DIIS: the Lambda residuals are error vectors and the Lambda
+    // amplitudes are the vectors extrapolated toward the stationary point.
+    // All blocks are updated in place. Pack only the active amplitudes.
+    std::vector<SharedMatrix> lambda_vecs, L_vecs;
+    if (include_singles) {
+        lambda_vecs = lambda_ia_;
+        L_vecs = L_ia;
+    }
+    lambda_vecs.insert(lambda_vecs.end(), lambda_iajb_.begin(), lambda_iajb_.end());
+    L_vecs.insert(L_vecs.end(), L_iajb.begin(), L_iajb.end());
+
+    int iteration = 1;
+    const int max_iteration = options_.get_int("DLPNO_MAXITER");
+    const double damping = options_.get_double("DLPNO_LAMBDA_DAMPING");
     double e_curr = 0.0, e_prev = 0.0;
     bool e_converged = false, l_converged = false;
 
@@ -1614,13 +1391,13 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         // RMS of residual per LMO pair, for assessing convergence
         std::vector<double> L_iajb_rms(n_lmo_pairs, 0.0);
 
-        std::time_t time_start = std::time(nullptr);
+        const auto time_start = std::chrono::steady_clock::now();
 
         // Density intermediates entering both residuals (Toth Eqs. 53--54).
         form_goo();
 
         // Lambda-doubles residual (Toth Eqs. 75 and 86--91).
-        compute_L_iajb(L_iajb, Ln_iajb);
+        compute_L_iajb(L_iajb, Ln_iajb, include_singles);
 
         // Track the largest pair RMS as the Lambda2 convergence metric.
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1634,7 +1411,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
 
-            // Dynamic Damping
+            // Dynamic Damping (inactive, so no previous residual is stored)
             /*
             double m = (iteration > 10) ? -L_iajb[ij]->vector_dot(K_iajb_[ij]) / L_iajb_prev[ij]->vector_dot(K_iajb_[ij]) : -0.3;
             double alpha = (m > 0.0) ? 1.0 : 1.0 / (1.0 - m);
@@ -1647,7 +1424,6 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                     lambda_iajb_[ij]->set(a_ij, b_ij, val);
                 }
             }
-            L_iajb_prev[ij] = L_iajb[ij]->clone();
             // L_iajb[ij]->scale(alpha);
         }
 
@@ -1667,11 +1443,11 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
             // Jacobi update of Lambda1 with its diagonal PNO denominator.
 #pragma omp parallel for schedule(dynamic, 1)
             for (int i = 0; i < naocc; ++i) {
-                int ii = i_j_to_ij_[i][i];
+                const int ii = i_j_to_ij_[i][i];
 
-                // Dynamic Damping
+                // Dynamic Damping (inactive, so no previous residual is stored)
                 /*
-                double m = (iteration > 10) ? -L_ia[i]->vector_dot(linalg::doublet(K_iajb_[ii], L_ia[i])) 
+                double m = (iteration > 10) ? -L_ia[i]->vector_dot(linalg::doublet(K_iajb_[ii], L_ia[i]))
                                             / L_ia_prev[i]->vector_dot(linalg::doublet(K_iajb_[ii], L_ia_prev[i])) : -0.3;
                 double alpha = (m > 0.0) ? 1.0 : 1.0 / (1.0 - m);
                 */
@@ -1680,22 +1456,9 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                     double val = lambda_ia_[i]->get(a_ii, 0) - (1.0 - damping) * L_ia[i]->get(a_ii, 0) / (e_pno_[ii]->get(a_ii) - F_lmo_->get(i,i));
                     lambda_ia_[i]->set(a_ii, 0, val);
                 }
-                L_ia_prev[i] = L_ia[i]->clone();
                 // L_ia[i]->scale(alpha);
             }
         }
-
-        // Pulay DIIS: the Lambda residuals are error vectors and the Lambda
-        // amplitudes are the vectors extrapolated toward the stationary point.
-        std::vector<SharedMatrix> lambda_vecs;
-        lambda_vecs.reserve(lambda_ia_.size() + lambda_iajb_.size());
-        lambda_vecs.insert(lambda_vecs.end(), lambda_ia_.begin(), lambda_ia_.end());
-        lambda_vecs.insert(lambda_vecs.end(), lambda_iajb_.begin(), lambda_iajb_.end());
-
-        std::vector<SharedMatrix> L_vecs;
-        L_vecs.reserve(L_ia.size() + L_iajb.size());
-        L_vecs.insert(L_vecs.end(), L_ia.begin(), L_ia.end());
-        L_vecs.insert(L_vecs.end(), L_iajb.begin(), L_iajb.end());
 
         auto lambda_vecs_flat = flatten_mats(lambda_vecs);
         auto L_vecs_flat = flatten_mats(L_vecs);
@@ -1704,25 +1467,25 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
             diis.set_error_vector_size(L_vecs_flat);
             diis.set_vector_size(lambda_vecs_flat);
         }
-        
+
         diis.add_entry(L_vecs_flat.get(), lambda_vecs_flat.get());
         diis.extrapolate(lambda_vecs_flat.get());
 
         copy_flat_mats(lambda_vecs_flat, lambda_vecs);
-        
+
         // Rebuild the spin-adapted Lambda2 combination (Toth Eq. 55) and use
         // its conventional pseudoenergy as an inexpensive iteration diagnostic;
         // this value is not reported as a physical correlation energy.
         e_curr = include_singles ? singles_fock_energy(lambda_ia_) : 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : e_curr)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            lambda_iajb_bar_[ij] = lambda_iajb_[ij]->clone();
+            lambda_iajb_bar_[ij]->copy(lambda_iajb_[ij]);
             lambda_iajb_bar_[ij]->scale(0.5);
             lambda_iajb_bar_[ij]->add(lambda_iajb_[ij]->transpose());
 
             e_curr += 0.5 * K_iajb_[ij]->vector_dot(lambda_iajb_[ij]);
         }
-        
+
         double l_curr1 = *max_element(L_ia_rms.begin(), L_ia_rms.end());
         double l_curr2 = *max_element(L_iajb_rms.begin(), L_iajb_rms.end());
 
@@ -1730,20 +1493,22 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         l_converged &= (fabs(l_curr2) < options_.get_double("R_CONVERGENCE"));
         e_converged = (fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE"));
 
-        std::time_t time_stop = std::time(nullptr);
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - time_start;
 
-        outfile->Printf("  @Lambda-CCSD iter %3d: %16.12f %10.3e %10.3e %10.3e %8d\n", iteration, e_curr, e_curr - e_prev, l_curr1, l_curr2, (int)time_stop - (int)time_start);
+        outfile->Printf("  @Lambda-CCSD iter %3d: %16.12f %10.3e %10.3e %10.3e %8.3f\n",
+                        iteration, e_curr, e_curr - e_prev, l_curr1, l_curr2, elapsed.count());
 
         iteration++;
 
-        if (iteration > max_iteration + 1) {
-            throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
+        if (iteration > max_iteration && !(e_converged && l_converged)) {
+            throw PSIEXCEPTION("Maximum DLPNO-CCSD Lambda iterations exceeded.");
         }
 
         // For next iteration
         e_prev = e_curr;
     } // end iter
 
+    clear_lambda_intermediates();
     lambda_solved_ = true;
 }
 
@@ -1764,7 +1529,7 @@ void DLPNOCCSD::compute_opdm() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
+        const int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
 
         auto Doo_temp = linalg::triplet(lambda_ia_[i], S_PNO(ii, jj), T_ia_[j], true, false, false);
         (*Doo_)(i, j) -= Doo_temp->get(0, 0);
@@ -1782,7 +1547,7 @@ void DLPNOCCSD::compute_opdm() {
     for (int thread = 0; thread < nthreads; ++thread) {
         D_ov_buffer[thread].resize(naocc);
         for (int i = 0; i < naocc; ++i) {
-            int ii = i_j_to_ij_[i][i];
+            const int ii = i_j_to_ij_[i][i];
             D_ov_buffer[thread][i] = std::make_shared<Matrix>(n_pno_[ii], 1);
         }
     }
@@ -1798,13 +1563,13 @@ void DLPNOCCSD::compute_opdm() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
+        const int ii = i_j_to_ij_[i][i], jj = i_j_to_ij_[j][j];
 
         int thread = 0;
 #ifdef _OPENMP
         thread = omp_get_thread_num();
 #endif
-            
+
         // Toth Eq. A3, second term
         auto D_ov_temp = linalg::triplet(S_PNO(ii, ij), Tt_iajb_[ij], S_PNO(ij, jj));
         D_ov_buffer[thread][i]->add(linalg::doublet(D_ov_temp, lambda_ia_[j]));
@@ -1824,12 +1589,13 @@ void DLPNOCCSD::compute_opdm() {
 #endif
 
         for (const int i : lmopair_to_lmos_[mn]) {
-            int ii = i_j_to_ij_[i][i];
+            const int ii = i_j_to_ij_[i][i];
 
             // Toth Eq. A3, fourth term
             // (e_{ii}, 1), (e_{ii}, e_{mn}), (e_{mn}, a_{mn})
-            auto rho_vv_temp = linalg::triplet(T_ia_[i], S_PNO(ii, mn), rho_vv_[mn], true, false, false); 
-            D_ov_buffer[thread][i]->subtract(linalg::doublet(S_PNO(ii, mn), rho_vv_temp, false, true));
+            const auto S_mn_ii = S_PNO(mn, ii);
+            auto rho_vv_temp = linalg::triplet(T_ia_[i], S_mn_ii, rho_vv_[mn], true, true, false);
+            D_ov_buffer[thread][i]->subtract(linalg::doublet(S_mn_ii, rho_vv_temp, true, true));
         } // end i
     } // end mn
 
@@ -1850,7 +1616,7 @@ void DLPNOCCSD::compute_opdm() {
     // Singles contribution to the virtual-virtual block (Toth Eq. A5).
 #pragma omp parallel for schedule(dynamic, 1)
     for (int i = 0; i < naocc; ++i) {
-        int ii = i_j_to_ij_[i][i];
+        const int ii = i_j_to_ij_[i][i];
 
         Dvv_singles_[i] = std::make_shared<Matrix>(n_pno_[ii], n_pno_[ii]);
 
@@ -1860,7 +1626,7 @@ void DLPNOCCSD::compute_opdm() {
             } // end b
         } // end a
     } // end i
-    
+
 } // end function
 
 SharedMatrix DLPNOCCSD::compute_ao_opdm() {

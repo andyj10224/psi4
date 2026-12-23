@@ -70,7 +70,7 @@ def test_coulomb_tno(method, reference, expected, tno_run):
     ("dlpno-bccd(t)_l", False, -9.82411991e-7),
 ])
 def test_asymmetric_tno(method, lambda1, expected, tno_run):
-    psi4.set_options({"dlpno_brueckner_lambda1": lambda1})
+    psi4.set_options(dict(dlpno_brueckner_lambda1=lambda1, low_memory_overlap=not lambda1))
     right = "DLPNO TNO TRUNCATION ERROR"
     left = "DLPNO ASYMMETRIC TNO TRUNCATION ERROR"
     if method == "dlpno-ccsd(at)":
@@ -136,3 +136,34 @@ def test_iterative_triples_threads(reference, first_monomer):
         assert max(triples) - min(triples) < 1.e-12
     finally:
         psi4.set_num_threads(nthreads)
+
+
+def test_lambda_semidirect():
+    """Use screened pairs and unequal PNO ranks to exercise both directions of S(ij,kl)."""
+    mol = psi4.geometry("""
+        O  0.00  0.00  0.00
+        H  0.96  0.00  0.00
+        H -0.242 0.93  0.00
+        O  2.90  0.20  0.00
+        H  3.25  0.30  0.90
+        H  3.24  0.90 -0.55
+        symmetry c1
+    """)
+    psi4.set_options(dict(basis="6-31g", reference="rhf", freeze_core=True, scf_type="df",
+                          t_cut_pairs_mp2=2.e-5, t_cut_pairs=2.e-5, t_cut_do=0.04,
+                          t_cut_pno=1.e-5, t_cut_energy=0.0, t_cut_trace=0.0, min_pnos=2,
+                          e_convergence=1.e-10, r_convergence=1.e-9, d_convergence=1.e-10,
+                          t_cut_tno=1.e-7, dlpno_toggle_memory=False))
+    _, ref = psi4.energy("scf", molecule=mol, return_wfn=True)
+    for low, disk in ((False, False), (True, False), (True, True)):
+        psi4.set_options(dict(low_memory_overlap=low, write_qia_pno=disk, write_qab_pno=disk))
+        _, wfn = psi4.energy("dlpno-ccsd(at)", molecule=mol, ref_wfn=ref, return_wfn=True, _dlpno_do_onepdm=True)
+        triples = wfn.variable("A-(T) CORRECTION ENERGY")
+        density = wfn.array_variable("DLPNO-CCSD AO OPDM")
+        assert abs(triples) > 1.e-4
+        assert density.vector_dot(ref.S()) == pytest.approx(20.0, abs=1.e-9)
+        if low:
+            assert triples == pytest.approx(stored_triples, abs=1.e-11)
+            assert density.np == pytest.approx(stored_density, abs=1.e-10)
+        else:
+            stored_triples, stored_density = triples, density.np.copy()

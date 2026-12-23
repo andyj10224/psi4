@@ -815,7 +815,37 @@ standalone ordinary calculation.
 
 For closed-shell Brueckner calculations, |dlpno__dlpno_brueckner_lambda1|
 defaults to true. Set it to false to reproduce the Lambda2-only ansatz.
-The output identifies the left amplitudes used in the solve.
+The output identifies the left amplitudes used in the solve. The Lambda2-only
+path omits the Lambda1 intermediates and excludes the zero singles from DIIS.
+
+The Lambda intermediate table gives wall times and equation numbers from
+[Toth:2026:7667]_. The Jiang column identifies the corresponding right-hand
+CCSD intermediates. The iteration table reports the Lambda pseudoenergy and
+the largest residual RMS over occupied orbitals and ordered pairs, respectively.
+
+With |dlpno__low_memory_overlap| enabled, closed-shell CCSD and Lambda share
+a semi-direct evaluation of :math:`S(ij,kl)`. Each worker transforms the
+:math:`ij` side of the PAO overlap once over the union of the source PAO
+domains. A single :math:`S(ij,kl)` block and its transpose then serve the
+:math:`\alpha`, :math:`\beta` and virtual density contractions of
+Eqs. 81, 87 and 90. Overlaps with a shared occupied index or a diagonal
+source pair remain in memory. The singles residual sums over auxiliary
+functions before the projection into the diagonal pair space (Eqs. 67–68).
+No additional screening is applied.
+
+Equation 57 reuses the Fock intermediate of Eq. 66. Contracting the singles
+before forming the three-virtual integral avoids storing that integral.
+The factors multiplying Lambda2 in Eqs. 106 and 107 are assembled once
+from Eqs. 82, 83, 103 and 105. The solver releases its residual intermediates
+before the density and asymmetric triples calculations.
+
+The Lambda storage estimate covers the additional matrix data for the selected
+amplitudes, intermediates, residuals, full DIIS history and the larger of the
+DIIS packing and per-thread workspaces for overlaps, alpha and disk reads.
+It excludes the resident CCSD
+matrices, other transient allocations and library overhead. The disk-backed
+three-index integrals selected by |dlpno__write_qia_pno| and
+|dlpno__write_qab_pno| remain available through the final Lambda solve.
 
 Set |dlpno__dlpno_tno_correction| to true to estimate the direct contribution
 of discarded TNOs for surviving triplets. The estimate uses the accurate
