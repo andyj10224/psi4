@@ -48,8 +48,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
-#include <ctime>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -958,8 +959,8 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
         T_iajbkcld_.resize(n_lmo_quadruplets);
     }
 
-    std::time_t time_start = std::time(nullptr);
-    std::time_t time_lap = std::time(nullptr);
+    const auto time_start = std::chrono::steady_clock::now();
+    auto time_lap = time_start;
 
     double E_Q0 = 0.0;
 
@@ -1389,19 +1390,18 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
         }
 
         if (thread == 0) {
-            std::time_t time_curr = std::time(nullptr);
-            int time_elapsed = (int) time_curr - (int) time_lap;
-            if (time_elapsed > 60) {
-                outfile->Printf("  Time Elapsed from last checkpoint %4d (s), Progress %2d %%, Amplitudes for (%6d / %6d) Quadruplets Computed\n", time_elapsed, 
+            const auto time_curr = std::chrono::steady_clock::now();
+            const double time_elapsed = std::chrono::duration<double>(time_curr - time_lap).count();
+            if (time_elapsed > 60.0) {
+                outfile->Printf("  Time Elapsed from last checkpoint %6.2f (s), Progress %2d %%, Amplitudes for (%6d / %6d) Quadruplets Computed\n", time_elapsed, 
                                     (100 * ijkl_sorted) / n_lmo_quadruplets, ijkl_sorted, n_lmo_quadruplets);
-                time_lap = std::time(nullptr);
+                time_lap = time_curr;
             }
         } // end thread
     } // end [Q0]
 
-    std::time_t time_stop = std::time(nullptr);
-    int time_elapsed = (int) time_stop - (int) time_start;
-    outfile->Printf("    Computation of T4 amplitudes complete!!! Time Elapsed: %4d seconds\n\n", time_elapsed);
+    const double time_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start).count();
+    outfile->Printf("    Computation of T4 amplitudes complete!!! Time Elapsed: %.2f seconds\n\n", time_elapsed);
 
     timer_off("gamma ijkl");
 
@@ -1680,7 +1680,7 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
         // RMS residual for each LMO quadruplet, used to assess convergence.
         std::vector<double> R_iajbkcld_rms(n_lmo_quadruplets, 0.0);
 
-        std::time_t time_start = std::time(nullptr);
+        const auto time_start = std::chrono::steady_clock::now();
 
 #pragma omp parallel
         {
@@ -1813,9 +1813,9 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
         r_converged = fabs(r_curr) < options_.get_double("R_CONVERGENCE");
         e_converged = fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE");
 
-        std::time_t time_stop = std::time(nullptr);
+        const double iter_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start).count();
 
-        outfile->Printf("  @LCCSDT(Q)%s iter %3d: %16.12f %10.3e %10.3e %8d\n", lambda_requested_ ? "_L" : "", iteration, e_curr, e_curr - e_prev, r_curr, (int)time_stop - (int)time_start);
+        outfile->Printf("  @LCCSDT(Q)%s iter %3d: %16.12f %10.3e %10.3e %8.2f\n", lambda_requested_ ? "_L" : "", iteration, e_curr, e_curr - e_prev, r_curr, iter_elapsed);
 
         iteration++;
 
@@ -1979,104 +1979,132 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
     quadruples_sparsity(false);
     outfile->Printf("    * Energy Contribution From Screened Quadruplets: %.12f \n\n", de_lccsdt_q_screened_);
     
-    outfile->Printf("     T_CUT_QNO (re)set to %6.3e \n", options_.get_double("T_CUT_QNO"));
-    outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", options_.get_double("T_CUT_DO_QUADS"));
-    outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", options_.get_double("T_CUT_MKN_QUADS"));
-
-    qno_transform(t_cut_qno);
-    double E_Q0 = compute_gamma_ijkl(false);
-    e_lccsdt_q_ = E_Q0;
-    E_Q_ = E_Q0;
-    outfile->Printf("    (Total) DLPNO-(Q0)%s Correlation Energy:      %16.12f\n", left, E_Q0 + de_lccsdt_q_screened_);
-    outfile->Printf("    * Screened Quadruplets Contribution:        %16.12f\n", de_lccsdt_q_screened_);
-
-    double e_scf = reference_energy_;
-    double e_ccsdt_q_corr = E_Q0 + de_lccsdt_q_screened_ + e_lccsdt_ + de_tno_ +
-                            de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
-    double e_ccsdt_q_total = e_scf + e_ccsdt_q_corr;
-
-    outfile->Printf("\n\n  @Total DLPNO-CCSDT(Q0)%s Energy: %16.12f\n", left, e_ccsdt_q_total);
-
-    double e_total = e_ccsdt_q_total;
-
-    // Full quadruples always form the iterative-(Q) amplitudes used as their
-    // starting point; Q0_APPROXIMATION applies only when DLPNO-CCSDT(Q) is the
-    // final requested method.
+    const bool full_quadruples_follow = algorithm_ == DLPNOMethod::CCSDTQ;
     const bool q0_only = algorithm_ == DLPNOMethod::CCSDT_Q && options_.get_bool("Q0_APPROXIMATION");
-    if (!q0_only) {
-        // Step 3: iterative non-semicanonical (Q), Algorithm 5 and Eq. (62).
-        outfile->Printf("\n\n  ==> Computing Full Iterative (Q) <==\n\n");
+    const double e_scf = reference_energy_;
+    const double lower_rank_corr = e_lccsdt_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
+    double e_ccsdt_q_corr = 0.0;
+    double e_ccsdt_q_total = 0.0;
+    double e_total = 0.0;
+    de_qno_ = 0.0;
 
-        const bool full_quadruples_follow = algorithm_ == DLPNOMethod::CCSDTQ;
+    if (full_quadruples_follow) {
+        // Full quadruples iterate directly in the T_CUT_QNO_FULL space without
+        // evaluating a separate tight-QNO (Q0) truncation-error pass.
         const double t_cut_qno_full = options_.get_double("T_CUT_QNO_FULL");
-        const double t_cut_qno_strong =
-            full_quadruples_follow ? t_cut_qno_full : options_.get_double("T_CUT_QNO_STRONG");
-        const double t_cut_qno_weak =
-            full_quadruples_follow ? t_cut_qno_full : options_.get_double("T_CUT_QNO_WEAK");
-        outfile->Printf("     T_CUT_QNO set to %6.3e for strong quadruplets \n", t_cut_qno_strong);
-        outfile->Printf("     T_CUT_QNO set to %6.3e for weak quadruplets   \n\n", t_cut_qno_weak);
+        outfile->Printf("\n\n  ==> Computing Iterative (Q) Initial Guess for Full Quadruples <==\n\n");
+        outfile->Printf("     T_CUT_QNO set to %6.3e \n", t_cut_qno_full);
+        outfile->Printf("     T_CUT_DO  set to %6.3e \n", options_.get_double("T_CUT_DO_QUADS"));
+        outfile->Printf("     T_CUT_MKN set to %6.3e \n\n", options_.get_double("T_CUT_MKN_QUADS"));
 
-        // Sort quadruplets into "strong" and "weak" quadruplets
-        sort_quadruplets();
-        qno_transform(t_cut_qno, true);
+        const size_t n_lmo_quadruplets = ijkl_to_i_j_k_l_.size();
+        is_strong_quadruplet_.assign(n_lmo_quadruplets, true);
+        qno_cutoff_.assign(n_lmo_quadruplets, t_cut_qno_full);
+        qno_transform(t_cut_qno_full, false);
         estimate_memory();
 
         if (write_quadruples_intermediates_) {
             psio_->open(PSIF_DLPNO_QUADS, PSIO_OPEN_NEW);
         }
 
-        double E_Q0_iteration_domains = compute_gamma_ijkl(true);
-        double E_Q = lccsdt_q_iterations();
-        double dE_Q = E_Q - E_Q0_iteration_domains;
-        if (full_quadruples_follow) {
-            // The full-T4 iteration uses the looser T_CUT_QNO_FULL space. Recover
-            // the omitted QNO contribution from the semicanonical (Q0) difference
-            // over the same surviving quadruplets.
-            de_qno_ = E_Q0 - E_Q0_iteration_domains;
-        }
+        const double E_Q0_iter = compute_gamma_ijkl(true);
+        const double E_Q = lccsdt_q_iterations();
         E_Q_ = E_Q;
-        e_lccsdt_q_ = E_Q0 + dE_Q;
+        e_lccsdt_q_ = E_Q;
 
         if (write_quadruples_intermediates_) {
-            if (algorithm_ == DLPNOMethod::CCSDTQ) {
-                // The full-quadruples stage directly consumes T_iajbkcld_. Rehydrate only
-                // T4; Gamma and the perturbative energy tensors are no longer needed.
-                T_iajbkcld_.resize(ijkl_to_i_j_k_l_.size());
+            // The full-quadruples stage directly consumes T_iajbkcld_. Rehydrate only
+            // T4; Gamma and the perturbative energy tensors are no longer needed.
+            T_iajbkcld_.resize(ijkl_to_i_j_k_l_.size());
 #pragma omp parallel for schedule(dynamic, 1)
-                for (int ijkl = 0; ijkl < ijkl_to_i_j_k_l_.size(); ++ijkl) {
-                    T_iajbkcld_[ijkl] = load_quadruples_tensor("T4", ijkl);
-                }
+            for (int ijkl = 0; ijkl < static_cast<int>(ijkl_to_i_j_k_l_.size()); ++ijkl) {
+                T_iajbkcld_[ijkl] = load_quadruples_tensor("T4", ijkl);
             }
             psio_->close(PSIF_DLPNO_QUADS, 0);
         }
 
         gamma_ijkl_.clear();
         quadruplet_energy_intermediates_.clear();
-        if (algorithm_ == DLPNOMethod::CCSDT_Q) T_iajbkcld_.clear();
 
         outfile->Printf("\n");
-        outfile->Printf("    DLPNO-(Q0)%s energy at looser tolerance:      %16.12f\n", left,
-                        E_Q0_iteration_domains);
-        outfile->Printf("    DLPNO-(Q)%s  energy at looser tolerance:      %16.12f\n", left, E_Q);
-        outfile->Printf("    * Net Iterative (Q) contribution:           %16.12f\n", dE_Q);
-        if (full_quadruples_follow) {
-            outfile->Printf("    * QNO Truncation Error:                     %16.12f\n", de_qno_);
-        }
-        outfile->Printf("\n");
+        outfile->Printf("    DLPNO-(Q0)%s energy at T_CUT_QNO_FULL:      %16.12f\n", left, E_Q0_iter);
+        outfile->Printf("    DLPNO-(Q)%s  energy at T_CUT_QNO_FULL:      %16.12f\n", left, E_Q);
+        outfile->Printf("    * Net Iterative (Q) contribution:           %16.12f\n\n", E_Q - E_Q0_iter);
 
-        outfile->Printf("    (Total) DLPNO-(Q)%s Correlation Energy:       %16.12f\n", left, E_Q0 + dE_Q + de_lccsdt_q_screened_);
-        outfile->Printf("    * DLPNO-(Q0) Contribution:                  %16.12f\n", E_Q0);
-        outfile->Printf("    * DLPNO-(Q) Contribution:                   %16.12f\n", dE_Q);
-        outfile->Printf("    * Screened Quadruplets Contribution:        %16.12f\n", de_lccsdt_q_screened_);
-
-        // Overall DLPNO-CCSDT(Q) assembly, Eq. (63), including the preceding
-        // local-pair/triplet truncation corrections.
-        e_ccsdt_q_corr = E_Q0 + dE_Q + de_lccsdt_q_screened_ + e_lccsdt_ + de_tno_ +
-                         de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
+        e_ccsdt_q_corr = E_Q + de_lccsdt_q_screened_ + lower_rank_corr;
         e_ccsdt_q_total = e_scf + e_ccsdt_q_corr;
         e_total = e_ccsdt_q_total;
 
         outfile->Printf("\n\n  @Total DLPNO-CCSDT(Q)%s Energy: %16.12f\n", left, e_ccsdt_q_total);
+    } else {
+        outfile->Printf("     T_CUT_QNO (re)set to %6.3e \n", options_.get_double("T_CUT_QNO"));
+        outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", options_.get_double("T_CUT_DO_QUADS"));
+        outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", options_.get_double("T_CUT_MKN_QUADS"));
+
+        qno_transform(t_cut_qno);
+        double E_Q0 = compute_gamma_ijkl(false);
+        e_lccsdt_q_ = E_Q0;
+        E_Q_ = E_Q0;
+        outfile->Printf("    (Total) DLPNO-(Q0)%s Correlation Energy:      %16.12f\n", left, E_Q0 + de_lccsdt_q_screened_);
+        outfile->Printf("    * Screened Quadruplets Contribution:        %16.12f\n", de_lccsdt_q_screened_);
+
+        e_ccsdt_q_corr = E_Q0 + de_lccsdt_q_screened_ + lower_rank_corr;
+        e_ccsdt_q_total = e_scf + e_ccsdt_q_corr;
+
+        outfile->Printf("\n\n  @Total DLPNO-CCSDT(Q0)%s Energy: %16.12f\n", left, e_ccsdt_q_total);
+        e_total = e_ccsdt_q_total;
+
+        if (!q0_only) {
+            // Step 3: iterative non-semicanonical (Q), Algorithm 5 and Eq. (62).
+            outfile->Printf("\n\n  ==> Computing Full Iterative (Q) <==\n\n");
+
+            const double t_cut_qno_strong = options_.get_double("T_CUT_QNO_STRONG");
+            const double t_cut_qno_weak = options_.get_double("T_CUT_QNO_WEAK");
+            outfile->Printf("     T_CUT_QNO set to %6.3e for strong quadruplets \n", t_cut_qno_strong);
+            outfile->Printf("     T_CUT_QNO set to %6.3e for weak quadruplets   \n\n", t_cut_qno_weak);
+
+            // Sort quadruplets into "strong" and "weak" quadruplets
+            sort_quadruplets();
+            qno_transform(t_cut_qno, true);
+            estimate_memory();
+
+            if (write_quadruples_intermediates_) {
+                psio_->open(PSIF_DLPNO_QUADS, PSIO_OPEN_NEW);
+            }
+
+            double E_Q0_iteration_domains = compute_gamma_ijkl(true);
+            double E_Q = lccsdt_q_iterations();
+            double dE_Q = E_Q - E_Q0_iteration_domains;
+            E_Q_ = E_Q;
+            e_lccsdt_q_ = E_Q0 + dE_Q;
+
+            if (write_quadruples_intermediates_) {
+                psio_->close(PSIF_DLPNO_QUADS, 0);
+            }
+
+            gamma_ijkl_.clear();
+            quadruplet_energy_intermediates_.clear();
+            T_iajbkcld_.clear();
+
+            outfile->Printf("\n");
+            outfile->Printf("    DLPNO-(Q0)%s energy at looser tolerance:      %16.12f\n", left,
+                            E_Q0_iteration_domains);
+            outfile->Printf("    DLPNO-(Q)%s  energy at looser tolerance:      %16.12f\n", left, E_Q);
+            outfile->Printf("    * Net Iterative (Q) contribution:           %16.12f\n\n", dE_Q);
+
+            outfile->Printf("    (Total) DLPNO-(Q)%s Correlation Energy:       %16.12f\n", left, E_Q0 + dE_Q + de_lccsdt_q_screened_);
+            outfile->Printf("    * DLPNO-(Q0) Contribution:                  %16.12f\n", E_Q0);
+            outfile->Printf("    * DLPNO-(Q) Contribution:                   %16.12f\n", dE_Q);
+            outfile->Printf("    * Screened Quadruplets Contribution:        %16.12f\n", de_lccsdt_q_screened_);
+
+            // Overall DLPNO-CCSDT(Q) assembly, Eq. (63), including the preceding
+            // local-pair/triplet truncation corrections.
+            e_ccsdt_q_corr = E_Q0 + dE_Q + de_lccsdt_q_screened_ + lower_rank_corr;
+            e_ccsdt_q_total = e_scf + e_ccsdt_q_corr;
+            e_total = e_ccsdt_q_total;
+
+            outfile->Printf("\n\n  @Total DLPNO-CCSDT(Q)%s Energy: %16.12f\n", left, e_ccsdt_q_total);
+        }
     }
     outfile->Printf("  DLPNO-CCSDT(Q)%s computation complete.\n\n", left);
 
@@ -2090,9 +2118,6 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
     set_scalar_variable("CURRENT ENERGY", e_ccsdt_q_total);
     set_scalar_variable(quadruples_correction_label + " CORRECTION ENERGY",
                         e_ccsdt_q_total - variables_["CCSDT TOTAL ENERGY"]);
-    if (algorithm_ == DLPNOMethod::CCSDTQ) {
-        set_scalar_variable("DLPNO QNO TRUNCATION ERROR", de_qno_);
-    }
 
     if (lambda_requested_) L_iajbkc_q_.clear();
     print_results();
@@ -2127,7 +2152,7 @@ void DLPNOCCSDT_Q::print_results() {
     const std::string suffix = std::string(q0_approximation ? "(Q0)" : "(Q)") + (lambda_requested_ ? "_L" : "");
     const std::string quadruples_label = "DLPNO-" + suffix + " Contribution";
     const double lower_rank_correlation =
-        e_lccsdt_ + de_tno_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ +
+        e_lccsdt_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ +
         de_pno_total_;
     const double quadruples_correlation = e_lccsdt_q_ + de_lccsdt_q_screened_;
     const double total_correlation = lower_rank_correlation + quadruples_correlation;
@@ -2137,11 +2162,7 @@ void DLPNOCCSDT_Q::print_results() {
     outfile->Printf("  \n");
     outfile->Printf("  Total DLPNO-CCSDT%s Correlation Energy: %16.12f \n", suffix.c_str(), total_correlation);
     outfile->Printf("    LCCSDT Correlation Energy:             %16.12f \n", e_lccsdt_);
-    outfile->Printf("    TNO Truncation Error:                  %16.12f \n", de_tno_);
     outfile->Printf("    %-38s %16.12f \n", quadruples_label.c_str(), e_lccsdt_q_);
-    if (algorithm_ == DLPNOMethod::CCSDTQ) {
-        outfile->Printf("    QNO Truncation Error (included above): %16.12f \n", de_qno_);
-    }
     outfile->Printf("    Screened Quadruplets Contribution:     %16.12f \n", de_lccsdt_q_screened_);
     outfile->Printf("    Screened Triplets Contribution:        %16.12f \n", de_lccsd_t_screened_);
     outfile->Printf("    Weak Pair Contribution:                %16.12f \n", de_weak_);
@@ -2243,7 +2264,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     size_t disk_eligible_df_memory = 0;
     size_t projected_quadruplet_singles_memory = 0;
     size_t quadruples_residual_memory = 0;
-    size_t xpno_projected_t4_memory = 0;
+    size_t xpno_pair_bank_max = 0;
     size_t delta_l_memory = 0;
     size_t delta_m_memory = 0;
 
@@ -2254,11 +2275,11 @@ void DLPNOCCSDTQ::estimate_memory() {
     size_t quadruples_workspace_per_thread = 0;
     size_t spin_workspace_per_thread = 0;
     size_t xpno_transform_workspace_per_thread = 0;
-    size_t xpno_stream_workspace_per_thread = 0;
     size_t disk_integral_workspace_per_thread = 0;
 
     // XPNO transforms are shared by the two orientations of each pair. The
-    // projected T_mnkl blocks implement main-text Eqs. (83)--(85).
+    // kl-batched ladder pass (Eqs. (83)--(85)) holds only one pair's projected
+    // T_mnkl blocks per active thread at a time.
     for (size_t kl = 0; kl < n_lmo_pairs; ++kl) {
         const auto& [k, l] = ij_to_i_j_[kl];
         const size_t npno = n_pno_[kl];
@@ -2293,51 +2314,30 @@ void DLPNOCCSDTQ::estimate_memory() {
         delta_lm_workspace_per_thread =
             std::max(delta_lm_workspace_per_thread, delta_lm_workspace);
 
-        if (k > l) continue;
+        if (k > l || n_xpno_[kl] == 0) continue;
         const size_t npao_ext = lmopair_to_paos_ext_[kl].size();
         const size_t nxpno = n_xpno_[kl];
         xpno_basis_memory += npao_ext * nxpno + nxpno;
 
-        // Conservative peak for the matrices simultaneously scoped in
-        // xpno_transform(): extended-PAO overlap/Fock canonicalization, the six
-        // pair-density contributions, and their PAO-to-PNO transformations.
+        // Conservative peak for matrices simultaneously scoped in xpno_transform().
         const size_t xpno_transform_workspace =
-            10 * npao_ext * npao_ext + 8 * npao_ext * max_npno +
-            16 * max_npno2;
+            10 * npao_ext * npao_ext + 4 * npao_ext * max_nqno + 4 * max_nqno * max_nqno;
         xpno_transform_workspace_per_thread =
             std::max(xpno_transform_workspace_per_thread, xpno_transform_workspace);
 
         const size_t nxpno2 = nxpno * nxpno;
         const size_t nxpno4 = nxpno2 * nxpno2;
-        {
-            const size_t old_dim = max_nqno;
-            const size_t new_dim = nxpno;
-            const size_t old2 = old_dim * old_dim;
-            const size_t old3 = old2 * old_dim;
-            const size_t new2 = new_dim * new_dim;
-            const size_t new3 = new2 * new_dim;
-            const size_t new4 = new2 * new2;
-            const size_t transform_buffers = std::max(
-                {2 * old3 * new_dim,
-                 old3 * new_dim + old2 * new2,
-                 2 * old2 * new2,
-                 old2 * new2 + old_dim * new3,
-                 2 * old_dim * new3,
-                 old_dim * new3 + new4,
-                 2 * new4});
-            xpno_stream_workspace_per_thread = std::max(
-                xpno_stream_workspace_per_thread,
-                old_dim * new_dim + transform_buffers);
-        }
+        size_t pair_bank_words = 2 * nxpno4;  // R_xpno + transform scratch
         for (const int m : lmopair_to_lmos_[kl]) {
             for (const int n : lmopair_to_lmos_[kl]) {
                 if (m > n) continue;
                 const int mn = i_j_to_ij_[m][n];
                 const size_t mnkl_index = quadruplet_key(m, n, k, l, naocc);
                 if (mn == -1 || i_j_k_l_to_ijkl_.count(mnkl_index) == 0) continue;
-                xpno_projected_t4_memory += nxpno4;
+                pair_bank_words += nxpno4;
             }
         }
+        xpno_pair_bank_max = std::max(xpno_pair_bank_max, pair_bank_words);
     }
 
     // T4-dependent triples work is separate from the inherited CCSDT residual
@@ -2452,6 +2452,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     const double BYTES_TO_GB = 1.0e-9;
     const char* title = "DLPNO-CCSDTQ Memory Requirements";
     size_t in_core_disk_eligible_df_memory = disk_qno_integrals_ ? 0 : disk_eligible_df_memory;
+    xpno_threads_ = static_cast<int>(nthreads);
     size_t required_memory;
     while (true) {
         const size_t iteration_vector_words = lower_rank_diis_words + triples_words +
@@ -2478,16 +2479,12 @@ void DLPNOCCSDTQ::estimate_memory() {
         const size_t integral_peak =
             common_resident + nthreads * effective_integral_workspace;
         const size_t spin_peak = iteration_resident + nthreads * spin_workspace_per_thread;
-        const size_t xpno_t4_resident =
-            stream_xpno_t4_ ? 0 : xpno_projected_t4_memory;
-        const size_t effective_quadruples_workspace =
-            quadruples_workspace_per_thread +
-            (stream_xpno_t4_ ? xpno_stream_workspace_per_thread : 0);
-        const size_t r4_peak =
-            iteration_resident + xpno_t4_resident + delta_l_memory +
-            delta_m_memory +
-            nthreads * std::max(delta_lm_workspace_per_thread,
-                                effective_quadruples_workspace);
+        const size_t xpno_ladder_peak =
+            iteration_resident + static_cast<size_t>(xpno_threads_) * xpno_pair_bank_max;
+        const size_t r4_body_peak =
+            iteration_resident + delta_l_memory + delta_m_memory +
+            nthreads * std::max(delta_lm_workspace_per_thread, quadruples_workspace_per_thread);
+        const size_t r4_peak = std::max(r4_body_peak, xpno_ladder_peak);
         const size_t r3_peak =
             iteration_resident +
             std::max(ccsdt_iteration_workspace_doubles_, nthreads * triples_t4_workspace_per_thread);
@@ -2513,24 +2510,16 @@ void DLPNOCCSDTQ::estimate_memory() {
                           projected_quadruplet_singles_memory + lower_rank_residual_memory +
                               quadruples_residual_memory);
         print_memory_line("Thread-private R1/R2 accumulation buffers", thread_accumulation_buffers);
-        print_memory_line("XPNO-projected T_mnkl blocks (Eqs. (83)--(85))",
-                          stream_xpno_t4_ ? 0 : xpno_projected_t4_memory);
+        print_memory_line("kl-batched XPNO ladder peak (" + std::to_string(xpno_threads_) + " threads)",
+                          static_cast<size_t>(xpno_threads_) * xpno_pair_bank_max);
         print_memory_line("Pair-domain delta-L/delta-M intermediates", delta_l_memory + delta_m_memory);
         print_memory_line("XPNO-build workspace per thread (" + std::to_string(nthreads) + ")",
                           xpno_transform_workspace_per_thread);
-        print_memory_line("Streamed XPNO-T4 workspace per thread (" +
-                              std::to_string(nthreads) + ")",
-                          stream_xpno_t4_ ? xpno_stream_workspace_per_thread : 0);
         print_memory_line("Integral workspace per thread (" + std::to_string(nthreads) + ")",
                           disk_qno_integrals_ ? disk_integral_workspace_per_thread
                                               : integral_workspace_per_thread);
         print_memory_line("A--M/R4 workspace per thread (" + std::to_string(nthreads) + ")",
-                          std::max(
-                              delta_lm_workspace_per_thread,
-                              quadruples_workspace_per_thread +
-                                  (stream_xpno_t4_
-                                       ? xpno_stream_workspace_per_thread
-                                       : 0)));
+                          std::max(delta_lm_workspace_per_thread, quadruples_workspace_per_thread));
         print_memory_line("T4-to-R3 workspace per thread (" + std::to_string(nthreads) + ")",
                           triples_t4_workspace_per_thread);
         print_memory_line("T4-to-R2 workspace per thread (" + std::to_string(nthreads) + ")",
@@ -2561,12 +2550,14 @@ void DLPNOCCSDTQ::estimate_memory() {
                 "(Q_{ijkl}|a_{ijkl} b_{ijkl}) to disk...\n");
             disk_qno_integrals_ = true;
             in_core_disk_eligible_df_memory = 0;
-        } else if (!stream_xpno_t4_) {
-            outfile->Printf(
-                "  Total required memory remains more than 90%% of available memory.\n");
-            outfile->Printf(
-                "    Switching the XPNO T_mnkl bank to block-streamed projection...\n");
-            stream_xpno_t4_ = true;
+        } else if (xpno_threads_ > 1 && xpno_ladder_peak * sizeof(double) > 0.9 * memory_ && xpno_pair_bank_max > 0) {
+            const double budget_words = 0.9 * memory_ / sizeof(double);
+            const int reduced = (budget_words > static_cast<double>(iteration_resident))
+                                    ? std::max(1, static_cast<int>((budget_words - iteration_resident) / xpno_pair_bank_max))
+                                    : 1;
+            xpno_threads_ = std::min(xpno_threads_ - 1, reduced);
+            outfile->Printf("  Total required memory remains more than 90%% of available memory.\n");
+            outfile->Printf("    Capping kl-batched XPNO ladder concurrency to %d threads...\n", xpno_threads_);
         } else if (extrapolate_t4_) {
             outfile->Printf("  Total required memory remains more than 90%% of available memory.\n");
             outfile->Printf("    Removing T4/R4 blocks from the chunked DIIS entry...\n");
@@ -2588,8 +2579,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     } else {
         outfile->Printf("    Keeping all QNO-basis DF integrals in core.\n");
     }
-    outfile->Printf("    XPNO-projected T4 blocks are %s.\n",
-                    stream_xpno_t4_ ? "streamed on demand" : "retained through R4 construction");
+    outfile->Printf("    XPNO hole-hole ladder runs in kl-batched mode (%d threads).\n", xpno_threads_);
     outfile->Printf("    T4 amplitudes are %sincluded in DIIS extrapolation.\n\n",
                     extrapolate_t4_ ? "" : "not ");
 }
@@ -2597,57 +2587,71 @@ void DLPNOCCSDTQ::estimate_memory() {
 void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
     timer_on("XPNO transform");
 
-    // When DLPNO_SCHUR is active, form the extended pair densities from the
-    // larger (T_CUT_PNO_MP2) pair amplitudes and PNOs to minimize information loss.
-    swap_pair_space();
-
     const int naocc = nalpha_ - nfrzc();
-    const int nbf = basisset_->nbf();
-    const int n_lmo_pairs = ij_to_i_j_.size();
-    int min_pnos = options_.get_int("MIN_PNOS");
-    double xpno_diag_scale = options_.get_double("T_CUT_XPNO_DIAG_SCALE");
-    double xpno_occ_tolerance = options_.get_double("T_CUT_TRACE_XPNO");
+    const int n_lmo_pairs = static_cast<int>(ij_to_i_j_.size());
+    const int n_lmo_quads = static_cast<int>(ijkl_to_i_j_k_l_.size());
+    const int min_pnos = options_.get_int("MIN_PNOS");
+    const double xpno_diag_scale = options_.get_double("T_CUT_XPNO_DIAG_SCALE");
+    const double xpno_occ_tolerance = options_.get_double("T_CUT_TRACE_XPNO");
 
-    std::vector<SharedMatrix> D_ij_list(n_lmo_pairs);
+    // Form the exact mode-averaged 1-particle virtual density (HOSVD Gram matrix)
+    // Gamma_q(a, b) = (1/4) sum_{axis r} sum_{other 3} T_q(..., a_r, ...) T_q(..., b_r, ...)
+    // for every surviving quadruplet from the converged iterative-(Q) T4 amplitudes.
+    // Because T4 lacks the r_12^-1 cusp of T2, its virtual 1-RDM spectrum decays
+    // much faster than pair T2 densities and targets only virtuals active in T_mnkl.
+    std::vector<SharedMatrix> Gamma_q_list(n_lmo_quads);
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        D_ij_list[ij] = tno_pair_density(ij);
+    for (int q = 0; q < n_lmo_quads; ++q) {
+        const int nq = n_qno_[q];
+        if (nq == 0) continue;
+        Tensor<double, 2> G("Gamma_q", nq, nq);
+        const auto& T = T_iajbkcld_[q];
+        cg::einsum("ab <- acde ; bcde", 0.0, &G, 0.25, T, T);
+        cg::einsum("ab <- cade ; cbde", 1.0, &G, 0.25, T, T);
+        cg::einsum("ab <- cdae ; cdbe", 1.0, &G, 0.25, T, T);
+        cg::einsum("ab <- cdea ; cdeb", 1.0, &G, 0.25, T, T);
+        auto G_mat = std::make_shared<Matrix>(nq, nq);
+        ::memcpy(G_mat->get_pointer(), G.data(), static_cast<size_t>(nq) * nq * sizeof(double));
+        Gamma_q_list[q] = std::move(G_mat);
     }
 
-    lmopair_to_paos_ext_.resize(n_lmo_pairs);
-    X_xpno_.resize(n_lmo_pairs);
-    e_xpno_.resize(n_lmo_pairs);
-    n_xpno_.resize(n_lmo_pairs);
+    lmopair_to_paos_ext_.assign(n_lmo_pairs, {});
+    X_xpno_.assign(n_lmo_pairs, nullptr);
+    e_xpno_.assign(n_lmo_pairs, nullptr);
+    n_xpno_.assign(n_lmo_pairs, 0);
 
-    std::vector<double> occ_xpno(n_lmo_pairs, 0.0);
-    std::vector<double> trace_xpno(n_lmo_pairs, 0.0);
+    std::vector<SharedMatrix> X_pao_ext_list(n_lmo_pairs);
+    std::vector<SharedMatrix> F_pao_ext_list(n_lmo_pairs);
+    std::vector<SharedMatrix> U_xpno_list(n_lmo_pairs);
+    std::vector<SharedVector> occ_vec_list(n_lmo_pairs);
+    std::vector<double> pair_trace(n_lmo_pairs, 0.0);
+    std::vector<uint8_t> pair_active(n_lmo_pairs, 0);
 
-#pragma omp parallel for
+#pragma omp parallel for schedule(dynamic, 1)
     for (int kl = 0; kl < n_lmo_pairs; ++kl) {
         const auto& [k, l] = ij_to_i_j_[kl];
-        int lk = ij_to_ji_[kl];
-
         if (k > l) continue;
 
-        lmopair_to_paos_ext_[kl] = lmopair_to_paos_[kl];
-
-        for (int mn = 0; mn < n_lmo_pairs; ++mn) {
-            const auto& [m, n] = ij_to_i_j_[mn];
-
-            int mk = i_j_to_ij_[m][k], ml = i_j_to_ij_[m][l], nk = i_j_to_ij_[n][k], nl = i_j_to_ij_[n][l];
-            if (mk == -1 || ml == -1 || nk == -1 || nl == -1) continue;
-
-            lmopair_to_paos_ext_[kl] = merge_lists(lmopair_to_paos_ext_[kl], lmopair_to_paos_[mn]);
-            lmopair_to_paos_ext_[kl] = merge_lists(lmopair_to_paos_ext_[kl], lmopair_to_paos_[mk]);
-            lmopair_to_paos_ext_[kl] = merge_lists(lmopair_to_paos_ext_[kl], lmopair_to_paos_[ml]);
-            lmopair_to_paos_ext_[kl] = merge_lists(lmopair_to_paos_ext_[kl], lmopair_to_paos_[nk]);
-            lmopair_to_paos_ext_[kl] = merge_lists(lmopair_to_paos_ext_[kl], lmopair_to_paos_[nl]);
+        std::vector<int> unique_quads;
+        std::unordered_set<int> seen_q;
+        std::vector<int> ext_paos = lmopair_to_paos_[kl];
+        for (const int m : lmopair_to_lmos_[kl]) {
+            for (const int n : lmopair_to_lmos_[kl]) {
+                if (m > n) continue;
+                const int mn = i_j_to_ij_[m][n];
+                if (mn == -1) continue;
+                const int mnkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, k, l, naocc));
+                if (mnkl == -1 || n_qno_[mnkl] == 0) continue;
+                if (seen_q.insert(mnkl).second) {
+                    unique_quads.push_back(mnkl);
+                    ext_paos = merge_lists(ext_paos, lmoquadruplet_to_paos_[mnkl]);
+                }
+            }
         }
-        lmopair_to_paos_ext_[lk] = lmopair_to_paos_ext_[kl];
+        if (unique_quads.empty()) continue;
 
-        //                                               //
-        // ==> Canonicalize extended PAOs of pair kl <== //
-        //                                               //
+        pair_active[kl] = 1;
+        lmopair_to_paos_ext_[kl] = std::move(ext_paos);
 
         auto S_pao_kl_ext = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_ext_[kl]);
         auto F_pao_kl_ext = submatrix_rows_and_cols(*F_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_ext_[kl]);
@@ -2655,141 +2659,139 @@ void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
         SharedMatrix X_pao_kl_ext;
         SharedVector e_pao_kl_ext;
         std::tie(X_pao_kl_ext, e_pao_kl_ext) = orthocanonicalizer(S_pao_kl_ext, F_pao_kl_ext);
-
         F_pao_kl_ext = linalg::triplet(X_pao_kl_ext, F_pao_kl_ext, X_pao_kl_ext, true, false, false);
 
-        //                                            //
-        // ==> Canonical PAOs  to Canonical XPNOs <== //
-        //                                            //
-
-        size_t nvir_kl_ext = F_pao_kl_ext->rowspi(0);
-
-        // Compute pair density from amplitudes
-        SharedMatrix D_kl_sum = std::make_shared<Matrix>("D_kl_sum", nvir_kl_ext, nvir_kl_ext);
-        D_kl_sum->zero();
-
-        // Take the sum of the pair density over quadruplets
-        int quad_count = 0;
-        int nvir_ijkl_avg = 0;
-        for (int mn = 0; mn < n_lmo_pairs; ++mn) {
-            const auto& [m, n] = ij_to_i_j_[mn];
-
-            // int m_kl = lmopair_to_lmos_dense_[kl][m], n_kl = lmopair_to_lmos_dense_[kl][n];
-            // if (m_kl == -1 || n_kl == -1) continue;
-
-            int mk = i_j_to_ij_[m][k], ml = i_j_to_ij_[m][l], nk = i_j_to_ij_[n][k], nl = i_j_to_ij_[n][l];
-            if (mk == -1 || ml == -1 || nk == -1 || nl == -1) continue;
-
-            for (const int pid : {kl, mn, mk, ml, nk, nl}) {
-                auto S_pq = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_[pid]);
-                S_pq = linalg::triplet(X_pao_kl_ext, S_pq, X_pno_[pid], true, false, false);
-                D_kl_sum->add(linalg::triplet(S_pq, D_ij_list[pid], S_pq, false, false, true));
-            }
-
-            const int mnkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, k, l, naocc));
-            if (mnkl != -1) nvir_ijkl_avg += n_qno_[mnkl];
-            
-            quad_count++;
-        }
-        D_kl_sum->scale(1.0 / (6.0 * quad_count));
-
-        // Diagonalization of pair density
-        auto X_xpno_kl = std::make_shared<Matrix>("XPNO eigenvectors", nvir_kl_ext, nvir_kl_ext);
-        Vector xpno_occupations("XPNO occupations", nvir_kl_ext);
-        D_kl_sum->diagonalize(*X_xpno_kl, xpno_occupations, descending);
-
-        // The extended pair density is positive semidefinite. Select a
-        // contiguous prefix of its descending, nonnegative spectrum so a
-        // negative roundoff eigenvalue in the tail cannot inflate the count.
-        double occ_total = 0.0;
-        for (size_t a = 0; a < nvir_kl_ext; ++a) {
-            occ_total += std::max(0.0, xpno_occupations.get(a));
+        const int nvir_kl_ext = F_pao_kl_ext->rowspi(0);
+        auto D_kl_sum = std::make_shared<Matrix>("D_kl_T4", nvir_kl_ext, nvir_kl_ext);
+        for (const int q : unique_quads) {
+            auto S_q = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl], lmoquadruplet_to_paos_[q]);
+            S_q = linalg::triplet(X_pao_kl_ext, S_q, X_qno_[q], true, false, false);
+            D_kl_sum->add(linalg::triplet(S_q, Gamma_q_list[q], S_q, false, false, true));
         }
 
-        const size_t minimum_pnos =
-            std::min(nvir_kl_ext, static_cast<size_t>(std::max(1, min_pnos)));
+        auto U_kl = std::make_shared<Matrix>("XPNO eigenvectors", nvir_kl_ext, nvir_kl_ext);
+        auto occ_kl = std::make_shared<Vector>("XPNO occupations", nvir_kl_ext);
+        D_kl_sum->diagonalize(*U_kl, *occ_kl, descending);
+
+        double tr = 0.0;
+        for (int a = 0; a < nvir_kl_ext; ++a) tr += std::max(0.0, occ_kl->get(a));
+        pair_trace[kl] = tr;
+        X_pao_ext_list[kl] = std::move(X_pao_kl_ext);
+        F_pao_ext_list[kl] = std::move(F_pao_kl_ext);
+        U_xpno_list[kl] = std::move(U_kl);
+        occ_vec_list[kl] = std::move(occ_kl);
+    }
+
+    // Size-intensive global mean active-pair T4 trace for dimensionless eigenvalue selection.
+    int n_active = 0;
+    double total_trace_all = 0.0;
+    for (int kl = 0; kl < n_lmo_pairs; ++kl) {
+        if (!pair_active[kl]) continue;
+        ++n_active;
+        total_trace_all += pair_trace[kl];
+    }
+    const double mean_trace = (n_active > 0) ? (total_trace_all / n_active) : 0.0;
+    constexpr double kT4RelativeScale = 100.0;
+
+    std::vector<double> occ_xpno(n_lmo_pairs, 0.0);
+    std::vector<double> trace_xpno(n_lmo_pairs, 0.0);
+
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int kl = 0; kl < n_lmo_pairs; ++kl) {
+        if (!pair_active[kl]) continue;
+        const auto& [k, l] = ij_to_i_j_[kl];
+        const int lk = ij_to_ji_[kl];
+        const auto& X_pao_kl_ext = X_pao_ext_list[kl];
+        const auto& F_pao_kl_ext = F_pao_ext_list[kl];
+        const auto& U_kl = U_xpno_list[kl];
+        const auto& occ_kl = occ_vec_list[kl];
+        const size_t nvir_kl_ext = static_cast<size_t>(F_pao_kl_ext->rowspi(0));
+        const double occ_total = pair_trace[kl];
+
+        const size_t minimum_pnos = std::min(nvir_kl_ext, static_cast<size_t>(std::max(1, min_pnos)));
+        const double xpno_scale = (k == l) ? xpno_diag_scale : 1.0;
+        const double abs_threshold = xpno_scale * xpno_tolerance * kT4RelativeScale * mean_trace;
+
         size_t nxpno_kl = 0;
         double occ_curr = 0.0;
-
-        double xpno_scale = 1.0;
-        if (k == l) xpno_scale = xpno_diag_scale;
-
-        for (size_t a = 0; a < nvir_kl_ext; ++a) {
-            const bool below_trace_target =
-                occ_total > 0.0 && occ_curr / occ_total < xpno_occ_tolerance;
-            if (a < minimum_pnos || xpno_occupations.get(a) >= xpno_scale * xpno_tolerance ||
-                below_trace_target) {
-                occ_curr += std::max(0.0, xpno_occupations.get(a));
-                ++nxpno_kl;
-            } else {
-                // Occupations are descending. Once the occupation and trace
-                // tests both fail, no later orbital can re-enter the prefix.
-                break;
+        if (xpno_tolerance <= 0.0) {
+            nxpno_kl = nvir_kl_ext;
+            occ_curr = occ_total;
+        } else if (mean_trace <= 0.0) {
+            nxpno_kl = minimum_pnos;
+            occ_curr = 0.0;
+        } else {
+            for (size_t a = 0; a < nvir_kl_ext; ++a) {
+                const bool below_trace_target =
+                    occ_total > 0.0 && occ_curr / occ_total < xpno_occ_tolerance;
+                if (a < minimum_pnos || occ_kl->get(a) >= abs_threshold || below_trace_target) {
+                    occ_curr += std::max(0.0, occ_kl->get(a));
+                    ++nxpno_kl;
+                } else {
+                    break;
+                }
             }
-        } // end a
+        }
 
-        Dimension zero(1);
-        Dimension dim_final(1);
+        Dimension zero(1), dim_final(1);
         dim_final.fill(static_cast<int>(nxpno_kl));
-
-        // This transformation gives orbitals that are orthonormal but not canonical
-        X_xpno_kl = X_xpno_kl->get_block({zero, X_xpno_kl->rowspi()}, {zero, dim_final});
-        xpno_occupations = xpno_occupations.get_block({zero, dim_final});
+        auto X_xpno_kl = U_kl->get_block({zero, U_kl->rowspi()}, {zero, dim_final});
 
         SharedMatrix xpno_canonicalizer;
         SharedVector e_xpno_kl;
         std::tie(xpno_canonicalizer, e_xpno_kl) = canonicalizer(X_xpno_kl, F_pao_kl_ext);
 
-        // This transformation gives orbitals that are orthonormal and canonical
         X_xpno_kl = linalg::doublet(X_xpno_kl, xpno_canonicalizer, false, false);
         X_xpno_kl = linalg::doublet(X_pao_kl_ext, X_xpno_kl, false, false);
 
         X_xpno_[kl] = X_xpno_kl;
         e_xpno_[kl] = e_xpno_kl;
         n_xpno_[kl] = X_xpno_kl->colspi(0);
-        occ_xpno[kl] = std::max(0.0, xpno_occupations.get(n_xpno_[kl] - 1));
-        trace_xpno[kl] = occ_total > 0.0 ? occ_curr / occ_total : 1.0;
+        occ_xpno[kl] = (mean_trace > 0.0) ? (std::max(0.0, occ_kl->get(nxpno_kl - 1)) / mean_trace) : 0.0;
+        trace_xpno[kl] = (occ_total > 0.0) ? (occ_curr / occ_total) : 1.0;
 
-        // account for symmetry
         if (k < l) {
+            lmopair_to_paos_ext_[lk] = lmopair_to_paos_ext_[kl];
             X_xpno_[lk] = X_xpno_kl;
             e_xpno_[lk] = e_xpno_kl;
-            n_xpno_[lk] = X_xpno_kl->colspi(0);
+            n_xpno_[lk] = n_xpno_[kl];
             occ_xpno[lk] = occ_xpno[kl];
             trace_xpno[lk] = trace_xpno[kl];
-        } // end if (k < l)
+        }
     }
 
-    swap_pair_space();
+    int xpno_count_total = 0, xpno_count_min = C_pao_->colspi(0), xpno_count_max = 0;
+    double occ_xpno_avg = 0.0, occ_xpno_min = 1.0, occ_xpno_max = 0.0;
+    double trace_xpno_avg = 0.0, trace_xpno_min = 1.0, trace_xpno_max = 0.0;
 
-    // Print out PNO domain information
-    int xpno_count_total = 0, xpno_count_min = nbf, xpno_count_max = 0;
-    double occ_number_total = 0.0, occ_number_min = 2.0, occ_number_max = 0.0;
-    double trace_total = 0.0, trace_min = 1.0, trace_max = 0.0;
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        xpno_count_total += n_xpno_[ij];
-        xpno_count_min = std::min(xpno_count_min, n_xpno_[ij]);
-        xpno_count_max = std::max(xpno_count_max, n_xpno_[ij]);
-        occ_number_total += occ_xpno[ij];
-        occ_number_min = std::min(occ_number_min, occ_xpno[ij]);
-        occ_number_max = std::max(occ_number_max, occ_xpno[ij]);
-        trace_total += trace_xpno[ij];
-        trace_min = std::min(trace_min, trace_xpno[ij]);
-        trace_max = std::max(trace_max, trace_xpno[ij]);
+    for (int kl = 0; kl < n_lmo_pairs; ++kl) {
+        if (!pair_active[kl]) continue;
+        xpno_count_total += n_xpno_[kl];
+        xpno_count_min = std::min(xpno_count_min, n_xpno_[kl]);
+        xpno_count_max = std::max(xpno_count_max, n_xpno_[kl]);
+        occ_xpno_avg += occ_xpno[kl];
+        occ_xpno_min = std::min(occ_xpno_min, occ_xpno[kl]);
+        occ_xpno_max = std::max(occ_xpno_max, occ_xpno[kl]);
+        trace_xpno_avg += trace_xpno[kl];
+        trace_xpno_min = std::min(trace_xpno_min, trace_xpno[kl]);
+        trace_xpno_max = std::max(trace_xpno_max, trace_xpno[kl]);
     }
 
-    outfile->Printf("  \n");
-    outfile->Printf("    Extended pair natural orbitals (XPNOs) per local MO pair:\n");
-    outfile->Printf("      Avg: %3d XPNOs \n", xpno_count_total / n_lmo_pairs);
-    outfile->Printf("      Min: %3d XPNOs \n", xpno_count_min);
-    outfile->Printf("      Max: %3d XPNOs \n", xpno_count_max);
-    outfile->Printf("      Avg Occ Number Tol: %.3e \n", occ_number_total / n_lmo_pairs);
-    outfile->Printf("      Min Occ Number Tol: %.3e \n", occ_number_min);
-    outfile->Printf("      Max Occ Number Tol: %.3e \n", occ_number_max);
-    outfile->Printf("      Avg Trace Sum: %.6f \n", trace_total / n_lmo_pairs);
-    outfile->Printf("      Min Trace Sum: %.6f \n", trace_min);
-    outfile->Printf("      Max Trace Sum: %.6f \n", trace_max);
-    outfile->Printf("  \n");
+    if (n_active > 0) {
+        outfile->Printf("  \n");
+        outfile->Printf("    Extended pair natural orbitals (T4-HOSVD XPNOs) per active canonical pair (%d pairs):\n",
+                        n_active);
+        outfile->Printf("      Avg: %3d XPNOs \n", xpno_count_total / n_active);
+        outfile->Printf("      Min: %3d XPNOs \n", xpno_count_min);
+        outfile->Printf("      Max: %3d XPNOs \n", xpno_count_max);
+        outfile->Printf("      Avg Norm Occ Tol: %.3e \n", occ_xpno_avg / n_active);
+        outfile->Printf("      Min Norm Occ Tol: %.3e \n", occ_xpno_min);
+        outfile->Printf("      Max Norm Occ Tol: %.3e \n", occ_xpno_max);
+        outfile->Printf("      Avg T4 Trace Sum: %.6f \n", trace_xpno_avg / n_active);
+        outfile->Printf("      Min T4 Trace Sum: %.6f \n", trace_xpno_min);
+        outfile->Printf("      Max T4 Trace Sum: %.6f \n", trace_xpno_max);
+        outfile->Printf("  \n");
+    }
 
     timer_off("XPNO transform");
 }
@@ -2942,50 +2944,27 @@ void DLPNOCCSDTQ::compute_integrals() {
         ::memcpy(q_vv_ijkl_[ijkl].data(), q_vv->get_pointer(), naux_ijkl * nqno_ijkl * nqno_ijkl * sizeof(double));
 
         if (disk_qno_integrals_) {
-#pragma omp critical
-            q_ov->save(psio_.get(), PSIF_DLPNO_QIA_QNO, Matrix::SubBlocks);
-
-#pragma omp critical
-            q_vv->save(psio_.get(), PSIF_DLPNO_QAB_QNO, Matrix::ThreeIndexLowerTriangle);
-
+            qno_ints_etn_.write("qov_" + std::to_string(ijkl), q_ov_ijkl_[ijkl]);
+            qno_ints_etn_.write("qvv_" + std::to_string(ijkl), q_vv_ijkl_[ijkl]);
             q_ov_ijkl_[ijkl] = Tensor<double, 3>(q_ov->name(), 0, 0, 0);
             q_vv_ijkl_[ijkl] = Tensor<double, 3>(q_vv->name(), 0, 0, 0);
         }
+    }
+
+    if (disk_qno_integrals_) {
+        qno_ints_etn_.finish_writes_and_open_readers(nthread_);
     }
 }
 
 void DLPNOCCSDTQ::load_qia_qno(int ijkl) {
     if (disk_qno_integrals_) {
-        const int naux_ijkl = lmoquadruplet_to_ribfs_[ijkl].size();
-        const int nlmo_ijkl = lmoquadruplet_to_lmos_[ijkl].size();
-        const int nqno_ijkl = n_qno_[ijkl];
-
-        std::stringstream q_ov_name;
-        q_ov_name << "(Q_ijkl | m a) " << (ijkl);
-
-        auto q_ov = std::make_shared<Matrix>(q_ov_name.str(), naux_ijkl, nlmo_ijkl * nqno_ijkl);
-#pragma omp critical
-        q_ov->load(psio_.get(), PSIF_DLPNO_QIA_QNO, Matrix::SubBlocks);
-
-        q_ov_ijkl_[ijkl] = Tensor<double, 3>(q_ov->name(), naux_ijkl, nlmo_ijkl, nqno_ijkl);
-        ::memcpy(q_ov_ijkl_[ijkl].data(), q_ov->get_pointer(), naux_ijkl * nlmo_ijkl * nqno_ijkl * sizeof(double));
+        qno_ints_etn_.read("qov_" + std::to_string(ijkl), q_ov_ijkl_[ijkl]);
     }
 }
 
 void DLPNOCCSDTQ::load_qab_qno(int ijkl) {
     if (disk_qno_integrals_) {
-        const int naux_ijkl = lmoquadruplet_to_ribfs_[ijkl].size();
-        const int nqno_ijkl = n_qno_[ijkl];
-
-        std::stringstream q_vv_name;
-        q_vv_name << "(Q_ijkl | a b) " << (ijkl);
-
-        auto q_vv = std::make_shared<Matrix>(q_vv_name.str(), naux_ijkl, nqno_ijkl * nqno_ijkl);
-#pragma omp critical
-        q_vv->load(psio_.get(), PSIF_DLPNO_QAB_QNO, Matrix::ThreeIndexLowerTriangle);
-
-        q_vv_ijkl_[ijkl] = Tensor<double, 3>(q_vv->name(), naux_ijkl, nqno_ijkl, nqno_ijkl);
-        ::memcpy(q_vv_ijkl_[ijkl].data(), q_vv->get_pointer(), naux_ijkl * nqno_ijkl * nqno_ijkl * sizeof(double));
+        qno_ints_etn_.read("qvv_" + std::to_string(ijkl), q_vv_ijkl_[ijkl]);
     }
 }
 
@@ -3235,21 +3214,32 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<SharedMatrix>& R_iajbkc
         }
 
         // Accumulate all three short permutations directly into R_iajbkc[ijk].
+        // Cache canonical T_q_tno projections per unique quadruplet domain q so
+        // overlapping (m, n, perm_idx) lookups never repeat matmul_4d.
         const std::array<std::tuple<int, int, int>, 3> short_perms_idx = {
             std::make_tuple(0, 1, 2), std::make_tuple(1, 0, 2), std::make_tuple(2, 1, 0)};
         constexpr std::array<const char*, 3> short_target_labels = {"abc", "bac", "cba"};
         TensorView<double, 3> R_ijk_view(R_iajbkc[ijk]->get_pointer(), Dim<3>{ntno_ijk, ntno_ijk, ntno_ijk});
+
+        std::unordered_map<int, Tensor<double, 4>> T_q_tno_cache;
+        auto get_t4_in_tno = [&](int q_idx) -> const Tensor<double, 4>& {
+            auto it = T_q_tno_cache.find(q_idx);
+            if (it == T_q_tno_cache.end()) {
+                auto S_ijk_q = submatrix_rows_and_cols(
+                    *S_pao_, lmotriplet_to_paos_[ijk], lmoquadruplet_to_paos_[q_idx]);
+                S_ijk_q = linalg::triplet(X_tno_[ijk], S_ijk_q, X_qno_[q_idx], true, false, false);
+                it = T_q_tno_cache.emplace(
+                    q_idx, matmul_4d(T_iajbkcld_[q_idx], S_ijk_q, n_qno_[q_idx], ntno_ijk)).first;
+            }
+            return it->second;
+        };
 
         for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
             const int m = lmotriplet_to_lmos_[ijk][m_ijk];
             const int mijk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, i, j, k, naocc));
 
             if (mijk != -1) {
-                auto S_ijk_mijk = submatrix_rows_and_cols(
-                    *S_pao_, lmotriplet_to_paos_[ijk], lmoquadruplet_to_paos_[mijk]);
-                S_ijk_mijk = linalg::triplet(X_tno_[ijk], S_ijk_mijk, X_qno_[mijk], true, false, false);
-                Tensor<double, 4> T_mijk_tno = matmul_4d(T_iajbkcld_[mijk], S_ijk_mijk, n_qno_[mijk], ntno_ijk);
-
+                const Tensor<double, 4>& T_mijk_tno = get_t4_in_tno(mijk);
                 TensorView<double, 1> F_me = F_ld(m_ijk, All);
                 TensorView<double, 3> K_edb = K_ledb(m_ijk, All, All, All);
 
@@ -3279,11 +3269,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<SharedMatrix>& R_iajbkc
                     const int mnjk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, p_j, p_k, naocc));
                     if (mnjk == -1) continue;
 
-                    auto S_ijk_mnjk = submatrix_rows_and_cols(
-                        *S_pao_, lmotriplet_to_paos_[ijk], lmoquadruplet_to_paos_[mnjk]);
-                    S_ijk_mnjk = linalg::triplet(X_tno_[ijk], S_ijk_mnjk, X_qno_[mnjk], true, false, false);
-                    Tensor<double, 4> T_mnjk = matmul_4d_permuted(
-                        T_iajbkcld_[mnjk], S_ijk_mnjk, n_qno_[mnjk], ntno_ijk, m, n, p_j, p_k);
+                    Tensor<double, 4> T_mnjk = quadruples_permuter(get_t4_in_tno(mnjk), m, n, p_j, p_k);
                     Tensor<double, 4> alpha_mnjk = form_alpha_ijkl(T_mnjk);
                     T_mnjk = Tensor<double, 4>("released", 0, 0, 0, 0);
 
@@ -3344,85 +3330,35 @@ DLPNOCCSDTQ::compute_delta_L_M() {
             Tensor<double, 3> g_mef("(me|nf)", nlmo_ij, npno_ij, npno_ij);
             cg::einsum("mef <- Qme ; Qf", &g_mef, q_qme, q_n);
 
-            // delta L_ijk^{abm} += 0.5 (me|nf) alpha_nijk^{fabe}.
-            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                const int k = lmopair_to_lmos_[ij][k_ij];
-                const int nijk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(n, i, j, k, naocc));
-                if (nijk == -1) continue;
+            // Fused single pass over x_ij = 0..nlmo_ij-1: quadruplet (n, i, j, x) is the exact
+            // same quadruplet as (n, x, i, j) with virtual permutation alpha_{nxij}(f,e,a,b) = alpha_{nijx}(f,a,b,e),
+            // cutting matmul_4d_permuted, form_alpha_ijkl, and S_pao_ projections in half!
+            for (int x_ij = 0; x_ij < nlmo_ij; ++x_ij) {
+                const int x = lmopair_to_lmos_[ij][x_ij];
+                const int nijx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(n, i, j, x, naocc));
+                if (nijx == -1) continue;
 
-                auto S_nijk_ij = submatrix_rows_and_cols(
-                    *S_pao_, lmoquadruplet_to_paos_[nijk], lmopair_to_paos_[ij]);
-                S_nijk_ij = linalg::triplet(X_qno_[nijk], S_nijk_ij, X_pno_[ij], true, false, false);
-                Tensor<double, 4> T_nijk = matmul_4d_permuted(
-                    T_iajbkcld_[nijk], S_nijk_ij->transpose(), n_qno_[nijk], npno_ij, n, i, j, k);
-                Tensor<double, 4> alpha_nijk = form_alpha_ijkl(T_nijk);
-                T_nijk = Tensor<double, 4>("released", 0, 0, 0, 0);
+                auto S_nijx_ij = submatrix_rows_and_cols(
+                    *S_pao_, lmoquadruplet_to_paos_[nijx], lmopair_to_paos_[ij]);
+                S_nijx_ij = linalg::triplet(X_qno_[nijx], S_nijx_ij, X_pno_[ij], true, false, false);
+                Tensor<double, 4> T_nijx = matmul_4d_permuted(
+                    T_iajbkcld_[nijx], S_nijx_ij->transpose(), n_qno_[nijx], npno_ij, n, i, j, x);
+                Tensor<double, 4> alpha_nijx = form_alpha_ijkl(T_nijx);
+                T_nijx = Tensor<double, 4>("released", 0, 0, 0, 0);
 
-                TensorView<double, 3> delta_L_k = delta_L_ijk_abm_list[ij](k_ij, All, All, All);
-                cg::einsum("mab <- mef ; fabe", 1.0, &delta_L_k, 0.5, g_mef, alpha_nijk);
-            }
+                // delta L_ijx^{abm} += 0.5 (me|nf) alpha_nijx^{fabe}.
+                TensorView<double, 3> delta_L_x = delta_L_ijk_abm_list[ij](x_ij, All, All, All);
+                cg::einsum("mab <- mef ; fabe", 1.0, &delta_L_x, 0.5, g_mef, alpha_nijx);
 
-            // delta M_eij^{abc} += -0.5 (me|nf) alpha_nmij^{fabc}.
-            for (int m_ij = 0; m_ij < nlmo_ij; ++m_ij) {
-                const int m = lmopair_to_lmos_[ij][m_ij];
-                const int nmij = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(n, m, i, j, naocc));
-                if (nmij == -1) continue;
-
-                auto S_nmij_ij = submatrix_rows_and_cols(
-                    *S_pao_, lmoquadruplet_to_paos_[nmij], lmopair_to_paos_[ij]);
-                S_nmij_ij = linalg::triplet(X_qno_[nmij], S_nmij_ij, X_pno_[ij], true, false, false);
-                Tensor<double, 4> T_nmij = matmul_4d_permuted(
-                    T_iajbkcld_[nmij], S_nmij_ij->transpose(), n_qno_[nmij], npno_ij, n, m, i, j);
-                Tensor<double, 4> alpha_nmij = form_alpha_ijkl(T_nmij);
-                T_nmij = Tensor<double, 4>("released", 0, 0, 0, 0);
-
-                TensorView<double, 2> g_ef = g_mef(m_ij, All, All);
-                cg::einsum("eabc <- ef ; fabc", 1.0, &delta_M_ejk_abc_list[ij], -0.5, g_ef, alpha_nmij);
+                // delta M_eij^{abc} += -0.5 (xe|nf) alpha_nxij^{fabc} = -0.5 (xe|nf) alpha_nijx^{fbca}.
+                TensorView<double, 2> g_ef = g_mef(x_ij, All, All);
+                cg::einsum("eabc <- ef ; fbca", 1.0, &delta_M_ejk_abc_list[ij], -0.5, g_ef, alpha_nijx);
             }
         }
     }
 
     return {std::move(delta_L_ijk_abm_list),
             std::move(delta_M_ejk_abc_list)};
-}
-
-void DLPNOCCSDTQ::form_T_mnkl_xpno() {
-
-    const int naocc = i_j_to_ij_.size();
-    const size_t n_lmo_pairs = ij_to_i_j_.size();
-
-    // Project each T_mnkl into the XPNO domain of kl (main-text Eq. (83)).
-    // The resulting blocks are reused by the X_ijkl construction and final
-    // QNO projection of main-text Eqs. (84)--(85). Stored as [kl][mn].
-    T_mnkl_xpno_.resize(n_lmo_pairs);
-
-    // Loop over all pairs
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int kl = 0; kl < n_lmo_pairs; ++kl) {
-        const auto& [k, l] = ij_to_i_j_[kl];
-        if (k > l) continue;
-
-        // number of LMOs in the quadruplet domain
-        T_mnkl_xpno_[kl].resize(n_lmo_pairs);
-
-        for (const int m : lmopair_to_lmos_[kl]) {
-            for (const int n : lmopair_to_lmos_[kl]) {
-                int mn = i_j_to_ij_[m][n];
-                if (m > n) continue;
-
-                const int mnkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, k, l, naocc));
-
-                if (mn == -1 || mnkl == -1) continue;
-                
-                auto S_mnkl_kl = submatrix_rows_and_cols(*S_pao_, lmoquadruplet_to_paos_[mnkl], lmopair_to_paos_ext_[kl]);
-                S_mnkl_kl = linalg::triplet(X_qno_[mnkl], S_mnkl_kl, X_xpno_[kl], true, false, false);
-
-                T_mnkl_xpno_[kl][mn] = matmul_4d_permuted(
-                    T_iajbkcld_[mnkl], S_mnkl_kl->transpose(), n_qno_[mnkl],
-                    n_xpno_[kl], m, n, k, l);
-            } // end n
-        } // end m
-    } // end kl
 }
 
 // Z_mij^{abc} = 2 T_mij^{abc} - T_mij^{bac} - T_mij^{cba}.
@@ -3445,6 +3381,7 @@ static std::string remap_perm4(const char* ord, const char* dst) {
 void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_iajbkcld) {
 
     const int naocc = i_j_to_ij_.size();
+    const size_t n_lmo_pairs = ij_to_i_j_.size();
     const size_t n_lmo_quadruplets = ijkl_to_i_j_k_l_.size();
 
     // Form the pair-domain L/M corrections together so both consume the same
@@ -3453,6 +3390,23 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
     std::vector<Tensor<double, 4>> delta_M_ejk_abc_list;
     std::tie(delta_L_ijk_abm_list, delta_M_ejk_abc_list) =
         compute_delta_L_M();
+
+    // Deferred kl-batched XPNO hole-hole ladder tasks (Eqs. (83)--(85)):
+    // recording sparse (mn_key, mnkl, perm_code, g_val) terms lets each pair
+    // project its needed T_mnkl into XPNO(kl) ONCE and free it immediately.
+    struct XpnoLadderTerm {
+        int mn_key;
+        int mnkl;
+        uint8_t perm_code;
+        double g_val;
+    };
+    struct XpnoLadderTask {
+        int target_ijkl;
+        int ij_idx;
+        std::vector<XpnoLadderTerm> terms;
+    };
+    std::vector<std::vector<XpnoLadderTask>> xpno_tasks(n_lmo_pairs);
+    std::vector<std::mutex> xpno_task_locks(n_lmo_pairs);
 
 // Loop over unique quadruplets
 #pragma omp parallel for schedule(dynamic, 1)
@@ -3683,19 +3637,71 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         Tensor<double, 4> g_mfae("(mf|ae)", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
         Tensor<double, 4> L_mfae("L_mfae",  nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
 
+        // Build four-index integrals and F~/E/F/G/H intermediates in ONE optimized Einsums 2.0 Compute Graph.
+        Tensor<double, 2> F_ae_tilde = F_ae;
+        std::array<Tensor<double, 1>, 4> F_mi_tilde_list = F_mi_list;
+        std::array<Tensor<double, 3>, 4> E_eima_list;
+        std::array<Tensor<double, 3>, 4> F_iema_list;
+        std::array<Tensor<double, 2>, 16> G_ijmn_list;
+        Tensor<double, 4> H_efab("H_efab", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
         for (int idx = 0; idx < FOUR; ++idx) {
-            cg::einsum("men <- Qme ; Qn", &g_menj_list[idx], q_ov, q_io_t1_list[idx]);
-            cg::permute("men <- men", 0.0, &L_menj_list[idx],  2.0, g_menj_list[idx]);
-            cg::permute("men <- nem", 1.0, &L_menj_list[idx], -1.0, g_menj_list[idx]);
-            cg::einsum("mea <- Qme ; Qa", &g_meai_list[idx], q_ov, q_iv_t1_list[idx]);
-            cg::einsum("mea <- Qm ; Qea", &g_miae_list[idx], q_io_t1_list[idx], q_vv_t1);
+            E_eima_list[idx] = Tensor<double, 3>("E_eima", nlmo_ijkl, nqno_ijkl, nqno_ijkl);
+            F_iema_list[idx] = Tensor<double, 3>("F_iema", nlmo_ijkl, nqno_ijkl, nqno_ijkl);
         }
-        cg::einsum("menf <- Qme ; Qnf", &g_menf, q_ov, q_ov);
-        cg::permute("menf <- menf", 0.0, &L_menf,  2.0, g_menf);
-        cg::permute("menf <- mfne", 1.0, &L_menf, -1.0, g_menf);
-        cg::einsum("mfea <- Qmf ; Qea", &g_mfae, q_ov, q_vv_t1);
-        cg::permute("mfea <- mfea", 0.0, &L_mfae,  2.0, g_mfae);
-        cg::permute("mfea <- mefa", 1.0, &L_mfae, -1.0, g_mfae);
+        for (int idx = 0; idx < 16; ++idx) {
+            G_ijmn_list[idx] = Tensor<double, 2>("G_ijmn", nlmo_ijkl, nlmo_ijkl);
+        }
+
+        {
+            cg::Graph int_graph;
+            {
+                cg::CaptureGuard guard(int_graph);
+                for (int idx = 0; idx < FOUR; ++idx) {
+                    cg::einsum("men <- Qme ; Qn", &g_menj_list[idx], q_ov, q_io_t1_list[idx]);
+                    cg::permute("men <- men", 0.0, &L_menj_list[idx],  2.0, g_menj_list[idx]);
+                    cg::permute("men <- nem", 1.0, &L_menj_list[idx], -1.0, g_menj_list[idx]);
+                    cg::einsum("mea <- Qme ; Qa", &g_meai_list[idx], q_ov, q_iv_t1_list[idx]);
+                    cg::einsum("mea <- Qm ; Qea", &g_miae_list[idx], q_io_t1_list[idx], q_vv_t1);
+                }
+                cg::einsum("menf <- Qme ; Qnf", &g_menf, q_ov, q_ov);
+                cg::permute("menf <- menf", 0.0, &L_menf,  2.0, g_menf);
+                cg::permute("menf <- mfne", 1.0, &L_menf, -1.0, g_menf);
+                cg::einsum("mfea <- Qmf ; Qea", &g_mfae, q_ov, q_vv_t1);
+                cg::permute("mfea <- mfea", 0.0, &L_mfae,  2.0, g_mfae);
+                cg::permute("mfea <- mefa", 1.0, &L_mfae, -1.0, g_mfae);
+
+                // Tilde F_ae: canonical Eq. (39), local SI Eq. (S3).
+                cg::einsum("ae <- nmfa ; nfme", 1.0, &F_ae_tilde, -1.0, T_mn, L_menf);
+
+                // Tilde F_mi (Eq. (40), SI Eq. (S4)), E_ei^{ma} (Eq. (41), SI Eq. (S5)),
+                // and F_ie^{ma} (Eq. (42), SI Eq. (S6)).
+                for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
+                    cg::einsum("m <- menf ; nfe", 1.0, &F_mi_tilde_list[i_idx], 1.0, L_menf, T_mi_list[i_idx]);
+
+                    cg::permute("mea <- mea", 0.0, &E_eima_list[i_idx],  2.0, g_meai_list[i_idx]);
+                    cg::permute("mea <- mea", 1.0, &E_eima_list[i_idx], -1.0, g_miae_list[i_idx]);
+                    cg::einsum("mea <- menf ; nfa", 1.0, &E_eima_list[i_idx], 1.0, L_menf, U_mi_list[i_idx]);
+
+                    cg::permute("mea <- mea", 0.0, &F_iema_list[i_idx],  1.0, g_miae_list[i_idx]);
+                    cg::einsum("mea <- mfne ; naf", 1.0, &F_iema_list[i_idx], -1.0, g_menf, T_mi_list[i_idx]);
+                }
+
+                // G_ij^{mn}: canonical Eq. (43), local SI Eq. (S7).
+                for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
+                    for (int j_idx = 0; j_idx < FOUR; ++j_idx) {
+                        auto& G_ijmn = G_ijmn_list[i_idx * FOUR + j_idx];
+                        cg::einsum("mn <- Qm ; Qn", &G_ijmn, q_io_t1_list[i_idx], q_io_t1_list[j_idx]);
+                        cg::einsum("mn <- menf ; ef", 1.0, &G_ijmn, 1.0, g_menf, T_ij_list[i_idx * FOUR + j_idx]);
+                    }
+                }
+
+                // H_ef^{ab}: canonical Eq. (44), local SI Eq. (S8).
+                cg::einsum("efab <- Qea ; Qfb", &H_efab, q_vv_t1, q_vv_t1);
+                cg::einsum("efab <- menf ; mnab", 1.0, &H_efab, 1.0, g_menf, T_mn);
+            }
+            int_graph.optimize();
+            int_graph.execute();
+        }
 
         // A_ej^{ab}: canonical Eq. (37), local SI Eq. (S1); dimensions 4 * (e, a, b).
         std::array<Tensor<double, 3>, 4> A_ejab_list;
@@ -3753,49 +3759,6 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                 cg::einsum("ma <- menf ; nfae", 1.0, &B_ijam, 1.0, g_menf, Z_nij);
             }
         }
-
-        // Tilde F_ae: canonical Eq. (39), local SI Eq. (S3).
-        Tensor<double, 2> F_ae_tilde = F_ae;
-        cg::einsum("ae <- nmfa ; nfme", 1.0, &F_ae_tilde, -1.0, T_mn, L_menf);
-
-        // Tilde F_mi: canonical Eq. (40), local SI Eq. (S4).
-        std::array<Tensor<double, 1>, 4> F_mi_tilde_list;
-        for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-            F_mi_tilde_list[i_idx] = F_mi_list[i_idx];
-            cg::einsum("m <- menf ; nfe", 1.0, &F_mi_tilde_list[i_idx], 1.0, L_menf, T_mi_list[i_idx]);
-        }
-
-        // E_ei^{ma}: canonical Eq. (41), local SI Eq. (S5).
-        std::array<Tensor<double, 3>, 4> E_eima_list;
-        for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-            E_eima_list[i_idx] = Tensor<double, 3>("E_eima", nlmo_ijkl, nqno_ijkl, nqno_ijkl);
-            cg::permute("mea <- mea", 0.0, &E_eima_list[i_idx],  2.0, g_meai_list[i_idx]);
-            cg::permute("mea <- mea", 1.0, &E_eima_list[i_idx], -1.0, g_miae_list[i_idx]);
-            cg::einsum("mea <- menf ; nfa", 1.0, &E_eima_list[i_idx], 1.0, L_menf, U_mi_list[i_idx]);
-        }
-
-        // F_ie^{ma}: canonical Eq. (42), local SI Eq. (S6): (mi|ae) - (mf|ne) T_ni^{af}.
-        std::array<Tensor<double, 3>, 4> F_iema_list;
-        for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-            F_iema_list[i_idx] = g_miae_list[i_idx];
-            cg::einsum("mea <- mfne ; naf", 1.0, &F_iema_list[i_idx], -1.0, g_menf, T_mi_list[i_idx]);
-        }
-
-        // G_ij^{mn}: canonical Eq. (43), local SI Eq. (S7).
-        std::array<Tensor<double, 2>, 16> G_ijmn_list;
-        for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-            for (int j_idx = 0; j_idx < FOUR; ++j_idx) {
-                auto& G_ijmn = G_ijmn_list[i_idx * FOUR + j_idx];
-                G_ijmn = Tensor<double, 2>("G_ijmn", nlmo_ijkl, nlmo_ijkl);
-                cg::einsum("mn <- Qm ; Qn", &G_ijmn, q_io_t1_list[i_idx], q_io_t1_list[j_idx]);
-                cg::einsum("mn <- menf ; ef", 1.0, &G_ijmn, 1.0, g_menf, T_ij_list[i_idx * FOUR + j_idx]);
-            }
-        }
-
-        // H_ef^{ab}: canonical Eq. (44), local SI Eq. (S8).
-        Tensor<double, 4> H_efab("H_efab", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
-        cg::einsum("efab <- Qea ; Qfb", &H_efab, q_vv_t1, q_vv_t1);
-        cg::einsum("efab <- menf ; mnab", 1.0, &H_efab, 1.0, g_menf, T_mn);
 
         // I_eij^{mab}: canonical Eq. (45), local SI Eq. (S9).
         std::array<Tensor<double, 4>, 16> I_eijmab_list;
@@ -3976,6 +3939,9 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         {
             for (int j_idx = 0; j_idx < FOUR; ++j_idx) {
                 for (int k_idx = j_idx + 1; k_idx < FOUR; ++k_idx) {
+                    const int jk_canon = i_j_to_ij_[ijkl_list[j_idx]][ijkl_list[k_idx]];
+                    auto S_ijkl_jk = submatrix_rows_and_cols(*S_pao_, lmoquadruplet_to_paos_[ijkl], lmopair_to_paos_[jk_canon]);
+                    S_ijkl_jk = linalg::triplet(X_qno_[ijkl], S_ijkl_jk, X_pno_[jk_canon], true, false, false);
                     std::array<Tensor<double, 4>, 2> M_raw;
                     for (int order = 0; order < 2; ++order) {
                         const int p = order ? k_idx : j_idx, q = order ? j_idx : k_idx;
@@ -3985,8 +3951,6 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                         // First term of SI Eq. (S14): 1/2 H_ef^{ab} T_jk^{fc}.
                         cg::einsum("eabc <- efab ; fc", 0.0, &M_ejkabc, 0.5, H_efab, T_ij_list[p * FOUR + q]);
                         // Pair-domain delta M term, SI Eq. (S15) and main-text Eqs. (101)--(102).
-                        auto S_ijkl_jk = submatrix_rows_and_cols(*S_pao_, lmoquadruplet_to_paos_[ijkl], lmopair_to_paos_[jk]);
-                        S_ijkl_jk = linalg::triplet(X_qno_[ijkl], S_ijkl_jk, X_pno_[jk], true, false, false);
                         M_ejkabc += matmul_4d(delta_M_ejk_abc_list[jk], S_ijkl_jk, n_pno_[jk], n_qno_[ijkl]);
                         M_raw[order] = std::move(M_ejkabc);
                     }
@@ -4089,41 +4053,29 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                 cg::einsum(cg::EinsumFormatString("bacd <- eb ; " + imkl_eacd), 1.0, &R_ijkl_buffer, -1.0, F_jemb_slice, T_mikl);
             }
 
-            // G_ij^{mn}: SI Eq. (S28), XPNO projection Eqs. (83)--(85).
-            Tensor<double, 4> R_ijkl_buffer_c("R_ijkl_buffer_c", n_xpno_[kl], n_xpno_[kl], n_xpno_[kl], n_xpno_[kl]);
-            R_ijkl_buffer_c.zero();
-            for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                int m = lmoquadruplet_to_lmos_[ijkl][m_ijkl];
-                for (int n_ijkl = 0; n_ijkl < nlmo_ijkl; ++n_ijkl) {
-                    int n = lmoquadruplet_to_lmos_[ijkl][n_ijkl];
-                    int mn = i_j_to_ij_[m][n];
-                    const int mnkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, k, l, naocc));
-                    if (mn == -1 || mnkl == -1) continue;
-
-                    const double g_val = (G_ijmn_list[i_idx * FOUR + j_idx])(m_ijkl, n_ijkl);
-                    if (stream_xpno_t4_) {
-                        const int canonical_kl = (k <= l) ? kl : ij_to_ji_[kl];
-                        auto S_mnkl_kl = submatrix_rows_and_cols(
-                            *S_pao_, lmoquadruplet_to_paos_[mnkl], lmopair_to_paos_ext_[canonical_kl]);
-                        S_mnkl_kl = linalg::triplet(X_qno_[mnkl], S_mnkl_kl, X_xpno_[canonical_kl], true, false, false);
-                        Tensor<double, 4> T_mnkl = matmul_4d_permuted(
-                            T_iajbkcld_[mnkl], S_mnkl_kl->transpose(), n_qno_[mnkl], n_xpno_[canonical_kl], m, n, k, l);
-                        cg::permute("abcd <- abcd", 1.0, &R_ijkl_buffer_c, g_val, T_mnkl);
-                    } else {
-                        const int kl_key = (k > l) ? ij_to_ji_[kl] : kl;
+            // G_ij^{mn}: SI Eq. (S28), XPNO projection Eqs. (83)--(85), deferred to kl-batched pass.
+            const int kl_key = (k > l) ? ij_to_ji_[kl] : kl;
+            if (n_xpno_[kl_key] > 0) {
+                std::vector<XpnoLadderTerm> g_terms;
+                for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
+                    const int m = lmoquadruplet_to_lmos_[ijkl][m_ijkl];
+                    for (int n_ijkl = 0; n_ijkl < nlmo_ijkl; ++n_ijkl) {
+                        const int n = lmoquadruplet_to_lmos_[ijkl][n_ijkl];
+                        const int mn = i_j_to_ij_[m][n];
+                        const int mnkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, k, l, naocc));
+                        if (mn == -1 || mnkl == -1) continue;
+                        const double g_val = (G_ijmn_list[i_idx * FOUR + j_idx])(m_ijkl, n_ijkl);
+                        if (std::fabs(g_val) < 1.0e-18) continue;
                         const int mn_key = (m > n) ? ij_to_ji_[mn] : mn;
-                        const char* perm_spec = (m > n && k > l) ? "badc <- abcd"
-                                              : (m > n)          ? "bacd <- abcd"
-                                              : (k > l)          ? "abdc <- abcd"
-                                                                 : "abcd <- abcd";
-                        cg::permute(cg::PermuteFormatString(perm_spec), 1.0, &R_ijkl_buffer_c, g_val,
-                                    T_mnkl_xpno_[kl_key][mn_key]);
+                        const uint8_t perm_code = static_cast<uint8_t>((m > n ? 1 : 0) | (k > l ? 2 : 0));
+                        g_terms.push_back({mn_key, mnkl, perm_code, g_val});
                     }
                 }
+                if (!g_terms.empty()) {
+                    std::lock_guard<std::mutex> lock(xpno_task_locks[kl_key]);
+                    xpno_tasks[kl_key].push_back({ijkl, ij_idx, std::move(g_terms)});
+                }
             }
-            auto S_ijkl_kl = submatrix_rows_and_cols(*S_pao_, lmoquadruplet_to_paos_[ijkl], lmopair_to_paos_ext_[kl]);
-            S_ijkl_kl = linalg::triplet(X_qno_[ijkl], S_ijkl_kl, X_xpno_[kl], true, false, false);
-            R_ijkl_buffer += matmul_4d(R_ijkl_buffer_c, S_ijkl_kl, n_xpno_[kl], n_qno_[ijkl]);
 
             // H_ef^{ab}: SI Eq. (S29) directly from T_iajbkcld_[ijkl].
             const std::string t_efcd = remap_perm4(quadruples_perm_order(i, j, k, l), "efcd");
@@ -4165,6 +4117,67 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         R_iajbkcld[ijkl] = R_ijkl;
 
     } // end ijkl
+
+    // => Execute kl-batched XPNO hole-hole ladder pass (Eqs. (83)--(85)) <= //
+    constexpr std::array<const char*, 6> kPairFlushSpecs = {
+        "abcd <- abcd", "abcd <- acbd", "abcd <- adbc",
+        "abcd <- bcad", "abcd <- bdac", "abcd <- cdab"};
+    constexpr std::array<const char*, 4> kMnKlPermSpecs = {
+        "abcd <- abcd", "bacd <- abcd", "abdc <- abcd", "badc <- abcd"};
+    std::array<std::mutex, 256> r4_locks;
+
+#pragma omp parallel for schedule(dynamic, 1) num_threads(xpno_threads_)
+    for (int kl_key = 0; kl_key < static_cast<int>(n_lmo_pairs); ++kl_key) {
+        const auto& tasks = xpno_tasks[kl_key];
+        if (tasks.empty()) continue;
+        const auto& [k_lo, l_lo] = ij_to_i_j_[kl_key];
+        const int nxpno = n_xpno_[kl_key];
+        if (nxpno == 0) continue;
+
+        // Project each referenced T_mnkl into XPNO(kl_key) ONCE and release at loop exit.
+        std::unordered_map<int, Tensor<double, 4>> T_xpno_local;
+        std::unordered_map<int, SharedMatrix> S_xpno_qno_cache;
+        for (const auto& task : tasks) {
+            for (const auto& term : task.terms) {
+                if (T_xpno_local.find(term.mn_key) != T_xpno_local.end()) continue;
+                const auto& [m_lo, n_lo] = ij_to_i_j_[term.mn_key];
+                auto it_s = S_xpno_qno_cache.find(term.mnkl);
+                if (it_s == S_xpno_qno_cache.end()) {
+                    auto S = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl_key],
+                                                     lmoquadruplet_to_paos_[term.mnkl]);
+                    S = linalg::triplet(X_xpno_[kl_key], S, X_qno_[term.mnkl], true, false, false);
+                    it_s = S_xpno_qno_cache.emplace(term.mnkl, std::move(S)).first;
+                }
+                T_xpno_local.emplace(term.mn_key,
+                                     matmul_4d_permuted(T_iajbkcld_[term.mnkl], it_s->second,
+                                                        n_qno_[term.mnkl], nxpno, m_lo, n_lo, k_lo, l_lo));
+            }
+        }
+
+        Tensor<double, 4> R_xpno("R_xpno", nxpno, nxpno, nxpno, nxpno);
+        for (const auto& task : tasks) {
+            R_xpno.zero();
+            for (const auto& term : task.terms) {
+                const auto& T_x = T_xpno_local.at(term.mn_key);
+                cg::permute(cg::PermuteFormatString(kMnKlPermSpecs[term.perm_code]),
+                            1.0, &R_xpno, term.g_val, T_x);
+            }
+            const int target = task.target_ijkl;
+            auto it_s = S_xpno_qno_cache.find(target);
+            if (it_s == S_xpno_qno_cache.end()) {
+                auto S = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_ext_[kl_key],
+                                                 lmoquadruplet_to_paos_[target]);
+                S = linalg::triplet(X_xpno_[kl_key], S, X_qno_[target], true, false, false);
+                it_s = S_xpno_qno_cache.emplace(target, std::move(S)).first;
+            }
+            Tensor<double, 4> R_qno = matmul_4d(R_xpno, it_s->second->transpose(), nxpno, n_qno_[target]);
+            {
+                std::lock_guard<std::mutex> lock(r4_locks[static_cast<size_t>(target) & 255]);
+                cg::permute(cg::PermuteFormatString(kPairFlushSpecs[task.ij_idx]),
+                            1.0, &R_iajbkcld[target], 1.0, R_qno);
+            }
+        }
+    }
 }
 
 void DLPNOCCSDTQ::lccsdtq_iterations() {
@@ -4253,7 +4266,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
         // RMS of residual per LMO quadruplet, for assessing convergence
         std::vector<double> R_iajbkcld_rms(n_lmo_quadruplets, 0.0);
 
-        std::time_t time_start = std::time(nullptr);
+        const auto time_start = std::chrono::steady_clock::now();
 
         for (int miter = 0; miter < n_microiterations; ++miter) {
 
@@ -4358,11 +4371,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
             // compute quadruples amplitude
             timer_on("DLPNO-CCSDTQ : R_iajbkcld");
             if (miter == 0) {
-                if (!stream_xpno_t4_) form_T_mnkl_xpno();
                 compute_quadruples_residual(R_iajbkcld);
-                // Equation (85) consumes the XPNO-projected amplitudes completely;
-                // release them before the T3/T2/T1 residual phases begin.
-                if (!stream_xpno_t4_) T_mnkl_xpno_.clear();
 
             #pragma omp parallel for schedule(dynamic, 1)
                 for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
@@ -4605,14 +4614,13 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
         r_converged &= fabs(r_curr4) < options_.get_double("R_CONVERGENCE");
         e_converged = fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE");
 
-        // Raw full-quadruples energy in the T_CUT_TNO_FULL/T_CUT_QNO_FULL
-        // spaces. compute_energy() adds both semicanonical truncation errors.
+        // Full-quadruples energy in the T_CUT_TNO_FULL/T_CUT_QNO_FULL spaces.
         e_lccsdtq_ = e_curr - e_weak;
         de_weak_ = e_weak;
 
-        std::time_t time_stop = std::time(nullptr);
+        const double iter_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start).count();
 
-        outfile->Printf("  @LCCSDTQ iter %3d: %16.12f %10.3e %10.3e %10.3e %10.3e %10.3e %8d\n", iteration, e_curr, e_curr - e_prev, r_curr1, r_curr2, r_curr3, r_curr4, (int)time_stop - (int)time_start);
+        outfile->Printf("  @LCCSDTQ iter %3d: %16.12f %10.3e %10.3e %10.3e %10.3e %10.3e %8.2f\n", iteration, e_curr, e_curr - e_prev, r_curr1, r_curr2, r_curr3, r_curr4, iter_elapsed);
 
         ++iteration;
 
@@ -4656,55 +4664,49 @@ double DLPNOCCSDTQ::compute_full_quadruples_energy() {
     estimate_memory();
     timer_off("DLPNO-CCSDTQ : Estimate Memory");
 
-    // estimate_memory() may activate disk-backed QNO integrals, so defer all
-    // full-quadruples PSIO setup until the effective storage policy is known.
+    // estimate_memory() may activate disk-backed QNO integrals, so open the Einsums 2.0
+    // .etn tensor store only after the effective storage policy is known.
     if (write_qia_pno_) {
         psio_->open(PSIF_DLPNO_QIA_PNO, PSIO_OPEN_OLD);
     }
     if (write_qab_pno_) {
         psio_->open(PSIF_DLPNO_QAB_PNO, PSIO_OPEN_OLD);
     }
-    if (disk_ints_) {
-        psio_->open(PSIF_DLPNO_QIA_TNO, PSIO_OPEN_OLD);
-        psio_->open(PSIF_DLPNO_QAB_TNO, PSIO_OPEN_OLD);
-    }
     if (disk_qno_integrals_) {
-        psio_->open(PSIF_DLPNO_QIA_QNO, PSIO_OPEN_NEW);
-        psio_->open(PSIF_DLPNO_QAB_QNO, PSIO_OPEN_NEW);
+        qno_ints_etn_.open_write(dlpno_etn_scratch_path("dlpno_qno_ints", PSIF_DLPNO_QIA_QNO, this));
     }
 
-    timer_on("DLPNO-CCSDTQ : Compute Integrals");
-    compute_integrals();
-    timer_off("DLPNO-CCSDTQ : Compute Integrals");
+    try {
+        timer_on("DLPNO-CCSDTQ : Compute Integrals");
+        compute_integrals();
+        timer_off("DLPNO-CCSDTQ : Compute Integrals");
 
-    // Compute DLPNO-CCSDTQ energy
-    timer_on("DLPNO-CCSDTQ : LCCSDTQ iterations");
-    lccsdtq_iterations();
-    timer_off("DLPNO-CCSDTQ : LCCSDTQ iterations");
+        // Compute DLPNO-CCSDTQ energy
+        timer_on("DLPNO-CCSDTQ : LCCSDTQ iterations");
+        lccsdtq_iterations();
+        timer_off("DLPNO-CCSDTQ : LCCSDTQ iterations");
+    } catch (...) {
+        if (write_qia_pno_ && psio_->open_check(PSIF_DLPNO_QIA_PNO)) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
+        if (write_qab_pno_ && psio_->open_check(PSIF_DLPNO_QAB_PNO)) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
+        tno_ints_etn_.cleanup();
+        qno_ints_etn_.cleanup();
+        throw;
+    }
 
-    // Close the PSIO files used for triples and quadruples intermediates.
+    // Close the PSIO files and remove Einsums .etn integral stores.
     if (write_qia_pno_) {
         psio_->close(PSIF_DLPNO_QIA_PNO, 0);
     }
-
     if (write_qab_pno_) {
         psio_->close(PSIF_DLPNO_QAB_PNO, 0);
     }
-
-    if (disk_ints_) {
-        psio_->close(PSIF_DLPNO_QIA_TNO, 0);
-        psio_->close(PSIF_DLPNO_QAB_TNO, 0);
-    }
-
-    if (disk_qno_integrals_) {
-        psio_->close(PSIF_DLPNO_QIA_QNO, 0);
-        psio_->close(PSIF_DLPNO_QAB_QNO, 0);
-    }
+    tno_ints_etn_.cleanup();
+    qno_ints_etn_.cleanup();
 
     timer_off("DLPNO-CCSDTQ");
 
     double e_scf = reference_energy_;
-    double e_ccsdtq_corr = e_lccsdtq_ + de_tno_ + de_qno_ + de_lccsdt_q_screened_ +
+    double e_ccsdtq_corr = e_lccsdtq_ + de_lccsdt_q_screened_ +
                            de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     double e_ccsdtq_total = e_scf + e_ccsdtq_corr;
 
@@ -4715,8 +4717,6 @@ double DLPNOCCSDTQ::compute_full_quadruples_energy() {
     set_scalar_variable("CURRENT ENERGY", e_ccsdtq_total);
     set_scalar_variable("Q CORRECTION ENERGY",
                         e_ccsdtq_total - variables_["CCSDT TOTAL ENERGY"]);
-    set_scalar_variable("DLPNO TNO TRUNCATION ERROR", de_tno_);
-    set_scalar_variable("DLPNO QNO TRUNCATION ERROR", de_qno_);
 
     print_results();
 
@@ -4735,7 +4735,7 @@ void DLPNOCCSDTQ::print_results() {
     set_scalar_variable("CC T1 DIAGNOSTIC", t1_diagnostic);
 
     const double total_correlation =
-        e_lccsdtq_ + de_tno_ + de_qno_ + de_lccsdt_q_screened_ + de_lccsd_t_screened_ + de_weak_ +
+        e_lccsdtq_ + de_lccsdt_q_screened_ + de_lccsd_t_screened_ + de_weak_ +
         de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     const double total_energy = reference_energy_ + total_correlation;
     const double ccsdtq_minus_ccsdt = total_energy - variables_["CCSDT TOTAL ENERGY"];
@@ -4744,8 +4744,6 @@ void DLPNOCCSDTQ::print_results() {
     outfile->Printf("  \n");
     outfile->Printf("  Total DLPNO-CCSDTQ Correlation Energy: %16.12f \n", total_correlation);
     outfile->Printf("    LCCSDTQ Correlation Energy:           %16.12f \n", e_lccsdtq_);
-    outfile->Printf("    TNO Truncation Error:                 %16.12f \n", de_tno_);
-    outfile->Printf("    QNO Truncation Error:                 %16.12f \n", de_qno_);
     outfile->Printf("    Screened Triplets Contribution:       %16.12f \n", de_lccsd_t_screened_);
     outfile->Printf("    Screened Quadruplets Contribution:    %16.12f \n", de_lccsdt_q_screened_);
     outfile->Printf("    CCSDTQ - CCSDT Energy:                %16.12f \n", ccsdtq_minus_ccsdt);

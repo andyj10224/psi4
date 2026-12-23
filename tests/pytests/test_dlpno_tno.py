@@ -182,16 +182,18 @@ def test_ccsd_storage(reference, first_monomer, tmp_path):
                   for line in report.splitlines() if line.endswith("[GB]")}
         assert memory["Estimated peak"] == max(memory["Integral build peak"], memory["Overlap build peak"],
                                                memory["CCSD iteration peak"])
-        # Eight solution/error pairs vs four packing and dot-product buffers, rounded to 1.e-5 GB.
+        # Eight solution/error pairs vs four packing and dot-product buffers, rounded to 1.e-3 GB.
         assert memory["Iterations / DIIS history (maximum)"] == pytest.approx(
-            4 * memory["Iterations / DIIS packing and dot products"], abs=3.e-5)
+            4 * memory["Iterations / DIIS packing and dot products"], abs=3.e-3)
         for block in ("(Q|ma) in RAM", "(Q|ab) in RAM"):
             assert (memory[block] == 0) == disk
         if disk:
-            assert memory["Stored PNO overlaps (Eq. 65)"] < stored_overlap
+            assert "S(ij,kl) = semi-direct" in report
+            assert memory["Stored PNO overlaps (Eq. 65)"] <= stored_overlap
             assert energy == pytest.approx(stored_energy, abs=1.e-10)
             assert wfn.variable("CC T1 DIAGNOSTIC") == pytest.approx(stored_t1, abs=1.e-9)
         else:
+            assert "S(ij,kl) = in-core" in report
             stored_overlap = memory["Stored PNO overlaps (Eq. 65)"]
             stored_energy, stored_t1 = energy, wfn.variable("CC T1 DIAGNOSTIC")
 
@@ -315,3 +317,32 @@ def test_schur_complete_space(reference, geometry, tno_run):
     lifted, wfn = tno_run(method, 1.e-7, False)
     assert wfn.variable("DLPNO SC-LMP2 SOURCE NORM") == 0.
     assert lifted == pytest.approx(original, abs=1.e-9, rel=0.)
+
+
+def test_stretched_n2_ccsd_resilience():
+    """Adaptive level shift / DIIS recovery converges stretched RHF N2 within default DLPNO_MAXITER=50."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol = psi4.geometry("""
+        0 1
+        N
+        N 1 2.35
+        units angstrom
+        symmetry d2h
+    """)
+    psi4.set_options({
+        "basis": "cc-pvdz",
+        "reference": "rhf",
+        "scf_type": "direct",
+        "freeze_core": True,
+        "docc": [3, 0, 0, 0, 0, 2, 1, 1],
+        "e_convergence": 1.0e-8,
+        "r_convergence": 1.0e-8,
+        "diis_max_vecs": 30,
+        "dlpno_maxiter": 50,
+        "pno_convergence": "tight",
+        "dlpno_local_orbitals": "pipek_mezey",
+        "dlpno_schur": True,
+    })
+    e_ccsd = psi4.energy("dlpno-ccsd", molecule=mol)
+    assert e_ccsd == pytest.approx(-108.938, abs=0.05)

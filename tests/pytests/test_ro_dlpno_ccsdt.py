@@ -95,7 +95,7 @@ def test_ro_dlpno_ccsdt_canonical_df_limit(mol_str, freeze_core, expected):
     e_tot, wfn = psi4.energy("dlpno-ccsdt", return_wfn=True)
     assert e_tot == pytest.approx(expected, abs=1.0e-9)
     assert wfn.variable("CCSDT TOTAL ENERGY") == pytest.approx(e_tot, abs=1.0e-12)
-    assert wfn.variable("DLPNO TNO TRUNCATION ERROR") == pytest.approx(0.0, abs=1.0e-12)
+    assert not wfn.has_scalar_variable("DLPNO TNO TRUNCATION ERROR")
 
 
 def test_ro_dlpno_ccsdt_disk_ints_and_finite_pno_stability():

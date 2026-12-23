@@ -2942,9 +2942,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
         /*- SUBSECTION DLPNO Full-Triples (CCSDT) Options -*/
 
-        /*- Occupation number threshold for removing TNOs with full triples. The
-            semicanonical energy difference between T_CUT_TNO and this cutoff is
-            added as the TNO truncation error in DLPNO-CCSDT and higher methods. !expert -*/
+        /*- Occupation number threshold for removing TNOs with full triples. !expert -*/
         options.add_double("T_CUT_TNO_FULL", 1.0e-7);
         /*- Number of T1/T2 microiteration updates per full-triples iteration
             (increase this value for systems with strong multireference character) !expert -*/
@@ -2985,9 +2983,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
         /*- SUBSECTION DLPNO Full-Quadruples (CCSDTQ) Options -*/
 
-        /*- Occupation number threshold for removing QNOs with full quadruples. The
-            semicanonical energy difference between T_CUT_QNO and this cutoff is
-            added as the QNO truncation error in DLPNO-CCSDTQ. !expert -*/
+        /*- Occupation number threshold for removing QNOs with full quadruples. !expert -*/
         options.add_double("T_CUT_QNO_FULL", 3.33e-6);
         /*- Occupation number threshold for extended pair natural orbitals (XPNOs) !expert -*/
         options.add_double("T_CUT_XPNO", 1.0e-5);
@@ -3016,11 +3012,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Write iterative DLPNO-(Q) amplitudes, source terms, and reusable energy
             intermediates to disk? !expert -*/
         options.add_bool("WRITE_QUADRUPLES_INTERMEDIATES", false);
-        /*- Write expensive DLPNO-CCSDT TNO integrals to disk? !expert -*/
-        options.add_bool("DLPNO_CCSDT_DISK_INTS", true);
+        /*- Write expensive DLPNO-CCSDT TNO integrals to disk? May be enabled automatically
+            by ``DLPNO_TOGGLE_MEMORY`` when the estimated peak is too large. !expert -*/
+        options.add_bool("DLPNO_CCSDT_DISK_INTS", false);
         /*- Write expensive DLPNO-CCSDTQ QNO integrals to disk? May be enabled automatically
             by ``DLPNO_TOGGLE_MEMORY`` when the estimated peak is too large. !expert -*/
-        options.add_bool("DLPNO_CCSDTQ_DISK_INTS", true);
+        options.add_bool("DLPNO_CCSDTQ_DISK_INTS", false);
         /*- Include T4 amplitudes in DIIS extrapolation for DLPNO-CCSDTQ? T3 and T4 data are
             stored as bounded chunks to avoid the Psi4 Vector dimension limit. May be disabled
             automatically by ``DLPNO_TOGGLE_MEMORY`` after disk-backed integrals are selected. !expert -*/

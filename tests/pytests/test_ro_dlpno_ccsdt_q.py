@@ -226,7 +226,7 @@ def test_ro_dlpno_ccsdt_q_openmp_determinism():
 @pytest.mark.parametrize(
     "tier, expected_tot, expected_q",
     [
-        ("loose", -75.559644705357, -0.000248486545),
+        ("loose", -75.559642142406, -0.000248486545),
         ("normal", -75.559648961450, -0.000248392337),
         ("tight", -75.559648961450, -0.000248392337),
     ],
@@ -358,3 +358,41 @@ def test_dlpno_q_lambda(method, reference, geometry, expected):
     if reference == "rohf":
         spin_sum = sum(wfn.variable(f"{spin} (Q)_L CORRECTION ENERGY") for spin in SPIN_CASES)
         assert spin_sum == pytest.approx(correction, abs=1.e-12)
+
+
+@pytest.mark.parametrize("reference,geometry", [
+    ("rhf", "0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5"),
+    ("rohf", "0 3\nC 0 0 0\nH 0 0.99 0.42\nH 0 -0.99 0.42"),
+])
+def test_lambda_triples_microiterations_and_incore_diis(reference, geometry, tmp_path):
+    """DLPNO_TRIPLES_MICROITERATIONS accelerates Lambda-CCSDT without changing converged energies."""
+    import re
+    mol = psi4.geometry(geometry + "\nsymmetry c1")
+    out_file = tmp_path / f"lambda_micro_{reference}.out"
+    orig_out = psi4.core.get_output_file()
+    energies = {}
+    outer_iters = {}
+    for micro in (1, 3):
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.set_options(dict(
+            ZERO_CUTOFFS,
+            reference=reference,
+            basis="6-31g",
+            scf_type="df",
+            freeze_core=True,
+            e_convergence=1.0e-10,
+            r_convergence=1.0e-9,
+            dlpno_triples_microiterations=micro,
+        ))
+        try:
+            psi4.core.set_output_file(str(out_file), False)
+            energies[micro] = psi4.energy("dlpno-ccsdt(q)_l", molecule=mol)
+        finally:
+            psi4.core.set_output_file(orig_out, True)
+        txt = out_file.read_text()
+        assert "in-core DIIS" in txt
+        pattern = r"@RO-Lambda-CCSDT\s+\d+:" if reference == "rohf" else r"@Lambda-CCSDT\s+\d+:"
+        outer_iters[micro] = len(re.findall(pattern, txt))
+    assert energies[3] == pytest.approx(energies[1], abs=1.0e-9)
+    assert outer_iters[3] < outer_iters[1]

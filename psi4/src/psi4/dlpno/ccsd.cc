@@ -1103,7 +1103,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<SharedMatri
 
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - time_start;
 
-        outfile->Printf("  @%s iter %3d: %16.12f %10.3e %10.3e %8.3f\n", label, iteration, e_curr, e_curr - e_prev, r_curr, elapsed.count());
+        outfile->Printf("  @%s iter %3d: %16.12f %10.3e %10.3e %8.2f\n", label, iteration, e_curr, e_curr - e_prev, r_curr, elapsed.count());
 
         iteration++;
 
@@ -1698,7 +1698,7 @@ void DLPNOCCSD::solve_metric(const SharedMatrix& J_PQ, std::initializer_list<Sha
 }
 
 void DLPNOCCSD::print_memory_line(const std::string& label, size_t words) const {
-    outfile->Printf("    %-52s : %10.5f [GB]\n", label.c_str(), words * (sizeof(double) * 1.0e-9));
+    outfile->Printf("    %-52s : %8.3f [GB]\n", label.c_str(), words * (sizeof(double) * 1.0e-9));
 }
 
 SparseMap DLPNOCCSD::repeated_domains(const SparseMap& domains, size_t words, bool pairs) const {
@@ -1758,13 +1758,13 @@ void DLPNOCCSD::prepare_ccsd_integrals() {
     compute_pno_integrals();
     const auto transformed = std::chrono::steady_clock::now();
     const std::chrono::duration<double> integrals = transformed - start;
-    outfile->Printf("    %-36s %-18s %10.3f\n", "PNO integrals (J, K, L)", "71-73", integrals.count());
+    outfile->Printf("    %-36s %-18s %10.2f\n", "PNO integrals (J, K, L)", "71-73", integrals.count());
     timer_off("PNO Integrals");
 
     timer_on("PNO Overlaps");
     compute_pno_overlaps();
     const std::chrono::duration<double> overlaps = std::chrono::steady_clock::now() - transformed;
-    outfile->Printf("    %-36s %-18s %10.3f\n", "Stored PNO overlaps", "65", overlaps.count());
+    outfile->Printf("    %-36s %-18s %10.2f\n", "Stored PNO overlaps", "65", overlaps.count());
     timer_off("PNO Overlaps");
 }
 
@@ -2162,7 +2162,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             const auto now = std::chrono::steady_clock::now();
             if (now - time_lap > std::chrono::seconds(60)) {
                 const std::chrono::duration<double> elapsed = now - time_start;
-                outfile->Printf("    PNO integral transformation in progress (%9.3f s)\n", elapsed.count());
+                outfile->Printf("    PNO integral transformation in progress (%9.2f s)\n", elapsed.count());
                 time_lap = now;
             }
         }
@@ -2771,17 +2771,17 @@ struct DLPNOCCSD::CCSDTimings {
         if (ro) outfile->Printf("    Jiang 2024 equations denote the closed-shell analogues.\n");
         outfile->Printf("\n    %-36s %-18s %10s\n", "Intermediate", "Jiang 2024 Eq.", "Time (s)");
         outfile->Printf("    ------------------------------------------------------------------\n");
-        outfile->Printf("    %-36s %-18s %10.3f\n", "Projected singles", "70", project);
-        outfile->Printf("    %-36s %-18s %10.3f\n", "T1-dressed DF integrals", "91-92", df);
-        outfile->Printf("    %-36s %-18s %10.3f\n", "T1-dressed Fock matrices", "94-101", fock);
-        outfile->Printf("    %-36s %-18s %10.3f\n", "Singles residual", "87-90", r1);
-        outfile->Printf("    %-36s %-18s %10.3f\n", "beta", "82", beta);
-        outfile->Printf("    %-36s %-18s %10.3f\n", "gamma", "83", gamma);
-        outfile->Printf("    %-36s %-18s %10.3f\n", ro ? "delta and barred delta" : "delta", "84", delta);
-        outfile->Printf("    %-36s %-18s %10.3f\n", "Occupied Fock (double tilde)", "86", occupied);
-        outfile->Printf("    %-36s %-18s %10.3f\n", "Doubles residual incl. virtual Fock", "75-81, 85, 93", r2);
-        outfile->Printf("    %-36s %-18s %10.3f\n", "Amplitude updates and DIIS", ro ? "104, 107" : "103, 106", update);
-        outfile->Printf("    %-36s %-18s %10.3f\n", "Correlation energy", "102", energy);
+        outfile->Printf("    %-36s %-18s %10.2f\n", "Projected singles", "70", project);
+        outfile->Printf("    %-36s %-18s %10.2f\n", "T1-dressed DF integrals", "91-92", df);
+        outfile->Printf("    %-36s %-18s %10.2f\n", "T1-dressed Fock matrices", "94-101", fock);
+        outfile->Printf("    %-36s %-18s %10.2f\n", "Singles residual", "87-90", r1);
+        outfile->Printf("    %-36s %-18s %10.2f\n", "beta", "82", beta);
+        outfile->Printf("    %-36s %-18s %10.2f\n", "gamma", "83", gamma);
+        outfile->Printf("    %-36s %-18s %10.2f\n", ro ? "delta and barred delta" : "delta", "84", delta);
+        outfile->Printf("    %-36s %-18s %10.2f\n", "Occupied Fock (double tilde)", "86", occupied);
+        outfile->Printf("    %-36s %-18s %10.2f\n", "Doubles residual incl. virtual Fock", "75-81, 85, 93", r2);
+        outfile->Printf("    %-36s %-18s %10.2f\n", "Amplitude updates and DIIS", ro ? "104, 107" : "103, 106", update);
+        outfile->Printf("    %-36s %-18s %10.2f\n", "Correlation energy", "102", energy);
     }
 };
 
@@ -3082,10 +3082,18 @@ void DLPNOCCSD::lccsd_iterations() {
 
     double t1_damping = options_.get_double("DLPNO_T1_DAMPING");
     double t2_damping = options_.get_double("DLPNO_T2_DAMPING");
+    const double e_conv = options_.get_double("E_CONVERGENCE");
+    const double r_conv = options_.get_double("R_CONVERGENCE");
 
     int iteration = 1, max_iteration = options_.get_int("DLPNO_MAXITER");
     double e_curr = 0.0, e_prev = 0.0, e_weak = 0.0;
     bool e_converged = false, r_converged = false;
+    double prev_max_rms = std::numeric_limits<double>::infinity();
+    double best_rms = std::numeric_limits<double>::infinity();
+    double level_shift = 0.0;
+    int stagnant_iters = 0;
+    int diis_cooldown = 0;
+    bool diis_initialized = false;
 
     DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "LCCSD DIIS", DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::InCore);
 
@@ -3141,12 +3149,68 @@ void DLPNOCCSD::lccsd_iterations() {
 
         times.record(times.r2);
 
+        const double r_curr1 = *std::max_element(R_ia_rms.begin(), R_ia_rms.end());
+        const double r_curr2 = *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+        const double max_rms = std::max(r_curr1, r_curr2);
+        if (!std::isfinite(max_rms)) {
+            throw PSIEXCEPTION("Nonfinite LCCSD residual.");
+        }
+
+        // Guard strongly correlated / stretched-bond iterations against LMP2-guess
+        // overshoot, small denominators, and DIIS subspace stagnation without altering
+        // well-behaved solves (level_shift stays 0.0 unless instability is detected;
+        // converged fixed points R = 0 are exact and unaffected by level_shift).
+        if (diis_cooldown == 0 && diis.subspace_size() >= 3) {
+            const bool stagnant = (diis.subspace_size() >= 6 && stagnant_iters >= 6 && max_rms > 10.0 * r_conv);
+            const bool overshoot = (max_rms > 3.0 * best_rms && max_rms > 1.0e-4) ||
+                                   (iteration > 2 && e_curr > 0.0 && best_rms < 1.0e-2);
+            if (stagnant || overshoot) {
+                level_shift = std::min(3.0, std::max(0.5, level_shift + 0.5));
+                outfile->Printf("  Resetting LCCSD DIIS subspace (%s, Max RMS = %10.3e); applying level shift %.2f Eh.\n",
+                                stagnant ? "stagnation" : "overshoot", max_rms, level_shift);
+                diis.reset_subspace();
+                stagnant_iters = 0;
+                best_rms = max_rms;
+                diis_cooldown = 2;
+            }
+        }
+
+        double eff_t1_damping = t1_damping;
+        double eff_t2_damping = t2_damping;
+        bool skip_diis = false;
+        if (diis_cooldown > 0) {
+            eff_t1_damping = std::max(eff_t1_damping, 0.3);
+            eff_t2_damping = std::max(eff_t2_damping, 0.3);
+            skip_diis = true;
+            --diis_cooldown;
+        } else if ((iteration == 1 && max_rms > 1.2e-2) || (iteration > 1 && e_curr > 0.0)) {
+            level_shift = std::min(3.0, std::max(0.5, level_shift));
+            eff_t1_damping = std::max(eff_t1_damping, 0.3);
+            eff_t2_damping = std::max(eff_t2_damping, 0.3);
+            skip_diis = true;
+        } else if (iteration > 1 && max_rms > 1.5 * prev_max_rms && max_rms > 1.0e-3) {
+            eff_t1_damping = std::max(eff_t1_damping, 0.3);
+            eff_t2_damping = std::max(eff_t2_damping, 0.3);
+        }
+
+        if (max_rms < 0.95 * best_rms) {
+            best_rms = max_rms;
+            stagnant_iters = 0;
+        } else if (!skip_diis) {
+            ++stagnant_iters;
+        }
+        prev_max_rms = max_rms;
+
         // Update Singles Amplitude (Jiang Eq. 103)
 #pragma omp parallel for
         for (int i = 0; i < naocc; ++i) {
             int ii = i_j_to_ij_[i][i];
             for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
-                (*T_ia_[i])(a_ii, 0) -= (1.0 - t1_damping) * (*R_ia[i])(a_ii, 0) / (e_pno_[ii]->get(a_ii) - F_lmo_->get(i,i));
+                const double raw_denom = e_pno_[ii]->get(a_ii) - F_lmo_->get(i, i);
+                const double denom = (raw_denom >= 0.0) ? (raw_denom + level_shift) : (raw_denom - level_shift);
+                if (std::fabs(denom) > 1.0e-14) {
+                    (*T_ia_[i])(a_ii, 0) -= (1.0 - eff_t1_damping) * (*R_ia[i])(a_ii, 0) / denom;
+                }
             } // end a_ii
         } // end i
 
@@ -3157,8 +3221,12 @@ void DLPNOCCSD::lccsd_iterations() {
 
             for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
                 for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
-                    (*T_iajb_[ij])(a_ij, b_ij) -= (1.0 - t2_damping) * (*R_iajb[ij])(a_ij, b_ij) /
-                                    (e_pno_[ij]->get(a_ij) + e_pno_[ij]->get(b_ij) - F_lmo_->get(i,i) - F_lmo_->get(j,j));
+                    const double raw_denom =
+                        e_pno_[ij]->get(a_ij) + e_pno_[ij]->get(b_ij) - F_lmo_->get(i, i) - F_lmo_->get(j, j);
+                    const double denom = (raw_denom >= 0.0) ? (raw_denom + level_shift) : (raw_denom - level_shift);
+                    if (std::fabs(denom) > 1.0e-14) {
+                        (*T_iajb_[ij])(a_ij, b_ij) -= (1.0 - eff_t2_damping) * (*R_iajb[ij])(a_ij, b_ij) / denom;
+                    }
                 }
             }
 
@@ -3166,33 +3234,36 @@ void DLPNOCCSD::lccsd_iterations() {
 
         // DIIS Extrapolation (strictly in the small CC PNO space; large-space T2 is lifted after DIIS
         // solely for the completed energy and subsequent perturbative (T)/(Q) stages).
-        std::vector<SharedMatrix> T_vecs;
-        T_vecs.reserve(T_ia_.size() + T_iajb_.size());
-        T_vecs.insert(T_vecs.end(), T_ia_.begin(), T_ia_.end());
+        if (!skip_diis) {
+            std::vector<SharedMatrix> T_vecs;
+            T_vecs.reserve(T_ia_.size() + T_iajb_.size());
+            T_vecs.insert(T_vecs.end(), T_ia_.begin(), T_ia_.end());
 
-        std::vector<SharedMatrix> R_vecs;
-        R_vecs.reserve(R_ia.size() + R_iajb.size());
-        R_vecs.insert(R_vecs.end(), R_ia.begin(), R_ia.end());
-        // Weak-pair amplitudes stay at LMP2 and have zero residual.
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            const auto [i, j] = ij_to_i_j_[ij];
-            if (i_j_to_ij_strong_[i][j] == -1) continue;
-            T_vecs.push_back(T_iajb_[ij]);
-            R_vecs.push_back(R_iajb[ij]);
+            std::vector<SharedMatrix> R_vecs;
+            R_vecs.reserve(R_ia.size() + R_iajb.size());
+            R_vecs.insert(R_vecs.end(), R_ia.begin(), R_ia.end());
+            // Weak-pair amplitudes stay at LMP2 and have zero residual.
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                const auto [i, j] = ij_to_i_j_[ij];
+                if (i_j_to_ij_strong_[i][j] == -1) continue;
+                T_vecs.push_back(T_iajb_[ij]);
+                R_vecs.push_back(R_iajb[ij]);
+            }
+
+            auto T_vecs_flat = flatten_mats(T_vecs);
+            auto R_vecs_flat = flatten_mats(R_vecs);
+
+            if (!diis_initialized) {
+                diis.set_error_vector_size(R_vecs_flat);
+                diis.set_vector_size(T_vecs_flat);
+                diis_initialized = true;
+            }
+
+            diis.add_entry(R_vecs_flat.get(), T_vecs_flat.get());
+            diis.extrapolate(T_vecs_flat.get());
+
+            copy_flat_mats(T_vecs_flat, T_vecs);
         }
-
-        auto T_vecs_flat = flatten_mats(T_vecs);
-        auto R_vecs_flat = flatten_mats(R_vecs);
-
-        if (iteration == 1) {
-            diis.set_error_vector_size(R_vecs_flat);
-            diis.set_vector_size(T_vecs_flat);
-        }
-
-        diis.add_entry(R_vecs_flat.get(), T_vecs_flat.get());
-        diis.extrapolate(T_vecs_flat.get());
-
-        copy_flat_mats(T_vecs_flat, T_vecs);
         if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
 
         // Update symmetrized doubles amplitude
@@ -3244,22 +3315,21 @@ void DLPNOCCSD::lccsd_iterations() {
         }
         e_curr += singles_fock_energy();
         times.record(times.energy);
-        double r_curr1 = *max_element(R_ia_rms.begin(), R_ia_rms.end());
-        double r_curr2 = *max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+        if (!std::isfinite(e_curr)) {
+            throw PSIEXCEPTION("Nonfinite LCCSD correlation energy.");
+        }
 
-        r_converged = (fabs(r_curr1) < options_.get_double("R_CONVERGENCE"));
-        r_converged &= (fabs(r_curr2) < options_.get_double("R_CONVERGENCE"));
-
-        e_converged = (fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE"));
+        r_converged = (fabs(r_curr1) < r_conv) && (fabs(r_curr2) < r_conv);
+        e_converged = (fabs(e_curr - e_prev) < e_conv);
 
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - time_start;
 
-        outfile->Printf("  @LCCSD iter %3d: %16.12f %10.3e %10.3e %10.3e %8.3f\n", iteration,
+        outfile->Printf("  @LCCSD iter %3d: %16.12f %10.3e %10.3e %10.3e %8.2f\n", iteration,
                         e_curr, e_curr - e_prev, r_curr1, r_curr2, elapsed.count());
 
         iteration++;
 
-        if (iteration > max_iteration + 1) {
+        if (!(e_converged && r_converged) && iteration > max_iteration) {
             throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
         }
     }
@@ -6263,9 +6333,20 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         } // end for
     } // end for
 
+    const double t1_damping = options_.get_double("DLPNO_T1_DAMPING");
+    const double t2_damping = options_.get_double("DLPNO_T2_DAMPING");
+    const double e_conv = options_.get_double("E_CONVERGENCE");
+    const double r_conv = options_.get_double("R_CONVERGENCE");
+
     int iteration = 1, max_iteration = options_.get_int("DLPNO_MAXITER");
     double e_curr = 0.0, e_prev = 0.0, e_weak = 0.0;
     bool e_converged = false, r_converged = false;
+    double prev_max_rms = std::numeric_limits<double>::infinity();
+    double best_rms = std::numeric_limits<double>::infinity();
+    double level_shift = 0.0;
+    int stagnant_iters = 0;
+    int diis_cooldown = 0;
+    bool diis_initialized = false;
 
     DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "LCCSD DIIS", DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::InCore);
 
@@ -6311,6 +6392,58 @@ void RO_DLPNOCCSD::lccsd_iterations() {
 
         times.record(times.r2);
 
+        const double r_curr1 = *std::max_element(R_ia_rms.begin(), R_ia_rms.end());
+        const double r_curr2 = *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+        const double max_rms = std::max(r_curr1, r_curr2);
+        if (!std::isfinite(max_rms)) {
+            throw PSIEXCEPTION("Nonfinite RO-LCCSD residual.");
+        }
+
+        // Guard strongly correlated / stretched-bond iterations against SROLMP2-guess
+        // overshoot, small denominators, and DIIS subspace stagnation without altering
+        // well-behaved solves (level_shift stays 0.0 unless instability is detected;
+        // converged fixed points R = 0 are exact and unaffected by level_shift).
+        if (diis_cooldown == 0 && diis.subspace_size() >= 3) {
+            const bool stagnant = (diis.subspace_size() >= 6 && stagnant_iters >= 6 && max_rms > 10.0 * r_conv);
+            const bool overshoot = (max_rms > 3.0 * best_rms && max_rms > 1.0e-4) ||
+                                   (iteration > 2 && e_curr > 0.0 && best_rms < 1.0e-2);
+            if (stagnant || overshoot) {
+                level_shift = std::min(3.0, std::max(0.5, level_shift + 0.5));
+                outfile->Printf("  Resetting RO-LCCSD DIIS subspace (%s, Max RMS = %10.3e); applying level shift %.2f Eh.\n",
+                                stagnant ? "stagnation" : "overshoot", max_rms, level_shift);
+                diis.reset_subspace();
+                stagnant_iters = 0;
+                best_rms = max_rms;
+                diis_cooldown = 2;
+            }
+        }
+
+        double eff_t1_damping = t1_damping;
+        double eff_t2_damping = t2_damping;
+        bool skip_diis = false;
+        if (diis_cooldown > 0) {
+            eff_t1_damping = std::max(eff_t1_damping, 0.3);
+            eff_t2_damping = std::max(eff_t2_damping, 0.3);
+            skip_diis = true;
+            --diis_cooldown;
+        } else if ((iteration == 1 && max_rms > 1.2e-2) || (iteration > 1 && e_curr > 0.0)) {
+            level_shift = std::min(3.0, std::max(0.5, level_shift));
+            eff_t1_damping = std::max(eff_t1_damping, 0.3);
+            eff_t2_damping = std::max(eff_t2_damping, 0.3);
+            skip_diis = true;
+        } else if (iteration > 1 && max_rms > 1.5 * prev_max_rms && max_rms > 1.0e-3) {
+            eff_t1_damping = std::max(eff_t1_damping, 0.3);
+            eff_t2_damping = std::max(eff_t2_damping, 0.3);
+        }
+
+        if (max_rms < 0.95 * best_rms) {
+            best_rms = max_rms;
+            stagnant_iters = 0;
+        } else if (!skip_diis) {
+            ++stagnant_iters;
+        }
+        prev_max_rms = max_rms;
+
         // Spin-resolved singles Jacobi update.
         for (const SpinCase sigma : singles_spin_cases) {
             const int s = static_cast<int>(sigma);
@@ -6321,8 +6454,11 @@ void RO_DLPNOCCSD::lccsd_iterations() {
                 const int alpha_virtual_end = n_pno_[ii] - nsomo;
                 for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
                     if (sigma == SpinCase::Alpha && a_ii >= alpha_virtual_end) continue;
-                    const double denom = (*F_pno_spin_[s][ii])(a_ii, a_ii) - (*F_lmo_spin[s])(i, i);
-                    (*T_ia_spin_[s][i])(a_ii, 0) -= (*R_ia_spin[s][i])(a_ii, 0) / denom;
+                    const double raw_denom = (*F_pno_spin_[s][ii])(a_ii, a_ii) - (*F_lmo_spin[s])(i, i);
+                    const double denom = (raw_denom >= 0.0) ? (raw_denom + level_shift) : (raw_denom - level_shift);
+                    if (std::fabs(denom) > 1.0e-14) {
+                        (*T_ia_spin_[s][i])(a_ii, 0) -= (1.0 - eff_t1_damping) * (*R_ia_spin[s][i])(a_ii, 0) / denom;
+                    }
                 }
             }
             spin_enforcer(T_ia_spin_[s], sigma);
@@ -6348,11 +6484,13 @@ void RO_DLPNOCCSD::lccsd_iterations() {
                     if (sigma1 == SpinCase::Alpha && a_ij >= alpha_virtual_end) continue;
                     for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
                         if (sigma2 == SpinCase::Alpha && b_ij >= alpha_virtual_end) continue;
-                        const double denom = (*F_pno_spin_[s1][ij])(a_ij, a_ij) +
-                                             (*F_pno_spin_[s2][ij])(b_ij, b_ij) -
-                                             (*F_lmo_spin[s1])(i, i) - (*F_lmo_spin[s2])(j, j);
-                        (*T_ij)(a_ij, b_ij) -= (*R_iajb_spin[ds][ij])(a_ij, b_ij) /
-                                                       denom;
+                        const double raw_denom = (*F_pno_spin_[s1][ij])(a_ij, a_ij) +
+                                                 (*F_pno_spin_[s2][ij])(b_ij, b_ij) -
+                                                 (*F_lmo_spin[s1])(i, i) - (*F_lmo_spin[s2])(j, j);
+                        const double denom = (raw_denom >= 0.0) ? (raw_denom + level_shift) : (raw_denom - level_shift);
+                        if (std::fabs(denom) > 1.0e-14) {
+                            (*T_ij)(a_ij, b_ij) -= (1.0 - eff_t2_damping) * (*R_iajb_spin[ds][ij])(a_ij, b_ij) / denom;
+                        }
                     } // end b_ij
                 } // end a_ij
 
@@ -6367,38 +6505,41 @@ void RO_DLPNOCCSD::lccsd_iterations() {
 
         // DIIS Extrapolation (strictly in the small CC PNO space; large-space T2 is lifted after DIIS
         // solely for the completed energy and subsequent perturbative (T)/(Q) stages).
-        std::vector<SharedMatrix> T_vecs;
-        T_vecs.reserve(T_ia_spin_[0].size() + T_ia_spin_[1].size() +
-                       T_iajb_spin_[0].size() + T_iajb_spin_[1].size() + T_iajb_spin_[2].size());
-        T_vecs.insert(T_vecs.end(), T_ia_spin_[0].begin(), T_ia_spin_[0].end());
-        T_vecs.insert(T_vecs.end(), T_ia_spin_[1].begin(), T_ia_spin_[1].end());
+        if (!skip_diis) {
+            std::vector<SharedMatrix> T_vecs;
+            T_vecs.reserve(T_ia_spin_[0].size() + T_ia_spin_[1].size() +
+                           T_iajb_spin_[0].size() + T_iajb_spin_[1].size() + T_iajb_spin_[2].size());
+            T_vecs.insert(T_vecs.end(), T_ia_spin_[0].begin(), T_ia_spin_[0].end());
+            T_vecs.insert(T_vecs.end(), T_ia_spin_[1].begin(), T_ia_spin_[1].end());
 
-        std::vector<SharedMatrix> R_vecs;
-        R_vecs.reserve(R_ia_spin[0].size() + R_ia_spin[1].size() +
-                       R_iajb_spin[0].size() + R_iajb_spin[1].size() + R_iajb_spin[2].size());
-        R_vecs.insert(R_vecs.end(), R_ia_spin[0].begin(), R_ia_spin[0].end());
-        R_vecs.insert(R_vecs.end(), R_ia_spin[1].begin(), R_ia_spin[1].end());
-        for (int ds = 0; ds < 3; ++ds) {
-            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-                const auto [i, j] = ij_to_i_j_[ij];
-                if (i_j_to_ij_strong_[i][j] == -1) continue;
-                T_vecs.push_back(T_iajb_spin_[ds][ij]);
-                R_vecs.push_back(R_iajb_spin[ds][ij]);
+            std::vector<SharedMatrix> R_vecs;
+            R_vecs.reserve(R_ia_spin[0].size() + R_ia_spin[1].size() +
+                           R_iajb_spin[0].size() + R_iajb_spin[1].size() + R_iajb_spin[2].size());
+            R_vecs.insert(R_vecs.end(), R_ia_spin[0].begin(), R_ia_spin[0].end());
+            R_vecs.insert(R_vecs.end(), R_ia_spin[1].begin(), R_ia_spin[1].end());
+            for (int ds = 0; ds < 3; ++ds) {
+                for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                    const auto [i, j] = ij_to_i_j_[ij];
+                    if (i_j_to_ij_strong_[i][j] == -1) continue;
+                    T_vecs.push_back(T_iajb_spin_[ds][ij]);
+                    R_vecs.push_back(R_iajb_spin[ds][ij]);
+                }
             }
+
+            auto T_vecs_flat = flatten_mats(T_vecs);
+            auto R_vecs_flat = flatten_mats(R_vecs);
+
+            if (!diis_initialized) {
+                diis.set_error_vector_size(R_vecs_flat);
+                diis.set_vector_size(T_vecs_flat);
+                diis_initialized = true;
+            }
+
+            diis.add_entry(R_vecs_flat.get(), T_vecs_flat.get());
+            diis.extrapolate(T_vecs_flat.get());
+
+            copy_flat_mats(T_vecs_flat, T_vecs);
         }
-
-        auto T_vecs_flat = flatten_mats(T_vecs);
-        auto R_vecs_flat = flatten_mats(R_vecs);
-
-        if (iteration == 1) {
-            diis.set_error_vector_size(R_vecs_flat);
-            diis.set_vector_size(T_vecs_flat);
-        }
-
-        diis.add_entry(R_vecs_flat.get(), T_vecs_flat.get());
-        diis.extrapolate(T_vecs_flat.get());
-
-        copy_flat_mats(T_vecs_flat, T_vecs);
 
         // DIIS combines flattened matrices without knowing the ROHF masks.
         // Reimpose them so invalid SOMO amplitudes cannot leak back in.
@@ -6421,22 +6562,21 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         times.record(times.update);
         std::tie(e_curr, e_weak) = ro_correlation_energy(Fia_energy_spin);
         times.record(times.energy);
-        double r_curr1 = *max_element(R_ia_rms.begin(), R_ia_rms.end());
-        double r_curr2 = *max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+        if (!std::isfinite(e_curr)) {
+            throw PSIEXCEPTION("Nonfinite RO-LCCSD correlation energy.");
+        }
 
-        r_converged = (fabs(r_curr1) < options_.get_double("R_CONVERGENCE"));
-        r_converged &= (fabs(r_curr2) < options_.get_double("R_CONVERGENCE"));
-
-        e_converged = (fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE"));
+        r_converged = (fabs(r_curr1) < r_conv) && (fabs(r_curr2) < r_conv);
+        e_converged = (fabs(e_curr - e_prev) < e_conv);
 
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - time_start;
 
-        outfile->Printf("  @LCCSD iter %3d: %16.12f %10.3e %10.3e %10.3e %8.3f\n", iteration,
+        outfile->Printf("  @LCCSD iter %3d: %16.12f %10.3e %10.3e %10.3e %8.2f\n", iteration,
                         e_curr, e_curr - e_prev, r_curr1, r_curr2, elapsed.count());
 
         iteration++;
 
-        if (iteration > max_iteration + 1) {
+        if (!(e_converged && r_converged) && iteration > max_iteration) {
             throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
         }
     }

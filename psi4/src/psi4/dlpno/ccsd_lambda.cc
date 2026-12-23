@@ -147,16 +147,16 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     constexpr double gb = sizeof(double) * 1.e-9;
     outfile->Printf("  ==> Lambda DLPNO-CCSD Memory Estimate <==\n\n");
     outfile->Printf("    S(ij,kl) overlaps                 : %s\n", low_memory_overlap_ ? "semi-direct" : "stored");
-    outfile->Printf("    Lambda1 intermediates             : %9.5f [GB]\n", lambda1 * gb);
-    if (!transpose) outfile->Printf("      Three-virtual blocks            : %9.5f [GB]\n", vvv * gb);
-    outfile->Printf("    Fock, beta, gamma and delta       : %9.5f [GB]\n", fixed * gb);
-    outfile->Printf("    Amplitudes, residuals and density : %9.5f [GB]\n", iter * gb);
-    if (transpose) outfile->Printf("    Pair and singles sources         : %9.5f [GB]\n", response * gb);
-    outfile->Printf("    In-core DIIS history (full)       : %9.5f [GB]\n", diis * gb);
-    outfile->Printf("    Flattened DIIS vectors            : %9.5f [GB]\n", vectors * gb);
-    outfile->Printf("    Alpha and overlap setup           : %9.5f [GB]\n", nthreads * (alpha_buffer + overlap_buffer) * gb);
-    outfile->Printf("    Disk integral buffers             : %9.5f [GB]\n", nthreads * df_buffer * gb);
-    outfile->Printf("    Additional Lambda1/2 storage      : %9.5f [GB]\n", total * gb);
+    outfile->Printf("    Lambda1 intermediates             : %8.3f [GB]\n", lambda1 * gb);
+    if (!transpose) outfile->Printf("      Three-virtual blocks            : %8.3f [GB]\n", vvv * gb);
+    outfile->Printf("    Fock, beta, gamma and delta       : %8.3f [GB]\n", fixed * gb);
+    outfile->Printf("    Amplitudes, residuals and density : %8.3f [GB]\n", iter * gb);
+    if (transpose) outfile->Printf("    Pair and singles sources          : %8.3f [GB]\n", response * gb);
+    outfile->Printf("    In-core DIIS history (full)       : %8.3f [GB]\n", diis * gb);
+    outfile->Printf("    Flattened DIIS vectors            : %8.3f [GB]\n", vectors * gb);
+    outfile->Printf("    Alpha and overlap setup           : %8.3f [GB]\n", nthreads * (alpha_buffer + overlap_buffer) * gb);
+    outfile->Printf("    Disk integral buffers             : %8.3f [GB]\n", nthreads * df_buffer * gb);
+    outfile->Printf("    Additional Lambda1/2 storage      : %8.3f [GB]\n", total * gb);
     outfile->Printf("    Includes the larger of DIIS packing and workspace for %d threads.\n", nthreads);
     outfile->Printf("    Excludes resident CCSD data, other temporaries and allocator overhead.\n\n");
 }
@@ -202,7 +202,7 @@ void DLPNOCCSD::form_goo() {
 static void print_lambda_intermediate(const char* name, const char* toth, const char* jiang,
                                       std::chrono::steady_clock::time_point start) {
     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-    outfile->Printf("    %-31s %-21s %-18s %9.3f\n", name, toth, jiang, elapsed.count());
+    outfile->Printf("    %-31s %-21s %-18s %9.2f\n", name, toth, jiang, elapsed.count());
 }
 
 void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
@@ -1392,7 +1392,10 @@ static void add_adjoint(const SharedMatrix& target, const SharedMatrix& term, do
 // these projections as in a canonical Lambda factorization changes J^T.
 // The ordered-pair Lagrangian is E + Lambda1.R1 + 1/2 sum_ij Lambda2_ij.R2_ij.
 // A weak T is a source in R1 and R2, but has no CC doubles equation.
-void DLPNOCCSD::schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<SharedMatrix>& L_iajb) {
+void DLPNOCCSD::schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<SharedMatrix>& L_iajb,
+                                 bool run_triples,
+                                 std::vector<SharedMatrix>* L3_ia_cache,
+                                 std::vector<SharedMatrix>* L3_iajb_cache) {
     const int npair = ij_to_i_j_.size(), naocc = i_j_to_ij_.size();
     const bool singles = !L_ia.empty();
     std::vector<SharedMatrix> dU(npair), dGamma(npair), dDelta(npair), dTn(npair), dFab(npair);
@@ -1639,14 +1642,38 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<Sh
         // Toth Eq. 75 in ordered pairs. L2:R2 carries 1/2 before the
         // ij,ji symmetrization below. L3 already includes its multiplicity.
         auto& cc = static_cast<DLPNOCCSDT&>(*this);
-        auto L2 = lambda_iajb_;
-        for (auto& L : L2) {
-            L = L->clone();
-            L->scale(0.5);
+        if (run_triples) {
+            std::vector<SharedMatrix> L_ia_before, L_iajb_before;
+            if (L3_ia_cache && L3_iajb_cache) {
+                L_ia_before.resize(naocc);
+                L_iajb_before.resize(npair);
+                for (int i = 0; i < naocc; ++i) L_ia_before[i] = L_ia[i]->clone();
+                for (int ij = 0; ij < npair; ++ij) L_iajb_before[ij] = L_iajb[ij]->clone();
+            }
+            auto L2 = lambda_iajb_;
+            for (auto& L : L2) {
+                L = L->clone();
+                L->scale(0.5);
+            }
+            cc.Z_ia_ = L_ia;
+            cc.Z_iajb_ = L_iajb;
+            cc.compute_lambda3(lambda_ia_, L2, cc.lambda_iajbkc_, cc.Z_iajbkc_);
+            if (L3_ia_cache && L3_iajb_cache) {
+                L3_ia_cache->resize(naocc);
+                L3_iajb_cache->resize(npair);
+                for (int i = 0; i < naocc; ++i) {
+                    (*L3_ia_cache)[i] = L_ia[i]->clone();
+                    (*L3_ia_cache)[i]->subtract(L_ia_before[i]);
+                }
+                for (int ij = 0; ij < npair; ++ij) {
+                    (*L3_iajb_cache)[ij] = L_iajb[ij]->clone();
+                    (*L3_iajb_cache)[ij]->subtract(L_iajb_before[ij]);
+                }
+            }
+        } else if (L3_ia_cache && L3_iajb_cache) {
+            for (int i = 0; i < naocc; ++i) L_ia[i]->add((*L3_ia_cache)[i]);
+            for (int ij = 0; ij < npair; ++ij) L_iajb[ij]->add((*L3_iajb_cache)[ij]);
         }
-        cc.Z_ia_ = L_ia;
-        cc.Z_iajb_ = L_iajb;
-        cc.compute_lambda3(lambda_ia_, L2, cc.lambda_iajbkc_, cc.Z_iajbkc_);
     }
 #endif
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1858,11 +1885,18 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     int iteration = 1;
     const int max_iteration = options_.get_int("DLPNO_MAXITER");
     const double damping = options_.get_double("DLPNO_LAMBDA_DAMPING");
+    const int n_microiterations = triples ? std::max(1, options_.get_int("DLPNO_TRIPLES_MICROITERATIONS")) : 1;
     double e_curr = 0.0, e_prev = 0.0;
     bool e_converged = false, l_converged = false;
+    bool lambda_disk_diis = false;
+#ifdef USING_Einsums
+    if (cc) lambda_disk_diis = cc->lambda_disk_diis_;
+#endif
 
     DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "LCCSD DIIS", DIISManager::RemovalPolicy::LargestError,
-                     triples ? DIISManager::StoragePolicy::OnDisk : DIISManager::StoragePolicy::InCore);
+                     lambda_disk_diis ? DIISManager::StoragePolicy::OnDisk : DIISManager::StoragePolicy::InCore);
+
+    std::vector<SharedMatrix> L3_ia_cache, L3_iajb_cache;
 
     while (!(e_converged && l_converged)) {
         // RMS of residual per single LMO, for assessing convergence
@@ -1871,147 +1905,147 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         std::vector<double> L_iajb_rms(n_lmo_pairs, 0.0);
 
         const auto time_start = std::chrono::steady_clock::now();
+        bool triples_converged = false;
 
-        if (transpose) {
-            schur_cc_adjoint(L_ia, L_iajb);
-        } else {
-            // Density intermediates entering both residuals (Toth Eqs. 53--54).
-            form_goo();
-            // Lambda-doubles residual (Toth Eqs. 75 and 86--91).
-            compute_L_iajb(L_iajb, Ln_iajb, include_singles);
-        }
+        for (int miter = 0; miter < n_microiterations; ++miter) {
+            if (transpose) {
+                schur_cc_adjoint(L_ia, L_iajb, miter == 0,
+                                 (triples && n_microiterations > 1) ? &L3_ia_cache : nullptr,
+                                 (triples && n_microiterations > 1) ? &L3_iajb_cache : nullptr);
+            } else {
+                // Density intermediates entering both residuals (Toth Eqs. 53--54).
+                form_goo();
+                // Lambda-doubles residual (Toth Eqs. 75 and 86--91).
+                compute_L_iajb(L_iajb, Ln_iajb, include_singles);
+            }
 
-        // Add A_ww^T Lambda_w. The real symmetric Fock matrix and the two
-        // transposed overlaps give the same action as the PNO-LMP2 residual.
-        if (schur_ && !triples) {
+            // Add A_ww^T Lambda_w. The real symmetric Fock matrix and the two
+            // transposed overlaps give the same action as the PNO-LMP2 residual.
+            if (schur_ && !triples) {
 #pragma omp parallel for schedule(dynamic, 1)
-            for (int w = 0; w < ij_to_i_j_weak_.size(); ++w) {
-                const auto& [i, j] = ij_to_i_j_weak_[w];
-                const int ij = i_j_to_ij_[i][j];
-                for (int a = 0; a < n_pno_[ij]; ++a)
-                    for (int b = 0; b < n_pno_[ij]; ++b)
-                        (*L_iajb[ij])(a, b) += (*lambda2[ij])(a, b) *
-                            (e_pno_[ij]->get(a) + e_pno_[ij]->get(b) - F_lmo_->get(i, i) - F_lmo_->get(j, j));
-                for (const int p : {i, j}) {
-                    for (const int k : fock_neighbors_[p]) {
-                        const int m = p == i ? k : i, n = p == j ? k : j;
-                        if (i_j_to_ij_weak_[m][n] == -1) continue;
-                        const int mn = i_j_to_ij_[m][n];
-                        const auto S = S_PNO(ij, mn);
-                        L_iajb[ij]->axpy(-F_lmo_->get(p, k), linalg::triplet(S, lambda2[mn], S, false, false, true));
+                for (int w = 0; w < ij_to_i_j_weak_.size(); ++w) {
+                    const auto& [i, j] = ij_to_i_j_weak_[w];
+                    const int ij = i_j_to_ij_[i][j];
+                    for (int a = 0; a < n_pno_[ij]; ++a)
+                        for (int b = 0; b < n_pno_[ij]; ++b)
+                            (*L_iajb[ij])(a, b) += (*lambda2[ij])(a, b) *
+                                (e_pno_[ij]->get(a) + e_pno_[ij]->get(b) - F_lmo_->get(i, i) - F_lmo_->get(j, j));
+                    for (const int p : {i, j}) {
+                        for (const int k : fock_neighbors_[p]) {
+                            const int m = p == i ? k : i, n = p == j ? k : j;
+                            if (i_j_to_ij_weak_[m][n] == -1) continue;
+                            const int mn = i_j_to_ij_[m][n];
+                            const auto S = S_PNO(ij, mn);
+                            L_iajb[ij]->axpy(-F_lmo_->get(p, k), linalg::triplet(S, lambda2[mn], S, false, false, true));
+                        }
                     }
                 }
             }
-        }
 
 #ifdef USING_Einsums
-        if (triples) {
-            // All three residuals must refer to the same pre-DIIS iterate.
-            double rms1 = 0.0, rms2 = 0.0;
-            const double rms3 = cc->update_lambda3(0.0);
-            e_curr = singles_fock_energy(lambda_ia_);
-            for (int i = 0; i < naocc; ++i) {
-                L_ia[i]->add(dE_ia[i]);
-                const double rms = L_ia[i]->rms();
-                if (!std::isfinite(rms)) throw PSIEXCEPTION("Nonfinite Lambda1 residual.");
-                rms1 = std::max(rms1, rms);
+            if (triples) {
+                if (miter == 0) {
+                    // All three residuals must refer to the same pre-DIIS iterate.
+                    double rms1 = 0.0, rms2 = 0.0;
+                    const double rms3 = cc->update_lambda3(0.0);
+                    e_curr = singles_fock_energy(lambda_ia_);
+                    for (int i = 0; i < naocc; ++i) {
+                        L_ia[i]->add(dE_ia[i]);
+                        const double rms = L_ia[i]->rms();
+                        if (!std::isfinite(rms)) throw PSIEXCEPTION("Nonfinite Lambda1 residual.");
+                        rms1 = std::max(rms1, rms);
+                    }
+                    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                        const auto [i, j] = ij_to_i_j_[ij];
+                        if (i_j_to_ij_strong_[i][j] == -1) L_iajb[ij]->zero();
+                        const double rms = L_iajb[ij]->rms();
+                        if (!std::isfinite(rms)) throw PSIEXCEPTION("Nonfinite Lambda2 residual.");
+                        rms2 = std::max(rms2, rms);
+                        e_curr += 0.5 * K_iajb_[ij]->vector_dot(lambda2[ij]);
+                    }
+                    if (!std::isfinite(e_curr + rms3)) throw PSIEXCEPTION("Nonfinite CCSDT Lambda iteration.");
+                    const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - time_start;
+                    outfile->Printf("  @Lambda-CCSDT %3d: %16.12f %10.3e %10.3e %10.3e %10.3e %8.2f\n",
+                                    iteration, e_curr, e_curr - e_prev, rms1, rms2, rms3, elapsed.count());
+                    if (std::max({rms1, rms2, rms3}) < options_.get_double("R_CONVERGENCE") &&
+                        std::abs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE")) {
+                        set_scalar_variable("DLPNO LAMBDA1 MAX RMS", rms1);
+                        set_scalar_variable("DLPNO LAMBDA2 MAX RMS", rms2);
+                        set_scalar_variable("DLPNO LAMBDA3 MAX RMS", rms3);
+                        set_scalar_variable("DLPNO CCSDT LAMBDA PSEUDOENERGY", e_curr);
+                        cc->Z_ia_ = {};
+                        cc->Z_iajb_ = {};
+                        cc->Z_iajbkc_ = {};
+                        cc->dT_n_ijk_ = {};
+                        cc->rho_dbck_cont_lambda_.clear();
+                        triples_converged = true;
+                        break;
+                    }
+                    if (iteration > max_iteration) throw PSIEXCEPTION("Maximum DLPNO-CCSDT Lambda iterations exceeded.");
+                    cc->update_lambda3(1.0 - damping);
+                } else {
+                    for (int i = 0; i < naocc; ++i) L_ia[i]->add(dE_ia[i]);
+                    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                        const auto [i, j] = ij_to_i_j_[ij];
+                        if (i_j_to_ij_strong_[i][j] == -1) L_iajb[ij]->zero();
+                    }
+                }
             }
-            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-                const auto [i, j] = ij_to_i_j_[ij];
-                if (i_j_to_ij_strong_[i][j] == -1) L_iajb[ij]->zero();
-                const double rms = L_iajb[ij]->rms();
-                if (!std::isfinite(rms)) throw PSIEXCEPTION("Nonfinite Lambda2 residual.");
-                rms2 = std::max(rms2, rms);
-                e_curr += 0.5 * K_iajb_[ij]->vector_dot(lambda2[ij]);
-            }
-            if (!std::isfinite(e_curr + rms3)) throw PSIEXCEPTION("Nonfinite CCSDT Lambda iteration.");
-            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - time_start;
-            outfile->Printf("  @Lambda-CCSDT %3d: %16.12f %10.3e %10.3e %10.3e %10.3e %8.3f\n",
-                            iteration, e_curr, e_curr - e_prev, rms1, rms2, rms3, elapsed.count());
-            if (std::max({rms1, rms2, rms3}) < options_.get_double("R_CONVERGENCE") &&
-                std::abs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE")) {
-                set_scalar_variable("DLPNO LAMBDA1 MAX RMS", rms1);
-                set_scalar_variable("DLPNO LAMBDA2 MAX RMS", rms2);
-                set_scalar_variable("DLPNO LAMBDA3 MAX RMS", rms3);
-                set_scalar_variable("DLPNO CCSDT LAMBDA PSEUDOENERGY", e_curr);
-                cc->Z_ia_ = {};
-                cc->Z_iajb_ = {};
-                cc->Z_iajbkc_ = {};
-                cc->dT_n_ijk_ = {};
-                cc->rho_dbck_cont_lambda_.clear();
-                break;
-            }
-            if (iteration > max_iteration) throw PSIEXCEPTION("Maximum DLPNO-CCSDT Lambda iterations exceeded.");
-            cc->update_lambda3(1.0 - damping);
-        }
 #endif
-        // Track the largest pair RMS as the Lambda2 convergence metric.
+            // Track the largest pair RMS as the Lambda2 convergence metric.
 #pragma omp parallel for schedule(dynamic, 1)
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            L_iajb_rms[ij] = L_iajb[ij]->rms();
-        }
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                L_iajb_rms[ij] = L_iajb[ij]->rms();
+            }
 
-        // Jacobi update of Lambda2 with the diagonal semicanonical PNO
-        // denominator; damping is applied before DIIS extrapolation.
+            // Jacobi update of Lambda2 with the diagonal semicanonical PNO
+            // denominator; damping is applied before DIIS extrapolation.
 #pragma omp parallel for schedule(dynamic, 1)
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            const auto& [i, j] = ij_to_i_j_[ij];
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                const auto& [i, j] = ij_to_i_j_[ij];
 
-            // Dynamic Damping (inactive, so no previous residual is stored)
-            /*
-            double m = (iteration > 10) ? -L_iajb[ij]->vector_dot(K_iajb_[ij]) / L_iajb_prev[ij]->vector_dot(K_iajb_[ij]) : -0.3;
-            double alpha = (m > 0.0) ? 1.0 : 1.0 / (1.0 - m);
-            */
-
-            for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
-                for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
-                    const double D = e_pno_[ij]->get(a_ij) + e_pno_[ij]->get(b_ij) - F_lmo_->get(i, i) - F_lmo_->get(j, j);
-                    if (std::abs(D) > 1.0e-14) {
-                        double val = lambda2[ij]->get(a_ij, b_ij) - (1.0 - damping) * L_iajb[ij]->get(a_ij, b_ij) / D;
-                        lambda2[ij]->set(a_ij, b_ij, val);
+                for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
+                    for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
+                        const double D = e_pno_[ij]->get(a_ij) + e_pno_[ij]->get(b_ij) - F_lmo_->get(i, i) - F_lmo_->get(j, j);
+                        if (std::abs(D) > 1.0e-14) {
+                            double val = lambda2[ij]->get(a_ij, b_ij) - (1.0 - damping) * L_iajb[ij]->get(a_ij, b_ij) / D;
+                            lambda2[ij]->set(a_ij, b_ij, val);
+                        }
                     }
                 }
             }
-            // L_iajb[ij]->scale(alpha);
-        }
 
-        if (include_singles) {
-            if (!transpose) {
-                // Lambda2 has changed, so rebuild Eqs. 53--54 before Lambda1.
-                form_goo();
-                // Lambda-singles residual (Toth Eqs. 58 and 67--72).
-                compute_L_ia(L_ia, L_ia_buffer);
-            }
+            if (include_singles) {
+                if (!transpose) {
+                    // Lambda2 has changed, so rebuild Eqs. 53--54 before Lambda1.
+                    form_goo();
+                    // Lambda-singles residual (Toth Eqs. 58 and 67--72).
+                    compute_L_ia(L_ia, L_ia_buffer);
+                }
 
-            // Track the largest occupied-domain RMS as the Lambda1 metric.
+                // Track the largest occupied-domain RMS as the Lambda1 metric.
 #pragma omp parallel for schedule(dynamic, 1)
-            for (int i = 0; i < naocc; ++i) {
-                if (transpose && !triples) L_ia[i]->add(dE_ia[i]);
-                L_ia_rms[i] = L_ia[i]->rms();
-            }
+                for (int i = 0; i < naocc; ++i) {
+                    if (transpose && !triples) L_ia[i]->add(dE_ia[i]);
+                    L_ia_rms[i] = L_ia[i]->rms();
+                }
 
-            // Jacobi update of Lambda1 with its diagonal PNO denominator.
+                // Jacobi update of Lambda1 with its diagonal PNO denominator.
 #pragma omp parallel for schedule(dynamic, 1)
-            for (int i = 0; i < naocc; ++i) {
-                const int ii = i_j_to_ij_[i][i];
+                for (int i = 0; i < naocc; ++i) {
+                    const int ii = i_j_to_ij_[i][i];
 
-                // Dynamic Damping (inactive, so no previous residual is stored)
-                /*
-                double m = (iteration > 10) ? -L_ia[i]->vector_dot(linalg::doublet(K_iajb_[ii], L_ia[i]))
-                                            / L_ia_prev[i]->vector_dot(linalg::doublet(K_iajb_[ii], L_ia_prev[i])) : -0.3;
-                double alpha = (m > 0.0) ? 1.0 : 1.0 / (1.0 - m);
-                */
-
-                for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
-                    const double D = e_pno_[ii]->get(a_ii) - F_lmo_->get(i, i);
-                    if (std::abs(D) > 1.0e-14) {
-                        double val = lambda_ia_[i]->get(a_ii, 0) - (1.0 - damping) * L_ia[i]->get(a_ii, 0) / D;
-                        lambda_ia_[i]->set(a_ii, 0, val);
+                    for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
+                        const double D = e_pno_[ii]->get(a_ii) - F_lmo_->get(i, i);
+                        if (std::abs(D) > 1.0e-14) {
+                            double val = lambda_ia_[i]->get(a_ii, 0) - (1.0 - damping) * L_ia[i]->get(a_ii, 0) / D;
+                            lambda_ia_[i]->set(a_ii, 0, val);
+                        }
                     }
                 }
-                // L_ia[i]->scale(alpha);
             }
         }
+        if (triples_converged) break;
 
         lambda_diis(diis, iteration, lambda_vecs, L_vecs);
         if (triples) {
@@ -2044,7 +2078,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 
         const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - time_start;
 
-        outfile->Printf("  @Lambda-CCSD iter %3d: %16.12f %10.3e %10.3e %10.3e %8.3f\n",
+        outfile->Printf("  @Lambda-CCSD iter %3d: %16.12f %10.3e %10.3e %10.3e %8.2f\n",
                         iteration, e_curr, e_curr - e_prev, l_curr1, l_curr2, elapsed.count());
 
         iteration++;
@@ -2215,13 +2249,22 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
 #endif
     const int maxiter = options_.get_int("DLPNO_MAXITER");
     const double step = 1.0 - options_.get_double("DLPNO_LAMBDA_DAMPING");
+    const int n_microiterations = triples ? std::max(1, options_.get_int("DLPNO_TRIPLES_MICROITERATIONS")) : 1;
+    bool lambda_disk_diis = false;
+#ifdef USING_Einsums
+    if (cc) lambda_disk_diis = cc->lambda_disk_diis_ro_;
+#endif
     DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "RO Lambda DIIS",
                      DIISManager::RemovalPolicy::LargestError,
-                     triples ? DIISManager::StoragePolicy::OnDisk : DIISManager::StoragePolicy::InCore);
+                     lambda_disk_diis ? DIISManager::StoragePolicy::OnDisk : DIISManager::StoragePolicy::InCore);
     outfile->Printf("                      Pseudoenergy    Delta E    Max RMS1   Max RMS2 %s Time (s)\n", triples ? " Max RMS3 " : "");
     double previous = 0.0;
+    std::array<std::vector<SharedMatrix>, 2> L3_ia_cache;
+    std::array<std::vector<SharedMatrix>, 3> L3_iajb_cache;
     for (int iter = 1; iter <= maxiter + 1; ++iter) {
         const auto start = std::chrono::steady_clock::now();
+        bool stop_iter = false;
+        for (int miter = 0; miter < n_microiterations; ++miter) {
         for (int s = 0; s < 2; ++s) {
             dFki[s]->zero();
             for (int i = 0; i < naocc; ++i) L_ia[s][i]->copy(dE_ia[s][i]);
@@ -2257,7 +2300,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
             std::array<SharedMatrix, 3> lambda, dBeta;
             std::array<SharedMatrix, 2> dFab, dT_n;
             for (int s = 0; s < 2; ++s) {
-                if (iter == 1) Fab[s][ij] = Fab_tilde_spin_[s][ij]->clone();
+                if (iter == 1 && miter == 0) Fab[s][ij] = Fab_tilde_spin_[s][ij]->clone();
                 dFab[s] = std::make_shared<Matrix>(v, v);
                 dT_n[s] = std::make_shared<Matrix>(o, v);
             }
@@ -2301,7 +2344,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                         const auto dT = triplet(P[s], dFab[s], P[s], true, false, false);
                         for (const auto tau : spins) {
                             if (tau == beta && l >= nbocc) continue;
-                            if (iter == 1) {
+                            if (iter == 1 && miter == 0) {
                                 const auto T = T_iajb_spin_helper(kl, sigma, tau);
                                 const auto TK = doublet(T, K_iajb_[kl], false, true);
                                 Fab[s][ij]->subtract(triplet(P[s], TK, P[s], false, false, true));
@@ -2647,18 +2690,53 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
         double rms3 = 0.0;
 #ifdef USING_Einsums
         if (cc) {
-            // Apply the AA/BB metric before J23^T and before reversing
-            // the T1 dressing. AB and the two singles blocks have unit weight.
-            auto L2 = lambda_iajb_spin_;
-            for (const auto spin : {DoubleSpinCase::AA, DoubleSpinCase::BB})
-                for (auto& L : L2[static_cast<int>(spin)]) {
-                    L = L->clone();
-                    L->scale(0.25);
+            if (miter == 0) {
+                std::array<std::vector<SharedMatrix>, 2> L_ia_before;
+                std::array<std::vector<SharedMatrix>, 3> L_iajb_before;
+                if (n_microiterations > 1) {
+                    for (int s = 0; s < 2; ++s) {
+                        L_ia_before[s].resize(naocc);
+                        for (int i = 0; i < naocc; ++i) L_ia_before[s][i] = L_ia[s][i]->clone();
+                    }
+                    for (int ds = 0; ds < 3; ++ds) {
+                        L_iajb_before[ds].resize(npair);
+                        for (int ij = 0; ij < npair; ++ij) L_iajb_before[ds][ij] = L_iajb[ds][ij]->clone();
+                    }
                 }
-            cc->Z_ia_ = L_ia;
-            cc->Z_iajb_ = L_iajb;
-            cc->compute_lambda3(lambda_ia_spin_, L2, cc->lambda_iajbkc_, cc->Z_iajbkc_);
-            rms3 = cc->update_lambda3(0.0);
+                // Apply the AA/BB metric before J23^T and before reversing
+                // the T1 dressing. AB and the two singles blocks have unit weight.
+                auto L2 = lambda_iajb_spin_;
+                for (const auto spin : {DoubleSpinCase::AA, DoubleSpinCase::BB})
+                    for (auto& L : L2[static_cast<int>(spin)]) {
+                        L = L->clone();
+                        L->scale(0.25);
+                    }
+                cc->Z_ia_ = L_ia;
+                cc->Z_iajb_ = L_iajb;
+                cc->compute_lambda3(lambda_ia_spin_, L2, cc->lambda_iajbkc_, cc->Z_iajbkc_);
+                rms3 = cc->update_lambda3(0.0);
+                if (n_microiterations > 1) {
+                    for (int s = 0; s < 2; ++s) {
+                        L3_ia_cache[s].resize(naocc);
+                        for (int i = 0; i < naocc; ++i) {
+                            L3_ia_cache[s][i] = L_ia[s][i]->clone();
+                            L3_ia_cache[s][i]->subtract(L_ia_before[s][i]);
+                        }
+                    }
+                    for (int ds = 0; ds < 3; ++ds) {
+                        L3_iajb_cache[ds].resize(npair);
+                        for (int ij = 0; ij < npair; ++ij) {
+                            L3_iajb_cache[ds][ij] = L_iajb[ds][ij]->clone();
+                            L3_iajb_cache[ds][ij]->subtract(L_iajb_before[ds][ij]);
+                        }
+                    }
+                }
+            } else {
+                for (int s = 0; s < 2; ++s)
+                    for (int i = 0; i < naocc; ++i) L_ia[s][i]->add(L3_ia_cache[s][i]);
+                for (int ds = 0; ds < 3; ++ds)
+                    for (int ij = 0; ij < npair; ++ij) L_iajb[ds][ij]->add(L3_iajb_cache[ds][ij]);
+            }
         }
 #endif
         // Apply (1-P_ij)(1-P_ab) to the ordered AA and BB gradients.
@@ -2702,35 +2780,41 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 }
             }
         }
-        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
-        if (triples)
-            outfile->Printf("  @RO-Lambda-CCSDT %3d: %16.12f %10.3e %10.3e %10.3e %10.3e %8.3f\n",
-                            iter, energy, energy - previous, rms1, rms2, rms3, elapsed.count());
-        else
-            outfile->Printf("  @RO-Lambda %3d: %16.12f %10.3e %10.3e %10.3e %8.3f\n",
-                        iter, energy, energy - previous, rms1, rms2, elapsed.count());
-        if (!std::isfinite(energy) || !std::isfinite(rms1 + rms2 + rms3))
-            throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSD Lambda iteration.");
-        if (std::max({rms1, rms2, rms3}) < options_.get_double("R_CONVERGENCE") &&
-            std::abs(energy - previous) < options_.get_double("E_CONVERGENCE")) {
-            set_scalar_variable("DLPNO LAMBDA1 MAX RMS", rms1);
-            set_scalar_variable("DLPNO LAMBDA2 MAX RMS", rms2);
+        if (miter == 0) {
+            const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - start;
+            if (triples)
+                outfile->Printf("  @RO-Lambda-CCSDT %3d: %16.12f %10.3e %10.3e %10.3e %10.3e %8.2f\n",
+                                iter, energy, energy - previous, rms1, rms2, rms3, elapsed.count());
+            else
+                outfile->Printf("  @RO-Lambda %3d: %16.12f %10.3e %10.3e %10.3e %8.2f\n",
+                                iter, energy, energy - previous, rms1, rms2, elapsed.count());
+            if (!std::isfinite(energy) || !std::isfinite(rms1 + rms2 + rms3))
+                throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSD Lambda iteration.");
+            if (std::max({rms1, rms2, rms3}) < options_.get_double("R_CONVERGENCE") &&
+                std::abs(energy - previous) < options_.get_double("E_CONVERGENCE")) {
+                set_scalar_variable("DLPNO LAMBDA1 MAX RMS", rms1);
+                set_scalar_variable("DLPNO LAMBDA2 MAX RMS", rms2);
 #ifdef USING_Einsums
-            if (cc) {
-                set_scalar_variable("DLPNO LAMBDA3 MAX RMS", rms3);
-                set_scalar_variable("DLPNO CCSDT LAMBDA PSEUDOENERGY", energy);
-                cc->Z_ia_ = {};
-                cc->Z_iajb_ = {};
-                cc->Z_iajbkc_ = {};
-                cc->dT_n_ijk_ = {};
-                cc->rho_dbck_cont_lambda_ro_ = {};
-            }
+                if (cc) {
+                    set_scalar_variable("DLPNO LAMBDA3 MAX RMS", rms3);
+                    set_scalar_variable("DLPNO CCSDT LAMBDA PSEUDOENERGY", energy);
+                    cc->Z_ia_ = {};
+                    cc->Z_iajb_ = {};
+                    cc->Z_iajbkc_ = {};
+                    cc->dT_n_ijk_ = {};
+                    cc->rho_dbck_cont_lambda_ro_ = {};
+                }
 #endif
-            lambda_solved_ = true;
-            break;
+                lambda_solved_ = true;
+                stop_iter = true;
+                break;
+            }
+            if (iter > maxiter) {
+                stop_iter = true;
+                break;
+            }
+            previous = energy;
         }
-        if (iter > maxiter) break;
-        previous = energy;
 
         // Use precisely the RO right-hand denominators and allowed SOMO ranges.
         if (include_singles)
@@ -2761,8 +2845,10 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
             }
         }
 #ifdef USING_Einsums
-        if (cc) cc->update_lambda3(step);
+        if (cc && miter == 0) cc->update_lambda3(step);
 #endif
+        }  // end miter
+        if (stop_iter) break;
         lambda_diis(diis, iter, multipliers, residuals);
     }
     if (!lambda_solved_) throw PSIEXCEPTION("Maximum RO-DLPNO-CCSD Lambda iterations exceeded.");

@@ -37,22 +37,34 @@
 #include "psi4/libfock/jk.h"
 #include "psi4/libqt/qt.h"
 #include "psi4/libpsio/psio.h"
+#include "psi4/libpsio/psio.hpp"
 #include "psi4/psifiles.h"
 
 #include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <chrono>
 #include <functional>
 #include <limits>
 #include <cmath>
 #include <array>
+#include <memory>
+#include <mutex>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
 
+#ifdef _OPENMP
+#include <omp.h>
+#endif
+
 #ifdef USING_Einsums
 #include "Einsums/ComputeGraph.hpp"
 #include "Einsums/Tensor.hpp"
+#include "Einsums/TensorIO.hpp"
 #include "Einsums/LinearAlgebra.hpp"
 #endif
 
@@ -85,6 +97,72 @@ inline int domain_index(const std::unordered_map<size_t, int>& domains, size_t k
 constexpr size_t DLPNO_DIIS_CHUNK_WORDS = size_t{1} << 27;
 static_assert(DLPNO_DIIS_CHUNK_WORDS <= static_cast<size_t>(std::numeric_limits<int>::max()),
               "A DLPNO DIIS chunk must fit in one Psi4 Vector.");
+
+#ifdef USING_Einsums
+/// Build a unique Einsums 2.0 .etn scratch file path inside Psi4's configured scratch directory.
+inline std::string dlpno_etn_scratch_path(const std::string& tag, int fileno, const void* owner) {
+    std::string dir = _default_psio_manager_ ? _default_psio_manager_->get_file_path(fileno) : "/tmp/";
+    if (!dir.empty() && dir.back() != '/') dir.push_back('/');
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    return dir + "psi." + tag + "." + std::to_string(reinterpret_cast<std::uintptr_t>(owner)) + "." +
+           std::to_string(stamp) + ".etn";
+}
+
+/// Single-writer / lock-free multi-threaded reader Einsums 2.0 .etn binary tensor store
+/// for disk-backed TNO and QNO 3-index density-fitted integrals (replaces serialized PSIO reads).
+struct EtnTensorStore {
+    std::string path;
+    std::unique_ptr<einsums::tensor_io::TensorFile> writer;
+    std::vector<std::unique_ptr<einsums::tensor_io::TensorFile>> readers;
+    std::mutex write_mutex;
+
+    ~EtnTensorStore() { cleanup(); }
+
+    void open_write(const std::string& file_path) {
+        cleanup();
+        path = file_path;
+        writer = std::make_unique<einsums::tensor_io::TensorFile>(
+            path, einsums::tensor_io::TensorFile::Mode::Write);
+    }
+
+    template <size_t Rank>
+    void write(std::string_view name, const einsums::Tensor<double, Rank>& tensor) {
+        std::lock_guard<std::mutex> lock(write_mutex);
+        writer->write(name, tensor);
+    }
+
+    void finish_writes_and_open_readers(int nthreads) {
+        if (writer) {
+            writer->close();
+            writer.reset();
+        }
+        const int nr = std::max(1, nthreads);
+        readers.resize(nr);
+        for (int t = 0; t < nr; ++t) {
+            readers[t] = std::make_unique<einsums::tensor_io::TensorFile>(
+                path, einsums::tensor_io::TensorFile::Mode::Read);
+        }
+    }
+
+    template <size_t Rank>
+    void read(std::string_view name, einsums::Tensor<double, Rank>& tensor) {
+        int tid = 0;
+#ifdef _OPENMP
+        tid = omp_get_thread_num();
+#endif
+        readers[static_cast<size_t>(tid) % readers.size()]->read(name, tensor);
+    }
+
+    void cleanup() {
+        readers.clear();
+        writer.reset();
+        if (!path.empty()) {
+            std::remove(path.c_str());
+            path.clear();
+        }
+    }
+};
+#endif
 
 /**
  * @enum SpinCase
@@ -795,7 +873,10 @@ class PSI_API DLPNOCCSD : public DLPNO {
     /// Compute the Lambda doubles residual (Toth Eq. 75, 86--91).
     void compute_L_iajb(std::vector<SharedMatrix>& L_iajb, std::vector<SharedMatrix>& Ln_iajb, bool include_singles);
     /// Solve the Lambda equations for the current converged right-hand CCSD state.
-    void schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<SharedMatrix>& L_iajb);
+    void schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<SharedMatrix>& L_iajb,
+                          bool run_triples = true,
+                          std::vector<SharedMatrix>* L3_ia_cache = nullptr,
+                          std::vector<SharedMatrix>* L3_iajb_cache = nullptr);
     void solve_mp2_adjoint(const std::vector<SharedMatrix>& dL_dT);
     virtual void solve_lambda(bool include_singles);
     void lambda_diis(DIISManager& diis, int iteration, std::vector<SharedMatrix>& amplitudes,
@@ -1172,6 +1253,10 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
 
     // Write expensive integrals (q_{ijk}| m_{ijk} a_{ijk}) and (q_{ijk} | a_{ijk} b_{ijk}) to disk?
     bool disk_ints_;
+    // Einsums 2.0 .etn binary store for lock-free parallel disk-backed TNO DF integrals.
+    EtnTensorStore tno_ints_etn_;
+    // Spill Lambda-CCSDT DIIS history to disk only when in-core DIIS exceeds the memory budget.
+    bool lambda_disk_diis_ = false;
     // Damping ratio (how much of the original triples amplitude to keep)
     double damping_ratio_;
 
@@ -1320,6 +1405,10 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
 
     // Write large (Q_{ijk}|m_{ijk} a_{ijk}) and (Q_{ijk}|a_{ijk} b_{ijk}) TNO integrals to disk?
     bool disk_ints_ro_ = false;
+    // Einsums 2.0 .etn binary store for lock-free parallel disk-backed RO TNO DF integrals.
+    EtnTensorStore tno_ints_etn_ro_;
+    // Spill RO-Lambda-CCSDT DIIS history to disk only when in-core DIIS exceeds the memory budget.
+    bool lambda_disk_diis_ro_ = false;
     // Damping ratio applied when a residual RMS increases during microiterations
     double damping_ratio_ro_ = 0.0;
     // Triplet indices sorted in descending order of TNO count for OpenMP load balance
@@ -1520,8 +1609,6 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
 
     // Spin-resolved projected singles amplitudes T_m_qno_spin_[sigma][q_dom](m_qdom, a_qdom)
     std::array<std::vector<einsums::Tensor<double, 2>>, 2> T_m_qno_spin_;
-    // T_sq projected into shared XPNO(canon_kl), indexed [canon_kl][sq] (Jiang 2026 Eq. (83))
-    std::vector<std::unordered_map<int, einsums::Tensor<double, 4>>> T_mnkl_xpno_ro_;
 
     // Pair-domain delta_L and delta_M bundle (Jiang 2026 Eqs. (98)--(102), avoiding O(N^11))
     struct RODeltaLM {
@@ -1534,9 +1621,11 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     };
 
     // Storage and convergence controls (mirroring DLPNOCCSDTQ)
-    bool disk_qno_integrals_ro_ = true;
+    bool disk_qno_integrals_ro_ = false;
+    // Einsums 2.0 .etn binary store for lock-free parallel disk-backed RO QNO DF integrals.
+    EtnTensorStore qno_ints_etn_ro_;
     bool extrapolate_t4_ro_ = true;
-    bool stream_xpno_t4_ro_ = false;
+    int xpno_threads_ro_ = 1;
     double quadruples_damping_ratio_ro_ = 0.0;
     double e_lccsdtq_ro_ = 0.0;
 
@@ -1545,10 +1634,8 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     /// Load disk-backed (Q_{q_dom} | a_{q_dom} b_{q_dom}) integrals into q_vv_qno_ro_[q_dom].
     void load_qab_qno_ro(int q_dom);
 
-    /// Construct ONE shared SOMO-augmented XPNO basis per spatial pair (Jiang 2026 Eq. (82)).
+    /// Construct ONE shared SOMO-augmented XPNO basis per active spatial pair via T4 1-RDM HOSVD.
     void ro_xpno_transform(double xpno_tolerance);
-    /// Pre-project stored T_sq into shared XPNO(canon_kl) for G*T4 (Jiang 2026 Eq. (83)).
-    void ro_form_T_mnkl_xpno();
     /// Compute pair-domain delta_L and delta_M across all spin cases (Jiang 2026 Eqs. (98)--(102)).
     RODeltaLM ro_compute_delta_L_M();
 
@@ -1724,13 +1811,14 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     /// Load disk-backed (Q_{ijkl} | a_{ijkl} b_{ijkl}) integrals into q_vv_ijkl_[ijkl].
     void load_qab_qno(int ijkl);
 
-    /// Write the largest QNO-basis integral tensors to disk (enabled by default).
-    bool disk_qno_integrals_ = true;
+    /// Write the largest QNO-basis integral tensors to disk.
+    bool disk_qno_integrals_ = false;
+    /// Einsums 2.0 .etn binary store for lock-free parallel disk-backed QNO DF integrals.
+    EtnTensorStore qno_ints_etn_;
     /// Include T4 amplitudes and residuals in the on-disk DIIS vectors.
     bool extrapolate_t4_ = true;
-    /// Recompute one XPNO-projected T4 block at a time instead of retaining the
-    /// complete [kl][mn] bank when the memory estimator selects low-memory mode.
-    bool stream_xpno_t4_ = false;
+    /// Maximum OpenMP threads for the kl-batched XPNO hole-hole ladder pass (sized to fit memory).
+    int xpno_threads_ = 1;
     /// Fraction of the preceding T4 amplitude retained when damping is activated.
     double quadruples_damping_ratio_ = 0.0;
     /// Local CCSDTQ correlation energy.
@@ -1738,8 +1826,6 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
 
     /// Singles amplitudes t_m^a projected into the QNO space of ijkl.
     std::vector<einsums::Tensor<double, 2>> T_m_ijkl_;
-    /// T_mnkl projected into the XPNO space of kl (main-text Eq. (83)).
-    std::vector<std::vector<einsums::Tensor<double, 4>>> T_mnkl_xpno_;
 
     /// Form alpha_ijkl from T_ijkl (main-text Eq. (30)).
     inline einsums::Tensor<double, 4> form_alpha_ijkl(const einsums::Tensor<double, 4>& T_ijkl);
@@ -1752,12 +1838,8 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     /// components of the nonorthogonal spin-adapted quadruples representation.
     einsums::Tensor<double, 4> quadruples_spin_desummation(const einsums::Tensor<double, 4> &X);
 
-    /// Create extended pair natural orbitals (XPNOs) for the T_mnkl contractions.
+    /// Create extended pair natural orbitals (XPNOs) via T4 1-RDM HOSVD for the T_mnkl contractions.
     void xpno_transform(double xpno_tolerance);
-
-    /// Form projected T_{mnkl}^{abcd} amplitudes in the XPNO domain of kl
-    /// to reduce the cost of the computationally dominant contractions.
-    void form_T_mnkl_xpno();
 
     /// Form the pair-domain delta-L and delta-M corrections together, sharing
     /// streamed (me|nf) slices (main-text Eqs. (98)--(102); SI Eqs. (S13),(S15)).

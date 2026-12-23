@@ -891,8 +891,8 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
     e_ijk_right_.clear();
     e_ijk_right_.resize(n_lmo_triplets, 0.0);
 
-    std::time_t time_start = std::time(nullptr);
-    std::time_t time_lap = std::time(nullptr);
+    const auto time_start = std::chrono::steady_clock::now();
+    auto time_lap = time_start;
 
     // Sort Triplets by the approximate number of operations (for maximal parallel efficiency)
     std::vector<std::pair<int, size_t>> ijk_cost_tuple(n_lmo_triplets);
@@ -1346,22 +1346,21 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         }
 
         if (thread == 0) {
-            std::time_t time_curr = std::time(nullptr);
-            int time_elapsed = (int) time_curr - (int) time_lap;
-            if (time_elapsed > 60) {
-                outfile->Printf("  Time Elapsed from last checkpoint %4d (s), Progress %2d %%, Amplitudes for (%6d / %6d) Triplets Computed\n", time_elapsed,
+            const auto time_curr = std::chrono::steady_clock::now();
+            const double time_elapsed = std::chrono::duration<double>(time_curr - time_lap).count();
+            if (time_elapsed > 60.0) {
+                outfile->Printf("  Time Elapsed from last checkpoint %6.2f (s), Progress %2d %%, Amplitudes for (%6d / %6d) Triplets Computed\n", time_elapsed,
                                     (100 * ijk_idx) / n_lmo_triplets, ijk_idx, n_lmo_triplets);
-                time_lap = std::time(nullptr);
+                time_lap = time_curr;
             }
         }
     }
 
     timer_off("LCCSD(T0)");
 
-    std::time_t time_stop = std::time(nullptr);
-    int time_elapsed = (int) time_stop - (int) time_start;
+    const double time_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start).count();
     outfile->Printf(
-        "    (Relevant) Semicanonical LCCSD(T0) Computation Complete!!! Time Elapsed: %4d seconds\n\n",
+        "    (Relevant) Semicanonical LCCSD(T0) Computation Complete!!! Time Elapsed: %.2f seconds\n\n",
         time_elapsed);
 
     if (correct_tno) {
@@ -1618,7 +1617,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
         // RMS of residual per LMO triplet, for assessing convergence
         std::vector<double> R_iajbkc_rms(n_lmo_triplets, 0.0);
 
-        std::time_t time_start = std::time(nullptr);
+        const auto time_start = std::chrono::steady_clock::now();
 
 #pragma omp parallel
         {
@@ -1814,14 +1813,14 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
         r_converged = fabs(r_curr) < options_.get_double("R_CONVERGENCE");
         e_converged = fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE");
 
-        std::time_t time_stop = std::time(nullptr);
+        const double iter_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start).count();
 
         if (lambda_requested_) {
-            outfile->Printf("  @LCCSD(T) iter %3d: %16.12f %16.12f %10.3e %10.3e %8d\n", iteration, e_t,
-                            e_t_lambda, e_curr - e_prev, r_curr, (int)time_stop - (int)time_start);
+            outfile->Printf("  @LCCSD(T) iter %3d: %16.12f %16.12f %10.3e %10.3e %8.2f\n", iteration, e_t,
+                            e_t_lambda, e_curr - e_prev, r_curr, iter_elapsed);
         } else {
-            outfile->Printf("  @LCCSD(T) iter %3d: %16.12f %10.3e %10.3e %8d\n", iteration, e_t,
-                            e_curr - e_prev, r_curr, (int)time_stop - (int)time_start);
+            outfile->Printf("  @LCCSD(T) iter %3d: %16.12f %10.3e %10.3e %8.2f\n", iteration, e_t,
+                            e_curr - e_prev, r_curr, iter_elapsed);
         }
 
         iteration++;
@@ -1956,93 +1955,104 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     }
     outfile->Printf("\n");
 
-    outfile->Printf("     T_CUT_TNO (re)set to %6.3e \n", t_cut_tno);
-    outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES"));
-    outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", options_.get_double("T_CUT_MKN_TRIPLES"));
-
-    OrbitalEigenpairs tno_cache;
-    tno_transform(t_cut_tno, false, options_.get_bool("T0_APPROXIMATION") ? nullptr : &tno_cache);
-    // Only the accurate pass uses the mixed space. Leave screening and sorting unchanged.
     const bool full_triples_follow = algorithm_ != DLPNOMethod::CCSD_T;
     const bool correct_tno = !full_triples_follow && options_.get_bool("DLPNO_TNO_CORRECTION");
-    auto [E_T0, E_T_L0] = compute_lccsd_t0(false, correct_tno);
-    e_lccsd_t_ = e_lccsd_ + E_T0 + de_lccsd_t_screened_;
-    if (lambda_requested_) e_lccsd_t_l_ = e_lccsd_ + E_T_L0 + de_lccsd_t_l_screened_;
-
-    outfile->Printf("    DLPNO-%s(T0) Correlation Energy: %16.12f \n", reference_method.c_str(), e_lccsd_t_);
-    outfile->Printf("    * DLPNO-%s Contribution:         %16.12f \n", reference_method.c_str(), e_lccsd_);
-    outfile->Printf("    * DLPNO-(T0) Contribution:       %16.12f \n", E_T0);
-    outfile->Printf("    * Screened Triplets Contribution:%16.12f \n\n", de_lccsd_t_screened_);
-
-    if (lambda_requested_) {
-        outfile->Printf("    DLPNO-%s(T0)_L Correlation Energy: %16.12f \n", reference_method.c_str(), e_lccsd_t_l_);
-        outfile->Printf("    * DLPNO-%s Contribution:           %16.12f \n", reference_method.c_str(), e_lccsd_);
-        outfile->Printf("    * DLPNO-(T0)_L Contribution:       %16.12f \n", E_T_L0);
-        outfile->Printf("    * Screened Triplets Contribution:  %16.12f \n\n", de_lccsd_t_l_screened_);
-    }
-
-    // Step 3: Compute full DLPNO-CCSD(T) energy if NOT using T0 approximation
-
-    // Full triples and higher methods always form the iterative-(T) amplitudes
-    // used as their starting point; T0_APPROXIMATION applies only when
-    // DLPNO-CCSD(T) is the final requested method.
     const bool t0_only = !full_triples_follow && options_.get_bool("T0_APPROXIMATION");
-    if (!t0_only) {
-        outfile->Printf("\n\n  ==> Computing Full Iterative (T) <==\n\n");
+    de_tno_ = 0.0;
+    de_tno_l_ = 0.0;
 
-        sort_triplets(lambda_requested_ ? E_T_L0 : E_T0);
-
+    double E_T0 = 0.0, E_T_L0 = 0.0;
+    if (full_triples_follow) {
+        // Full triples (CCSDT and higher) iterate directly in the T_CUT_TNO_FULL space
+        // without computing a separate tight-TNO (T0) truncation-error pass.
         const double t_cut_tno_full = options_.get_double("T_CUT_TNO_FULL");
-        const double t_cut_tno_strong =
-            full_triples_follow
-                ? t_cut_tno_full
-                : iterative_tno_cutoff(options_, "T_CUT_TNO_STRONG", "T_CUT_TNO_STRONG_SCALE");
-        const double t_cut_tno_weak =
-            full_triples_follow
-                ? t_cut_tno_full
-                : iterative_tno_cutoff(options_, "T_CUT_TNO_WEAK", "T_CUT_TNO_WEAK_SCALE");
-        outfile->Printf("     T_CUT_TNO set to %6.3e for strong triplets \n", t_cut_tno_strong);
-        outfile->Printf("     T_CUT_TNO set to %6.3e for weak triplets   \n\n", t_cut_tno_weak);
+        outfile->Printf("\n\n  ==> Computing Iterative (T) Initial Guess for Full Triples <==\n\n");
+        outfile->Printf("     T_CUT_TNO set to %6.3e \n", t_cut_tno_full);
+        outfile->Printf("     T_CUT_DO  set to %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES"));
+        outfile->Printf("     T_CUT_MKN set to %6.3e \n\n", options_.get_double("T_CUT_MKN_TRIPLES"));
 
-        tno_transform(t_cut_tno, true, tno_cache.empty() ? nullptr : &tno_cache);
+        const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
+        is_strong_triplet_.assign(n_lmo_triplets, true);
+        tno_cutoff_.assign(n_lmo_triplets, t_cut_tno_full);
+        tno_transform(t_cut_tno_full, false);
         estimate_triples_memory();
 
-        auto [E_T0_crude, E_T_L0_crude] = compute_lccsd_t0(true);
-        if (!full_triples_follow) release_df_integrals();
+        std::tie(E_T0, E_T_L0) = compute_lccsd_t0(true);
         auto [E_T, E_T_L] = lccsd_t_iterations();
         E_T_ = E_T;
         E_T_L_ = E_T_L;
-
-        const double dE_T = E_T_ - E_T0_crude;
-        const double dE_T_L = E_T_L_ - E_T_L0_crude;
-
-        // The full-T3 iteration uses the looser T_CUT_TNO_FULL space. Recover the
-        // TNOs omitted from that space with a semicanonical differential evaluated
-        // over the same surviving triplets. This post-publication correction is
-        // carried separately into CCSDT and every higher-rank total energy.
-        if (full_triples_follow) {
-            de_tno_ = E_T0 - E_T0_crude;
-        }
+        e_lccsd_t_ = e_lccsd_ + E_T_ + de_lccsd_t_screened_;
+        if (lambda_requested_) e_lccsd_t_l_ = e_lccsd_ + E_T_L_ + de_lccsd_t_l_screened_;
 
         outfile->Printf("\n");
-        outfile->Printf("    DLPNO-CCSD(T0) energy at looser tolerance: %16.12f\n", E_T0_crude);
-        outfile->Printf("    DLPNO-CCSD(T)  energy at looser tolerance: %16.12f\n", E_T_);
-        outfile->Printf("    * Net Iterative (T) contribution:          %16.12f\n", dE_T);
-        if (full_triples_follow) {
-            outfile->Printf("    * TNO Truncation Error:                     %16.12f\n", de_tno_);
-        }
-        outfile->Printf("\n");
+        outfile->Printf("    DLPNO-CCSD(T0) energy at T_CUT_TNO_FULL:   %16.12f\n", E_T0);
+        outfile->Printf("    DLPNO-CCSD(T)  energy at T_CUT_TNO_FULL:   %16.12f\n", E_T_);
+        outfile->Printf("    * Net Iterative (T) contribution:          %16.12f\n\n", E_T_ - E_T0);
+    } else {
+        outfile->Printf("     T_CUT_TNO (re)set to %6.3e \n", t_cut_tno);
+        outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES"));
+        outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", options_.get_double("T_CUT_MKN_TRIPLES"));
 
-        e_lccsd_t_ += dE_T;
+        OrbitalEigenpairs tno_cache;
+        tno_transform(t_cut_tno, false, t0_only ? nullptr : &tno_cache);
+        // Only the accurate pass uses the mixed space. Leave screening and sorting unchanged.
+        std::tie(E_T0, E_T_L0) = compute_lccsd_t0(false, correct_tno);
+        e_lccsd_t_ = e_lccsd_ + E_T0 + de_lccsd_t_screened_;
+        if (lambda_requested_) e_lccsd_t_l_ = e_lccsd_ + E_T_L0 + de_lccsd_t_l_screened_;
+
+        outfile->Printf("    DLPNO-%s(T0) Correlation Energy: %16.12f \n", reference_method.c_str(), e_lccsd_t_);
+        outfile->Printf("    * DLPNO-%s Contribution:         %16.12f \n", reference_method.c_str(), e_lccsd_);
+        outfile->Printf("    * DLPNO-(T0) Contribution:       %16.12f \n", E_T0);
+        outfile->Printf("    * Screened Triplets Contribution:%16.12f \n\n", de_lccsd_t_screened_);
 
         if (lambda_requested_) {
+            outfile->Printf("    DLPNO-%s(T0)_L Correlation Energy: %16.12f \n", reference_method.c_str(), e_lccsd_t_l_);
+            outfile->Printf("    * DLPNO-%s Contribution:           %16.12f \n", reference_method.c_str(), e_lccsd_);
+            outfile->Printf("    * DLPNO-(T0)_L Contribution:       %16.12f \n", E_T_L0);
+            outfile->Printf("    * Screened Triplets Contribution:  %16.12f \n\n", de_lccsd_t_l_screened_);
+        }
+
+        // Step 3: Compute full DLPNO-CCSD(T) energy if NOT using T0 approximation
+        if (!t0_only) {
+            outfile->Printf("\n\n  ==> Computing Full Iterative (T) <==\n\n");
+
+            sort_triplets(lambda_requested_ ? E_T_L0 : E_T0);
+
+            const double t_cut_tno_strong =
+                iterative_tno_cutoff(options_, "T_CUT_TNO_STRONG", "T_CUT_TNO_STRONG_SCALE");
+            const double t_cut_tno_weak =
+                iterative_tno_cutoff(options_, "T_CUT_TNO_WEAK", "T_CUT_TNO_WEAK_SCALE");
+            outfile->Printf("     T_CUT_TNO set to %6.3e for strong triplets \n", t_cut_tno_strong);
+            outfile->Printf("     T_CUT_TNO set to %6.3e for weak triplets   \n\n", t_cut_tno_weak);
+
+            tno_transform(t_cut_tno, true, tno_cache.empty() ? nullptr : &tno_cache);
+            estimate_triples_memory();
+
+            auto [E_T0_crude, E_T_L0_crude] = compute_lccsd_t0(true);
+            release_df_integrals();
+            auto [E_T, E_T_L] = lccsd_t_iterations();
+            E_T_ = E_T;
+            E_T_L_ = E_T_L;
+
+            const double dE_T = E_T_ - E_T0_crude;
+            const double dE_T_L = E_T_L_ - E_T_L0_crude;
+
             outfile->Printf("\n");
-            outfile->Printf("    DLPNO-%s(T0)_L energy at looser tolerance: %16.12f\n",
-                            reference_method.c_str(), E_T_L0_crude);
-            outfile->Printf("    DLPNO-%s(T)_L  energy at looser tolerance: %16.12f\n", reference_method.c_str(),
-                            E_T_L_);
-            outfile->Printf("    * Net Iterative (T)_L contribution:       %16.12f\n\n", dE_T_L);
-            e_lccsd_t_l_ += dE_T_L;
+            outfile->Printf("    DLPNO-CCSD(T0) energy at looser tolerance: %16.12f\n", E_T0_crude);
+            outfile->Printf("    DLPNO-CCSD(T)  energy at looser tolerance: %16.12f\n", E_T_);
+            outfile->Printf("    * Net Iterative (T) contribution:          %16.12f\n\n", dE_T);
+
+            e_lccsd_t_ += dE_T;
+
+            if (lambda_requested_) {
+                outfile->Printf("\n");
+                outfile->Printf("    DLPNO-%s(T0)_L energy at looser tolerance: %16.12f\n",
+                                reference_method.c_str(), E_T_L0_crude);
+                outfile->Printf("    DLPNO-%s(T)_L  energy at looser tolerance: %16.12f\n", reference_method.c_str(),
+                                E_T_L_);
+                outfile->Printf("    * Net Iterative (T)_L contribution:       %16.12f\n\n", dE_T_L);
+                e_lccsd_t_l_ += dE_T_L;
+            }
         }
     }
 
@@ -2076,7 +2086,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         set_scalar_variable("CCSD(T0) TOTAL ENERGY", right_total);
         set_scalar_variable("(T0) CORRECTION ENERGY", right_correction);
     }
-    if (full_triples_follow || correct_tno) set_scalar_variable("DLPNO TNO TRUNCATION ERROR", de_tno_);
+    if (correct_tno) set_scalar_variable("DLPNO TNO TRUNCATION ERROR", de_tno_);
     if (lambda_requested_) {
         set_scalar_variable("DLPNO ASYMMETRIC SCREENED TRIPLETS ENERGY", de_lccsd_t_l_screened_);
         if (correct_tno) set_scalar_variable("DLPNO ASYMMETRIC TNO TRUNCATION ERROR", de_tno_l_);
@@ -2430,6 +2440,7 @@ void DLPNOCCSDT::estimate_memory() {
     contraction_workspace_per_thread = std::max(contraction_workspace_per_thread, rho_workspace_per_thread);
 
     size_t in_core_disk_eligible_df_memory = disk_ints_ ? 0 : disk_eligible_df_memory;
+    lambda_disk_diis_ = false;
 
     const double BYTES_TO_GB = 1.0e-9;
     const char* title = "DLPNO-CCSDT Memory Requirements";
@@ -2445,13 +2456,20 @@ void DLPNOCCSDT::estimate_memory() {
         const size_t ccsd_residual_peak = iteration_resident + ccsd_iteration_workspace_doubles_;
         const size_t triples_residual_peak = iteration_resident + rho_intermediate_memory +
                                              nthreads * contraction_workspace_per_thread;
-        // Lambda3 uses on-disk DIIS, so only Lambda3 + Z3 + current packed chunks and
-        // the cached rho_dbck_cont_lambda_ + D_dbck_cont densities are resident in RAM.
+        const size_t lambda_amp_res_memory =
+            lambda_requested_
+                ? 2 * triples_amplitude_memory + 2 * lower_rank_diis_words + 2 * rho_intermediate_memory
+                : 0;
+        const size_t lambda_diis_memory =
+            lambda_requested_
+                ? (lambda_disk_diis_
+                       ? 2 * triples_amplitude_memory + 2 * largest_diis_item_words
+                       : diis_memory)
+                : 0;
         const size_t lambda_peak =
             lambda_requested_
-                ? common_memory + triples_iteration_resident_memory + 4 * triples_amplitude_memory +
-                      2 * lower_rank_diis_words + 2 * rho_intermediate_memory +
-                      nthreads * contraction_workspace_per_thread
+                ? common_memory + triples_iteration_resident_memory + lambda_amp_res_memory +
+                      lambda_diis_memory + nthreads * contraction_workspace_per_thread
                 : 0;
         const size_t iteration_peak = std::max({ccsd_residual_peak, triples_residual_peak, lambda_peak});
         outfile->Printf("\n  ==> %s <==\n\n", title);
@@ -2468,21 +2486,41 @@ void DLPNOCCSDT::estimate_memory() {
         print_memory_line("Lower-rank amplitudes/residual buffers", lower_rank_iteration_memory);
         print_memory_line("Largest T1/T2-or-chunk DIIS item", largest_diis_item_words);
         print_memory_line("Chunked in-core DIIS upper bound", diis_memory);
+        if (lambda_requested_) {
+            print_memory_line("Lambda3 amplitudes/residual/densities", lambda_amp_res_memory);
+            print_memory_line(lambda_disk_diis_ ? "Lambda3 DIIS working buffer (on-disk)"
+                                                : "Lambda3 DIIS upper bound (in-core)",
+                              lambda_diis_memory);
+        }
         print_memory_line("rho_dbck cross-domain intermediates", rho_intermediate_memory);
         print_memory_line("Integral workspace per thread (" + std::to_string(nthreads) + ")",
                           integral_workspace_per_thread);
         print_memory_line("Contraction workspace per thread (" + std::to_string(nthreads) + ")",
                           contraction_workspace_per_thread);
         print_memory_line("Estimated integral-build peak", integral_peak);
-        print_memory_line("Estimated CCSDT-iteration peak", iteration_peak);
+        print_memory_line("Estimated CCSDT-iteration peak", std::max(ccsd_residual_peak, triples_residual_peak));
+        if (lambda_requested_) {
+            print_memory_line("Estimated Lambda-CCSDT peak", lambda_peak);
+        }
         outfile->Printf("    %-52s : %8.3f [GB]\n\n", "Total memory given", memory_ * BYTES_TO_GB);
         required_memory = std::max(integral_peak, iteration_peak);
-        if (!toggle_memory_ || disk_ints_ || required_memory * sizeof(double) <= 0.9 * memory_) break;
-        outfile->Printf("  Total required memory is more than 90%% of available memory.\n");
-        outfile->Printf("    Switching (Q_{ijk}|m_{ijk} a_{ijk}) and (Q_{ijk}|a_{ijk} b_{ijk}) to disk...\n");
-        disk_ints_ = true;
-        in_core_disk_eligible_df_memory = 0;
-        title = "Updated DLPNO-CCSDT Memory Requirements";
+        if (!toggle_memory_ || required_memory * sizeof(double) <= 0.9 * memory_) break;
+        if (lambda_requested_ && !lambda_disk_diis_ && lambda_peak * sizeof(double) > 0.9 * memory_) {
+            outfile->Printf("  Total required memory is more than 90%% of available memory.\n");
+            outfile->Printf("    Switching Lambda3 DIIS history to disk...\n");
+            lambda_disk_diis_ = true;
+            title = "Updated DLPNO-CCSDT Memory Requirements";
+            continue;
+        }
+        if (!disk_ints_) {
+            outfile->Printf("  Total required memory is more than 90%% of available memory.\n");
+            outfile->Printf("    Switching (Q_{ijk}|m_{ijk} a_{ijk}) and (Q_{ijk}|a_{ijk} b_{ijk}) to disk...\n");
+            disk_ints_ = true;
+            in_core_disk_eligible_df_memory = 0;
+            title = "Updated DLPNO-CCSDT Memory Requirements";
+            continue;
+        }
+        break;
     }
 
     if (toggle_memory_ && required_memory * sizeof(double) > 0.9 * memory_) {
@@ -2663,50 +2701,27 @@ void DLPNOCCSDT::compute_integrals() {
         cg::einsum("ab <- Qa ; Qb", &K_cache[2], q_jv_[ijk], q_kv_[ijk]);
 
         if (disk_ints_) {
-#pragma omp critical
-            q_ov->save(psio_.get(), PSIF_DLPNO_QIA_TNO, Matrix::SubBlocks);
-
-#pragma omp critical
-            q_vv->save(psio_.get(), PSIF_DLPNO_QAB_TNO, Matrix::ThreeIndexLowerTriangle);
-
+            tno_ints_etn_.write("qov_" + std::to_string(ijk), q_ov_[ijk]);
+            tno_ints_etn_.write("qvv_" + std::to_string(ijk), q_vv_[ijk]);
             q_ov_[ijk] = Tensor<double, 3>(q_ov->name(), 0, 0, 0);
             q_vv_[ijk] = Tensor<double, 3>(q_vv->name(), 0, 0, 0);
         }
     } // end ijk
+
+    if (disk_ints_) {
+        tno_ints_etn_.finish_writes_and_open_readers(nthread_);
+    }
 }
 
 void DLPNOCCSDT::load_qia_tno(int ijk) {
     if (disk_ints_) {
-        const int naux_ijk = lmotriplet_to_ribfs_[ijk].size();
-        const int nlmo_ijk = lmotriplet_to_lmos_[ijk].size();
-        const int ntno_ijk = n_tno_[ijk];
-
-        std::stringstream q_ov_name;
-        q_ov_name << "(Q_ijk | m a) " << (ijk);
-
-        auto q_ov = std::make_shared<Matrix>(q_ov_name.str(), naux_ijk, nlmo_ijk * ntno_ijk);
-#pragma omp critical
-        q_ov->load(psio_.get(), PSIF_DLPNO_QIA_TNO, Matrix::SubBlocks);
-
-        q_ov_[ijk] = Tensor<double, 3>(q_ov->name(), naux_ijk, nlmo_ijk, ntno_ijk);
-        ::memcpy(q_ov_[ijk].data(), q_ov->get_pointer(), naux_ijk * nlmo_ijk * ntno_ijk * sizeof(double));
+        tno_ints_etn_.read("qov_" + std::to_string(ijk), q_ov_[ijk]);
     }
 }
 
 void DLPNOCCSDT::load_qab_tno(int ijk) {
     if (disk_ints_) {
-        const int naux_ijk = lmotriplet_to_ribfs_[ijk].size();
-        const int ntno_ijk = n_tno_[ijk];
-
-        std::stringstream q_vv_name;
-        q_vv_name << "(Q_ijk | a b) " << (ijk);
-
-        auto q_vv = std::make_shared<Matrix>(q_vv_name.str(), naux_ijk, ntno_ijk * ntno_ijk);
-#pragma omp critical
-        q_vv->load(psio_.get(), PSIF_DLPNO_QAB_TNO, Matrix::ThreeIndexLowerTriangle);
-
-        q_vv_[ijk] = Tensor<double, 3>(q_vv->name(), naux_ijk, ntno_ijk, ntno_ijk);
-        ::memcpy(q_vv_[ijk].data(), q_vv->get_pointer(), naux_ijk * ntno_ijk * ntno_ijk * sizeof(double));
+        tno_ints_etn_.read("qvv_" + std::to_string(ijk), q_vv_[ijk]);
     }
 }
 
@@ -3716,39 +3731,46 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc,
         // At fixed T1,T2 only the last terms of Eqs. (101)-(102) depend on T3.
         // The adjoint builds their density intermediates directly from W.
         {
-            // Reuse contraction buffer across auxiliary slices.
-            Tensor<double, 3> contraction_buffer_a("contraction_buffer_a", ntno_ijk, ntno_ijk, ntno_ijk);
+            // Loop over occupied index l_ijk (~20) instead of auxiliary index q_ijk (~400):
+            // contracts O(N_Q N_o N_v^3) instead of O(N_Q N_v^4) using big contiguous BLAS DGEMMs
+            // and fuses both exchange contractions into one q_bc_buf -> rho_dbck update.
+            Tensor<double, 3> q_bc_buf("q_bc_buf", naux_ijk, ntno_ijk, ntno_ijk);
             for (int idx = 0; idx < ijk_idx.size(); ++idx) {
                 int i = ijk_idx[idx];
                 int ii = i_j_to_ij_[i][i];
 
                 rho_dbck_list[idx] = Tensor<double, 3>("rho_dbck_list", ntno_ijk, ntno_ijk, ntno_ijk);
-                cg::einsum("dbc <- Qdb ; Qc", &rho_dbck_list[idx], q_vv_t1, q_iv_t1_list[idx]);
-
                 auto T_li = T_lm(All, occ_pos[idx], All, All);
                 auto U_li = U_lm(All, occ_pos[idx], All, All);
 
-                cg::einsum("dbc <- ld ; lbc", 1.0, &rho_dbck_list[idx], -1.0, F_ld, T_li);
+                {
+                    cg::Graph rho_graph;
+                    {
+                        cg::CaptureGuard guard(rho_graph);
+                        cg::einsum("dbc <- Qdb ; Qc", &rho_dbck_list[idx], q_vv_t1, q_iv_t1_list[idx]);
+                        cg::einsum("dbc <- ld ; lbc", 1.0, &rho_dbck_list[idx], -1.0, F_ld, T_li);
 
-                Tensor<double, 3> K_limd("K_limd", nlmo_ijk, nlmo_ijk, ntno_ijk);
-                cg::einsum("lmd <- Ql ; Qmd", &K_limd, q_io_t1_list[idx], q_ov_[ijk]);
-                cg::einsum("dbc <- lmd ; mlbc", 1.0, &rho_dbck_list[idx], 1.0, K_limd, T_lm);
+                        auto& K_limd = rho_graph.create_tensor<double, 3>("K_limd", nlmo_ijk, nlmo_ijk, ntno_ijk);
+                        cg::einsum("lmd <- Ql ; Qmd", &K_limd, q_io_t1_list[idx], q_ov_[ijk]);
+                        cg::einsum("dbc <- lmd ; mlbc", 1.0, &rho_dbck_list[idx], 1.0, K_limd, T_lm);
 
-                // Factorized direct term: (d,b,c) <- (Q,d,b) * [(Q,l,e) * (l,e,c)]
-                Tensor<double, 2> q_c_intermediate("q_c_intermediate", naux_ijk, ntno_ijk);
-                cg::einsum("Qc <- Qle ; lec", &q_c_intermediate, q_ov_[ijk], U_li);
-                cg::einsum("dbc <- Qdb ; Qc", 1.0, &rho_dbck_list[idx], 1.0, q_vv_t1, q_c_intermediate);
+                        // Factorized direct term: (d,b,c) <- (Q,d,b) * [(Q,l,e) * (l,e,c)]
+                        auto& q_c_intermediate = rho_graph.create_tensor<double, 2>("q_c_intermediate", naux_ijk, ntno_ijk);
+                        cg::einsum("Qc <- Qle ; lec", &q_c_intermediate, q_ov_[ijk], U_li);
+                        cg::einsum("dbc <- Qdb ; Qc", 1.0, &rho_dbck_list[idx], 1.0, q_vv_t1, q_c_intermediate);
+                    }
+                    rho_graph.optimize();
+                    rho_graph.execute();
+                }
 
-                // Factorized exchange-like terms over auxiliary slices, without intermediate permutes.
-                for (int q_ijk = 0; q_ijk < naux_ijk; ++q_ijk) {
-                    TensorView<double, 2> q_vv_t1_slice = q_vv_t1(q_ijk, All, All);
-                    TensorView<double, 2> q_ov_slice = q_ov_[ijk](q_ijk, All, All);
-
-                    cg::einsum("dec <- ld ; lec", &contraction_buffer_a, q_ov_slice, T_li);
-                    cg::einsum("dbc <- dec ; eb", 1.0, &rho_dbck_list[idx], -1.0, contraction_buffer_a, q_vv_t1_slice);
-
-                    cg::einsum("dbe <- lbe ; ld", &contraction_buffer_a, T_li, q_ov_slice);
-                    cg::einsum("dbc <- dbe ; ec", 1.0, &rho_dbck_list[idx], -1.0, contraction_buffer_a, q_vv_t1_slice);
+                // Factorized exchange-like terms sliced over l_ijk:
+                //   rho_dbck(d,b,c) -= sum_{Q,l} B_ov(Q,l,d) * [sum_e B_vv(Q,e,b) T_li(l,e,c) + sum_e T_li(l,b,e) B_vv(Q,e,c)]
+                for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
+                    TensorView<double, 2> q_ov_l = q_ov_[ijk](All, l_ijk, All);
+                    TensorView<double, 2> T_li_l = T_li(l_ijk, All, All);
+                    cg::einsum("Qbc <- Qeb ; ec", 0.0, &q_bc_buf, 1.0, q_vv_t1, T_li_l);
+                    cg::einsum("Qbc <- be ; Qec", 1.0, &q_bc_buf, 1.0, T_li_l, q_vv_t1);
+                    cg::einsum("dbc <- Qd ; Qbc", 1.0, &rho_dbck_list[idx], -1.0, q_ov_l, q_bc_buf);
                 }
 
                 // Remaining triples contributions
@@ -3793,13 +3815,9 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc,
                 auto T_jk = T_lm(occ_pos[j_idx], occ_pos[k_idx], All, All);
 
                 // (l, c) [rho_ljck] <- (Q, d, c) [q_vv_t1] * (Q, l, e) [q_ov] * (e, d) [T_jk]
-                Tensor<double, 2> ld_intermediate("ld_intermediate", nlmo_ijk, ntno_ijk);
-                for (int q_ijk = 0; q_ijk < naux_ijk; ++q_ijk) {
-                    TensorView<double, 2> q_vv_t1_slice = q_vv_t1(q_ijk, All, All);
-                    TensorView<double, 2> q_ov_slice = q_ov_[ijk](q_ijk, All, All);
-                    cg::einsum("ld <- le ; ed", &ld_intermediate, q_ov_slice, T_jk);
-                    cg::einsum("lc <- ld ; dc", 1.0, &rho_ljck_list[idx], 1.0, ld_intermediate, q_vv_t1_slice);
-                }
+                Tensor<double, 3> q_ld_int("q_ld_int", naux_ijk, nlmo_ijk, ntno_ijk);
+                cg::einsum("Qld <- Qle ; ed", &q_ld_int, q_ov_[ijk], T_jk);
+                cg::einsum("lc <- Qld ; Qdc", 1.0, &rho_ljck_list[idx], 1.0, q_ld_int, q_vv_t1);
 
                 for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
                     int m = lmos_ijk[m_ijk];
@@ -4243,7 +4261,8 @@ void DLPNOCCSDT::initialize_lambda3(std::vector<SharedMatrix>& amplitudes, std::
         rho_dbck_cont_lambda_[k].zero();
     }
     rho_dbck_contribution(rho_dbck_cont_lambda_, nullptr);
-    outfile->Printf("    Lambda3 + residual (on-disk DIIS, excludes scratch): %9.5f [GB]\n",
+    outfile->Printf("    Lambda3 + residual (%s DIIS): %8.3f [GB]\n",
+                    lambda_disk_diis_ ? "on-disk" : "in-core",
                     2.0e-9 * sizeof(double) * words);
 }
 
@@ -4356,7 +4375,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
         // RMS of residual per LMO triplet, for assessing convergence
         std::vector<double> R_iajbkc_rms(n_lmo_triplets, 0.0);
 
-        std::time_t time_start = std::time(nullptr);
+        const auto time_start = std::chrono::steady_clock::now();
 
         for (int miter = 0; miter < n_microiterations; ++miter) {
 
@@ -4576,14 +4595,13 @@ void DLPNOCCSDT::lccsdt_iterations() {
         r_converged &= fabs(r_curr3) < options_.get_double("R_CONVERGENCE");
         e_converged = fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE");
 
-        // Raw full-triples energy in the T_CUT_TNO_FULL space. compute_energy()
-        // adds the tight-minus-full semicanonical TNO truncation error.
+        // Full-triples energy in the T_CUT_TNO_FULL space.
         e_lccsdt_ = e_curr - e_weak;
         de_weak_ = e_weak;
 
-        std::time_t time_stop = std::time(nullptr);
+        const double iter_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start).count();
 
-        outfile->Printf("  @LCCSDT iter %3d: %16.12f %10.3e %10.3e %10.3e %10.3e %8d\n", iteration, e_curr, e_curr - e_prev, r_curr1, r_curr2, r_curr3, (int)time_stop - (int)time_start);
+        outfile->Printf("  @LCCSDT iter %3d: %16.12f %10.3e %10.3e %10.3e %10.3e %8.2f\n", iteration, e_curr, e_curr - e_prev, r_curr1, r_curr2, r_curr3, iter_elapsed);
 
         ++iteration;
 
@@ -4615,25 +4633,17 @@ void DLPNOCCSDT::post_ccsd_correction(DLPNOCCSDPhase phase) {
         // BCCDT has already converged T3 in its last orbital iteration.
         if (write_qia_pno_) psio_->open(PSIF_DLPNO_QIA_PNO, PSIO_OPEN_OLD);
         if (write_qab_pno_) psio_->open(PSIF_DLPNO_QAB_PNO, PSIO_OPEN_OLD);
-        if (disk_ints_) {
-            psio_->open(PSIF_DLPNO_QIA_TNO, PSIO_OPEN_OLD);
-            psio_->open(PSIF_DLPNO_QAB_TNO, PSIO_OPEN_OLD);
-        }
         try {
             solve_lambda(true);
         } catch (...) {
             if (write_qia_pno_ && psio_->open_check(PSIF_DLPNO_QIA_PNO)) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
             if (write_qab_pno_ && psio_->open_check(PSIF_DLPNO_QAB_PNO)) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
-            if (disk_ints_ && psio_->open_check(PSIF_DLPNO_QIA_TNO)) psio_->close(PSIF_DLPNO_QIA_TNO, 0);
-            if (disk_ints_ && psio_->open_check(PSIF_DLPNO_QAB_TNO)) psio_->close(PSIF_DLPNO_QAB_TNO, 0);
+            tno_ints_etn_.cleanup();
             throw;
         }
         if (write_qia_pno_) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
         if (write_qab_pno_) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
-        if (disk_ints_) {
-            psio_->close(PSIF_DLPNO_QIA_TNO, 0);
-            psio_->close(PSIF_DLPNO_QAB_TNO, 0);
-        }
+        tno_ints_etn_.cleanup();
     }
 }
 
@@ -4681,11 +4691,10 @@ double DLPNOCCSDT::compute_full_triples_energy() {
     estimate_memory();
     timer_off("DLPNO-CCSDT : Estimate Memory");
 
-    // estimate_memory() may activate disk-backed storage, so open these files only
-    // after the automatic memory decision has been made.
+    // estimate_memory() may activate disk-backed storage, so open the Einsums 2.0
+    // .etn tensor store only after the automatic memory decision has been made.
     if (disk_ints_) {
-        psio_->open(PSIF_DLPNO_QIA_TNO, PSIO_OPEN_NEW);
-        psio_->open(PSIF_DLPNO_QAB_TNO, PSIO_OPEN_NEW);
+        tno_ints_etn_.open_write(dlpno_etn_scratch_path("dlpno_tno_ints", PSIF_DLPNO_QIA_TNO, this));
     }
 
     try {
@@ -4706,26 +4715,23 @@ double DLPNOCCSDT::compute_full_triples_energy() {
     } catch (...) {
         if (write_qia_pno_ && psio_->open_check(PSIF_DLPNO_QIA_PNO)) psio_->close(PSIF_DLPNO_QIA_PNO, 0);
         if (write_qab_pno_ && psio_->open_check(PSIF_DLPNO_QAB_PNO)) psio_->close(PSIF_DLPNO_QAB_PNO, 0);
-        if (disk_ints_ && psio_->open_check(PSIF_DLPNO_QIA_TNO)) psio_->close(PSIF_DLPNO_QIA_TNO, 0);
-        if (disk_ints_ && psio_->open_check(PSIF_DLPNO_QAB_TNO)) psio_->close(PSIF_DLPNO_QAB_TNO, 0);
+        tno_ints_etn_.cleanup();
         throw;
     }
 
     const bool keep = (lambda_requested_ && brueckner_reference_rank_ == 3) || algorithm_ == DLPNOMethod::CCSDTQ;
     if (write_qia_pno_) psio_->close(PSIF_DLPNO_QIA_PNO, keep);
     if (write_qab_pno_) psio_->close(PSIF_DLPNO_QAB_PNO, keep);
-    if (disk_ints_) {
-        psio_->close(PSIF_DLPNO_QIA_TNO, keep);
-        psio_->close(PSIF_DLPNO_QAB_TNO, keep);
+    if (disk_ints_ && !keep) {
+        tno_ints_etn_.cleanup();
     }
 
     timer_off("DLPNO-CCSDT");
 
     // de_lccsd_t_screened_ is the screened-triplet component carried forward from the
-    // preceding DLPNO-(T) calculation. de_tno_ restores the semicanonical contribution
-    // lost when the iterative T3 space is truncated at T_CUT_TNO_FULL.
+    // preceding DLPNO-(T) calculation.
     double e_scf = reference_energy_;
-    double e_ccsdt_corr = e_lccsdt_ + de_tno_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ +
+    double e_ccsdt_corr = e_lccsdt_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ +
                           de_dipole_ + de_pno_total_;
     double e_ccsdt_total = e_scf + e_ccsdt_corr;
 
@@ -4736,7 +4742,6 @@ double DLPNOCCSDT::compute_full_triples_energy() {
     set_scalar_variable("CURRENT ENERGY", e_ccsdt_total);
     set_scalar_variable("T CORRECTION ENERGY",
                         e_ccsdt_total - variables_["CCSD TOTAL ENERGY"]);
-    set_scalar_variable("DLPNO TNO TRUNCATION ERROR", de_tno_);
 
     print_results();
 
@@ -4764,7 +4769,7 @@ void DLPNOCCSDT::print_results() {
     }
     set_scalar_variable("CC T1 DIAGNOSTIC", t1diag);
 
-    double e_total = e_lccsdt_ + de_tno_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ +
+    double e_total = e_lccsdt_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ +
                      de_pno_total_;
     const double e_ccsdt_total = reference_energy_ + e_total;
     const double ccsdt_minus_ccsd = e_ccsdt_total - variables_["CCSD TOTAL ENERGY"];
@@ -4774,7 +4779,6 @@ void DLPNOCCSDT::print_results() {
     outfile->Printf("  \n");
     outfile->Printf("  Total DLPNO-CCSDT Correlation Energy: %16.12f \n", e_total);
     outfile->Printf("    LCCSDT Correlation Energy:          %16.12f \n", e_lccsdt_);
-    outfile->Printf("    TNO Truncation Error:               %16.12f \n", de_tno_);
     outfile->Printf("    Screened Triplets Contribution:     %16.12f \n", de_lccsd_t_screened_);
     outfile->Printf("    CCSDT - CCSD Energy:                %16.12f \n", ccsdt_minus_ccsd);
     outfile->Printf("    CCSDT - CCSD(T) Energy:             %16.12f \n", ccsdt_minus_ccsd_t);
