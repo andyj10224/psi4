@@ -4641,9 +4641,9 @@ def _validate_dlpno_reference(method, reference, do_lambda=False):
             raise ValidationError("DLPNO Lambda/OPDM is available only for RHF CCSD and CCSD(T).")
         return
     if reference == "ROHF":
-        if algorithm not in {"CCSD", "CCSD(T)", "CCSDT"} or orbital_level not in {"HF", "BCCD", "BCCDT"} or do_lambda:
-            raise ValidationError("ROHF DLPNO supports CCSD, CCSD(T), and CCSDT, with HF, BCCD, or BCCDT orbitals. "
-                                  "CCSDT(Q)/CCSDTQ, BCCDTQ orbitals, and Lambda are RHF-only.")
+        if algorithm not in {"CCSD", "CCSD(T)", "CCSDT", "CCSDT(Q)"} or orbital_level not in {"HF", "BCCD", "BCCDT"} or do_lambda:
+            raise ValidationError("ROHF DLPNO supports CCSD, CCSD(T), CCSDT, and CCSDT(Q), with HF, BCCD, or BCCDT orbitals. "
+                                  "CCSDTQ, BCCDTQ orbitals, and Lambda are RHF-only.")
         return
     if reference == "UHF" and algorithm == "CCSD" and orbital_level == "HF" and not do_lambda:
         return  # Existing UHF -> QRO -> RO-DLPNO-CCSD route.
@@ -4709,7 +4709,7 @@ def run_dlpno(name, **kwargs):
 
         reference = core.get_global_option("REFERENCE")
         allowed = (("RHF", "ROHF", "UHF") if method["algorithm"] == "CCSD" else
-                   (("RHF", "ROHF") if method["algorithm"] in {"CCSD(T)", "CCSDT"} else ("RHF",)))
+                   (("RHF", "ROHF") if method["algorithm"] in {"CCSD(T)", "CCSDT", "CCSDT(Q)"} else ("RHF",)))
         if reference not in allowed:
             raise ValidationError(f"{method['banner']} is not available for {reference} references.")
 
