@@ -30,166 +30,98 @@
 
 #include "psi4/libqt/qt.h"
 
-#include <tuple>
 #include <algorithm>
+#include <iterator>
 
 namespace psi {
 
-std::vector<int> merge_lists(const std::vector<int> &l1, const std::vector<int> &l2) {
-
+std::vector<int> merge_lists(const std::vector<int>& l1, const std::vector<int>& l2) {
     std::vector<int> l12;
-
-    int i1 = 0, i2 = 0;
-    while(i1 < l1.size() || i2 < l2.size()) {
-        if(i1 == l1.size()) {
-            l12.push_back(l2[i2]);
-            ++i2;
-        } else if(i2 == l2.size()) {
-            l12.push_back(l1[i1]);
-            ++i1;
-        } else if(l1[i1] == l2[i2]) {
-            l12.push_back(l1[i1]);
-            ++i1;
-            ++i2;
-        } else if(l1[i1] < l2[i2]) {
-            l12.push_back(l1[i1]);
-            ++i1;
-        } else {
-            l12.push_back(l2[i2]);
-            ++i2;
-        }
-    }
-
+    l12.reserve(l1.size() + l2.size());
+    std::set_union(l1.begin(), l1.end(), l2.begin(), l2.end(), std::back_inserter(l12));
     return l12;
-
 }
 
-std::vector<int> index_list(const std::vector<int> &l1, const std::vector<int> &l2) {
-    /* This function takes two sorted lists, such that l2 is a subset of l1, 
+std::vector<int> index_list(const std::vector<int>& l1, const std::vector<int>& l2) {
+    /* This function takes two sorted lists, such that l2 is a subset of l1,
      * and finds the indices of the elements of l1 that correspond to the elements of l2.
      */
-
     std::vector<int> lsub;
-
-    int i1 = 0, i2 = 0;
-    while (i2 < l2.size() && i1 < l1.size()) {
-        if (l1[i1] == l2[i2]) {
-            lsub.push_back(i1);
-            i1++;
-            i2++;
-        } else {
-            i1++;
+    lsub.reserve(l2.size());
+    size_t i1 = 0;
+    for (const int value : l2) {
+        while (i1 < l1.size() && l1[i1] != value) ++i1;
+        if (i1 == l1.size()) {
+            throw PSIEXCEPTION("Index List error! Check that l2 is a subset of l1, and both lists are sorted!");
         }
+        lsub.push_back(i1++);
     }
-
-    if (lsub.size() != l2.size()) {
-        throw PSIEXCEPTION("Index List error! Check that l2 is a subset of l1, and both lists are sorted!");
-    }
-
     return lsub;
 }
 
-std::vector<int> contract_lists(const std::vector<int> &y, const std::vector<std::vector<int>> &A_to_y) {
-
+std::vector<int> contract_lists(const std::vector<int>& y, const SparseMap& A_to_y) {
     // TODO: runtime is proportional to A_to_y size (system size, O(N))
     // could maybe reduce to &y size (domain size, O(1)), probably doesn't matter
     std::vector<int> yA;
-
-    for(int a = 0, y_ind = 0; a < A_to_y.size(); ++a) {
-
-        bool is_a = false;
-        for(auto y_val : A_to_y[a]) {
-            if (y_ind < y.size() && y[y_ind] == y_val) {
-                y_ind++;
-                is_a = true;
-            }
+    size_t y_ind = 0;
+    for (const auto& block : A_to_y) {
+        if (y_ind == y.size()) break;
+        const size_t first = y_ind;
+        for (const int y_val : block) {
+            if (y_ind < y.size() && y[y_ind] == y_val) ++y_ind;
         }
-
-        if(is_a) {
-            for(auto y_val : A_to_y[a]) {
-                yA.push_back(y_val);
-            }
-        }
-
+        if (first != y_ind) yA.insert(yA.end(), block.begin(), block.end());
     }
-
     return yA;
-
 }
 
-std::vector<int> block_list(const std::vector<int> &x_list, const std::vector<int> &x_to_y_map) {
-
+std::vector<int> block_list(const std::vector<int>& x_list, const std::vector<int>& x_to_y_map) {
     std::vector<int> y_list;
-
-    for(int x_val : x_list) {
-        int y_val = x_to_y_map[x_val];
-        if(y_list.size() == 0) {
-            y_list.push_back(y_val);
-        } else if(y_list[y_list.size() - 1] != y_val) {
-            y_list.push_back(y_val);
-        }
+    for (const int x : x_list) {
+        const int y = x_to_y_map[x];
+        if (y_list.empty() || y_list.back() != y) y_list.push_back(y);
     }
-
     return y_list;
-
 }
 
-std::vector<std::vector<int>> invert_map(const std::vector<std::vector<int>> &x_to_y, int ny) {
-
-    int nx = x_to_y.size();
-    std::vector<std::vector<int>> y_to_x(ny);
-
-    for(int x = 0; x < nx; x++) {
-        for(auto y : x_to_y[x]) {
-            y_to_x[y].push_back(x);
-        }
+SparseMap invert_map(const SparseMap& x_to_y, int ny) {
+    SparseMap y_to_x(ny);
+    for (size_t x = 0; x < x_to_y.size(); ++x) {
+        for (const int y : x_to_y[x]) y_to_x[y].push_back(x);
     }
-
     return y_to_x;
-
 }
 
-std::vector<std::vector<int>> chain_maps(const std::vector<std::vector<int>> &x_to_y, const std::vector<std::vector<int>> &y_to_z) {
-
-    int nx = x_to_y.size();
-    std::vector<std::vector<int>> x_to_z(nx);
-
-    for(int x = 0; x < nx; x++) {
-        for(auto y : x_to_y[x]) {
-            for(auto z : y_to_z[y]) {
-                x_to_z[x].push_back(z);
-            }
+SparseMap chain_maps(const SparseMap& x_to_y, const SparseMap& y_to_z) {
+    const int nx = x_to_y.size();
+    SparseMap x_to_z(nx);
+#pragma omp parallel for schedule(static)
+    for (int x = 0; x < nx; ++x) {
+        auto& zs = x_to_z[x];
+        for (const int y : x_to_y[x]) {
+            zs.insert(zs.end(), y_to_z[y].begin(), y_to_z[y].end());
         }
-        std::sort(x_to_z[x].begin(), x_to_z[x].end());
-        x_to_z[x].erase(std::unique(x_to_z[x].begin(), x_to_z[x].end()), x_to_z[x].end());
+        std::sort(zs.begin(), zs.end());
+        zs.erase(std::unique(zs.begin(), zs.end()), zs.end());
     }
-
     return x_to_z;
-
 }
 
-std::vector<std::vector<int>> extend_maps(const std::vector<std::vector<int>> &x_to_y, const std::vector<std::pair<int,int>> &xpairs) {
-
-    int nx = x_to_y.size();
-    std::vector<std::vector<int>> xext_to_y(nx);
-
-    for(auto xpair : xpairs) {
-        size_t x1, x2;
-        std::tie(x1,x2) = xpair;
+SparseMap extend_maps(const SparseMap& x_to_y, const std::vector<std::pair<int, int>>& xpairs) {
+    SparseMap xext_to_y(x_to_y.size());
+    for (const auto& [x1, x2] : xpairs) {
         xext_to_y[x1] = merge_lists(xext_to_y[x1], x_to_y[x2]);
     }
-
     return xext_to_y;
-
 }
 
 SharedMatrix submatrix_rows(const Matrix &mat, const std::vector<int> &row_inds) {
 
     SharedMatrix mat_new = std::make_shared<Matrix>(mat.name(), row_inds.size(), mat.colspi(0));
     double** mat_newp = mat_new->pointer();
-    double** matp = mat.pointer();
-    for(int r_new = 0; r_new < row_inds.size(); r_new++) {
-        int r_old = row_inds[r_new];
+    const double* const* matp = mat.pointer();
+    for (size_t r_new = 0; r_new < row_inds.size(); r_new++) {
+        const int r_old = row_inds[r_new];
         ::memcpy(&mat_newp[r_new][0], &matp[r_old][0], sizeof(double) * mat.colspi(0));
     }
     return mat_new;
@@ -199,9 +131,9 @@ SharedMatrix submatrix_cols(const Matrix &mat, const std::vector<int> &col_inds)
 
     SharedMatrix mat_new = std::make_shared<Matrix>(mat.name(), mat.rowspi(0), col_inds.size());
     double** mat_newp = mat_new->pointer();
-    double** matp = mat.pointer();
-    for(int c_new = 0; c_new < col_inds.size(); c_new++) {
-        int c_old = col_inds[c_new];
+    double* const* matp = mat.pointer();
+    for (size_t c_new = 0; c_new < col_inds.size(); c_new++) {
+        const int c_old = col_inds[c_new];
         C_DCOPY(mat.rowspi(0), &matp[0][c_old], mat.colspi(0), &mat_newp[0][c_new], col_inds.size());
     }
     return mat_new;
@@ -211,12 +143,12 @@ SharedMatrix submatrix_rows_and_cols(const Matrix &mat, const std::vector<int> &
 
     SharedMatrix mat_new = std::make_shared<Matrix>(mat.name(), row_inds.size(), col_inds.size());
     double** mat_newp = mat_new->pointer();
-    double** matp = mat.pointer();
+    const double* const* matp = mat.pointer();
 
-    for(int r_new = 0; r_new < row_inds.size(); r_new++) {
-        int r_old = row_inds[r_new];
-        for(int c_new = 0; c_new < col_inds.size(); c_new++) {
-            int c_old = col_inds[c_new];
+    for (size_t r_new = 0; r_new < row_inds.size(); r_new++) {
+        const int r_old = row_inds[r_new];
+        for (size_t c_new = 0; c_new < col_inds.size(); c_new++) {
+            const int c_old = col_inds[c_new];
             mat_newp[r_new][c_new] = matp[r_old][c_old];
         }
     }
