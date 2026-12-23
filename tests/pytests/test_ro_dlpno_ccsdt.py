@@ -217,3 +217,37 @@ def test_ro_dlpno_ccsdt_openmp_determinism():
         psi4.set_num_threads(orig_threads)
 
     assert energies[1] == pytest.approx(energies[2], abs=1.0e-10)
+
+
+@pytest.mark.parametrize("ref,geom,total,pseudo", [
+    ("rhf", "0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5", -76.119700267720, -0.135359018823),
+    ("rohf", "0 2\nO\nH 1 0.97", -75.461775661715, -0.099450649126),
+    ("rohf", "0 3\nN\nH 1 1.03", -55.011700443301, -0.072803888586),
+])
+def test_dlpno_ccsdt_lambda(ref, geom, total, pseudo):
+    """Full-space left solutions checked against PySCF RCCSDT/UCCSDT Lagrangian derivatives."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol = psi4.geometry(geom + "\nsymmetry c1")
+    psi4.set_options(dict(ZERO_CUTOFFS, reference=ref, basis="6-31g", scf_type="direct", freeze_core=True,
+                          dlpno_do_lambda=True, dlpno_ccsdt_disk_ints=ref == "rohf", low_memory_overlap=True,
+                          dlpno_maxiter=80))
+    energy, wfn = psi4.energy("dlpno-ccsdt", molecule=mol, return_wfn=True)
+    assert energy == pytest.approx(total, abs=1.e-9)
+    assert wfn.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY") == pytest.approx(pseudo, abs=1.e-9)
+    for rank in (1, 2, 3):
+        assert wfn.variable(f"DLPNO LAMBDA{rank} MAX RMS") < 1.e-10
+    assert not wfn.has_variable("A-(T) CORRECTION ENERGY")
+
+
+def test_dlpno_ccsdt_lambda_empty_triplets():
+    """The empty triples space has zero residual norm. Singles and doubles still iterate."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol = psi4.geometry("0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5\nsymmetry c1")
+    psi4.set_options(dict(ZERO_CUTOFFS, reference="rhf", basis="6-31g", scf_type="direct", freeze_core=True,
+                          t_cut_pairs=0.007, dlpno_do_lambda=True))
+    _, wfn = psi4.energy("dlpno-ccsdt", molecule=mol, return_wfn=True)
+    assert wfn.variable("DLPNO LAMBDA3 MAX RMS") == 0.0
+    assert wfn.variable("DLPNO LAMBDA2 MAX RMS") < 1.e-10
+    assert wfn.variable("DLPNO LAMBDA1 MAX RMS") < 1.e-10

@@ -57,6 +57,7 @@
 #endif
 
 namespace psi {
+class DIISManager;
 namespace dlpno {
 
 enum class DLPNOMethod { MP2, CCSD, CCSD_T, CCSDT, CCSDT_Q, CCSDTQ };
@@ -785,6 +786,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     void schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<SharedMatrix>& L_iajb);
     void solve_mp2_adjoint(const std::vector<SharedMatrix>& dL_dT);
     virtual void solve_lambda(bool include_singles);
+    void lambda_diis(DIISManager& diis, int iteration, std::vector<SharedMatrix>& amplitudes,
+                     const std::vector<SharedMatrix>& residuals);
     /// Form local blocks of the unrelaxed correlated one-particle density matrix (Toth Eqs. A2--A5).
     void compute_opdm();
     /// Assemble and publish the spin-summed AO one-particle density for OEProp.
@@ -1090,6 +1093,40 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
 
 #ifdef USING_Einsums
 
+// Densities of the T1-dressed intermediates for one spatial triplet.
+// RHF has one spin-summed block. ROHF uses two blocks in the common TNO basis.
+// Right amplitudes and integrals are views of the existing CCSDT intermediates.
+struct TriplesAdjoint {
+    using Vector = einsums::Tensor<double, 1>;
+    using Matrix = einsums::Tensor<double, 2>;
+    using Cube = einsums::Tensor<double, 3>;
+    using Quartet = einsums::Tensor<double, 4>;
+    int s, nspin, o, v, naux;
+    std::array<int, 3> pos;
+    const Cube &Qov, &Qvv;
+    const Matrix& Fld;
+    std::array<const Matrix*, 3> Qio, Qiv;
+    std::array<const Quartet*, 2> T, K;
+    std::array<Quartet, 2> dT;
+    Matrix dFld, dFad;
+    std::array<Vector, 3> dFli;
+    std::array<Matrix, 3> dQio, dQiv;
+    Cube dQvv;
+
+    TriplesAdjoint(int spin, int spins, const std::array<int, 3>& positions, const Cube& Q_ov, const Cube& Q_vv,
+                    const Matrix& F_ld, std::array<const Matrix*, 3> Q_io, std::array<const Matrix*, 3> Q_iv,
+                    std::array<const Quartet*, 2> T_lm, std::array<const Quartet*, 2> K_ldme);
+    Matrix dressed_virtual(int k, const Matrix& dQc, std::vector<TriplesAdjoint>& spins);
+    void rho_particle(int k, const Cube& D, TriplesAdjoint& t, std::vector<TriplesAdjoint>& spins);
+    void rho_hole(int j, int k, const Matrix& D, TriplesAdjoint& t, std::vector<TriplesAdjoint>& spins);
+    void ladder(int j, int k, const Matrix& D, TriplesAdjoint& t);
+    void ladder(const Quartet& D, TriplesAdjoint& t);
+    void direct_ring(int i, const Cube& direct, TriplesAdjoint& t);
+    void exchange_ring(int i, const Cube& exchange, TriplesAdjoint& t);
+    void singles(const Matrix& Tn, const Cube& Qvv_bare, const std::array<const Matrix*, 3>& Qio_bare,
+                 Matrix& dTn, Vector& dGamma);
+};
+
 // Equations for DLPNOCCSDT refer to Jiang et al. (JCTC 21, 2386, 2025;
 // DOI: 10.1021/acs.jctc.4c01716) and its Supporting Information unless noted otherwise.
 class DLPNOCCSDT : public DLPNOCCSD_T {
@@ -1097,6 +1134,15 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     double compute_orbital_reference_energy() override;
     void post_ccsd_correction(DLPNOCCSDPhase phase) override;
     double compute_full_triples_energy();
+    friend class DLPNOCCSD;
+    void project_triples_amplitudes();
+    void initialize_lambda3(std::vector<SharedMatrix>& amplitudes, std::vector<SharedMatrix>& residuals);
+    double update_lambda3(double step);
+    std::vector<SharedMatrix> lambda_iajbkc_, Z_iajbkc_;
+    std::vector<SharedMatrix> Z_ia_;
+    std::vector<SharedMatrix> Z_iajb_;
+    std::vector<einsums::Tensor<double, 2>> dT_n_ijk_;
+
     // DF integrals in the domain of triplet ijk
     std::vector<einsums::Tensor<double, 2>> q_io_;
     std::vector<einsums::Tensor<double, 2>> q_jo_;
@@ -1169,6 +1215,7 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     void compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc,
                           const std::vector<SharedMatrix>* lambda_iajbkc = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
+    /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
     /// Inputs are dual coefficients (include multiplicities), Z is a separate, preallocated output.
     /// Requires the same T1, T2 and integral caches as a full triples macroiteration.
     /// Keep frozen pair duals zero. Use the T1-transformed Lagrangian of Toth et al.
@@ -1220,6 +1267,15 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     double compute_orbital_reference_energy() override;
     void post_ccsd_correction(DLPNOCCSDPhase phase) override;
     double compute_ro_full_triples_energy();
+    friend class RO_DLPNOCCSD;
+    void project_triples_amplitudes();
+    void initialize_lambda3(std::vector<SharedMatrix>& amplitudes, std::vector<SharedMatrix>& residuals);
+    double update_lambda3(double step);
+    std::array<std::vector<SharedMatrix>, 4> lambda_iajbkc_, Z_iajbkc_;
+    std::array<std::vector<SharedMatrix>, 2> Z_ia_;
+    std::array<std::vector<SharedMatrix>, 3> Z_iajb_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 2> dT_n_ijk_;
+
 
     // Shared spin-independent spatial DF integrals in the common RO TNO domain of triplet ijk
     std::vector<einsums::Tensor<double, 2>> q_io_ro_;
@@ -1279,6 +1335,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     void ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatrix>, 4>& R_iajbkc,
                                    const std::array<std::vector<SharedMatrix>, 4>* lambda_iajbkc = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
+    /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
     /// Inputs are dual coefficients (include multiplicities), Z is a separate, preallocated output.
     /// Requires the same T1, T2 and integral caches as a full triples macroiteration.
     /// Keep frozen pair duals zero. Use the T1-transformed Lagrangian of Toth et al.
