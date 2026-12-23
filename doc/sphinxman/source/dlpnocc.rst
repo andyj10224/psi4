@@ -665,6 +665,53 @@ interaction and projected singles in Eq. 95 of Jiang *et al.* is formed
 once per pair. Both orientations of the occupied intermediate in Eq. 82
 are retained when solving the Lambda equations.
 
+**CCSD intermediates and timings.** The setup table reports the one-time
+PNO integral and overlap transformations. The intermediate table sums
+wall times over the iterations of one CCSD solve. Equation numbers refer
+to [Jiang:2024:082502]_. In the open-shell table they identify the
+corresponding closed-shell expressions. The orbital-energy updates use
+Eqs. 103 and 106, while the RO updates use spin-dependent diagonal Fock
+elements as in Eqs. 104 and 107. The correlation energy row includes the
+singles Fock contribution for non-Brillouin references.
+
+The doubles residual time includes the virtual Fock contraction (Eq. 85)
+and the on-the-fly transformation in Eq. 93. The separately timed
+:math:`\beta`, :math:`\gamma`, :math:`\delta` and occupied Fock builds
+are excluded from that row. Both spin treatments reuse the half-transformed
+PAO overlap in the semi-direct evaluation of Eq. 65. The RO contractions
+apply the spin masks to private copies of the projected overlap.
+The iteration columns ``Max RMS1`` and ``Max RMS2`` give the largest
+block RMS over occupied orbitals and ordered pairs, including spin blocks.
+
+**CCSD memory.** The estimate reports decimal GB of numerical storage.
+The peak is the largest of the integral, overlap and iteration estimates.
+These include the retained matrices and the workspace needed in each
+phase. The iteration estimate uses the larger of the contraction and DIIS
+workspaces. The disk read buffers are already included in the contraction
+workspace. Thread-local estimates use the largest pair buffers per worker.
+The estimates exclude container, allocator and external library overhead
+and do not measure process resident memory.
+
+For a pair rank :math:`v_{ij}`, one CCSD DIIS vector contains
+
+.. math::
+
+   N_{\rm DIIS} = n_s \sum_i v_{ii}
+      + n_d \sum_{(i,j)\,\mathrm{strong}} v_{ij}^2 .
+
+Here :math:`(n_s,n_d)` is :math:`(1,1)` for closed shells and
+:math:`(2,3)` for RO, with SOMOs included in the RO ranks. The history
+holds a solution and residual per slot. The preceding spin-free PNO-LMP2
+solve includes all retained ordered pairs before the strong-pair screen.
+
+With ``DLPNO_TOGGLE_MEMORY true``, the code first tries the requested
+storage settings, then considers semi-direct overlaps and disk storage
+of :math:`(Q|ma)` and :math:`(Q|ab)` independently. Each choice includes
+the cost of reading and unpacking any disk-backed blocks. The first
+layout within 90% of the memory budget is used. With automatic selection
+disabled the requested layout is retained and an over-budget estimate
+produces a warning.
+
 **Triplet natural orbitals.** Let :math:`X` be the orthocanonical PAO
 frame of triplet :math:`ijk` after linear-dependence removal. For each
 pair :math:`p` in :math:`(ij,jk,ik)`, let :math:`P_p` denote its PNO

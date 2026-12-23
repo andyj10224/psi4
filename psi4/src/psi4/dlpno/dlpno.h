@@ -690,12 +690,17 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     // => Computing integrals <= //
 
-    /// A function to estimate integral memory costs
+    /// Count retained orbital matrices and refresh the sparse Qij and Qia sizes.
+    size_t df_memory();
+    /// Estimate the peak storage during integral formation and CCSD iterations.
     void estimate_memory();
+    void prepare_ccsd_integrals();
     /// Compute PNO integrals for CC computations
     void compute_pno_integrals();
 
     // => CCSD intermediates <= //
+
+    struct CCSDTimings;
 
     /// Jiang Equation 82
     std::vector<SharedMatrix> compute_beta();
@@ -716,7 +721,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     /// computes singles residuals in LCCSD equations, using pre-allocated memory (Jiang Eq. 32)
     void compute_R_ia(std::vector<SharedMatrix>& R_ia, std::vector<std::vector<SharedMatrix>>& R_ia_buffer);
     /// computes doubles residuals in LCCSD equations, using pre-allocated memory (Jiang Eq. 19)
-    void compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<SharedMatrix>& Rn_iajb);
+    void compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<SharedMatrix>& Rn_iajb,
+                        CCSDTimings* timings = nullptr);
 
     /// iteratively solve local CCSD equations
     void lccsd_iterations();
@@ -760,6 +766,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
     void print_header();
     void print_results();
     void print_integral_sparsity();
+    void print_ccsd_thresholds();
+    void print_mp2_results(double e_corr, double e_total, bool ro) const;
+    void print_ccsd_results(double t1diag) const;
 
    public:
     DLPNOCCSD(SharedWavefunction ref_wfn, Options& options);
@@ -853,7 +862,9 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     /// computes singles residuals in RO LCCSD equations
     void compute_R_ia(std::array<std::vector<SharedMatrix>, 2>& R_ia, std::array<std::vector<std::vector<SharedMatrix>>, 2>& R_ia_buffer);
     /// computes doubles residuals in RO LCCSD equations
-    void compute_R_iajb(std::array<std::vector<SharedMatrix>, 3>& R_iajb, std::array<std::vector<SharedMatrix>, 3>& Rn_iajb);
+    void compute_R_iajb(std::array<std::vector<SharedMatrix>, 3>& R_iajb,
+                        std::array<std::vector<SharedMatrix>, 3>& Rn_iajb,
+                        CCSDTimings* timings = nullptr);
 
     /// TODO: Uncomment functions as they are defined
     /// Jiang and Toth Eq. 13
@@ -865,10 +876,6 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     /// Jiang and Toth Eq. 18
     std::array<SharedMatrix, 2> compute_Fki_double_tilde();
 
-    /// ROHF-specific memory estimate.  The base implementation is
-    /// intentionally non-virtual, so this is dispatched from the ROHF
-    /// compute-energy path by name hiding.
-    void estimate_memory();
     /// Print the ROHF/SROMP2 method header and orbital-space dimensions.
     void print_header();
     /// Print spin-resolved diagnostics and final ROHF-DLPNO-CCSD energies.
