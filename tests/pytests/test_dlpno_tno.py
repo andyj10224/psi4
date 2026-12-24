@@ -66,7 +66,7 @@ def test_coulomb_tno(method, reference, expected, tno_run):
 @pytest.mark.parametrize("reference,geometry", [("rhf", WATER)])
 @pytest.mark.parametrize("method,lambda1,expected", [
     ("dlpno-ccsd(at)", True, -1.01251296e-6),
-    ("dlpno-bccd(at)", True, -9.76653878e-7),
+    ("dlpno-bccd(at)", True, -9.72763573e-7),
     ("dlpno-bccd(t)_l", False, -9.82411991e-7),
 ])
 def test_asymmetric_tno(method, lambda1, expected, tno_run):
@@ -346,3 +346,96 @@ def test_stretched_n2_ccsd_resilience():
     })
     e_ccsd = psi4.energy("dlpno-ccsd", molecule=mol)
     assert e_ccsd == pytest.approx(-108.938, abs=0.05)
+
+
+def test_bccd_lambda1_orbital_response():
+    """Verify Taube Eq. (3-70a) BCCD Lambda1 orbital response for both standard and Schur solvers and dipole moment."""
+    base_opts = {
+        "freeze_core": True,
+        "guess": "sad",
+        "e_convergence": 1.0e-10,
+        "d_convergence": 1.0e-10,
+        "r_convergence": 1.0e-9,
+        "brueckner_orbs_r_convergence": 1.0e-8,
+        "t_cut_pno": 0.0,
+        "t_cut_pno_mp2": 0.0,
+        "t_cut_do": 0.0,
+        "t_cut_do_pre": 0.0,
+        "t_cut_do_ij": 0.0,
+        "t_cut_do_uv": 0.0,
+        "t_cut_mkn": 0.0,
+        "t_cut_pairs": 0.0,
+        "t_cut_pairs_mp2": 0.0,
+        "t_cut_pre": 0.0,
+        "t_cut_clmo": 0.0,
+        "t_cut_cpao": 0.0,
+        "f_cut": 0.0,
+        "dlpno_ao_ints_tol": 1.0e-14,
+        "t_cut_tno": 0.0,
+        "t_cut_tno_pre": 0.0,
+        "t_cut_do_triples": 0.0,
+        "t_cut_do_triples_pre": 0.0,
+        "t_cut_mkn_triples": 0.0,
+        "t_cut_mkn_triples_pre": 0.0,
+        "t_cut_triples_weak": 0.0,
+        "f_cut_t": 0.0,
+        "t_cut_iter": 0.0,
+        "dlpno_toggle_memory": False,
+    }
+    mol_hf = psi4.geometry("0 1\nH\nF 1 1.8\nsymmetry c1")
+
+    for schur in (False, True):
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.set_options({
+            **base_opts,
+            "basis": "6-31g**",
+            "scf_type": "direct",
+            "dlpno_brueckner_lambda1": True,
+            "dlpno_schur": schur,
+        })
+        _, wfn = psi4.energy("dlpno-bccd(t)_l", molecule=mol_hf, return_wfn=True)
+        assert wfn.variable("BCCD TOTAL ENERGY") == pytest.approx(-100.0298597834, abs=1.0e-7)
+        assert wfn.variable("A-(T) CORRECTION ENERGY") == pytest.approx(-0.0076109863, abs=1.0e-7)
+
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.set_options({
+        **base_opts,
+        "basis": "6-31g**",
+        "scf_type": "direct",
+        "dlpno_brueckner_lambda1": False,
+        "dlpno_schur": False,
+    })
+    _, wfn = psi4.energy("dlpno-bccd(t)_l", molecule=mol_hf, return_wfn=True)
+    assert wfn.variable("A-(T) CORRECTION ENERGY") == pytest.approx(-0.0074238347, abs=1.0e-7)
+
+    mol_dip = psi4.geometry("0 1\nH\nF 1 1.3\nsymmetry c1")
+    dip_opts = {
+        **base_opts,
+        "basis": "cc-pvdz",
+        "freeze_core": False,
+        "scf_type": "df",
+        "df_basis_scf": "cc-pvtz-jkfit",
+        "df_basis_cc": "cc-pvtz-jkfit",
+        "dlpno_brueckner_lambda1": True,
+        "dlpno_schur": False,
+    }
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.set_options(dip_opts)
+    _, wfn = psi4.properties("dlpno-bccd", properties=["dipole"], molecule=mol_dip, return_wfn=True)
+    dipole_z = wfn.array_variable("DLPNO-BCCD DIPOLE").to_array().ravel()[2]
+
+    energies = []
+    for field in (5.0e-4, -5.0e-4):
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.set_options({
+            **dip_opts,
+            "perturb_h": True,
+            "perturb_with": "dipole",
+            "perturb_dipole": [0.0, 0.0, field],
+        })
+        energies.append(psi4.energy("dlpno-bccd", molecule=mol_dip))
+    assert dipole_z == pytest.approx((energies[0] - energies[1]) / 1.0e-3, abs=1.0e-5)

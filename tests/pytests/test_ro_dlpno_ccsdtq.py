@@ -221,4 +221,4 @@ def test_ro_dlpno_ccsdtq_disk_extrapolate_and_threads(request, label, disk, extr
         }
     )
     e_val = psi4.energy("dlpno-ccsdtq")
-    assert compare_values(-75.559660263049, e_val, tol, f"OH/cc-pVDZ {label} RO-DLPNO-CCSDTQ")
+    assert compare_values(-75.559660272682, e_val, tol, f"OH/cc-pVDZ {label} RO-DLPNO-CCSDTQ")

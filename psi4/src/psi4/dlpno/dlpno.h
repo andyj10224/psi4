@@ -108,7 +108,6 @@ inline void run_dlpno_graph(einsums::compute_graph::Graph& graph) {
     if (!initialized) {
         pm.add<cg::passes::PermuteFusion>();
         pm.add<cg::passes::GEMMBatching>();
-        pm.disable("GEMMBatching");
         pm.add<cg::passes::Materialization>();
         pm.add<cg::passes::FreeInsertion>();
         pm.add<cg::passes::MemoryPlanning>();
@@ -117,6 +116,270 @@ inline void run_dlpno_graph(einsums::compute_graph::Graph& graph) {
     graph.apply(pm);
     graph.execute();
 }
+
+/// Reusable per-thread symbolic ComputeGraph for closed-shell 2D T2/L2 Jacobi updates via DenominatorFusion:
+///   T_io(a,b) -= R_in(a,b) / (e_shift(a) + e_shift(b)).
+struct DlpnoPairUpdateGraph {
+    einsums::compute_graph::Graph graph{"dlpno_T2_update_tpl"};
+    einsums::Tensor<double, 2> R_in{"R_in", 1, 1};
+    einsums::RuntimeTensor<double> e_shift{"e_shift", {1}};
+    einsums::Tensor<double, 2> T_io{"T_io", 1, 1};
+
+    DlpnoPairUpdateGraph() {
+        namespace cg = einsums::compute_graph;
+        auto& D_ij = graph.declare_runtime_tensor<double>("D_ij", {1, 1}, true);
+        auto& step_ij = graph.declare_runtime_tensor<double>("step_ij", {1, 1}, true);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::outer_sum(&D_ij, std::vector<einsums::RuntimeTensor<double> const*>{&e_shift, &e_shift}, {1.0, 1.0});
+            cg::direct_division(1.0, R_in, D_ij, 0.0, &step_ij);
+            cg::axpby(-1.0, step_ij, 1.0, &T_io);
+        }
+        graph.annotate_dims(R_in, {"npno", "npno"});
+        graph.annotate_dims(e_shift, {"npno"});
+        graph.annotate_dims(T_io, {"npno", "npno"});
+        graph.apply<cg::passes::DenominatorFusion>();
+        graph.apply<cg::passes::Materialization>();
+        graph.apply<cg::passes::FreeInsertion>();
+    }
+
+    void run(einsums::Tensor<double, 2>& R_ij, einsums::RuntimeTensor<double>& e_s,
+             einsums::Tensor<double, 2>& T_ij) {
+        graph.clear_bindings();
+        graph.bind("R_in", R_ij, "e_shift", e_s, "T_io", T_ij);
+        graph.execute();
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for closed-shell 3D T3/L3 Jacobi updates via DenominatorFusion:
+///   T_io(a,b,c) -= R_in(a,b,c) / (e_shift(a) + e_shift(b) + e_shift(c)).
+struct DlpnoTripletUpdateGraph {
+    einsums::compute_graph::Graph graph{"dlpno_T3_update_tpl"};
+    einsums::Tensor<double, 3> R_in{"R_in", 1, 1, 1};
+    einsums::RuntimeTensor<double> e_shift{"e_shift", {1}};
+    einsums::Tensor<double, 3> T_io{"T_io", 1, 1, 1};
+
+    DlpnoTripletUpdateGraph() {
+        namespace cg = einsums::compute_graph;
+        auto& D_ijk = graph.declare_runtime_tensor<double>("D_ijk", {1, 1, 1}, true);
+        auto& step_ijk = graph.declare_runtime_tensor<double>("step_ijk", {1, 1, 1}, true);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::outer_sum(&D_ijk, std::vector<einsums::RuntimeTensor<double> const*>{&e_shift, &e_shift, &e_shift},
+                          {1.0, 1.0, 1.0});
+            cg::direct_division(1.0, R_in, D_ijk, 0.0, &step_ijk);
+            cg::axpby(-1.0, step_ijk, 1.0, &T_io);
+        }
+        graph.annotate_dims(R_in, {"ntno", "ntno", "ntno"});
+        graph.annotate_dims(e_shift, {"ntno"});
+        graph.annotate_dims(T_io, {"ntno", "ntno", "ntno"});
+        graph.apply<cg::passes::DenominatorFusion>();
+        graph.apply<cg::passes::Materialization>();
+        graph.apply<cg::passes::FreeInsertion>();
+    }
+
+    void run(einsums::Tensor<double, 3>& R_ijk, einsums::RuntimeTensor<double>& e_s,
+             einsums::Tensor<double, 3>& T_ijk) {
+        graph.clear_bindings();
+        graph.bind("R_in", R_ijk, "e_shift", e_s, "T_io", T_ijk);
+        graph.execute();
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for open-shell spin-resolved 3D T3 updates via DenominatorFusion:
+///   T_io(a,b,c) -= R_in(a,b,c) / (e0(a) + e1(b) + e2(c)).
+struct DlpnoRoTripletUpdateGraph {
+    einsums::compute_graph::Graph graph{"dlpno_ro_T3_update_tpl"};
+    einsums::Tensor<double, 3> R_in{"R_in", 1, 1, 1};
+    einsums::RuntimeTensor<double> e0{"e0", {1}};
+    einsums::RuntimeTensor<double> e1{"e1", {1}};
+    einsums::RuntimeTensor<double> e2{"e2", {1}};
+    einsums::Tensor<double, 3> T_io{"T_io", 1, 1, 1};
+
+    DlpnoRoTripletUpdateGraph() {
+        namespace cg = einsums::compute_graph;
+        auto& D_ijk = graph.declare_runtime_tensor<double>("D_ijk", {1, 1, 1}, true);
+        auto& step_ijk = graph.declare_runtime_tensor<double>("step_ijk", {1, 1, 1}, true);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::outer_sum(&D_ijk, std::vector<einsums::RuntimeTensor<double> const*>{&e0, &e1, &e2}, {1.0, 1.0, 1.0});
+            cg::direct_division(1.0, R_in, D_ijk, 0.0, &step_ijk);
+            cg::axpby(-1.0, step_ijk, 1.0, &T_io);
+        }
+        graph.annotate_dims(R_in, {"ntno", "ntno", "ntno"});
+        graph.annotate_dims(e0, {"ntno"});
+        graph.annotate_dims(e1, {"ntno"});
+        graph.annotate_dims(e2, {"ntno"});
+        graph.annotate_dims(T_io, {"ntno", "ntno", "ntno"});
+        graph.apply<cg::passes::DenominatorFusion>();
+        graph.apply<cg::passes::Materialization>();
+        graph.apply<cg::passes::FreeInsertion>();
+    }
+
+    void run(einsums::Tensor<double, 3>& R_ijk, einsums::RuntimeTensor<double>& ea,
+             einsums::RuntimeTensor<double>& eb, einsums::RuntimeTensor<double>& ec,
+             einsums::Tensor<double, 3>& T_ijk) {
+        graph.clear_bindings();
+        graph.bind("R_in", R_ijk, "e0", ea, "e1", eb, "e2", ec, "T_io", T_ijk);
+        graph.execute();
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for 4-index QNO/XPNO overlap projection:
+///   T_out(a,b,c,d) = sum_{I,J,K,L} S(a,I) S(b,J) S(c,K) S(d,L) T_in(I,J,K,L).
+struct DlpnoQuadProj4Graph {
+    einsums::compute_graph::Graph graph{"dlpno_q4_proj_tpl"};
+    einsums::Tensor<double, 4> T_in{"T_in", 1, 1, 1, 1};
+    einsums::Tensor<double, 2> S{"S", 1, 1};
+    einsums::Tensor<double, 4> T_out{"T_out", 1, 1, 1, 1};
+
+    DlpnoQuadProj4Graph() {
+        namespace cg = einsums::compute_graph;
+        auto& t1 = graph.scratch<double, 4>("q4_proj_t1", 1, 1, 1, 1);
+        auto& t2 = graph.scratch<double, 4>("q4_proj_t2", 1, 1, 1, 1);
+        auto& t3 = graph.scratch<double, 4>("q4_proj_t3", 1, 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("dIJK <- dL ; IJKL", 0.0, &t1, 1.0, S, T_in);
+            cg::einsum("cdIJ <- cK ; dIJK", 0.0, &t2, 1.0, S, t1);
+            cg::einsum("bcdI <- bJ ; cdIJ", 0.0, &t3, 1.0, S, t2);
+            cg::einsum("abcd <- aI ; bcdI", 0.0, &T_out, 1.0, S, t3);
+        }
+        graph.annotate_dims(T_in, {"n_old", "n_old", "n_old", "n_old"});
+        graph.annotate_dims(S, {"n_new", "n_old"});
+        graph.annotate_dims(T_out, {"n_new", "n_new", "n_new", "n_new"});
+        graph.apply<cg::passes::Materialization>();
+    }
+
+    void run(const einsums::Tensor<double, 4>& A, const einsums::Tensor<double, 2>& S_ovlp,
+             einsums::Tensor<double, 4>& out) {
+        graph.clear_bindings();
+        graph.bind("T_in", const_cast<einsums::Tensor<double, 4>&>(A),
+                   "S", const_cast<einsums::Tensor<double, 2>&>(S_ovlp),
+                   "T_out", out);
+        graph.execute();
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for transposed 4-index XPNO -> QNO back-projection:
+///   T_out(a,b,c,d) = sum_{I,J,K,L} S(I,a) S(J,b) S(K,c) S(L,d) T_in(I,J,K,L).
+struct DlpnoQuadProj4TransGraph {
+    einsums::compute_graph::Graph graph{"dlpno_q4_proj_trans_tpl"};
+    einsums::Tensor<double, 4> T_in{"T_in", 1, 1, 1, 1};
+    einsums::Tensor<double, 2> S{"S", 1, 1};
+    einsums::Tensor<double, 4> T_out{"T_out", 1, 1, 1, 1};
+
+    DlpnoQuadProj4TransGraph() {
+        namespace cg = einsums::compute_graph;
+        auto& t1 = graph.scratch<double, 4>("q4_projt_t1", 1, 1, 1, 1);
+        auto& t2 = graph.scratch<double, 4>("q4_projt_t2", 1, 1, 1, 1);
+        auto& t3 = graph.scratch<double, 4>("q4_projt_t3", 1, 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("dIJK <- Ld ; IJKL", 0.0, &t1, 1.0, S, T_in);
+            cg::einsum("cdIJ <- Kc ; dIJK", 0.0, &t2, 1.0, S, t1);
+            cg::einsum("bcdI <- Jb ; cdIJ", 0.0, &t3, 1.0, S, t2);
+            cg::einsum("abcd <- Ia ; bcdI", 0.0, &T_out, 1.0, S, t3);
+        }
+        graph.annotate_dims(T_in, {"n_old", "n_old", "n_old", "n_old"});
+        graph.annotate_dims(S, {"n_old", "n_new"});
+        graph.annotate_dims(T_out, {"n_new", "n_new", "n_new", "n_new"});
+        graph.apply<cg::passes::Materialization>();
+    }
+
+    void run(const einsums::Tensor<double, 4>& A, const einsums::Tensor<double, 2>& S_ovlp,
+             einsums::Tensor<double, 4>& out) {
+        graph.clear_bindings();
+        graph.bind("T_in", const_cast<einsums::Tensor<double, 4>&>(A),
+                   "S", const_cast<einsums::Tensor<double, 2>&>(S_ovlp),
+                   "T_out", out);
+        graph.execute();
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for closed-shell 4D T4 Jacobi update + ||R||^2 via DenominatorFusion.
+struct DlpnoQuadUpdateGraph {
+    einsums::compute_graph::Graph graph{"dlpno_T4_update_tpl"};
+    einsums::Tensor<double, 4> R_in{"R_in", 1, 1, 1, 1};
+    einsums::RuntimeTensor<double> e_shift{"e_shift", {1}};
+    einsums::Tensor<double, 4> T_io{"T_io", 1, 1, 1, 1};
+    double r_norm2 = 0.0;
+
+    DlpnoQuadUpdateGraph() {
+        namespace cg = einsums::compute_graph;
+        auto& D_upd = graph.declare_runtime_tensor<double>("D_upd", {1, 1, 1, 1}, true);
+        auto& step_ijkl = graph.declare_runtime_tensor<double>("step_ijkl", {1, 1, 1, 1}, true);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::outer_sum(&D_upd,
+                          std::vector<einsums::RuntimeTensor<double> const*>{&e_shift, &e_shift, &e_shift, &e_shift},
+                          {1.0, 1.0, 1.0, 1.0});
+            cg::direct_division(1.0, R_in, D_upd, 0.0, &step_ijkl);
+            cg::axpby(-1.0, step_ijkl, 1.0, &T_io);
+            cg::dot(&r_norm2, R_in, R_in);
+        }
+        graph.annotate_dims(R_in, {"nqno", "nqno", "nqno", "nqno"});
+        graph.annotate_dims(e_shift, {"nqno"});
+        graph.annotate_dims(T_io, {"nqno", "nqno", "nqno", "nqno"});
+        graph.apply<cg::passes::DenominatorFusion>();
+        graph.apply<cg::passes::Materialization>();
+        graph.apply<cg::passes::FreeInsertion>();
+    }
+
+    double run(einsums::Tensor<double, 4>& R_ijkl, einsums::RuntimeTensor<double>& e_s,
+               einsums::Tensor<double, 4>& T_ijkl) {
+        graph.clear_bindings();
+        graph.bind("R_in", R_ijkl, "e_shift", e_s, "T_io", T_ijkl);
+        graph.execute();
+        return r_norm2;
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for open-shell spin-resolved 4D T4 Jacobi update + ||R||^2
+/// via DenominatorFusion: T_io(a,b,c,d) -= R_in(a,b,c,d) / (e0(a) + e1(b) + e2(c) + e3(d)).
+struct DlpnoRoQuadUpdateGraph {
+    einsums::compute_graph::Graph graph{"dlpno_ro_T4_update_tpl"};
+    einsums::Tensor<double, 4> R_in{"R_in", 1, 1, 1, 1};
+    einsums::RuntimeTensor<double> e0{"e0", {1}};
+    einsums::RuntimeTensor<double> e1{"e1", {1}};
+    einsums::RuntimeTensor<double> e2{"e2", {1}};
+    einsums::RuntimeTensor<double> e3{"e3", {1}};
+    einsums::Tensor<double, 4> T_io{"T_io", 1, 1, 1, 1};
+    double r_norm2 = 0.0;
+
+    DlpnoRoQuadUpdateGraph() {
+        namespace cg = einsums::compute_graph;
+        auto& D_upd = graph.declare_runtime_tensor<double>("D_upd", {1, 1, 1, 1}, true);
+        auto& step_ijkl = graph.declare_runtime_tensor<double>("step_ijkl", {1, 1, 1, 1}, true);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::outer_sum(&D_upd,
+                          std::vector<einsums::RuntimeTensor<double> const*>{&e0, &e1, &e2, &e3},
+                          {1.0, 1.0, 1.0, 1.0});
+            cg::direct_division(1.0, R_in, D_upd, 0.0, &step_ijkl);
+            cg::axpby(-1.0, step_ijkl, 1.0, &T_io);
+            cg::dot(&r_norm2, R_in, R_in);
+        }
+        graph.annotate_dims(R_in, {"nqno", "nqno", "nqno", "nqno"});
+        graph.annotate_dims(e0, {"nqno"});
+        graph.annotate_dims(e1, {"nqno"});
+        graph.annotate_dims(e2, {"nqno"});
+        graph.annotate_dims(e3, {"nqno"});
+        graph.annotate_dims(T_io, {"nqno", "nqno", "nqno", "nqno"});
+        graph.apply<cg::passes::DenominatorFusion>();
+        graph.apply<cg::passes::Materialization>();
+        graph.apply<cg::passes::FreeInsertion>();
+    }
+
+    double run(einsums::Tensor<double, 4>& R_ijkl, einsums::RuntimeTensor<double>& ea,
+               einsums::RuntimeTensor<double>& eb, einsums::RuntimeTensor<double>& ec,
+               einsums::RuntimeTensor<double>& ed, einsums::Tensor<double, 4>& T_ijkl) {
+        graph.clear_bindings();
+        graph.bind("R_in", R_ijkl, "e0", ea, "e1", eb, "e2", ec, "e3", ed, "T_io", T_ijkl);
+        graph.execute();
+        return r_norm2;
+    }
+};
 
 /// Eagerly initialize Einsums 2.0 Tensor liveness tokens serially before OpenMP parallel
 /// loops that capture the same shared const Tensor into multiple per-thread ComputeGraphs.
@@ -561,13 +824,13 @@ inline void check_parallel_errors(const std::vector<std::string>& errors) {
 
     einsums::Tensor<double, 2> A_col(false, "A_col", na0, na0);
     einsums::Tensor<double, 2> B_col(false, "B_col", na0, nb1);
-    for (size_t r = 0; r < na0; ++r) {
-        for (size_t c = 0; c < na0; ++c) {
-            A_col(r, c) = A(r, c);
-        }
-        for (size_t c = 0; c < nb1; ++c) {
-            B_col(r, c) = B(r, c);
-        }
+    for (size_t c = 0; c < na0; ++c) {
+        double* dst = &A_col(0, c);
+        for (size_t r = 0; r < na0; ++r) dst[r] = A(r, c);
+    }
+    for (size_t c = 0; c < nb1; ++c) {
+        double* dst = &B_col(0, c);
+        for (size_t r = 0; r < na0; ++r) dst[r] = B(r, c);
     }
     int info = 0;
     try {
@@ -608,6 +871,333 @@ inline void check_parallel_errors(const std::vector<std::string>& errors) {
         }
     }
     return 0;
+}
+
+/// Auxiliary Coulomb metric whitening mode (opt-in Experiment 01A).
+enum class MetricSolveMode { Spectral, Cholesky, CholeskyEinsums };
+
+inline MetricSolveMode parse_metric_solve_mode(const std::string& s) {
+    if (s == "CHOLESKY") return MetricSolveMode::Cholesky;
+    if (s == "CHOLESKY_EINSUMS") return MetricSolveMode::CholeskyEinsums;
+    return MetricSolveMode::Spectral;
+}
+
+/// Local auxiliary Coulomb metric factor: either lower Cholesky L (J = L L^T, RowMajor)
+/// with automatic conditioning/finiteness fallback, or spectral J^{-1/2}.
+struct LocalMetricFactor {
+    einsums::Tensor<double, 2> factor;  ///< L (RowMajor lower) when use_cholesky, else J^{-1/2}
+    bool use_cholesky = false;
+    bool use_einsums_trtrs = false;
+    bool fell_back = false;
+
+    static LocalMetricFactor build(const einsums::Tensor<double, 2>& J, MetricSolveMode mode,
+                                   double cond_tol = 1.0e-14) {
+        LocalMetricFactor out;
+        const size_t n = J.dim(0);
+        if (mode == MetricSolveMode::Spectral || n == 0) {
+            out.factor = einsums::linear_algebra::pow(J, -0.5, cond_tol);
+            return out;
+        }
+
+        double max_diag = 0.0;
+        for (size_t i = 0; i < n; ++i) {
+            const double d = J(i, i);
+            if (!std::isfinite(d) || d <= 0.0) {
+                out.factor = einsums::linear_algebra::pow(J, -0.5, cond_tol);
+                out.fell_back = true;
+                return out;
+            }
+            max_diag = std::max(max_diag, d);
+        }
+        const double min_l_diag = std::sqrt(cond_tol * max_diag);
+
+        einsums::Tensor<double, 2> L(J);
+        int info = 0;
+        if (mode == MetricSolveMode::Cholesky) {
+            // J is symmetric RowMajor, so its ColMajor view is J^T = J.
+            // ColMajor dpotrf('U') computes upper U with J = U^T U; U in ColMajor IS lower L in RowMajor.
+            info = static_cast<int>(
+                einsums::blas::potrf<double>('U', static_cast<einsums::blas::int_t>(n), L.data(),
+                                             static_cast<einsums::blas::int_t>(n)));
+        } else {
+            info = einsums::compute_graph::potrf(&L);
+        }
+
+        bool ok = (info == 0);
+        if (ok) {
+            for (size_t i = 0; i < n; ++i) {
+                const double lii = L(i, i);
+                if (!std::isfinite(lii) || lii < min_l_diag) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            out.factor = einsums::linear_algebra::pow(J, -0.5, cond_tol);
+            out.fell_back = true;
+            return out;
+        }
+        // Zero strict upper triangle in RowMajor so L is cleanly lower triangular.
+        if (mode == MetricSolveMode::Cholesky) {
+            for (size_t r = 0; r < n; ++r) {
+                for (size_t c = r + 1; c < n; ++c) L(r, c) = 0.0;
+            }
+        }
+        out.factor = std::move(L);
+        out.use_cholesky = true;
+        out.use_einsums_trtrs = (mode == MetricSolveMode::CholeskyEinsums);
+        return out;
+    }
+
+    /// Whiten a (naux x ncols) RowMajor matrix in place: B <- L^{-1} B (Cholesky) or J^{-1/2} B (Spectral).
+    void whiten_2d_inplace(einsums::Tensor<double, 2>& B) const {
+        const size_t naux = B.dim(0);
+        const size_t ncols = B.dim(1);
+        if (naux == 0 || ncols == 0) return;
+        if (!use_cholesky) {
+            einsums::Tensor<double, 2> tmp(B.name(), naux, ncols);
+            einsums::linear_algebra::gemm<false, false>(1.0, factor, B, 0.0, &tmp);
+            B = std::move(tmp);
+            return;
+        }
+        if (!use_einsums_trtrs) {
+            // RowMajor L X = B  <=>  ColMajor X^T U = B^T with U = L^T (upper in ColMajor).
+            einsums::blas::trsm<double>('R', 'U', 'N', 'N',
+                                        static_cast<einsums::blas::int_t>(ncols),
+                                        static_cast<einsums::blas::int_t>(naux),
+                                        1.0, factor.data(), static_cast<einsums::blas::int_t>(naux),
+                                        B.data(), static_cast<einsums::blas::int_t>(ncols));
+        } else {
+            (void)einsums::compute_graph::trtrs(factor, &B, true, einsums::linear_algebra::Transpose::N, false);
+        }
+    }
+
+    /// Whiten a (naux x d1 x d2) RowMajor 3D tensor in place along mode 0.
+    void whiten_3d_inplace(einsums::Tensor<double, 3>& B) const {
+        const size_t naux = B.dim(0);
+        const size_t ncols = B.dim(1) * B.dim(2);
+        if (naux == 0 || ncols == 0) return;
+        if (!use_cholesky) {
+            einsums::Tensor<double, 3> tmp(B.name(), naux, B.dim(1), B.dim(2));
+            einsums::TensorView<double, 2> src_2d(B.data(), einsums::Dim<2>{naux, ncols});
+            einsums::TensorView<double, 2> dst_2d(tmp.data(), einsums::Dim<2>{naux, ncols});
+            einsums::linear_algebra::gemm<false, false>(1.0, factor, src_2d, 0.0, &dst_2d);
+            B = std::move(tmp);
+            return;
+        }
+        if (!use_einsums_trtrs) {
+            einsums::blas::trsm<double>('R', 'U', 'N', 'N',
+                                        static_cast<einsums::blas::int_t>(ncols),
+                                        static_cast<einsums::blas::int_t>(naux),
+                                        1.0, factor.data(), static_cast<einsums::blas::int_t>(naux),
+                                        B.data(), static_cast<einsums::blas::int_t>(ncols));
+        } else {
+            einsums::TensorView<double, 2> B_2d(B.data(), einsums::Dim<2>{naux, ncols});
+            (void)einsums::compute_graph::trtrs(factor, &B_2d, true, einsums::linear_algebra::Transpose::N, false);
+        }
+    }
+
+    /// Whiten a length-naux vector in place.
+    void whiten_1d_inplace(einsums::Tensor<double, 1>& v) const {
+        const size_t naux = v.dim(0);
+        if (naux == 0) return;
+        if (!use_cholesky) {
+            einsums::Tensor<double, 1> tmp(v.name(), naux);
+            einsums::compute_graph::einsum("P <- PQ ; Q", 0.0, &tmp, 1.0, factor, v);
+            v = std::move(tmp);
+            return;
+        }
+        if (!use_einsums_trtrs) {
+            einsums::blas::trsm<double>('R', 'U', 'N', 'N', 1,
+                                        static_cast<einsums::blas::int_t>(naux),
+                                        1.0, factor.data(), static_cast<einsums::blas::int_t>(naux),
+                                        v.data(), 1);
+        } else {
+            (void)einsums::compute_graph::trtrs(factor, &v, true, einsums::linear_algebra::Transpose::N, false);
+        }
+    }
+
+    /// Given already-whitened B = L^{-1} V (or J^{-1/2} V), return X = J^{-1} V.
+    einsums::Tensor<double, 2> solve_from_whitened(const einsums::Tensor<double, 2>& B,
+                                                   const std::string& name = "metric_solved") const {
+        const size_t naux = B.dim(0);
+        const size_t ncols = B.dim(1);
+        if (!use_cholesky) {
+            einsums::Tensor<double, 2> out(name, naux, ncols);
+            if (naux > 0 && ncols > 0) {
+                einsums::linear_algebra::gemm<false, false>(1.0, factor, B, 0.0, &out);
+            }
+            return out;
+        }
+        einsums::Tensor<double, 2> out(B);
+        if (naux == 0 || ncols == 0) return out;
+        if (!use_einsums_trtrs) {
+            // RowMajor L^T X = B  <=>  ColMajor X^T U^T = B^T.
+            einsums::blas::trsm<double>('R', 'U', 'T', 'N',
+                                        static_cast<einsums::blas::int_t>(ncols),
+                                        static_cast<einsums::blas::int_t>(naux),
+                                        1.0, factor.data(), static_cast<einsums::blas::int_t>(naux),
+                                        out.data(), static_cast<einsums::blas::int_t>(ncols));
+        } else {
+            (void)einsums::compute_graph::trtrs(factor, &out, true, einsums::linear_algebra::Transpose::T, false);
+        }
+        return out;
+    }
+};
+
+/// Solve SPD linear system A X = B in place (overwriting B) using Cholesky (when mode != Spectral)
+/// with automatic conditioning/finiteness fallback to solve_linear_system (LU gesv).
+[[nodiscard]] inline int solve_spd_linear_system(const einsums::Tensor<double, 2>& A,
+                                                 einsums::Tensor<double, 2>& B,
+                                                 MetricSolveMode mode,
+                                                 std::string* error_msg = nullptr,
+                                                 bool* fell_back = nullptr) {
+    if (mode == MetricSolveMode::Spectral) {
+        return solve_linear_system(A, B, error_msg);
+    }
+    const size_t n = A.dim(0);
+    if (n != A.dim(1) || B.dim(0) != n) {
+        return solve_linear_system(A, B, error_msg);
+    }
+    if (n == 0 || B.dim(1) == 0) return 0;
+    const auto fac = LocalMetricFactor::build(A, mode);
+    if (!fac.use_cholesky) {
+        if (fell_back) *fell_back = true;
+        return solve_linear_system(A, B, error_msg);
+    }
+    einsums::Tensor<double, 2> tmp(B);
+    fac.whiten_2d_inplace(tmp);
+    auto sol = fac.solve_from_whitened(tmp, B.name());
+    bool finite_ok = true;
+    for (size_t k = 0; k < sol.size(); ++k) {
+        if (!std::isfinite(sol.data()[k])) {
+            finite_ok = false;
+            break;
+        }
+    }
+    if (!finite_ok) {
+        if (fell_back) *fell_back = true;
+        return solve_linear_system(A, B, error_msg);
+    }
+    B = std::move(sol);
+    return 0;
+}
+
+/// Optional binary snapshot writer for Experiment 04 (T3/T4 Tucker/SVD compressibility analysis).
+/// Active ONLY when DLPNO_DUMP_AMP_DIR is non-empty; zero overhead otherwise.
+template <size_t Rank>
+inline void dump_tensor_snapshot(const std::string& dir, const std::string& tag,
+                                 const std::vector<einsums::Tensor<double, Rank>>& tensors) {
+    if (dir.empty()) return;
+    const std::string path = dir + "/" + tag + ".bin";
+    std::FILE* fp = std::fopen(path.c_str(), "wb");
+    if (!fp) return;
+    const int64_t count = static_cast<int64_t>(tensors.size());
+    const int64_t rank = static_cast<int64_t>(Rank);
+    std::fwrite(&count, sizeof(int64_t), 1, fp);
+    std::fwrite(&rank, sizeof(int64_t), 1, fp);
+    for (const auto& t : tensors) {
+        std::array<int64_t, Rank> dims{};
+        for (size_t d = 0; d < Rank; ++d) dims[d] = static_cast<int64_t>(t.dim(d));
+        std::fwrite(dims.data(), sizeof(int64_t), Rank, fp);
+        if (t.size() > 0) std::fwrite(t.data(), sizeof(double), t.size(), fp);
+    }
+    std::fclose(fp);
+}
+
+/// Joint Natural Auxiliary Function (NAF, Kallay JCP 141, 244113, 2014) compression of a
+/// domain's whitened DF blocks sharing auxiliary dimension naux (opt-in Experiment 01B).
+/// Forms G = sum_s B_s B_s^T, diagonalizes G = U diag(lambda) U^T, keeps smallest r with
+/// discarded relative spectral weight <= t_cut_naf (or full rank if t_cut_naf <= 0), and
+/// replaces every block B_s by F_s = U_r^T B_s.
+inline size_t compress_df_blocks_naf(std::vector<einsums::Tensor<double, 1>*>& blocks_1d,
+                                     std::vector<einsums::Tensor<double, 2>*>& blocks_2d,
+                                     std::vector<einsums::Tensor<double, 3>*>& blocks_3d,
+                                     double t_cut_naf) {
+    size_t naux = 0;
+    for (auto* b : blocks_2d) {
+        if (b && b->size() > 0) { naux = b->dim(0); break; }
+    }
+    if (naux == 0) {
+        for (auto* b : blocks_3d) {
+            if (b && b->size() > 0) { naux = b->dim(0); break; }
+        }
+    }
+    if (naux == 0) return 0;
+
+    einsums::Tensor<double, 2> G("naf_gram", naux, naux);
+    G.zero();
+    for (auto* v : blocks_1d) {
+        if (v && v->dim(0) == naux) {
+            einsums::TensorView<double, 2> v2(v->data(), einsums::Dim<2>{naux, 1});
+            einsums::linear_algebra::gemm<false, true>(1.0, v2, v2, 1.0, &G);
+        }
+    }
+    for (auto* b : blocks_2d) {
+        if (b && b->dim(0) == naux && b->dim(1) > 0) {
+            einsums::linear_algebra::gemm<false, true>(1.0, *b, *b, 1.0, &G);
+        }
+    }
+    for (auto* b : blocks_3d) {
+        if (b && b->dim(0) == naux && b->dim(1) > 0 && b->dim(2) > 0) {
+            const size_t ncols = b->dim(1) * b->dim(2);
+            einsums::TensorView<double, 2> b2(b->data(), einsums::Dim<2>{naux, ncols});
+            einsums::linear_algebra::gemm<false, true>(1.0, b2, b2, 1.0, &G);
+        }
+    }
+
+    einsums::Tensor<double, 1> evals("naf_evals", naux);
+    const auto U_all = tensor_syev_descending(G, evals);
+
+    size_t r = naux;
+    if (t_cut_naf > 0.0) {
+        double total_weight = 0.0;
+        for (size_t q = 0; q < naux; ++q) {
+            if (evals(q) > 0.0) total_weight += evals(q);
+        }
+        if (total_weight > 0.0) {
+            double discarded = 0.0;
+            r = naux;
+            for (size_t q = naux; q-- > 1;) {
+                const double wq = std::max(0.0, evals(q));
+                if ((discarded + wq) / total_weight <= t_cut_naf) {
+                    discarded += wq;
+                    r = q;
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    r = std::max<size_t>(1, r);
+
+    const auto U_r = tensor_subcols(U_all, r, "U_naf");
+    for (auto* v : blocks_1d) {
+        if (v && v->dim(0) == naux) {
+            einsums::Tensor<double, 1> out(v->name(), r);
+            einsums::compute_graph::einsum("R <- QR ; Q", 0.0, &out, 1.0, U_r, *v);
+            *v = std::move(out);
+        }
+    }
+    for (auto* b : blocks_2d) {
+        if (b && b->dim(0) == naux && b->dim(1) > 0) {
+            einsums::Tensor<double, 2> out(b->name(), r, b->dim(1));
+            einsums::linear_algebra::gemm<true, false>(1.0, U_r, *b, 0.0, &out);
+            *b = std::move(out);
+        }
+    }
+    for (auto* b : blocks_3d) {
+        if (b && b->dim(0) == naux && b->dim(1) > 0 && b->dim(2) > 0) {
+            const size_t d1 = b->dim(1), d2 = b->dim(2);
+            einsums::Tensor<double, 3> out(b->name(), r, d1, d2);
+            einsums::TensorView<double, 2> src_2d(b->data(), einsums::Dim<2>{naux, d1 * d2});
+            einsums::TensorView<double, 2> dst_2d(out.data(), einsums::Dim<2>{r, d1 * d2});
+            einsums::linear_algebra::gemm<true, false>(1.0, U_r, src_2d, 0.0, &dst_2d);
+            *b = std::move(out);
+        }
+    }
+    return r;
 }
 
 /**
@@ -1230,6 +1820,12 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     std::vector<einsums::Tensor<double, 2>> i_Qk_ij_;   // (Q_{ij} | k_{ij} i)
     std::vector<einsums::Tensor<double, 2>> i_Qa_ij_;   // (Q_{ij} | a_{ij} i)
+    std::vector<size_t> n_aux_pno_;                      // effective auxiliary dimension per pair (equals naux_ij unless NAF active)
+    size_t naux_pno(int ij) const {
+        return (static_cast<size_t>(ij) < n_aux_pno_.size() && n_aux_pno_[ij] > 0)
+                   ? n_aux_pno_[ij]
+                   : lmopair_to_ribfs_[ij].size();
+    }
     std::vector<einsums::Tensor<double, 2>> i_Qk_t1_;   // (Q_{ij} | k_{ij} i) [T1-dressed] (Jiang Eq. 91)
     std::vector<einsums::Tensor<double, 2>> i_Qa_t1_;   // (Q_{ij} | a_{ij} i) [T1-dressed] (Jiang Eq. 92)
 
@@ -1392,6 +1988,15 @@ class PSI_API DLPNOCCSD : public DLPNO {
     /// Compute the Lambda doubles residual (Toth Eq. 75, 86--91).
     void compute_L_iajb(std::vector<einsums::Tensor<double, 2>>& L_iajb,
                         std::vector<einsums::Tensor<double, 2>>& Ln_iajb, bool include_singles);
+    /// Compute the occupied-space Lambda contraction (Toth Eq. 81).
+    std::vector<einsums::Tensor<double, 2>> compute_alpha_ijkl();
+    /// Compute the density intermediates of the orbital response of Brueckner CCD from the current Lambda2.
+    std::vector<einsums::Tensor<double, 2>> compute_brueckner_gamma(std::vector<einsums::Tensor<double, 2>>& V,
+                                                                    std::vector<einsums::Tensor<double, 2>>& Z);
+    /// Add the Lambda-independent part of the orbital response of Brueckner CCD to delta_imae_tilde_.
+    void add_brueckner_delta_imae();
+    /// Add the Brueckner CCD orbital response to L_ia when solving via the Schur adjoint path.
+    void add_brueckner_schur_L_ia(std::vector<einsums::Tensor<double, 1>>& L_ia);
     /// Solve the Lambda equations for the current converged right-hand CCSD state.
     void schur_cc_adjoint(std::vector<einsums::Tensor<double, 1>>& L_ia,
                           std::vector<einsums::Tensor<double, 2>>& L_iajb,

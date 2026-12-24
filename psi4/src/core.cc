@@ -1134,8 +1134,6 @@ bool psi4_python_module_initialize() {
 #ifdef USING_Einsums
     // Einsums 2.0 defaults to column-major storage, whereas Psi4 matrices and I/O buffers are row-major.
     einsums::config::set(einsums::option::RowMajor, true);
-    // Einsums 2.0's GEMMBatching pass assumes column-major leading dimensions.
-    einsums::config::set(einsums::option::PassDisable, std::string("GEMMBatching"));
     // Disable Waggle profiling zones by default to avoid per-call overhead on small local tensor
     // contractions; set PSI4_EINSUMS_PROFILE=1 to re-enable Einsums/Waggle profiling on demand.
     const char* einsumsProfileEnv = getenv("PSI4_EINSUMS_PROFILE");

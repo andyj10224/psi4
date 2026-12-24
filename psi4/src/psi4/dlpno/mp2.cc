@@ -174,15 +174,20 @@ void DLPNOMP2::lmp2_iterations() {
         r_converged = (fabs(r_curr) < options_.get_double("R_CONVERGENCE"));
         e_converged = (fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE"));
 
-        // use residuals to get next amplitudes
-#pragma omp parallel for schedule(static, 1)
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            const auto& [i, j] = ij_to_i_j_[ij];
-            for (int a = 0; a < n_pno_[ij]; ++a) {
-                for (int b = 0; b < n_pno_[ij]; ++b) {
-                    T_iajb_[ij](a, b) += -R_iajb[ij](a, b) / ((e_pno_[ij](a) + e_pno_[ij](b)) -
-                                                              (F_lmo_(i, i) + F_lmo_(j, j)));
+        // use residuals to get next amplitudes via per-thread symbolic DlpnoPairUpdateGraph (DenominatorFusion)
+#pragma omp parallel
+        {
+            DlpnoPairUpdateGraph upd_tpl;
+#pragma omp for schedule(static, 1)
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                const auto& [i, j] = ij_to_i_j_[ij];
+                const int npno = n_pno_[ij];
+                const double f_occ_half = 0.5 * (F_lmo_(i, i) + F_lmo_(j, j));
+                RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(npno)});
+                for (int a = 0; a < npno; ++a) {
+                    e_shift(a) = e_pno_[ij](a) - f_occ_half;
                 }
+                upd_tpl.run(R_iajb[ij], e_shift, T_iajb_[ij]);
             }
         }
 

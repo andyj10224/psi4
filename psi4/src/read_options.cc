@@ -3025,6 +3025,34 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             automatically by ``DLPNO_TOGGLE_MEMORY`` after disk-backed integrals are selected. !expert -*/
         options.add_bool("EXTRAPOLATE_T4", true);
 
+        /*- SUBSECTION Experimental Metric, NAF, and Adaptive PNO Options -*/
+
+        /*- Auxiliary Coulomb metric treatment for DF whitening: SPECTRAL (default J^{-1/2}),
+            CHOLESKY (RowMajor zero-pack potrf/trsm with automatic spectral fallback), or
+            CHOLESKY_EINSUMS (Einsums linear_algebra potrf/trtrs with fallback). !expert -*/
+        options.add_str("DLPNO_METRIC_SOLVE", "SPECTRAL", "SPECTRAL CHOLESKY CHOLESKY_EINSUMS");
+        /*- Enable Natural Auxiliary Functions (NAFs, Kallay 2014) compression of local
+            whitened DF blocks? Off by default. !expert -*/
+        options.add_bool("DLPNO_NAF", false);
+        /*- Relative discarded spectral weight threshold for NAF truncation
+            (0.0 retains full rank for orthogonal-invariance validation). !expert -*/
+        options.add_double("T_CUT_NAF", 0.0);
+        /*- Opt-in adaptive PNO rank selection metric (Project 2): OCCUPATION (default
+            production T_CUT_PNO/trace/energy), ABS_TRACE (absolute discarded occupation),
+            AMP_NORM (M(T) = T T^T + T^T T absolute discarded trace), or RESIDUAL
+            (M(T^MP2) + w M(delta T) beyond-MP2 response). !expert -*/
+        options.add_str("DLPNO_PNO_METRIC", "OCCUPATION", "OCCUPATION ABS_TRACE AMP_NORM RESIDUAL");
+        /*- Absolute discarded trace budget tau_D for adaptive PNO rank selection. !expert -*/
+        options.add_double("T_CUT_PNO_ABS_TRACE", 1.0e-5);
+        /*- Weight w on beyond-MP2 residual response M(delta T) when DLPNO_PNO_METRIC=RESIDUAL. !expert -*/
+        options.add_double("DLPNO_PNO_RESIDUAL_WEIGHT", 1.0);
+        /*- When using an adaptive PNO metric, promote all surviving nondistant pairs to CCSD
+            with pair-specific adaptive ranks instead of binary strong/weak labels. !expert -*/
+        options.add_bool("DLPNO_ADAPTIVE_ALL_PAIRS", false);
+        /*- Optional directory path to dump T3/T4 amplitude snapshots (iter 0, mid, converged)
+            for offline Tucker/SVD compressibility analysis; empty disables dumping. !expert -*/
+        options.add_str("DLPNO_DUMP_AMP_DIR", "");
+
         /*- SUBSECTION DOI Grid Options -*/
 
         /*- Number of spherical points in DOI grid !expert -*/
