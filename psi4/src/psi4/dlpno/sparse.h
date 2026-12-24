@@ -29,7 +29,9 @@
 #ifndef PSI4_SRC_DLPNO_SPARSE_H_
 #define PSI4_SRC_DLPNO_SPARSE_H_
 
-#include "psi4/libmints/matrix.h"
+#include "psi4/pragma.h"
+
+#include <Einsums/Tensor.hpp>
 
 #include <vector>
 
@@ -76,14 +78,12 @@ SparseMap chain_maps(const SparseMap& x_to_y, const SparseMap& y_to_z);
  */
 SparseMap extend_maps(const SparseMap& i_to_y, const std::vector<std::pair<int, int>>& ij_to_i_j);
 
-/* Args: Matrix, list of row indices */
-SharedMatrix submatrix_rows(const Matrix &mat, const std::vector<int>& row_inds);
-
-/* Args: Matrix, list of column indices */
-SharedMatrix submatrix_cols(const Matrix &mat, const std::vector<int>& col_inds);
-
-/* Args: Matrix, list of row and column indices */
-SharedMatrix submatrix_rows_and_cols(const Matrix &mat, const std::vector<int>& row_inds, const std::vector<int>& col_inds);
+/* Native Einsums 2.0 sparse subtensor extractors (row-major Tensor<double, 2>). */
+einsums::Tensor<double, 2> subtensor_rows(const einsums::Tensor<double, 2>& mat, const std::vector<int>& row_inds);
+einsums::Tensor<double, 2> subtensor_cols(const einsums::Tensor<double, 2>& mat, const std::vector<int>& col_inds);
+einsums::Tensor<double, 2> subtensor_rows_and_cols(const einsums::Tensor<double, 2>& mat,
+                                                   const std::vector<int>& row_inds,
+                                                   const std::vector<int>& col_inds);
 
 } // namespace psi
 

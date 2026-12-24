@@ -32,6 +32,7 @@
 #include "sparse.h"
 
 #include "psi4/libmints/wavefunction.h"
+#include "psi4/libmints/matrix.h"
 #include "psi4/libmints/typedefs.h"
 #include "psi4/libmints/vector.h"
 #include "psi4/libfock/jk.h"
@@ -61,12 +62,10 @@
 #include <omp.h>
 #endif
 
-#ifdef USING_Einsums
 #include "Einsums/ComputeGraph.hpp"
 #include "Einsums/Tensor.hpp"
 #include "Einsums/TensorIO.hpp"
 #include "Einsums/LinearAlgebra.hpp"
-#endif
 
 namespace psi {
 class DIISManager;
@@ -98,7 +97,52 @@ constexpr size_t DLPNO_DIIS_CHUNK_WORDS = size_t{1} << 27;
 static_assert(DLPNO_DIIS_CHUNK_WORDS <= static_cast<size_t>(std::numeric_limits<int>::max()),
               "A DLPNO DIIS chunk must fit in one Psi4 Vector.");
 
-#ifdef USING_Einsums
+/// Optimize and execute a per-domain CPU DLPNO ComputeGraph using a reusable thread-local
+/// lightweight PassManager (PermuteFusion + Materialization + FreeInsertion + MemoryPlanning).
+/// Avoids rebuilding the 30-pass default PassManager (GPU/MPI/AxisTiling/ScalingAnalysis)
+/// on every local domain while retaining zero-copy permute fusion and planned arena reuse.
+inline void run_dlpno_graph(einsums::compute_graph::Graph& graph) {
+    namespace cg = einsums::compute_graph;
+    thread_local cg::PassManager pm;
+    thread_local bool initialized = false;
+    if (!initialized) {
+        pm.add<cg::passes::PermuteFusion>();
+        pm.add<cg::passes::GEMMBatching>();
+        pm.disable("GEMMBatching");
+        pm.add<cg::passes::Materialization>();
+        pm.add<cg::passes::FreeInsertion>();
+        pm.add<cg::passes::MemoryPlanning>();
+        initialized = true;
+    }
+    graph.apply(pm);
+    graph.execute();
+}
+
+/// Eagerly initialize Einsums 2.0 Tensor liveness tokens serially before OpenMP parallel
+/// loops that capture the same shared const Tensor into multiple per-thread ComputeGraphs.
+template <typename T>
+inline void prime_tensor_liveness_tokens(const std::vector<T>& tensors) {
+    for (const auto& t : tensors) {
+        (void)t.liveness_token();
+    }
+}
+template <typename T>
+inline void prime_tensor_liveness_tokens(const std::vector<std::vector<T>>& nested) {
+    for (const auto& row : nested) {
+        for (const auto& t : row) {
+            (void)t.liveness_token();
+        }
+    }
+}
+template <typename T, size_t N>
+inline void prime_tensor_liveness_tokens(const std::array<std::vector<T>, N>& arr) {
+    for (const auto& vec : arr) {
+        for (const auto& t : vec) {
+            (void)t.liveness_token();
+        }
+    }
+}
+
 /// Build a unique Einsums 2.0 .etn scratch file path inside Psi4's configured scratch directory.
 inline std::string dlpno_etn_scratch_path(const std::string& tag, int fileno, const void* owner) {
     std::string dir = _default_psio_manager_ ? _default_psio_manager_->get_file_path(fileno) : "/tmp/";
@@ -145,7 +189,7 @@ struct EtnTensorStore {
     }
 
     template <size_t Rank>
-    void read(std::string_view name, einsums::Tensor<double, Rank>& tensor) {
+    void read(std::string_view name, einsums::Tensor<double, Rank>& tensor) const {
         int tid = 0;
 #ifdef _OPENMP
         tid = omp_get_thread_num();
@@ -162,7 +206,260 @@ struct EtnTensorStore {
         }
     }
 };
-#endif
+
+/// Convert a Psi4 C1 Matrix to a row-major Einsums 2.0 Tensor<double, 2>.
+inline einsums::Tensor<double, 2> matrix_to_tensor(const Matrix& mat, const std::string& name = "") {
+    const size_t nr = static_cast<size_t>(mat.nrow());
+    const size_t nc = static_cast<size_t>(mat.ncol());
+    einsums::Tensor<double, 2> out(name.empty() ? mat.name() : name, nr, nc);
+    if (nr > 0 && nc > 0) {
+        ::memcpy(out.data(), mat.pointer()[0], nr * nc * sizeof(double));
+    }
+    return out;
+}
+
+/// Convert a Psi4 C1 Vector to an Einsums 2.0 Tensor<double, 1>.
+inline einsums::Tensor<double, 1> vector_to_tensor(const Vector& vec, const std::string& name = "") {
+    const size_t n = static_cast<size_t>(vec.dim());
+    einsums::Tensor<double, 1> out(name.empty() ? vec.name() : name, n);
+    if (n > 0) {
+        ::memcpy(out.data(), vec.pointer(), n * sizeof(double));
+    }
+    return out;
+}
+
+/// Convert a row-major Einsums 2.0 Tensor<double, 2> to a Psi4 C1 SharedMatrix (for external Psi4 boundaries).
+inline SharedMatrix tensor_to_matrix(const einsums::Tensor<double, 2>& tensor, const std::string& name = "") {
+    const int nr = static_cast<int>(tensor.dim(0));
+    const int nc = static_cast<int>(tensor.dim(1));
+    auto out = std::make_shared<Matrix>(name.empty() ? tensor.name() : name, nr, nc);
+    if (nr > 0 && nc > 0) {
+        ::memcpy(out->pointer()[0], tensor.data(), static_cast<size_t>(nr) * nc * sizeof(double));
+    }
+    return out;
+}
+
+/// Convert an Einsums 2.0 Tensor<double, 1> to a Psi4 C1 SharedVector (for external Psi4 boundaries).
+inline SharedVector tensor_to_vector(const einsums::Tensor<double, 1>& tensor, const std::string& name = "") {
+    const int n = static_cast<int>(tensor.dim(0));
+    auto out = std::make_shared<Vector>(name.empty() ? tensor.name() : name, n);
+    if (n > 0) {
+        ::memcpy(out->pointer(), tensor.data(), static_cast<size_t>(n) * sizeof(double));
+    }
+    return out;
+}
+
+/// Extract contiguous columns [first, first + count) of a row-major Tensor<double, 2>.
+inline einsums::Tensor<double, 2> tensor_col_block(const einsums::Tensor<double, 2>& A, size_t first, size_t count,
+                                                   const std::string& name = "col_block") {
+    const size_t nr = A.dim(0);
+    einsums::Tensor<double, 2> out(name, nr, count);
+    if (nr == 0 || count == 0) return out;
+    for (size_t r = 0; r < nr; ++r) {
+        ::memcpy(&out(r, 0), &A(r, first), count * sizeof(double));
+    }
+    return out;
+}
+
+/// Horizontal concatenation [A, B] of two row-major Tensor<double, 2> with matching row counts.
+inline einsums::Tensor<double, 2> tensor_horzcat(const einsums::Tensor<double, 2>& A,
+                                                 const einsums::Tensor<double, 2>& B,
+                                                 const std::string& name = "horzcat") {
+    const size_t nr = A.dim(0) > 0 ? A.dim(0) : B.dim(0);
+    const size_t nc_a = A.dim(1);
+    const size_t nc_b = B.dim(1);
+    einsums::Tensor<double, 2> out(name, nr, nc_a + nc_b);
+    if (nr == 0 || (nc_a + nc_b) == 0) return out;
+    for (size_t r = 0; r < nr; ++r) {
+        if (nc_a > 0) ::memcpy(&out(r, 0), &A(r, 0), nc_a * sizeof(double));
+        if (nc_b > 0) ::memcpy(&out(r, nc_a), &B(r, 0), nc_b * sizeof(double));
+    }
+    return out;
+}
+
+/// Extract leading `ncols` columns of a row-major Tensor<double, 2> as a contiguous Tensor<double, 2>.
+inline einsums::Tensor<double, 2> tensor_subcols(const einsums::Tensor<double, 2>& A, size_t ncols,
+                                                 const std::string& name = "subcols") {
+    return tensor_col_block(A, 0, ncols, name);
+}
+
+/// Maximum absolute element value of an Einsums Tensor<double, Rank>.
+template <size_t Rank>
+inline double tensor_absmax(const einsums::Tensor<double, Rank>& t) {
+    double m = 0.0;
+    const double* p = t.data();
+    const size_t n = t.size();
+    for (size_t i = 0; i < n; ++i) {
+        const double v = std::fabs(p[i]);
+        if (v > m) m = v;
+    }
+    return m;
+}
+
+/// Zero-dimension-safe matrix multiplication C = op(A) * op(B) via Einsums 2.0 BLAS gemm.
+template <bool TransA, bool TransB, typename MatA, typename MatB>
+inline einsums::Tensor<double, 2> tensor_gemm(const MatA& A, const MatB& B, const std::string& name = "gemm") {
+    const size_t m = TransA ? A.dim(1) : A.dim(0);
+    const size_t k = TransA ? A.dim(0) : A.dim(1);
+    const size_t n = TransB ? B.dim(0) : B.dim(1);
+    einsums::Tensor<double, 2> C(name, m, n);
+    if (m == 0 || n == 0 || k == 0) {
+        C.zero();
+        return C;
+    }
+    einsums::linear_algebra::gemm<TransA, TransB>(1.0, A, B, 0.0, &C);
+    return C;
+}
+
+/// Zero-dimension-safe orbital overlap transform S = X_left^T * S_mid * X_right via Einsums 2.0 BLAS gemm.
+template <typename MatL, typename MatM, typename MatR>
+inline einsums::Tensor<double, 2> tensor_overlap(const MatL& X_left, const MatM& S_mid, const MatR& X_right,
+                                                 const std::string& name = "S_overlap") {
+    const size_t nl = X_left.dim(1);
+    const size_t nr = X_right.dim(1);
+    const size_t m1 = S_mid.dim(0);
+    const size_t m2 = S_mid.dim(1);
+    einsums::Tensor<double, 2> out(name, nl, nr);
+    if (nl == 0 || nr == 0 || m1 == 0 || m2 == 0) {
+        out.zero();
+        return out;
+    }
+    if (nl * m2 <= m1 * nr) {
+        einsums::Tensor<double, 2> tmp("S_tmp", nl, m2);
+        einsums::linear_algebra::gemm<true, false>(1.0, X_left, S_mid, 0.0, &tmp);
+        einsums::linear_algebra::gemm<false, false>(1.0, tmp, X_right, 0.0, &out);
+    } else {
+        einsums::Tensor<double, 2> tmp("S_tmp", m1, nr);
+        einsums::linear_algebra::gemm<false, false>(1.0, S_mid, X_right, 0.0, &tmp);
+        einsums::linear_algebra::gemm<true, false>(1.0, X_left, tmp, 0.0, &out);
+    }
+    return out;
+}
+
+/// Zero-dimension-safe similarity transform S * A * S^T (transpose_S=false) or S^T * A * S (transpose_S=true).
+template <typename MatS, typename MatA>
+inline einsums::Tensor<double, 2> tensor_project(const MatS& S, const MatA& A, bool transpose_S = false,
+                                                 const std::string& name = "proj") {
+    const size_t n_out = transpose_S ? S.dim(1) : S.dim(0);
+    const size_t n_in = transpose_S ? S.dim(0) : S.dim(1);
+    einsums::Tensor<double, 2> out(name, n_out, n_out);
+    if (n_out == 0 || n_in == 0) {
+        out.zero();
+        return out;
+    }
+    einsums::Tensor<double, 2> tmp("proj_tmp", n_out, n_in);
+    if (transpose_S) {
+        einsums::linear_algebra::gemm<true, false>(1.0, S, A, 0.0, &tmp);
+        einsums::linear_algebra::gemm<false, false>(1.0, tmp, S, 0.0, &out);
+    } else {
+        einsums::linear_algebra::gemm<false, false>(1.0, S, A, 0.0, &tmp);
+        einsums::linear_algebra::gemm<false, true>(1.0, tmp, S, 0.0, &out);
+    }
+    return out;
+}
+
+/// Zero-dimension-safe asymmetric triple product op(L) * M * op(R),
+/// where op(L) = L^T if trans_L else L, and op(R) = R^T if trans_R else R.
+template <typename MatL, typename MatM, typename MatR>
+inline einsums::Tensor<double, 2> tensor_project(const MatL& L, const MatM& M, const MatR& R,
+                                                 bool trans_L, bool trans_R,
+                                                 const std::string& name = "proj") {
+    const size_t n_left = trans_L ? L.dim(1) : L.dim(0);
+    const size_t m1 = M.dim(0);
+    const size_t m2 = M.dim(1);
+    const size_t n_right = trans_R ? R.dim(0) : R.dim(1);
+    einsums::Tensor<double, 2> out(name, n_left, n_right);
+    if (n_left == 0 || m1 == 0 || m2 == 0 || n_right == 0) {
+        out.zero();
+        return out;
+    }
+    if (n_left * m2 <= m1 * n_right) {
+        einsums::Tensor<double, 2> tmp("proj_tmp", n_left, m2);
+        if (trans_L) {
+            einsums::linear_algebra::gemm<true, false>(1.0, L, M, 0.0, &tmp);
+        } else {
+            einsums::linear_algebra::gemm<false, false>(1.0, L, M, 0.0, &tmp);
+        }
+        if (trans_R) {
+            einsums::linear_algebra::gemm<false, true>(1.0, tmp, R, 0.0, &out);
+        } else {
+            einsums::linear_algebra::gemm<false, false>(1.0, tmp, R, 0.0, &out);
+        }
+    } else {
+        einsums::Tensor<double, 2> tmp("proj_tmp", m1, n_right);
+        if (trans_R) {
+            einsums::linear_algebra::gemm<false, true>(1.0, M, R, 0.0, &tmp);
+        } else {
+            einsums::linear_algebra::gemm<false, false>(1.0, M, R, 0.0, &tmp);
+        }
+        if (trans_L) {
+            einsums::linear_algebra::gemm<true, false>(1.0, L, tmp, 0.0, &out);
+        } else {
+            einsums::linear_algebra::gemm<false, false>(1.0, L, tmp, 0.0, &out);
+        }
+    }
+    return out;
+}
+
+/// Root-mean-square element norm of an Einsums Tensor<double, Rank>.
+template <size_t Rank>
+inline double tensor_rms(const einsums::Tensor<double, Rank>& t) {
+    const size_t n = t.size();
+    if (n == 0) return 0.0;
+    const double nrm = einsums::linear_algebra::vec_norm(t);
+    return nrm / std::sqrt(static_cast<double>(n));
+}
+
+/// Symmetric eigendecomposition via Einsums 2.0 syev returning eigenvectors in columns
+/// ordered by ASCENDING eigenvalues (matching Matrix::diagonalize(..., ascending)).
+inline einsums::Tensor<double, 2> tensor_syev_ascending(const einsums::Tensor<double, 2>& A,
+                                                        einsums::Tensor<double, 1>& evals) {
+    const size_t n = A.dim(0);
+    einsums::Tensor<double, 2> evecs(A);
+    evals = einsums::Tensor<double, 1>("evals", n);
+    if (n == 0) return evecs;
+    einsums::linear_algebra::syev(&evecs, &evals);
+    return evecs;
+}
+
+/// Symmetric eigendecomposition via Einsums 2.0 syev returning eigenvectors in columns
+/// ordered by DESCENDING eigenvalues (matching Matrix::diagonalize(..., descending)).
+inline einsums::Tensor<double, 2> tensor_syev_descending(const einsums::Tensor<double, 2>& A,
+                                                         einsums::Tensor<double, 1>& evals) {
+    einsums::Tensor<double, 2> evecs = tensor_syev_ascending(A, evals);
+    const size_t n = A.dim(0);
+    for (size_t k = 0; k < n / 2; ++k) {
+        const size_t opp = n - 1 - k;
+        std::swap(evals(k), evals(opp));
+        for (size_t r = 0; r < n; ++r) {
+            std::swap(evecs(r, k), evecs(r, opp));
+        }
+    }
+    return evecs;
+}
+
+/// Solve A X = B for X in-place (overwriting B) using vendor LAPACK via column-major Einsums gesv.
+inline void solve_linear_system(const einsums::Tensor<double, 2>& A, einsums::Tensor<double, 2>& B) {
+    const size_t n = B.dim(0);
+    const size_t m = B.dim(1);
+    if (n == 0 || m == 0) return;
+    einsums::Tensor<double, 2> A_col(false, "A_col", n, n);
+    einsums::Tensor<double, 2> B_col(false, "B_col", n, m);
+    for (size_t r = 0; r < n; ++r) {
+        for (size_t c = 0; c < n; ++c) {
+            A_col(r, c) = A(r, c);
+        }
+        for (size_t c = 0; c < m; ++c) {
+            B_col(r, c) = B(r, c);
+        }
+    }
+    (void)einsums::linear_algebra::gesv(&A_col, &B_col);
+    for (size_t r = 0; r < n; ++r) {
+        for (size_t c = 0; c < m; ++c) {
+            B(r, c) = B_col(r, c);
+        }
+    }
+}
 
 /**
  * @enum SpinCase
@@ -291,7 +588,7 @@ class DLPNO : public Wavefunction {
 
     /// auxiliary basis
     std::shared_ptr<BasisSet> ribasis_;
-    SharedMatrix full_metric_;
+    einsums::Tensor<double, 2> full_metric_;
 
     // => Prepared restricted reference <= //
 
@@ -309,8 +606,8 @@ class DLPNO : public Wavefunction {
     SharedMatrix C_reference_active_a_;
     SharedMatrix C_reference_active_b_;
     /// Spin-resolved Fock matrices belonging to the determinant used by the correlation problem.
-    SharedMatrix F_reference_a_;
-    SharedMatrix F_reference_b_;
+    einsums::Tensor<double, 2> F_reference_a_;
+    einsums::Tensor<double, 2> F_reference_b_;
     /// UHF natural occupations used to diagnose the UHF -> QRO projection.
     SharedVector qro_noons_;
 
@@ -323,40 +620,40 @@ class DLPNO : public Wavefunction {
     SharedMatrix er_thc_Z_;
 
     /// AO Fock matrix (this changes with Brueckner orbitals)
-    SharedMatrix F_ao_;
+    einsums::Tensor<double, 2> F_ao_;
     /// localized molecular orbitals (LMOs)
-    SharedMatrix C_lmo_;
+    einsums::Tensor<double, 2> C_lmo_;
     /// accepted localized occupied frame from the preceding Brueckner macroiteration
-    SharedMatrix C_lmo_previous_;
+    einsums::Tensor<double, 2> C_lmo_previous_;
     /// signals that localization continuity was too poor for the current orbital-DIIS history
     bool brueckner_localization_frame_discontinuous_ = false;
-    SharedMatrix F_lmo_;
-    SharedMatrix F_lmo_a_;
-    SharedMatrix F_lmo_b_;
+    einsums::Tensor<double, 2> F_lmo_;
+    einsums::Tensor<double, 2> F_lmo_a_;
+    einsums::Tensor<double, 2> F_lmo_b_;
 
     /// projected atomic orbitals (PAOs)
-    SharedMatrix C_pao_;
-    SharedMatrix F_pao_;
-    SharedMatrix F_pao_a_;
-    SharedMatrix F_pao_b_;
-    SharedMatrix F_lmo_pao_; //< needed for non-canonical Brueckner orbitals
-    SharedMatrix S_pao_;
+    einsums::Tensor<double, 2> C_pao_;
+    einsums::Tensor<double, 2> F_pao_;
+    einsums::Tensor<double, 2> F_pao_a_;
+    einsums::Tensor<double, 2> F_pao_b_;
+    einsums::Tensor<double, 2> F_lmo_pao_; //< needed for non-canonical Brueckner orbitals
+    einsums::Tensor<double, 2> S_pao_;
 
     /// differential overlap integrals (EQ 4)
-    SharedMatrix DOI_ij_; // LMO/LMO
-    SharedMatrix DOI_iu_; // LMO/PAO
-    SharedMatrix DOI_uv_; // PAO/PAO
+    einsums::Tensor<double, 2> DOI_ij_; // LMO/LMO
+    einsums::Tensor<double, 2> DOI_iu_; // LMO/PAO
+    einsums::Tensor<double, 2> DOI_uv_; // PAO/PAO
 
     // approximate LMO/LMO pair energies from dipole integrals (EQ 17)
     // used to screen out and estimate weakly interacting LMO/LMO pairs
     // One-center data for reconstructing distant amplitudes on demand.
     bool schur_ = false;
     SparseMap dipole_paos_, fock_neighbors_;
-    std::vector<SharedMatrix> X_dipole_, mu_dipole_;
-    std::vector<SharedVector> eps_dipole_;
-    SharedMatrix dipole_centers_;
-    SharedMatrix dipole_pair_e_; ///< actual approximate pair energy (used in final energy calculation)
-    SharedMatrix dipole_pair_e_bound_; ///< upper bound to approximate pair energies (used for screening)
+    std::vector<einsums::Tensor<double, 2>> X_dipole_, mu_dipole_;
+    std::vector<einsums::Tensor<double, 1>> eps_dipole_;
+    einsums::Tensor<double, 2> dipole_centers_;
+    einsums::Tensor<double, 2> dipole_pair_e_; ///< actual approximate pair energy (used in final energy calculation)
+    einsums::Tensor<double, 2> dipole_pair_e_bound_; ///< upper bound to approximate pair energies (used for screening)
 
     /// How much memory is used by storing each of the DF integral types
     size_t qij_memory_;
@@ -364,18 +661,18 @@ class DLPNO : public Wavefunction {
     size_t qab_memory_;
 
     /// LMO/LMO three-index integrals
-    std::vector<SharedMatrix> qij_;
+    std::vector<einsums::Tensor<double, 2>> qij_;
     /// LMO/PAO three-index integrals
-    std::vector<SharedMatrix> qia_;
-    /// PAO/PAO three-index integrals
-    std::vector<SharedMatrix> qab_;
+    std::vector<einsums::Tensor<double, 2>> qia_;
+    /// PAO/PAO three-index integrals (packed per-atom screened PAO pairs)
+    std::vector<einsums::Tensor<double, 1>> qab_;
 
     /// pair natural orbitals (PNOs)
-    std::vector<SharedMatrix> K_iajb_;  ///< exchange operators (i.e. (ia|jb) integrals)
-    std::vector<SharedMatrix> T_iajb_;  ///< amplitudes
-    std::vector<SharedMatrix> Tt_iajb_; ///< antisymmetrized amplitudes
-    std::vector<SharedMatrix> X_pno_;   ///< global PAO -> canonical PNO transforms
-    std::vector<SharedVector> e_pno_;   ///< PNO orbital energies
+    std::vector<einsums::Tensor<double, 2>> K_iajb_;  ///< exchange operators (i.e. (ia|jb) integrals)
+    std::vector<einsums::Tensor<double, 2>> T_iajb_;  ///< amplitudes
+    std::vector<einsums::Tensor<double, 2>> Tt_iajb_; ///< antisymmetrized amplitudes
+    std::vector<einsums::Tensor<double, 2>> X_pno_;   ///< global PAO -> canonical PNO transforms
+    std::vector<einsums::Tensor<double, 1>> e_pno_;   ///< PNO orbital energies
     std::vector<int> n_pno_;       ///< number of pnos
     /// true once the PNO space has been augmented by the SOMOs (open-shell only).  Quantities
     /// cached by recompute_pnos() are stale in that case and must be rebuilt in the new basis.
@@ -385,8 +682,8 @@ class DLPNO : public Wavefunction {
     std::vector<double> de_pno_ss_;   ///< same-spin contributions to de_pno_
 
     /// singles amplitudes
-    std::vector<SharedMatrix> T_ia_; ///< singles amplitudes [naocc x (npno_ii, 1)]
-    std::vector<SharedMatrix> T_n_ij_; ///< projected singles amplitudes [n_lmo_pairs x (nlmo_ij, npno_ij)] (Jiang Eq. 70)
+    std::vector<einsums::Tensor<double, 1>> T_ia_; ///< singles amplitudes [naocc x (npno_ii)]
+    std::vector<einsums::Tensor<double, 2>> T_n_ij_; ///< projected singles amplitudes [n_lmo_pairs x (nlmo_ij, npno_ij)] (Jiang Eq. 70)
 
     /// pre-screening energies
     double de_dipole_; ///< energy correction for distant (LMO, LMO) pairs
@@ -460,15 +757,12 @@ class DLPNO : public Wavefunction {
     /// Build a high-spin QRO determinant from an unrestricted input without modifying the input wavefunction.
     void build_qro_reference();
 
-    // Helper functions
-    void C_DGESV_wrapper(SharedMatrix A, SharedMatrix B);
-
-    std::pair<SharedMatrix, SharedVector> canonicalizer(SharedMatrix C, SharedMatrix F);
-    std::pair<SharedMatrix, SharedVector> orthocanonicalizer(SharedMatrix S, SharedMatrix F);
-
-    SharedVector flatten_mats(const std::vector<SharedMatrix>& mat_list);
-
-    void copy_flat_mats(SharedVector flat, std::vector<SharedMatrix>& mat_list);
+    /// Native Einsums 2.0 orbital canonicalization (X^T F X = diag(e), descending eigenvalues).
+    std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> canonicalizer_tensor(
+        const einsums::Tensor<double, 2>& C, const einsums::Tensor<double, 2>& F);
+    /// Native Einsums 2.0 PAO orthogonalization (PartialCholesky at S_CUT) + canonicalization.
+    std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> orthocanonicalizer_tensor(
+        const einsums::Tensor<double, 2>& S, const einsums::Tensor<double, 2>& F);
 
     /// Pack/scatter arbitrary contiguous blocks through bounded DIIS vectors.
     std::vector<SharedVector> flatten_diis_blocks(
@@ -477,23 +771,71 @@ class DLPNO : public Wavefunction {
     void copy_diis_blocks(const std::vector<SharedVector>& chunks,
                           const std::vector<std::pair<double*, size_t>>& blocks) const;
 
-#ifdef USING_Einsums
-    /// Flatten native Einsums T4/R4 tensors into bounded Vector chunks for DIIS.
-    std::vector<SharedVector> flatten_rank4_diis_chunks(
-        const std::vector<einsums::Tensor<double, 4>>& rank4_tensors,
-        const std::string& label) const;
-    /// Scatter bounded DIIS chunks back into native T4/R4 tensors.
-    void copy_rank4_diis_chunks(const std::vector<SharedVector>& chunks,
-                                std::vector<einsums::Tensor<double, 4>>& rank4_tensors) const;
-#endif
+    /// Flatten native Einsums Tensor<double, Rank> vectors into a single Psi4 Vector for DIIS.
+    template <size_t Rank>
+    SharedVector flatten_tensors_diis(const std::vector<einsums::Tensor<double, Rank>>& tensors) const {
+        size_t total_size = 0;
+        for (const auto& t : tensors) {
+            if (t.size() > std::numeric_limits<size_t>::max() - total_size) {
+                throw PSIEXCEPTION("DLPNO flattened tensor-list size overflow.");
+            }
+            total_size += t.size();
+        }
+        if (total_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
+            throw PSIEXCEPTION("DLPNO tensor list exceeds Psi4 Vector dimension limit; use chunked DIIS.");
+        }
+        auto flat = std::make_shared<Vector>("flattened tensor list", static_cast<int>(total_size));
+        double* flatp = flat->pointer();
+        size_t offset = 0;
+        for (const auto& t : tensors) {
+            if (t.size() == 0) continue;
+            ::memcpy(flatp + offset, t.data(), t.size() * sizeof(double));
+            offset += t.size();
+        }
+        return flat;
+    }
 
-    /// Flatten a matrix list into bounded Vector chunks for high-rank DIIS data.
-    std::vector<SharedVector> flatten_mats_chunked(const std::vector<SharedMatrix>& mat_list,
-                                                  const std::string& label) const;
+    /// Scatter a flattened DIIS Vector back into native Einsums Tensor<double, Rank> vectors.
+    template <size_t Rank>
+    void copy_tensors_diis(const SharedVector& flat, std::vector<einsums::Tensor<double, Rank>>& tensors) const {
+        size_t total_size = 0;
+        for (const auto& t : tensors) total_size += t.size();
+        if (total_size != static_cast<size_t>(flat->dim())) {
+            throw PSIEXCEPTION("DLPNO flattened tensor layout does not match amplitude layout.");
+        }
+        const double* flatp = flat->pointer();
+        size_t offset = 0;
+        for (auto& t : tensors) {
+            if (t.size() == 0) continue;
+            ::memcpy(t.data(), flatp + offset, t.size() * sizeof(double));
+            offset += t.size();
+        }
+    }
 
-    /// Scatter bounded DIIS chunks back into their original matrix list.
-    void copy_flat_mats_chunked(const std::vector<SharedVector>& chunks,
-                                std::vector<SharedMatrix>& mat_list) const;
+    /// Flatten native Einsums Tensor<double, Rank> vectors into bounded DIIS Vector chunks.
+    template <size_t Rank>
+    std::vector<SharedVector> flatten_tensors_diis_chunked(
+        const std::vector<einsums::Tensor<double, Rank>>& tensors, const std::string& label) const {
+        std::vector<std::pair<const double*, size_t>> blocks;
+        blocks.reserve(tensors.size());
+        for (const auto& t : tensors) {
+            blocks.emplace_back(t.size() == 0 ? nullptr : t.data(), t.size());
+        }
+        return flatten_diis_blocks(blocks, label);
+    }
+
+    /// Scatter bounded DIIS Vector chunks back into native Einsums Tensor<double, Rank> vectors.
+    template <size_t Rank>
+    void copy_tensors_diis_chunked(const std::vector<SharedVector>& chunks,
+                                   std::vector<einsums::Tensor<double, Rank>>& tensors) const {
+        std::vector<std::pair<double*, size_t>> blocks;
+        blocks.reserve(tensors.size());
+        for (auto& t : tensors) {
+            blocks.emplace_back(t.size() == 0 ? nullptr : t.data(), t.size());
+        }
+        copy_diis_blocks(chunks, blocks);
+    }
+
     /// Rebuilds the active occupied orbitals from an accumulated rotation in a fixed reference frame
     void brueckner_rotation(const SharedMatrix &C_brueckner_ref, const SharedMatrix &kappa_total);
 
@@ -508,7 +850,8 @@ class DLPNO : public Wavefunction {
     /// Append the retained natural-orbital spaces available at this solver rank.
     virtual void write_natural_orbitals(DLPNOOrbitalWriter& writer) const;
     /// Transform a local PAO-domain orbital set (including ROHF SOMOs) to AOs.
-    SharedMatrix orbital_coefficients_ao(const std::vector<int>& domain, const SharedMatrix& X) const;
+    einsums::Tensor<double, 2> orbital_coefficients_ao(const std::vector<int>& domain,
+                                                       const einsums::Tensor<double, 2>& X) const;
     
     /// Compute differential overlap integrals between LMO/LMO and LMO/PAO pairs (EQ 4), DOI_ij and DOI_iu
     void compute_overlap_ints();
@@ -516,8 +859,8 @@ class DLPNO : public Wavefunction {
     /// Compute approximate MP2 pair energies for distant LMOs using dipole integrals (EQ 17)
     void compute_dipole_ints();
 
-    SharedMatrix lmo_populations_;  ///< Rebuilt with each new set of localized orbitals
-    SharedMatrix lmo_populations(bool ro_triples = false) const;
+    einsums::Tensor<double, 2> lmo_populations_;  ///< Rebuilt with each new set of localized orbitals
+    einsums::Tensor<double, 2> lmo_populations(bool ro_triples = false) const;
     /// LMO fitting and PAO domains for triples and quadruples.
     std::pair<SparseMap, SparseMap> lmo_domains(double t_cut_mkn, double t_cut_do) const;
 
@@ -534,7 +877,7 @@ class DLPNO : public Wavefunction {
     void compute_qij();
     /// Compute three-index integrals in LMO/PAO basis with linear scaling (EQ 11)
     void compute_qia(bool build_qij = false);
-    std::vector<SharedMatrix> fitted_lmos(bool missing_only);
+    std::vector<einsums::Tensor<double, 2>> fitted_lmos(bool missing_only);
     /// Compute three-index integrals in PAO/PAO basis with linear scaling
     void compute_qab();
 
@@ -560,8 +903,8 @@ class DLPNO : public Wavefunction {
 class DLPNOMP2 : public DLPNO {
    protected:
     // PNO overlap matrices
-    std::vector<std::vector<SharedMatrix>> S_pno_ij_kj_; ///< pno overlaps
-    std::vector<std::vector<SharedMatrix>> S_pno_ij_ik_; ///< pnooverlaps
+    std::vector<std::vector<einsums::Tensor<double, 2>>> S_pno_ij_kj_; ///< pno overlaps
+    std::vector<std::vector<einsums::Tensor<double, 2>>> S_pno_ij_ik_; ///< pnooverlaps
     
     // final energies
     double e_lmp2_; ///< raw (uncorrected) local MP2 correlation energy
@@ -572,7 +915,7 @@ class DLPNOMP2 : public DLPNO {
     void compute_pno_overlaps();
     
     /// compute MP2 correlation energy w/ current amplitudes (EQ 14)
-    double compute_iteration_energy(const std::vector<SharedMatrix> &R_iajb);
+    double compute_iteration_energy(const std::vector<einsums::Tensor<double, 2>>& R_iajb);
 
     /// iteratively solve local MP2 equations  (EQ 13)
     void lmp2_iterations();
@@ -596,59 +939,75 @@ class PSI_API DLPNOCCSD : public DLPNO {
    protected:
     // Frozen SC-LMP2 sources are indexed by the original crude pair map.
     SparseMap sc_pairs_, sc_paos_;
-    std::vector<SharedMatrix> T_sc_uv_;
+    std::vector<einsums::Tensor<double, 2>> T_sc_uv_;
     // Frozen source directions in the first PNO frame (RHF).
-    std::vector<SharedMatrix> dT_sc_uv_, R_sc_mp2_, dR_sc_mp2_;
-    std::vector<SharedVector> e_pno_large_;
+    std::vector<einsums::Tensor<double, 2>> dT_sc_uv_, R_sc_mp2_, dR_sc_mp2_;
+    std::vector<einsums::Tensor<double, 1>> e_pno_large_;
     std::vector<double> de_sc_dipole_;
     bool need_pair_integrals(int i, int j) const;
-    void dress_screened_pair(int ij, const SharedMatrix& X, const SharedVector& eps, const SharedMatrix& T);
-    std::vector<SharedMatrix> screened_pair_residual();
+    void dress_screened_pair(int ij, const einsums::Tensor<double, 2>& X, const einsums::Tensor<double, 1>& eps,
+                             einsums::Tensor<double, 2>& T);
+    std::vector<einsums::Tensor<double, 2>> screened_pair_residual();
 
     // U_ij maps the final PNO frame into the original PNO-LMP2 frame.
-    std::vector<SharedMatrix> U_ij_, X_pno_large_, K_iajb_large_, T_iajb_mp2_large_, T_iajb_mp2_small_;
-    std::vector<SharedMatrix> T_iajb_large_, lambda_iajb_large_;
-    void lift_doubles(const std::vector<SharedMatrix>& small, std::vector<SharedMatrix>& large, int spin = -1);
-    double large_pair_energy(int ij, const SharedMatrix& T, const SharedMatrix& ti, const SharedMatrix& tj,
-                             int spin = -1) const;
+    std::vector<einsums::Tensor<double, 2>> U_ij_, X_pno_large_, K_iajb_large_, T_iajb_mp2_large_, T_iajb_mp2_small_;
+    std::vector<einsums::Tensor<double, 2>> T_iajb_large_, lambda_iajb_large_;
+    void lift_doubles(const std::vector<einsums::Tensor<double, 2>>& small,
+                      std::vector<einsums::Tensor<double, 2>>& large, int spin = -1);
+    double large_pair_energy(int ij, const einsums::Tensor<double, 2>& T, const einsums::Tensor<double, 1>& ti,
+                             const einsums::Tensor<double, 1>& tj, int spin = -1) const;
     void swap_pair_space();
-    std::vector<SharedMatrix> Tt_iajb_large_, T_ia_large_, lambda_ia_large_;
+    std::vector<einsums::Tensor<double, 2>> Tt_iajb_large_;
+    std::vector<einsums::Tensor<double, 1>> T_ia_large_, lambda_ia_large_;
     std::vector<int> n_pno_large_;
 
-    using TripletMatrices = std::array<SharedMatrix, 3>;
+    using TripletTensors = std::array<einsums::Tensor<double, 2>, 3>;
+    using TripletVecs = std::array<einsums::Tensor<double, 1>, 3>;
     /// PAO coefficients and energies, or TNO coefficients before Fock rotation and density eigenvalues.
-    using OrbitalEigenpairs = std::vector<std::pair<SharedMatrix, SharedVector>>;
-    /// Transform each of the three virtual indices with the same orbital overlap.
-    SharedMatrix matmul_3d(SharedMatrix A, SharedMatrix X, int dim_old, int dim_new);
-    virtual SharedMatrix tno_pair_density(int ij);
+    using TensorOrbitalEigenpairs =
+        std::vector<std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>>>;
+    /// Return the source-axis label ordering ("abc", ..., "cba") for P_(i,j,k).
+    static const char* triples_perm_order(int i, int j, int k);
+    /// Transform all three virtual indices of a rank-3 tensor between orbital spaces via Einsums 2.0.
+    static einsums::Tensor<double, 3> matmul_3d_einsums(const einsums::Tensor<double, 3>& A,
+                                                        const einsums::Tensor<double, 2>& X,
+                                                        int dim_old, int dim_new);
+    /// Transform all three virtual indices and apply P_(i,j,k) in one Einsums 2.0 ComputeGraph.
+    static einsums::Tensor<double, 3> matmul_3d_permuted(const einsums::Tensor<double, 3>& A,
+                                                         const einsums::Tensor<double, 2>& X,
+                                                         int dim_old, int dim_new, int i, int j, int k);
+    virtual einsums::Tensor<double, 2> tno_pair_density(int ij);
     void build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_i_j_k, const SparseMap& lmotriplet_to_paos,
-                     const SharedMatrix& F_pao, int nsomo, size_t words,
-                     const std::vector<double>& tno_cutoff, OrbitalEigenpairs* tno_cache,
-                     std::vector<SharedMatrix>& X_tno, std::vector<SharedVector>& e_tno);
+                     const einsums::Tensor<double, 2>& F_pao, int nsomo, size_t words,
+                     const std::vector<double>& tno_cutoff, TensorOrbitalEigenpairs* tno_cache,
+                     std::vector<einsums::Tensor<double, 2>>& X_tno, std::vector<einsums::Tensor<double, 1>>& e_tno);
     void print_memory_line(const std::string& label, size_t words) const;
     void release_df_integrals();
-    void solve_metric(const SharedMatrix& metric, std::initializer_list<SharedMatrix*> blocks);
-    std::vector<SharedMatrix> metric_cache(const SparseMap& domains, bool pairs);
-    SharedMatrix tno_q_vv(const std::vector<int>& paos_ijk, const std::vector<int>& ribfs_ijk,
-                          const SharedMatrix& X_tno_ijk);
-    static SharedMatrix contract_vv(const SharedMatrix& q_ov, const SharedMatrix& q_vv, int ntno_ijk);
+    void solve_metric_tensor(const einsums::Tensor<double, 2>& metric,
+                             std::initializer_list<einsums::Tensor<double, 2>*> blocks);
+    std::vector<einsums::Tensor<double, 2>> metric_cache_tensor(const SparseMap& domains, bool pairs);
+    einsums::Tensor<double, 2> tno_q_vv(const std::vector<int>& paos_ijk, const std::vector<int>& ribfs_ijk,
+                                        const einsums::Tensor<double, 2>& X_tno_ijk);
+    static einsums::Tensor<double, 3> contract_vv(const einsums::Tensor<double, 2>& q_ov,
+                                                  const einsums::Tensor<double, 2>& q_vv, int ntno_ijk);
     struct CoulombTNO {
-        SharedMatrix X_pao, X_tno, S_pao_tno, q_vv;
-        TripletMatrices q_ov_metric, q_ov, q_oo;
-        std::array<SharedVector, 2> e_pao;
+        einsums::Tensor<double, 2> X_pao, X_tno, S_pao_tno, q_vv;
+        TripletTensors q_ov_metric, q_ov, q_oo;
+        std::array<einsums::Tensor<double, 1>, 2> e_pao;
         // Projected left amplitudes are supplied only for asymmetric triples.
-        TripletMatrices lambda1, lambda2;
-        std::array<std::array<std::vector<SharedMatrix>, 2>, 3> lambda_pl;
+        TripletVecs lambda1;
+        TripletTensors lambda2;
+        std::array<std::array<std::vector<einsums::Tensor<double, 2>>, 2>, 3> lambda_pl;
         // T_pl[p][spin_q][l] carries the spins of p and q for the (jl|ka) contraction.
-        std::array<std::array<std::vector<SharedMatrix>, 2>, 3> T_pl;
+        std::array<std::array<std::vector<einsums::Tensor<double, 2>>, 2>, 3> T_pl;
         std::pair<double, double> energy(
-            double focc, const TripletMatrices& T1, const TripletMatrices& T2, const TripletMatrices& K,
-            const TripletMatrices& Fov, const std::array<SharedVector, 3>& eps, const std::array<int, 3>& spin,
+            double focc, const TripletVecs& T1, const TripletTensors& T2, const TripletTensors& K,
+            const TripletTensors& Fov, const TripletVecs& eps, const std::array<int, 3>& spin,
             const std::array<int, 3>& nvir) const;
     };
-    CoulombTNO prepare_coulomb_tno(const std::vector<int>& domain, const SharedMatrix& X_tno, const SharedMatrix& metric,
-                                   const TripletMatrices& q_pao, const TripletMatrices& q_oo, const SharedMatrix& q_vv,
-                                   bool ro);
+    CoulombTNO prepare_coulomb_tno(const std::vector<int>& domain, const einsums::Tensor<double, 2>& X_tno,
+                                   const einsums::Tensor<double, 2>& metric, const TripletTensors& q_pao,
+                                   const TripletTensors& q_oo, const einsums::Tensor<double, 2>& q_vv, bool ro);
 
     /// Solve the left-hand CCSD equations for an explicitly requested Lambda-dependent result.
     bool lambda_requested_ = false;
@@ -666,11 +1025,14 @@ class PSI_API DLPNOCCSD : public DLPNO {
     bool write_qia_pno_;
     /// Write (Q_ij | a_ij b_ij) integrals to disk?
     bool write_qab_pno_;
+    /// Lock-free Einsums 2.0 .etn binary stores for disk-backed PNO DF integrals.
+    EtnTensorStore pno_qia_etn_;
+    EtnTensorStore pno_qab_etn_;
 
     /// PNO overlap integrals
-    std::vector<std::vector<SharedMatrix>> S_pno_ij_kj_; ///< pno overlaps
-    std::vector<std::vector<SharedMatrix>> S_pno_ij_nn_; ///< pno overlaps
-    std::vector<std::vector<SharedMatrix>> S_pno_ij_mn_; ///< pno overlaps
+    std::vector<std::vector<einsums::Tensor<double, 2>>> S_pno_ij_kj_; ///< pno overlaps
+    std::vector<std::vector<einsums::Tensor<double, 2>>> S_pno_ij_nn_; ///< pno overlaps
+    std::vector<std::vector<einsums::Tensor<double, 2>>> S_pno_ij_mn_; ///< pno overlaps
 
     /// CC-specific PNO truncation diagnostics.
     std::vector<double> occ_pno_;     ///< lowest retained PNO occupation number per pair
@@ -696,35 +1058,35 @@ class PSI_API DLPNOCCSD : public DLPNO {
     // L_prqs_ => L_{pq}^{rs} = 2(pr|qs) - (ps|qr), M_{pq}^{rs} = 2(pr|qs) - (pq|rs)
     
     /// 1-external integrals
-    std::vector<SharedMatrix> K_mibj_; /// (m_{ij} i | b_{ij} j)
-    std::vector<SharedMatrix> J_ijmb_; /// (i j | m_{ij} b_{ij})
-    std::vector<SharedMatrix> L_mibj_; /// 2.0 (m_{ij} i | b_{ij} j) - (m_{ij} j | b_{ij} i)
+    std::vector<einsums::Tensor<double, 2>> K_mibj_; /// (m_{ij} i | b_{ij} j)
+    std::vector<einsums::Tensor<double, 2>> J_ijmb_; /// (i j | m_{ij} b_{ij})
+    std::vector<einsums::Tensor<double, 2>> L_mibj_; /// 2.0 (m_{ij} i | b_{ij} j) - (m_{ij} j | b_{ij} i)
 
     /// 2-external integrals
-    std::vector<SharedMatrix> L_iajb_; /// 2.0 * (i a_{ij} | j b_{ij}) - (i b_{ij} | j a_{ij})
+    std::vector<einsums::Tensor<double, 2>> L_iajb_; /// 2.0 * (i a_{ij} | j b_{ij}) - (i b_{ij} | j a_{ij})
 
     /// 2-external non-projected integrals
-    std::vector<std::vector<SharedMatrix>> J_ikac_non_proj_; /// (i k | a_{ij} c_{kj})
-    std::vector<std::vector<SharedMatrix>> K_iakc_non_proj_; /// (i a_{ij} | k c_{kj})
+    std::vector<std::vector<einsums::Tensor<double, 2>>> J_ikac_non_proj_; /// (i k | a_{ij} c_{kj})
+    std::vector<std::vector<einsums::Tensor<double, 2>>> K_iakc_non_proj_; /// (i a_{ij} | k c_{kj})
 
     /// 3-external integrals
-    std::vector<SharedMatrix> K_ivvv_; /// (i e_{ij} | a_{ij} f_{ij}) (stored as (e, a * f))
+    std::vector<einsums::Tensor<double, 3>> K_ivvv_; /// (i e_{ij} | a_{ij} f_{ij}) as (e, a, f)
 
     // Density-fitted integrals (only computed over strong pairs)
-    std::vector<std::vector<SharedMatrix>> Qma_ij_; // (Q_{ij} | m_{ij} a_{ij})
-    std::vector<std::vector<SharedMatrix>> Qab_ij_; // (Q_{ij} | a_{ij} b_{ij})
+    std::vector<einsums::Tensor<double, 3>> Qma_ij_; // (Q_{ij}, m_{ij}, a_{ij})
+    std::vector<einsums::Tensor<double, 3>> Qab_ij_; // (Q_{ij}, a_{ij}, b_{ij})
 
-    std::vector<SharedMatrix> i_Qk_ij_;   // (Q_{ij} | k_{ij} i)
-    std::vector<SharedMatrix> i_Qa_ij_;   // (Q_{ij} | a_{ij} i)
-    std::vector<SharedMatrix> i_Qk_t1_;   // (Q_{ij} | k_{ij} i) [T1-dressed] (Jiang Eq. 91)
-    std::vector<SharedMatrix> i_Qa_t1_;   // (Q_{ij} | a_{ij} i) [T1-dressed] (Jiang Eq. 92)
+    std::vector<einsums::Tensor<double, 2>> i_Qk_ij_;   // (Q_{ij} | k_{ij} i)
+    std::vector<einsums::Tensor<double, 2>> i_Qa_ij_;   // (Q_{ij} | a_{ij} i)
+    std::vector<einsums::Tensor<double, 2>> i_Qk_t1_;   // (Q_{ij} | k_{ij} i) [T1-dressed] (Jiang Eq. 91)
+    std::vector<einsums::Tensor<double, 2>> i_Qa_t1_;   // (Q_{ij} | a_{ij} i) [T1-dressed] (Jiang Eq. 92)
 
     // Dressed Fock matrices (used in DLPNO-T1-CCSD)
-    SharedMatrix Fkj_; // Jiang Eq. 94
-    std::vector<SharedMatrix> Fkc_; // Jiang Eq. 95
-    std::vector<SharedMatrix> Fai_; // Jiang Eq. 96
-    std::vector<SharedMatrix> Fab_; // Jiang Eq. 97
-    std::vector<SharedMatrix> Fkc_bar_; // Additional occupied-virtual Fock term used by Lambda.
+    einsums::Tensor<double, 2> Fkj_; // Jiang Eq. 94
+    std::vector<einsums::Tensor<double, 1>> Fkc_; // Jiang Eq. 95
+    std::vector<einsums::Tensor<double, 1>> Fai_; // Jiang Eq. 96
+    std::vector<einsums::Tensor<double, 2>> Fab_; // Jiang Eq. 97
+    std::vector<einsums::Tensor<double, 2>> Fkc_bar_; // Additional occupied-virtual Fock term used by Lambda.
 
     double e_lmp2_; ///< raw (uncorrected) local MP2 correlation energy
     double e_lmp2_singles_ = 0.0;       ///< retained non-Brillouin F_ia contribution to PNO-LMP2
@@ -737,55 +1099,57 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     // => Optional Lambda-CCSD state <= //
 
-    /// Lambda singles [i](a_ii, 1). Unallocated unless a Lambda-dependent result is requested.
-    std::vector<SharedMatrix> lambda_ia_;
+    /// Lambda singles [i](a_ii). Unallocated unless a Lambda-dependent result is requested.
+    std::vector<einsums::Tensor<double, 1>> lambda_ia_;
     /// Lambda doubles [ij](a_ij, b_ij), stored for ordered retained pairs.
-    std::vector<SharedMatrix> lambda_iajb_;
+    std::vector<einsums::Tensor<double, 2>> lambda_iajb_;
     /// Spin-adapted doubles: 1/2 lambda_ij^ab + lambda_ij^ba (Toth Eq. 55).
-    std::vector<SharedMatrix> lambda_iajb_bar_;
+    std::vector<einsums::Tensor<double, 2>> lambda_iajb_bar_;
 
     // Lambda-CCSD integrals and intermediates
-    std::vector<SharedMatrix> delta_imae_tilde_;  ///< Toth Eq. 57
-    SharedMatrix F_im_double_tilde_;              ///< Jiang Eq. 86
-    std::vector<SharedMatrix> F_vv_double_tilde_; ///< Jiang Eq. 85
-    std::vector<SharedMatrix> beta_;              ///< Jiang Eq. 82
-    std::vector<std::vector<SharedMatrix>> gamma_ij_n_; ///< Toth Eq. 88 (Jiang Eq. 83 and Toth Eq. 103)
-    std::vector<std::vector<SharedMatrix>> delta_ij_n_; ///< Toth Eq. 89 (Jiang Eq. 84 and Toth Eq. 105)
-    SharedMatrix rho_oo_;                         ///< Toth Eq. 53
-    std::vector<SharedMatrix> rho_vv_;             ///< Toth Eq. 54
-    std::vector<std::vector<SharedMatrix>> F_fcia_hat_; ///< Toth Eq. 65 (formerly 33, contracted directly)
-    std::vector<std::vector<SharedMatrix>> F_knia_hat_; ///< Toth Eq. 66 (formerly 34)
-    std::vector<SharedMatrix> K_maef_dt_;          ///< Toth Eq. 59
-    std::vector<SharedMatrix> K_eimn_dt_;          ///< Toth Eq. 60
-    std::vector<SharedMatrix> M_kace_bar_;         ///< Toth Eq. 61
-    std::vector<SharedMatrix> M_mkic_bar_;         ///< Toth Eq. 62
-    std::vector<SharedMatrix> J_kmic_bar_;         ///< Toth Eq. 63
-    std::vector<SharedMatrix> J_kaec_bar_;         ///< Toth Eq. 64
-    std::vector<SharedMatrix> L_ieab_bar_;         ///< Toth Eq. 73
-    std::vector<SharedMatrix> K_ijmb_bar_;         ///< Toth Eq. 74
+    std::vector<einsums::Tensor<double, 2>> delta_imae_tilde_;  ///< Toth Eq. 57
+    einsums::Tensor<double, 2> F_im_double_tilde_;              ///< Jiang Eq. 86
+    std::vector<einsums::Tensor<double, 2>> F_vv_double_tilde_; ///< Jiang Eq. 85
+    std::vector<einsums::Tensor<double, 2>> beta_;              ///< Jiang Eq. 82
+    std::vector<std::vector<einsums::Tensor<double, 2>>> gamma_ij_n_; ///< Toth Eq. 88 (Jiang Eq. 83 and Toth Eq. 103)
+    std::vector<std::vector<einsums::Tensor<double, 2>>> delta_ij_n_; ///< Toth Eq. 89 (Jiang Eq. 84 and Toth Eq. 105)
+    einsums::Tensor<double, 2> rho_oo_;                         ///< Toth Eq. 53
+    std::vector<einsums::Tensor<double, 2>> rho_vv_;             ///< Toth Eq. 54
+    std::vector<std::vector<einsums::Tensor<double, 3>>> F_fcia_hat_; ///< Toth Eq. 65 (formerly 33, contracted directly)
+    std::vector<std::vector<einsums::Tensor<double, 1>>> F_knia_hat_; ///< Toth Eq. 66 (formerly 34)
+    std::vector<einsums::Tensor<double, 3>> K_maef_dt_;          ///< Toth Eq. 59
+    std::vector<einsums::Tensor<double, 2>> K_eimn_dt_;          ///< Toth Eq. 60
+    std::vector<einsums::Tensor<double, 3>> M_kace_bar_;         ///< Toth Eq. 61
+    std::vector<einsums::Tensor<double, 2>> M_mkic_bar_;         ///< Toth Eq. 62
+    std::vector<einsums::Tensor<double, 2>> J_kmic_bar_;         ///< Toth Eq. 63
+    std::vector<einsums::Tensor<double, 3>> J_kaec_bar_;         ///< Toth Eq. 64
+    std::vector<einsums::Tensor<double, 3>> L_ieab_bar_;         ///< Toth Eq. 73
+    std::vector<einsums::Tensor<double, 2>> K_ijmb_bar_;         ///< Toth Eq. 74
 
     // Local blocks of the correlated one-particle density matrix
-    SharedMatrix Doo_;                     ///< Occupied-occupied block, Toth Eq. A2
-    std::vector<SharedMatrix> Dov_;         ///< Occupied-virtual blocks, Toth Eq. A3
-    std::vector<SharedMatrix> Dvv_singles_; ///< Singles virtual-virtual blocks, Toth Eq. A5
-    std::vector<SharedMatrix> Dvv_pair_;    ///< Pair virtual-virtual blocks, Toth Eq. A4
+    einsums::Tensor<double, 2> Doo_;                     ///< Occupied-occupied block, Toth Eq. A2
+    std::vector<einsums::Tensor<double, 1>> Dov_;         ///< Occupied-virtual blocks, Toth Eq. A3
+    std::vector<einsums::Tensor<double, 2>> Dvv_singles_; ///< Singles virtual-virtual blocks, Toth Eq. A5
+    std::vector<einsums::Tensor<double, 2>> Dvv_pair_;    ///< Pair virtual-virtual blocks, Toth Eq. A4
 
     /// Returns the appropriate overlap matrix given two LMO pairs
-    SharedMatrix S_PNO(const int ij, const int mn);
+    einsums::Tensor<double, 2> S_PNO(const int ij, const int mn);
     /// Half-transform the PAO overlap once per target pair for Jiang Eqs. 77, 85 and the Lambda equations.
-    SharedMatrix half_transform_overlap(int ij, std::vector<int>& paos) const;
-    SharedMatrix S_PNO(int ij, int kl, const SharedMatrix& S_ij, const std::vector<int>& paos);
-    void project_pno_row(int ij, const std::vector<SharedMatrix>& X,
-                         const std::vector<std::pair<int, SharedMatrix*>>& overlaps) const;
+    einsums::Tensor<double, 2> half_transform_overlap(int ij, std::vector<int>& paos) const;
+    einsums::Tensor<double, 2> S_PNO(int ij, int kl, const einsums::Tensor<double, 2>& S_ij,
+                                     const std::vector<int>& paos);
+    void project_pno_row(int ij, const std::vector<einsums::Tensor<double, 2>>& X,
+                         const std::vector<std::pair<int, einsums::Tensor<double, 2>*>>& overlaps) const;
 
     /// Cache only repeated ordered domains within the memory budget. The caller builds uncached blocks.
     SparseMap repeated_domains(const SparseMap& domains, size_t words, bool pairs) const;
-    std::pair<SharedMatrix, SharedVector> canonical_paos(const std::vector<int>& paos, const SharedMatrix& F_pao);
-    OrbitalEigenpairs pair_pao_cache();
-    /// Encapsulates the reading in of (Q_{ij}|m_{ij} a_{ij}) integrals (regardless of core or disk)
-    std::vector<SharedMatrix> QIA_PNO(const int ij);
-    /// Encapsulates the reading in of (Q_{ij}|a_{ij} b_{ij}) integrals (regardless of core or disk)
-    std::vector<SharedMatrix> QAB_PNO(const int ij);
+    std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> canonical_paos_tensor(
+        const std::vector<int>& paos, const einsums::Tensor<double, 2>& F_pao);
+    TensorOrbitalEigenpairs pair_pao_cache();
+    /// Zero-copy (in RAM) or lock-free .etn disk read of (Q_{ij}|m_{ij} a_{ij}) integrals.
+    const einsums::Tensor<double, 3>& QIA_PNO(int ij, einsums::Tensor<double, 3>& scratch) const;
+    /// Zero-copy (in RAM) or lock-free .etn disk read of (Q_{ij}|a_{ij} b_{ij}) integrals.
+    const einsums::Tensor<double, 3>& QAB_PNO(int ij, einsums::Tensor<double, 3>& scratch) const;
 
     /// These functions split up pairs that survive the initial dipole screening
     // The "crude" pre-screening step splits up semi-canonical MP2 pairs from the rest,
@@ -796,11 +1160,11 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     /// Semicanonical non-Brillouin MP2 singles energy in an orthonormal virtual
     /// subspace (manuscript Eq. 20)
-    double compute_mp2_singles_energy(int i, const SharedMatrix& X_virtual,
-                                      const SharedVector& epsilon_virtual) const;
+    double compute_mp2_singles_energy(int i, const einsums::Tensor<double, 2>& X_virtual,
+                                      const einsums::Tensor<double, 1>& epsilon_virtual) const;
 
     /// Runs preceeding DLPNO-MP2 computation before DLPNO-CCSD iterations
-    std::vector<double> pno_lmp2_iterations(const std::vector<SharedMatrix>& adjoint_source = {});
+    std::vector<double> pno_lmp2_iterations(const std::vector<einsums::Tensor<double, 2>>& adjoint_source = {});
     /// Recompute PNOs after DLPNO-MP2 converges
     void recompute_pnos();
 
@@ -822,13 +1186,13 @@ class PSI_API DLPNOCCSD : public DLPNO {
     struct CCSDTimings;
 
     /// Jiang Equation 82
-    std::vector<SharedMatrix> compute_beta();
+    std::vector<einsums::Tensor<double, 2>> compute_beta();
     /// Jiang Equation 83
-    std::vector<SharedMatrix> compute_gamma();
+    std::vector<einsums::Tensor<double, 2>> compute_gamma();
     /// Jiang Equation 84
-    std::vector<SharedMatrix> compute_delta();
+    std::vector<einsums::Tensor<double, 2>> compute_delta();
     /// Jiang Equation 86
-    SharedMatrix compute_Fkj_double_tilde();
+    einsums::Tensor<double, 2> compute_Fkj_double_tilde();
 
     /// Project singles into each pair domain (Jiang Eq. 70).
     void project_t1();
@@ -838,9 +1202,11 @@ class PSI_API DLPNOCCSD : public DLPNO {
     void t1_fock();
 
     /// computes singles residuals in LCCSD equations, using pre-allocated memory (Jiang Eq. 32)
-    void compute_R_ia(std::vector<SharedMatrix>& R_ia, std::vector<std::vector<SharedMatrix>>& R_ia_buffer);
+    void compute_R_ia(std::vector<einsums::Tensor<double, 1>>& R_ia,
+                      std::vector<std::vector<einsums::Tensor<double, 1>>>& R_ia_buffer);
     /// computes doubles residuals in LCCSD equations, using pre-allocated memory (Jiang Eq. 19)
-    void compute_R_iajb(std::vector<SharedMatrix>& R_iajb, std::vector<SharedMatrix>& Rn_iajb,
+    void compute_R_iajb(std::vector<einsums::Tensor<double, 2>>& R_iajb,
+                        std::vector<einsums::Tensor<double, 2>>& Rn_iajb,
                         CCSDTimings* timings = nullptr);
 
     /// iteratively solve local CCSD equations
@@ -853,7 +1219,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     void require_converged_brueckner_reference(int stage_rank, const std::string& stage) const;
     /// Spin-adapted, antisymmetric singles generator in the common optimizer frame.
     virtual SharedMatrix brueckner_singles_generator(const SharedMatrix& C_opt);
-    double singles_fock_energy(const std::vector<SharedMatrix>& singles) const;
+    double singles_fock_energy(const std::vector<einsums::Tensor<double, 1>>& singles) const;
     double singles_fock_energy() const { return 2.0 * singles_fock_energy(T_ia_); }
 
     // => Optional Lambda-CCSD calculation <= //
@@ -869,18 +1235,22 @@ class PSI_API DLPNOCCSD : public DLPNO {
     void compute_lambda1_intermediates();
     void clear_lambda_intermediates();
     /// Compute the Lambda singles residual (Toth Eq. 58, 67--72).
-    void compute_L_ia(std::vector<SharedMatrix>& L_ia, std::vector<std::vector<SharedMatrix>>& L_ia_buffer);
+    void compute_L_ia(std::vector<einsums::Tensor<double, 1>>& L_ia,
+                      std::vector<std::vector<einsums::Tensor<double, 1>>>& L_ia_buffer);
     /// Compute the Lambda doubles residual (Toth Eq. 75, 86--91).
-    void compute_L_iajb(std::vector<SharedMatrix>& L_iajb, std::vector<SharedMatrix>& Ln_iajb, bool include_singles);
+    void compute_L_iajb(std::vector<einsums::Tensor<double, 2>>& L_iajb,
+                        std::vector<einsums::Tensor<double, 2>>& Ln_iajb, bool include_singles);
     /// Solve the Lambda equations for the current converged right-hand CCSD state.
-    void schur_cc_adjoint(std::vector<SharedMatrix>& L_ia, std::vector<SharedMatrix>& L_iajb,
+    void schur_cc_adjoint(std::vector<einsums::Tensor<double, 1>>& L_ia,
+                          std::vector<einsums::Tensor<double, 2>>& L_iajb,
                           bool run_triples = true,
-                          std::vector<SharedMatrix>* L3_ia_cache = nullptr,
-                          std::vector<SharedMatrix>* L3_iajb_cache = nullptr);
-    void solve_mp2_adjoint(const std::vector<SharedMatrix>& dL_dT);
+                          std::vector<einsums::Tensor<double, 1>>* L3_ia_cache = nullptr,
+                          std::vector<einsums::Tensor<double, 2>>* L3_iajb_cache = nullptr);
+    void solve_mp2_adjoint(const std::vector<einsums::Tensor<double, 2>>& dL_dT);
     virtual void solve_lambda(bool include_singles);
-    void lambda_diis(DIISManager& diis, int iteration, std::vector<SharedMatrix>& amplitudes,
-                     const std::vector<SharedMatrix>& residuals);
+    void lambda_diis(DIISManager& diis, int iteration,
+                     const std::vector<std::pair<double*, size_t>>& amp_blocks,
+                     const std::vector<std::pair<const double*, size_t>>& res_blocks);
     /// Form local blocks of the unrelaxed correlated one-particle density matrix (Toth Eqs. A2--A5).
     void compute_opdm();
     /// Assemble and publish the spin-summed AO one-particle density for OEProp.
@@ -905,40 +1275,40 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
 class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
    protected:
-    SharedMatrix tno_pair_density(int ij) override;
-    using SpinPairMatrixBlocks = std::array<std::array<std::vector<SharedMatrix>, 2>, 2>;
+    einsums::Tensor<double, 2> tno_pair_density(int ij) override;
+    using SpinPairTensorBlocks = std::array<std::array<std::vector<einsums::Tensor<double, 2>>, 2>, 2>;
     using SpinPairEnergies = std::array<std::vector<double>, 3>;
 
     // T1 amplitudes over A, B
-    std::array<std::vector<SharedMatrix>, 2> T_ia_spin_;
+    std::array<std::vector<einsums::Tensor<double, 1>>, 2> T_ia_spin_;
     // T1 amplitudes projected into every pair domain, over A, B
-    std::array<std::vector<SharedMatrix>, 2> T_n_ij_spin_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 2> T_n_ij_spin_;
     // T2 amplitudes over AA, AB, BB
-    std::array<std::vector<SharedMatrix>, 3> T_iajb_spin_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 3> T_iajb_spin_;
     // Ordered-pair left amplitudes in the same spatial blocks as T.
-    std::array<std::vector<SharedMatrix>, 2> lambda_ia_spin_;
-    std::array<std::vector<SharedMatrix>, 3> lambda_iajb_spin_;
-    std::array<std::vector<SharedMatrix>, 3> lambda_iajb_large_spin_;
+    std::array<std::vector<einsums::Tensor<double, 1>>, 2> lambda_ia_spin_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 3> lambda_iajb_spin_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 3> lambda_iajb_large_spin_;
     void solve_lambda(bool include_singles) override;
     // Fixed spin-adapted SROLMP2 amplitudes.  These initialize every RCCSD
     // pair and remain fixed for weak pairs, so that weak pairs can couple to
     // strong-pair RCCSD amplitudes (and are available to a future ROHF (T)).
-    std::array<std::vector<SharedMatrix>, 3> T_iajb_srolmp2_spin_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 3> T_iajb_srolmp2_spin_;
 
     // Physical AA, AB, and BB pair-energy components obtained from the one
     // spin-free SROMP2 amplitude set used to select the common spatial PNOs.
     SpinPairEnergies sromp2_pair_energies_;
 
     // Spin-resolved T1-transformed DF integrals
-    std::array<std::vector<SharedMatrix>, 2> i_Qk_t1_spin_;
-    std::array<std::vector<SharedMatrix>, 2> i_Qa_t1_spin_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 2> i_Qk_t1_spin_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 2> i_Qa_t1_spin_;
 
     // Bare and T1-transformed spin Fock blocks
-    std::array<std::vector<SharedMatrix>, 2> F_pno_spin_;
-    std::array<SharedMatrix, 2> Fki_tilde_spin_;
-    std::array<std::vector<SharedMatrix>, 2> Fkc_tilde_spin_;
-    std::array<std::vector<SharedMatrix>, 2> Fai_tilde_spin_;
-    std::array<std::vector<SharedMatrix>, 2> Fab_tilde_spin_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 2> F_pno_spin_;
+    std::array<einsums::Tensor<double, 2>, 2> Fki_tilde_spin_;
+    std::array<std::vector<einsums::Tensor<double, 1>>, 2> Fkc_tilde_spin_;
+    std::array<std::vector<einsums::Tensor<double, 1>>, 2> Fai_tilde_spin_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 2> Fab_tilde_spin_;
 
     /// ROHF/SROMP2 versions of the pair-prescreening pipeline.  These hide
     /// the closed-shell implementations intentionally (the base functions
@@ -961,55 +1331,68 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     /// Restore fixed weak amplitudes after DIIS, which otherwise has no
     /// knowledge of the strong/weak distinction.
     void restore_srolmp2_weak_amplitudes();
-    std::pair<double, double> ro_correlation_energy(const std::array<std::vector<SharedMatrix>, 2>& Fia_energy_spin);
+    std::pair<double, double> ro_correlation_energy(
+        const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& Fia_energy_spin);
 
     /// extend PAO and PNO rank for each pair by nsomo (for open-shell case)... that is, by nalpha - nbeta
     /// see: https://doi.org/10.1063/1.4981521
     void extend_virtual_by_somo();
     /// Get the correct spin-case for doubles amplitudes
-    std::array<std::vector<SharedMatrix>, 3> T_iajb_large_spin_;
-    SharedMatrix T_iajb_spin_helper(const int ij, const SpinCase& sigma1, const SpinCase& sigma2);
-    /// A helper funcion to zero matrix elements by spin case for X_ia-like elements
-    void spin_enforcer(std::vector<SharedMatrix>& X_ia, const SpinCase &sigma);
-    /// A helper function to zero matrix elements by spin case for X_iajb-like elements
-    void double_spin_enforcer(std::vector<SharedMatrix>& X_iajb, const DoubleSpinCase &double_sigma, bool reverse_ab=false);
-    /// A helper function to enforce spin in matrix elements in matrix elements that look like qo
-    void matrix_spin_enforcer_qo(SharedMatrix &X, const int &ij, const SpinCase &sigma);
-    /// A helper function to enforce spin in matrix elements in matrix elements that look like qv
-    void matrix_spin_enforcer_qv(SharedMatrix &X, const SpinCase &sigma);
-    /// A helper function to enforce spin in matrix elements in the occupied-occupied block of a matrix, given pair ij
-    void matrix_spin_enforcer_oo(SharedMatrix &X, const int &ij, const SpinCase &sigma);
-    /// Enforce potentially different spin cases on the row and column occupied indices
-    void matrix_spin_enforcer_oo(SharedMatrix &X, const int &ij, const SpinCase &row_sigma,
-                                 const SpinCase &col_sigma);
-    /// A helper function to enforce spin in matrix elements in the virtual-virtual block of a matrix
-    void matrix_spin_enforcer_vv(SharedMatrix &X, const SpinCase &sigma);
-    /// Read-only overlap: share beta/unaugmented blocks; copy only to mask alpha SOMOs.
-    SharedMatrix spin_pno_overlap(int ij, int kl, SpinCase sigma);
+    std::array<std::vector<einsums::Tensor<double, 2>>, 3> T_iajb_large_spin_;
+    einsums::Tensor<double, 2> T_iajb_spin_helper(const int ij, const SpinCase& sigma1, const SpinCase& sigma2);
+    /// A helper function to zero tensor elements by spin case for X_ia-like elements
+    void spin_enforcer(std::vector<einsums::Tensor<double, 1>>& X_ia, const SpinCase& sigma);
+    /// A helper function to zero tensor elements by spin case for X_iajb-like elements
+    void double_spin_enforcer(std::vector<einsums::Tensor<double, 2>>& X_iajb, const DoubleSpinCase& double_sigma,
+                              bool reverse_ab = false);
+    /// Enforce spin mask on occupied columns of a (Q, k_ij) Tensor<double, 2>.
+    void tensor_spin_enforcer_qo(einsums::Tensor<double, 2>& X, int ij, SpinCase sigma) const;
+    /// Enforce spin mask on trailing SOMO columns of a (Q, a_ij) Tensor<double, 2>.
+    void tensor_spin_enforcer_qv(einsums::Tensor<double, 2>& X, SpinCase sigma) const;
+    /// Enforce spin mask on occupied rows/columns of an (o_ij, o_ij) Tensor<double, 2>.
+    void tensor_spin_enforcer_oo(einsums::Tensor<double, 2>& X, int ij, SpinCase sigma) const;
+    void tensor_spin_enforcer_oo(einsums::Tensor<double, 2>& X, int ij, SpinCase row_sigma, SpinCase col_sigma) const;
+    /// Enforce spin mask on trailing SOMO rows and columns of a virtual-virtual Tensor<double, 2>.
+    void tensor_spin_enforcer_vv(einsums::Tensor<double, 2>& X, SpinCase sigma) const {
+        const int nsomo = (nalpha_ - nfrzc()) - (nbeta_ - nfrzc());
+        if (sigma != SpinCase::Alpha || nsomo <= 0) return;
+        const size_t nr = X.dim(0);
+        const size_t nc = X.dim(1);
+        const size_t r_ext = nr - static_cast<size_t>(nsomo);
+        const size_t c_ext = nc - static_cast<size_t>(nsomo);
+        for (size_t a = r_ext; a < nr; ++a) {
+            std::memset(&X(a, 0), 0, nc * sizeof(double));
+        }
+        for (size_t a = 0; a < r_ext; ++a) {
+            std::memset(&X(a, c_ext), 0, static_cast<size_t>(nsomo) * sizeof(double));
+        }
+    }
+    /// Spin-masked PNO overlap S(ij, kl) in native Einsums Tensor<double, 2>.
+    einsums::Tensor<double, 2> spin_pno_overlap(int ij, int kl, SpinCase sigma);
     /// Project alpha and beta singles amplitudes into every pair domain
     void form_projected_singles();
     /// Form spin-resolved T1-transformed DF integrals
     void t1_ints_spin();
     /// Form spin-resolved T1-transformed Fock intermediates
-    void t1_fock_spin(const std::array<SharedMatrix, 2>& F_lmo_pao_spin,
-                      std::array<SharedMatrix, 2>* Fki_lambda = nullptr,
-                      std::array<std::vector<SharedMatrix>, 2>* Fkc_lambda = nullptr);
+    void t1_fock_spin(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                      std::array<einsums::Tensor<double, 2>, 2>* Fki_lambda = nullptr,
+                      std::array<std::vector<einsums::Tensor<double, 2>>, 2>* Fkc_lambda = nullptr);
     /// computes singles residuals in RO LCCSD equations
-    void compute_R_ia(std::array<std::vector<SharedMatrix>, 2>& R_ia, std::array<std::vector<std::vector<SharedMatrix>>, 2>& R_ia_buffer);
+    void compute_R_ia(std::array<std::vector<einsums::Tensor<double, 1>>, 2>& R_ia,
+                      std::array<std::vector<std::vector<einsums::Tensor<double, 1>>>, 2>& R_ia_buffer);
     /// computes doubles residuals in RO LCCSD equations
-    void compute_R_iajb(std::array<std::vector<SharedMatrix>, 3>& R_iajb,
-                        std::array<std::vector<SharedMatrix>, 3>& Rn_iajb,
+    void compute_R_iajb(std::array<std::vector<einsums::Tensor<double, 2>>, 3>& R_iajb,
+                        std::array<std::vector<einsums::Tensor<double, 2>>, 3>& Rn_iajb,
                         CCSDTimings* timings = nullptr);
 
-    /// TODO: Uncomment functions as they are defined
-    /// Jiang and Toth Eq. 13
-    std::array<std::vector<SharedMatrix>, 3> compute_beta();
-    /// Jiang and Toth Eq. 14
-    std::array<std::array<std::vector<SharedMatrix>, 2>, 2> compute_gamma();
-    /// Jiang and Toth Eqs. 15 and 16 (unbarred and barred delta, respectively)
-    std::array<SpinPairMatrixBlocks, 2> compute_delta();
-    /// Jiang and Toth Eq. 18
-    std::array<SharedMatrix, 2> compute_Fki_double_tilde();
+    /// Jiang and Toth Eq. 13 (analogous to Jiang 2024 Eq. 82)
+    std::array<std::vector<einsums::Tensor<double, 2>>, 3> compute_beta();
+    /// Jiang and Toth Eq. 14 (analogous to Jiang 2024 Eq. 83)
+    SpinPairTensorBlocks compute_gamma();
+    /// Jiang and Toth Eqs. 15 and 16 (unbarred and barred delta; analogous to Jiang 2024 Eq. 84)
+    std::array<SpinPairTensorBlocks, 2> compute_delta();
+    /// Jiang and Toth Eq. 18 (analogous to Jiang 2024 Eq. 86)
+    std::array<einsums::Tensor<double, 2>, 2> compute_Fki_double_tilde();
 
     /// Print the ROHF/SROMP2 method header and orbital-space dimensions.
     void print_header();
@@ -1045,14 +1428,14 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     std::vector<std::tuple<int, int, int>> ijk_to_i_j_k_; ///< LMO triplet index (ijk) to LMO index tuple (i, j, k)
 
     /// triplet natural orbitals (TNOs)
-    std::vector<SharedMatrix> W_iajbkc_; ///< W3 intermediate for each lmo triplet (Jiang Eq. 109)
+    std::vector<einsums::Tensor<double, 3>> W_iajbkc_; ///< W3 intermediate for each lmo triplet (Jiang Eq. 109)
     /// V3 intermediate for each LMO triplet (Jiang Eq. 110), spin summed per Jiang Eq. 53.
-    std::vector<SharedMatrix> V_iajbkc_;
-    /// Spin-summed left triples moment used by the asymmetric correction of Toth et al.; [ijk](a, b * ntno + c).
-    std::vector<SharedMatrix> L_iajbkc_;
-    std::vector<SharedMatrix> T_iajbkc_; ///< Triples amplitude for each lmo triplet
-    std::vector<SharedMatrix> X_tno_; ///< global PAO -> canonical TNO transforms
-    std::vector<SharedVector> e_tno_; ///< TNO orbital energies
+    std::vector<einsums::Tensor<double, 3>> V_iajbkc_;
+    /// Spin-summed left triples moment used by the asymmetric correction of Toth et al.; [ijk](a, b, c).
+    std::vector<einsums::Tensor<double, 3>> L_iajbkc_;
+    std::vector<einsums::Tensor<double, 3>> T_iajbkc_; ///< Triples amplitude for each lmo triplet
+    std::vector<einsums::Tensor<double, 2>> X_tno_; ///< global PAO -> canonical TNO transforms
+    std::vector<einsums::Tensor<double, 1>> e_tno_; ///< TNO orbital energies
     std::vector<int> n_tno_; ///< number of tnos per triplet domain
     std::vector<double> e_ijk_; ///< energy of triplet ijk (used for pre-screening and convergence purposes)
     std::vector<double> tno_cutoff_; ///< absolute TNO cutoff for each energy-ranked triplet in iterative (T)
@@ -1078,12 +1461,14 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     /// Create sparsity maps for triples
     void triples_sparsity(bool prescreening);
     /// Create TNOs (Triplet Natural Orbitals) for DLPNO-(T)
-    void tno_transform(double tno_tolerance, bool use_tuple_cutoffs = false, OrbitalEigenpairs* tno_cache = nullptr);
+    void tno_transform(double tno_tolerance, bool use_tuple_cutoffs = false,
+                       TensorOrbitalEigenpairs* tno_cache = nullptr);
     /// Sort triplets to split between "strong" and "weak" triplets (for (T) iterations)
     void sort_triplets(double e_total);
 
-    /// Returns a symmetrized version of a triples-like tensor (in i <= j <= k ordering)
-    SharedMatrix triples_permuter(const SharedMatrix& X, int i, int j, int k, bool reverse=false);
+    /// Save/load rank-three triples tensors through PSIO.
+    void save_triples_tensor(const einsums::Tensor<double, 3>& tensor, const std::string& label, int ijk);
+    einsums::Tensor<double, 3> load_triples_tensor(const std::string& label, int ijk, int n);
     /// compute (T) iteration energy (Jiang Eq. 53)
     double compute_t_iteration_energy();
     /// Contract the converged right triples amplitudes with the left triples moment for (T)_L.
@@ -1126,16 +1511,16 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     std::array<std::vector<bool>, 4> active_ijk_spin_;
 
     // Triples intermediates and amplitudes over AAA, AAB, BBA, and BBB.
-    std::array<std::vector<SharedMatrix>, 4> W_iajbkc_spin_;
-    std::array<std::vector<SharedMatrix>, 4> V_iajbkc_spin_, L_iajbkc_spin_;
+    std::array<std::vector<einsums::Tensor<double, 3>>, 4> W_iajbkc_spin_;
+    std::array<std::vector<einsums::Tensor<double, 3>>, 4> V_iajbkc_spin_, L_iajbkc_spin_;
     std::vector<double> e_ijk_lambda_;
     double de_screened_lambda_ = 0.0, de_tno_lambda_ = 0.0;
-    std::array<std::vector<SharedMatrix>, 4> T_iajbkc_spin_;
+    std::array<std::vector<einsums::Tensor<double, 3>>, 4> T_iajbkc_spin_;
 
     // A common spatial TNO basis is used for all spin cases; only its Fock
     // representation and orbital energies are spin resolved.
-    std::vector<SharedMatrix> X_tno_ro_;
-    std::array<std::vector<SharedMatrix>, 2> F_tno_spin_;
+    std::vector<einsums::Tensor<double, 2>> X_tno_ro_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 2> F_tno_spin_;
     std::vector<int> n_tno_ro_;
 
     // Per-spin and spin-summed triplet energies used in screening/iterations.
@@ -1153,23 +1538,25 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     double e_lccsd_t_ro_ = 0.0;
     double E_T_ro_ = 0.0;
 
-    SharedMatrix project_T2(int ijk, int p, int q, SpinCase spin_p, SpinCase spin_q,
-                            std::unordered_map<size_t, SharedMatrix>& T2_tno, bool left = false);
+    einsums::Tensor<double, 2> project_T2(int ijk, int p, int q, SpinCase spin_p, SpinCase spin_q,
+                                          std::unordered_map<size_t, einsums::Tensor<double, 2>>& T2_tno,
+                                          bool left = false);
     void ro_triples_sparsity(bool prescreening);
     void ro_sort_triplets(double E_T0);
-    void ro_tno_transform(double tno_tolerance, OrbitalEigenpairs* tno_cache = nullptr);
+    void ro_tno_transform(double tno_tolerance, TensorOrbitalEigenpairs* tno_cache = nullptr);
     void ro_estimate_memory();
     size_t ro_triples_fixed_memory() const;
     size_t ro_triples_init_workspace(bool correct_tno = false) const;
     std::string ro_t_amplitude_name(TripleSpinCase spin, int index) const;
+    void save_ro_triples_tensor(const einsums::Tensor<double, 3>& tensor, const std::string& name);
+    einsums::Tensor<double, 3> load_ro_triples_tensor(const std::string& name, int n);
 
     double compute_ro_lccsd_t0(bool save_memory = false, std::array<double, 4>* de_tno_spin = nullptr,
                                size_t tno_cache_words = 0);
     double compute_ro_t_iteration_energy();
     double ro_lccsd_t_iterations();
 
-    SharedMatrix ro_triples_permuter(const SharedMatrix& X, TripleSpinCase spin, int i, int j, int k);
-    void triples_spin_enforcer(SharedMatrix& X, TripleSpinCase spin, int i, int j, int k);
+    void triples_spin_enforcer(einsums::Tensor<double, 3>& X, TripleSpinCase spin, int i, int j, int k);
 
     void post_ccsd_correction(DLPNOCCSDPhase phase) override;
     void swap_ro_pair_space();
@@ -1184,8 +1571,6 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
 
     double compute_energy() override;
 };
-
-#ifdef USING_Einsums
 
 // Densities of the T1-dressed intermediates for one spatial triplet.
 // RHF has one spin-summed block. ROHF uses two blocks in the common TNO basis.
@@ -1230,11 +1615,12 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     double compute_full_triples_energy();
     friend class DLPNOCCSD;
     void project_triples_amplitudes();
-    void initialize_lambda3(std::vector<SharedMatrix>& amplitudes, std::vector<SharedMatrix>& residuals);
+    void initialize_lambda3(std::vector<einsums::Tensor<double, 3>*>& amplitudes,
+                            std::vector<const einsums::Tensor<double, 3>*>& residuals);
     double update_lambda3(double step);
-    std::vector<SharedMatrix> lambda_iajbkc_, Z_iajbkc_;
-    std::vector<SharedMatrix> Z_ia_;
-    std::vector<SharedMatrix> Z_iajb_;
+    std::vector<einsums::Tensor<double, 3>> lambda_iajbkc_, Z_iajbkc_;
+    std::vector<einsums::Tensor<double, 1>> Z_ia_;
+    std::vector<einsums::Tensor<double, 2>> Z_iajb_;
     std::vector<einsums::Tensor<double, 2>> dT_n_ijk_;
     // Fixed right-hand diagonal-PNO contribution to rho_k(d,b,c), cached once for Lambda iterations.
     std::vector<einsums::Tensor<double, 3>> rho_dbck_cont_lambda_;
@@ -1262,8 +1648,6 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
 
     // Singles Amplitudes
     std::vector<einsums::Tensor<double, 2>> T_n_ijk_;
-    // Einsums clone of Psi4 T3 amplitudes
-    std::vector<einsums::Tensor<double, 3>> T_iajbkc_clone_;
     // Contravariant (spin-summed) triples amplitudes; manuscript Eq. (79)
     std::vector<einsums::Tensor<double, 3>> U_iajbkc_;
 
@@ -1291,12 +1675,6 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     /// Load disk-backed (Q_{ijk}|a_{ijk} b_{ijk}) integrals into q_vv_[ijk].
     void load_qab_tno(int ijk);
 
-    /// Helper function for transforming amplitudes from one TNO space to another
-    static einsums::Tensor<double, 3> matmul_3d_einsums(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new);
-    /// Transform all three virtual indices and apply P_(i,j,k)
-    static einsums::Tensor<double, 3> matmul_3d_permuted(const einsums::Tensor<double, 3> &A, const SharedMatrix &X, int dim_old, int dim_new, int i, int j, int k);
-    /// Return the source-axis label ordering ("abc", ..., "cba") for P_(i,j,k)
-    static const char* triples_perm_order(int i, int j, int k);
     /// Apply the direct or conjugate triples permutation operators, manuscript Eqs. (81)-(86) or (91)-(96)
     einsums::Tensor<double, 3> triples_permuter_einsums(const einsums::Tensor<double, 3> &X, int i, int j, int k, bool reverse=false);
     /// Spin-sum a triples orbital tensor following Matthews and Stanton, JCP 142, 064108 (2015)
@@ -1306,29 +1684,32 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
 
     /// Factorized cross-domain contribution implied by rho_k(d,b,c), manuscript Eq. (101) and SI Algorithm S3
     void rho_dbck_contribution(std::vector<einsums::Tensor<double, 3>>& rho_dbck_cont,
-                               std::vector<SharedMatrix>* Z_iajbkc);
+                               std::vector<einsums::Tensor<double, 3>>* Z_iajbkc);
     /// Add triples to the singles residual: canonical Eq. (32), DLPNO Eq. (80), Algorithm 1
-    void compute_R_ia_triples(std::vector<SharedMatrix>& R_ia, std::vector<std::vector<SharedMatrix>>& R_ia_buffer);
+    void compute_R_ia_triples(std::vector<einsums::Tensor<double, 1>>& R_ia,
+                              std::vector<std::vector<einsums::Tensor<double, 1>>>& R_ia_buffer);
     /// Add triples to the doubles residual: canonical Eqs. (33)-(34), DLPNO Eqs. (87)-(90), Algorithm 2
-    void compute_R_iajb_triples(std::vector<SharedMatrix>& R_iajb, std::vector<SharedMatrix>& Rn_iajb, std::vector<std::vector<SharedMatrix>>& R_iajb_buffer);
+    void compute_R_iajb_triples(std::vector<einsums::Tensor<double, 2>>& R_iajb,
+                                std::vector<einsums::Tensor<double, 2>>& Rn_iajb,
+                                std::vector<std::vector<einsums::Tensor<double, 2>>>& R_iajb_buffer);
     /// Form the triples residual: canonical Eqs. (37)-(50), DLPNO Eqs. (99)-(110), Algorithms 3-4
-    void compute_R_iajbkc(std::vector<SharedMatrix>& R_iajbkc,
-                          const std::vector<SharedMatrix>* lambda_iajbkc = nullptr);
+    void compute_R_iajbkc(std::vector<einsums::Tensor<double, 3>>& R_iajbkc,
+                          const std::vector<einsums::Tensor<double, 3>>* lambda_iajbkc = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
     /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
     /// Inputs are dual coefficients (include multiplicities), Z is a separate, preallocated output.
     /// Requires the same T1, T2 and integral caches as a full triples macroiteration.
     /// Keep frozen pair duals zero. Use the T1-transformed Lagrangian of Toth et al.
     /// (2026, DOI 10.1021/acs.jctc.6c00758), extended here to CCSDT.
-    void compute_lambda3(const std::vector<SharedMatrix>& lambda_ia,
-                         const std::vector<SharedMatrix>& lambda_iajb,
-                         const std::vector<SharedMatrix>& lambda_iajbkc,
-                         std::vector<SharedMatrix>& Z_iajbkc);
+    void compute_lambda3(const std::vector<einsums::Tensor<double, 1>>& lambda_ia,
+                         const std::vector<einsums::Tensor<double, 2>>& lambda_iajb,
+                         const std::vector<einsums::Tensor<double, 3>>& lambda_iajbkc,
+                         std::vector<einsums::Tensor<double, 3>>& Z_iajbkc);
     /// Forward T3 -> R2, or the adjoint of T3 -> (R1,R2) when Z_iajbkc is supplied.
-    void contract_triples_doubles(std::vector<std::vector<SharedMatrix>>* R_iajb_buffer,
-                                  const std::vector<SharedMatrix>& lambda_ia,
-                                  const std::vector<SharedMatrix>& lambda_iajb,
-                                  std::vector<SharedMatrix>* Z_iajbkc);
+    void contract_triples_doubles(std::vector<std::vector<einsums::Tensor<double, 2>>>* R_iajb_buffer,
+                                  const std::vector<einsums::Tensor<double, 1>>& lambda_ia,
+                                  const std::vector<einsums::Tensor<double, 2>>& lambda_iajb,
+                                  std::vector<einsums::Tensor<double, 3>>* Z_iajbkc);
 
     void print_header();
     void estimate_memory();
@@ -1343,19 +1724,22 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     double compute_energy() override;
 
     /// Adjoint of the three-index basis change and occupied permutation, Eqs. (91)-(96).
-    static void accumulate_lambda3(const SharedMatrix& Z, const einsums::Tensor<double, 3>& density,
-                                   const SharedMatrix& overlap, int i, int j, int k, double scale = 1.0,
+    static void accumulate_lambda3(einsums::Tensor<double, 3>& Z, const einsums::Tensor<double, 3>& density,
+                                   const einsums::Tensor<double, 2>& overlap, int i, int j, int k, double scale = 1.0,
                                    bool mixed_spin = false);
     /// Thread-safe striped-lock accumulation of a local TNO cube into Z.
-    static void accumulate_lambda3_local(const SharedMatrix& Z, const einsums::Tensor<double, 3>& contribution,
+    static void accumulate_lambda3_local(einsums::Tensor<double, 3>& Z, const einsums::Tensor<double, 3>& contribution,
                                          double scale = 1.0);
     /// Shared Einsums 2.0 3D virtual-space transformation utilities reused by RO_DLPNOCCSDT.
-    static einsums::Tensor<double, 3> transform_3d_tno(const einsums::Tensor<double, 3> &A, const SharedMatrix &X,
+    using DLPNOCCSD::triples_perm_order;
+    static einsums::Tensor<double, 3> transform_3d_tno(const einsums::Tensor<double, 3> &A,
+                                                       const einsums::Tensor<double, 2> &X,
                                                        int dim_old, int dim_new) {
         return matmul_3d_einsums(A, X, dim_old, dim_new);
     }
     static einsums::Tensor<double, 3> transform_3d_tno_permuted(const einsums::Tensor<double, 3> &A,
-                                                                const SharedMatrix &X, int dim_old, int dim_new,
+                                                                const einsums::Tensor<double, 2> &X,
+                                                                int dim_old, int dim_new,
                                                                 int i, int j, int k) {
         return matmul_3d_permuted(A, X, dim_old, dim_new, i, j, k);
     }
@@ -1370,15 +1754,16 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     double compute_orbital_reference_energy() override;
     void post_ccsd_correction(DLPNOCCSDPhase phase) override;
     double compute_ro_full_triples_energy();
-    void antisymmetrize_ro_t3(SharedMatrix& X, TripleSpinCase spin) const;
-    void antisymmetrize_same_spin_doubles(std::vector<SharedMatrix>& X_iajb) const;
+    void antisymmetrize_ro_t3(einsums::Tensor<double, 3>& X, TripleSpinCase spin) const;
+    void antisymmetrize_same_spin_doubles(std::vector<einsums::Tensor<double, 2>>& X_iajb) const;
     friend class RO_DLPNOCCSD;
     void project_triples_amplitudes();
-    void initialize_lambda3(std::vector<SharedMatrix>& amplitudes, std::vector<SharedMatrix>& residuals);
+    void initialize_lambda3(std::vector<einsums::Tensor<double, 3>*>& amplitudes,
+                            std::vector<const einsums::Tensor<double, 3>*>& residuals);
     double update_lambda3(double step);
-    std::array<std::vector<SharedMatrix>, 4> lambda_iajbkc_, Z_iajbkc_;
-    std::array<std::vector<SharedMatrix>, 2> Z_ia_;
-    std::array<std::vector<SharedMatrix>, 3> Z_iajb_;
+    std::array<std::vector<einsums::Tensor<double, 3>>, 4> lambda_iajbkc_, Z_iajbkc_;
+    std::array<std::vector<einsums::Tensor<double, 1>>, 2> Z_ia_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 3> Z_iajb_;
     std::array<std::vector<einsums::Tensor<double, 2>>, 2> dT_n_ijk_;
 
 
@@ -1399,8 +1784,6 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
 
     // Spin-resolved projected singles amplitudes T_n_ijk[sigma][ijk](l_ijk, a_ijk)
     std::array<std::vector<einsums::Tensor<double, 2>>, 2> T_n_ijk_spin_;
-    // Einsums 2.0 clones of active T3 amplitudes T_iajbkc_clone_spin_[ts][ijk](a, b, c)
-    std::array<std::vector<einsums::Tensor<double, 3>>, 4> T_iajbkc_clone_spin_;
     std::array<std::vector<einsums::Tensor<double, 3>>, 4> L_iajbkc_q_spin_;  ///< Physical Lambda3 for (Q)_L
 
     // Write large (Q_{ijk}|m_{ijk} a_{ijk}) and (Q_{ijk}|a_{ijk} b_{ijk}) TNO integrals to disk?
@@ -1427,7 +1810,8 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     void load_qab_tno_ro(int ijk);
 
     /// Transform a stored neighbor T3 cube into target TNO space and permute to (p, q, r) order.
-    einsums::Tensor<double, 3> transform_ro_t3_neighbor(TripleSpinCase spin, int lmn, const SharedMatrix& S_target_lmn,
+    einsums::Tensor<double, 3> transform_ro_t3_neighbor(TripleSpinCase spin, int lmn,
+                                                        const einsums::Tensor<double, 2>& S_target_lmn,
                                                         int dim_target, int p, int q, int r, bool left = false) const;
 
     /// Factorized cross-domain T3 contribution to rho_dbck[s1][s2][k](d, b, c) in diagonal PNO space.
@@ -1435,17 +1819,17 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     // Fixed right-hand diagonal-PNO contribution to rho_dbck[s1][s2][k], cached once for Lambda iterations.
     ROTriplesDensity rho_dbck_cont_lambda_ro_;
     void ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
-                                        std::array<std::vector<SharedMatrix>, 4>* Z_iajbkc);
+                                        std::array<std::vector<einsums::Tensor<double, 3>>, 4>* Z_iajbkc);
     /// Add spin-integrated T3 contributions to the alpha/beta singles residuals R_ia[0..1].
-    void ro_ccsdt_compute_R_ia(std::array<std::vector<SharedMatrix>, 2>& R_ia,
-                               std::array<std::vector<std::vector<SharedMatrix>>, 2>& R_ia_buffer);
+    void ro_ccsdt_compute_R_ia(std::array<std::vector<einsums::Tensor<double, 1>>, 2>& R_ia,
+                               std::array<std::vector<std::vector<einsums::Tensor<double, 1>>>, 2>& R_ia_buffer);
     /// Add spin-integrated T3 contributions to the AA/AB/BB doubles residuals R_iajb[0..2].
-    void ro_ccsdt_compute_R_iajb(std::array<std::vector<SharedMatrix>, 3>& R_iajb,
-                                 std::array<std::vector<SharedMatrix>, 3>& Rn_iajb,
-                                 std::array<std::vector<std::vector<SharedMatrix>>, 3>& R_iajb_buffer);
+    void ro_ccsdt_compute_R_iajb(std::array<std::vector<einsums::Tensor<double, 2>>, 3>& R_iajb,
+                                 std::array<std::vector<einsums::Tensor<double, 2>>, 3>& Rn_iajb,
+                                 std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>& R_iajb_buffer);
     /// Form spin-integrated T3 residuals R_iajbkc[AAA/AAB/BBA/BBB] for all active triplets.
-    void ro_ccsdt_compute_R_iajbkc(std::array<std::vector<SharedMatrix>, 4>& R_iajbkc,
-                                   const std::array<std::vector<SharedMatrix>, 4>* lambda_iajbkc = nullptr);
+    void ro_ccsdt_compute_R_iajbkc(std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc,
+                                   const std::array<std::vector<einsums::Tensor<double, 3>>, 4>* lambda_iajbkc = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
     /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
     /// Inputs are dual coefficients (include multiplicities), Z is a separate, preallocated output.
@@ -1454,15 +1838,15 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     /// (2026, DOI 10.1021/acs.jctc.6c00758), extended here to CCSDT.
     /// Ordered AA/BB pairs carry 1/4, AB carries 1. Unique AAA/BBB and AAB/BBA
     /// occupied triplets carry 1/6 and 1/2, respectively, for full virtual cubes.
-    void compute_lambda3(const std::array<std::vector<SharedMatrix>, 2>& lambda_ia,
-                         const std::array<std::vector<SharedMatrix>, 3>& lambda_iajb,
-                         const std::array<std::vector<SharedMatrix>, 4>& lambda_iajbkc,
-                         std::array<std::vector<SharedMatrix>, 4>& Z_iajbkc);
+    void compute_lambda3(const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& lambda_ia,
+                         const std::array<std::vector<einsums::Tensor<double, 2>>, 3>& lambda_iajb,
+                         const std::array<std::vector<einsums::Tensor<double, 3>>, 4>& lambda_iajbkc,
+                         std::array<std::vector<einsums::Tensor<double, 3>>, 4>& Z_iajbkc);
     /// Forward T3 -> R2, or the adjoint of T3 -> (R1,R2) when Z_iajbkc is supplied.
-    void contract_triples_doubles(std::array<std::vector<std::vector<SharedMatrix>>, 3>* R_iajb_buffer,
-                                  const std::array<std::vector<SharedMatrix>, 2>& lambda_ia,
-                                  const std::array<std::vector<SharedMatrix>, 3>& lambda_iajb,
-                                  std::array<std::vector<SharedMatrix>, 4>* Z_iajbkc);
+    void contract_triples_doubles(std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>* R_iajb_buffer,
+                                  const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& lambda_ia,
+                                  const std::array<std::vector<einsums::Tensor<double, 2>>, 3>& lambda_iajb,
+                                  std::array<std::vector<einsums::Tensor<double, 3>>, 4>* Z_iajbkc);
 
     void ro_ccsdt_print_header();
     void ro_ccsdt_estimate_memory();
@@ -1523,8 +1907,8 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     std::vector<int> sorted_quadruplets_ro_;
 
     // Shared SOMO-augmented QNO basis and spin-dependent virtual Fock matrices per spatial domain
-    std::vector<SharedMatrix> X_qno_ro_;
-    std::array<std::vector<SharedMatrix>, 2> F_qno_spin_;
+    std::vector<einsums::Tensor<double, 2>> X_qno_ro_;
+    std::array<std::vector<einsums::Tensor<double, 2>>, 2> F_qno_spin_;
     std::vector<int> n_qno_ro_;
     std::vector<double> e_ijkl_ro_;            ///< Total (Q0)/(Q) energy per spatial domain (for screening/sorting)
     std::vector<double> qno_cutoff_ro_;        ///< Per-domain QNO cutoff for iterative (Q)
@@ -1569,7 +1953,7 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     double ro_compute_gamma_ijkl(bool store_amplitudes = false);
     /// Evaluate E_[Q] + E_Q6v + E_Q6o + E_Fov for all spin quadruplets sharing spatial domain q_dom.
     double ro_compute_domain_energy(int q_dom, const ROQuadrupletEnergyIntermediates& intermediates,
-                                    const std::array<SharedMatrix, 2>& F_lmo_pao_spin,
+                                    const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
                                     const std::vector<einsums::Tensor<double, 4>>* T4_override = nullptr);
     /// Iterate the non-semicanonical open-shell T4 equations using full spin-dependent F_qno and F_lmo.
     double ro_lccsdt_q_iterations();
@@ -1603,8 +1987,8 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     std::vector<einsums::Tensor<double, 3>> q_vv_qno_ro_;                 ///< (Q_{q_dom} | a_{q_dom} b_{q_dom})
 
     // Shared SOMO-augmented Extended PNO (XPNO) spaces per spatial pair (same across all spin cases)
-    SparseMap lmopair_to_paos_ext_ro_;     ///< LMO pair to extended PAO domain
-    std::vector<SharedMatrix> X_xpno_ro_;  ///< Extended-PAO-to-XPNO transforms (with trailing nsomo SOMOs)
+    SparseMap lmopair_to_paos_ext_ro_;                ///< LMO pair to extended PAO domain
+    std::vector<einsums::Tensor<double, 2>> X_xpno_ro_;  ///< Extended-PAO-to-XPNO transforms (with trailing nsomo SOMOs)
     std::vector<int> n_xpno_ro_;           ///< Number of shared SOMO-augmented XPNOs per spatial pair
 
     // Spin-resolved projected singles amplitudes T_m_qno_spin_[sigma][q_dom](m_qdom, a_qdom)
@@ -1640,11 +2024,11 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     RODeltaLM ro_compute_delta_L_M();
 
     /// Add spin-integrated T4 contributions to doubles residuals R_iajb[AA/AB/BB] (Eq. (33)/(93)).
-    void ro_add_t4_to_doubles_residual(std::array<std::vector<SharedMatrix>, 3>& R_iajb,
-                                       std::array<std::vector<SharedMatrix>, 3>& Rn_iajb,
-                                       std::array<std::vector<std::vector<SharedMatrix>>, 3>& R_iajb_buffer);
+    void ro_add_t4_to_doubles_residual(std::array<std::vector<einsums::Tensor<double, 2>>, 3>& R_iajb,
+                                       std::array<std::vector<einsums::Tensor<double, 2>>, 3>& Rn_iajb,
+                                       std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>& R_iajb_buffer);
     /// Add spin-integrated T4 contributions to triples residuals R_iajbkc[AAA/AAB/BBA/BBB] (Eq. (35)/(94)-(96)).
-    void ro_add_t4_to_triples_residual(std::array<std::vector<SharedMatrix>, 4>& R_iajbkc);
+    void ro_add_t4_to_triples_residual(std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc);
     /// Form spin-integrated quadruples residuals R_sq for all active oriented spin quadruplets (Eqs. (37)-(50)).
     void ro_compute_quadruples_residual(std::vector<einsums::Tensor<double, 4>>& R_sq);
 
@@ -1715,8 +2099,8 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     /// Reusable inputs to the [Q] and (Q) energy contractions, grouped by quadruplet
     /// so their lifetime and optional disk backing can be managed as one unit.
     std::vector<QuadrupletEnergyIntermediates> quadruplet_energy_intermediates_;
-    std::vector<SharedMatrix> X_qno_; ///< PAO -> canonical QNO transforms
-    std::vector<SharedVector> e_qno_; ///< QNO orbital energies
+    std::vector<einsums::Tensor<double, 2>> X_qno_; ///< PAO -> canonical QNO transforms
+    std::vector<einsums::Tensor<double, 1>> e_qno_; ///< QNO orbital energies
     std::vector<int> n_qno_; ///< number of qnos per quadruplet domain
     std::vector<double> e_ijkl_; ///< energy of quadruplet ijkl (used for pre-screening and convergence purposes)
     std::vector<double> ijkl_scale_; ///< Scaling factor applied to quadruplet energy ijkl based on MP2 scaling
@@ -1771,12 +2155,12 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
    public:
     /// Transform all four virtual indices between QNO spaces (semidirect overlaps, Eqs. (58)-(61)).
     static einsums::Tensor<double, 4> matmul_4d(const einsums::Tensor<double, 4>& A,
-                                                const SharedMatrix& X, int dim_old, int dim_new);
+                                                const einsums::Tensor<double, 2>& X, int dim_old, int dim_new);
     /// Transform in canonical storage order and apply the occupied-column
     /// permutation only in the smaller target space, avoiding a permuted
     /// dim_old^4 input copy while keeping all four contractions as GEMMs.
     static einsums::Tensor<double, 4> matmul_4d_permuted(
-        const einsums::Tensor<double, 4>& A, const SharedMatrix& X, int dim_old,
+        const einsums::Tensor<double, 4>& A, const einsums::Tensor<double, 2>& X, int dim_old,
         int dim_new, int i, int j, int k, int l);
     /// Return the source-axis label ordering ("abcd", ..., "dcba") for P_(i,j,k,l).
     static const char* quadruples_perm_order(int i, int j, int k, int l);
@@ -1801,9 +2185,9 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     std::vector<einsums::Tensor<double, 3>> q_vv_ijkl_; ///< (Q_{ijkl} | a_{ijkl} b_{ijkl})
 
     // Extended PNO (XPNO) information
-    SparseMap lmopair_to_paos_ext_;           ///< LMO pair to extended PAO domain
-    std::vector<SharedMatrix> X_xpno_;         ///< Extended-PAO-to-canonical-XPNO transforms
-    std::vector<SharedVector> e_xpno_;         ///< Canonical XPNO orbital energies
+    SparseMap lmopair_to_paos_ext_;                     ///< LMO pair to extended PAO domain
+    std::vector<einsums::Tensor<double, 2>> X_xpno_;    ///< Extended-PAO-to-canonical-XPNO transforms
+    std::vector<einsums::Tensor<double, 1>> e_xpno_;    ///< Canonical XPNO orbital energies
     std::vector<int> n_xpno_;                  ///< Number of XPNOs in each extended pair domain
 
     /// Load disk-backed (Q_{ijkl} | m_{ijkl} a_{ijkl}) integrals into q_ov_ijkl_[ijkl].
@@ -1848,10 +2232,11 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     compute_delta_L_M();
 
     /// Add the T4-dependent doubles residual (main-text Eq. (93); SI Eq. (S16)).
-    void add_t4_to_doubles_residual(std::vector<SharedMatrix>& R_iajb, std::vector<SharedMatrix>& Rn_iajb,
-                                    std::vector<std::vector<SharedMatrix>>& R_iajb_buffer);
+    void add_t4_to_doubles_residual(std::vector<einsums::Tensor<double, 2>>& R_iajb,
+                                    std::vector<einsums::Tensor<double, 2>>& Rn_iajb,
+                                    std::vector<std::vector<einsums::Tensor<double, 2>>>& R_iajb_buffer);
     /// Add the T4-dependent triples residual (main-text Eqs. (94)--(96); SI Eqs. (S17)--(S19)).
-    void add_t4_to_triples_residual(std::vector<SharedMatrix>& R_iajbkc);
+    void add_t4_to_triples_residual(std::vector<einsums::Tensor<double, 3>>& R_iajbkc);
     /// Form the local quadruples residual (main-text Eq. (50); SI Eqs. (S20)--(S34)).
     void compute_quadruples_residual(std::vector<einsums::Tensor<double, 4>>& R_iajbkcld);
 
@@ -1872,8 +2257,6 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
 
     double compute_energy() override;
 };
-
-#endif  // USING_Einsums
 
 }
 }

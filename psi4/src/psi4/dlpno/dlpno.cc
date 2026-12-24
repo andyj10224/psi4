@@ -71,16 +71,16 @@ namespace {
  * The returned vector maps each row (an orbital in the preceding frame) to
  * its matching column (an orbital in the newly localized frame).
  */
-std::vector<int> maximum_overlap_assignment(const SharedMatrix& overlap) {
-    const int nrow = overlap->nrow();
-    const int ncol = overlap->ncol();
+std::vector<int> maximum_overlap_assignment(const einsums::Tensor<double, 2>& overlap) {
+    const int nrow = static_cast<int>(overlap.dim(0));
+    const int ncol = static_cast<int>(overlap.dim(1));
     if (nrow != ncol) {
         throw PSIEXCEPTION("DLPNO orbital-frame matching requires a square overlap matrix.");
     }
 
     double max_overlap = 0.0;
     for (int i = 0; i < nrow; ++i) {
-        for (int j = 0; j < ncol; ++j) max_overlap = std::max(max_overlap, std::fabs((*overlap)(i, j)));
+        for (int j = 0; j < ncol; ++j) max_overlap = std::max(max_overlap, std::fabs(overlap(i, j)));
     }
 
     // Hungarian bookkeeping is conventionally one-indexed. p[j] is the row
@@ -103,7 +103,7 @@ std::vector<int> maximum_overlap_assignment(const SharedMatrix& overlap) {
             int j1 = 0;
             for (int j = 1; j <= ncol; ++j) {
                 if (used[j]) continue;
-                const double cost = max_overlap - std::fabs((*overlap)(i0 - 1, j - 1));
+                const double cost = max_overlap - std::fabs(overlap(i0 - 1, j - 1));
                 const double reduced_cost = cost - row_potential[i0] - col_potential[j];
                 if (reduced_cost < min_reduced_cost[j]) {
                     min_reduced_cost[j] = reduced_cost;
@@ -373,8 +373,8 @@ void DLPNO::prepare_reference() {
         C_reference_occ_ = reference_wavefunction_->Ca_subset("AO", "OCC");
         C_reference_active_a_ = reference_wavefunction_->Ca_subset("AO", "ACTIVE_OCC");
         C_reference_active_b_ = reference_wavefunction_->Cb_subset("AO", "ACTIVE_OCC");
-        F_reference_a_ = reference_wavefunction_->Fa_subset("AO");
-        F_reference_b_ = reference_wavefunction_->Fb_subset("AO");
+        F_reference_a_ = matrix_to_tensor(*reference_wavefunction_->Fa_subset("AO"), "F_reference_a");
+        F_reference_b_ = matrix_to_tensor(*reference_wavefunction_->Fb_subset("AO"), "F_reference_b");
         reference_energy_ = input_scf_energy_;
         set_scalar_variable("CURRENT REFERENCE ENERGY", reference_energy_);
     }
@@ -382,15 +382,10 @@ void DLPNO::prepare_reference() {
     reference_prepared_ = true;
 }
 
-static SharedMatrix column_block(const SharedMatrix& C, int first, int count, const std::string& name) {
-    auto block = std::make_shared<Matrix>(name, C->nrow(), count);
-    for (int mu = 0; mu < C->nrow(); ++mu) {
-        for (int p = 0; p < count; ++p) block->set(mu, p, C->get(mu, first + p));
-    }
-    return block;
-}
-
 void DLPNO::build_qro_reference() {
+    using einsums::Tensor;
+    namespace la = einsums::linear_algebra;
+
     if (nalpha_ < nbeta_) {
         throw PSIEXCEPTION(
             "The UHF -> QRO DLPNO path requires nalpha >= nbeta. "
@@ -404,22 +399,22 @@ void DLPNO::build_qro_reference() {
         throw PSIEXCEPTION(
             "The frozen-core space cannot contain more orbitals than the QRO doubly occupied space.");
     }
-    const auto S_ao = reference_wavefunction_->S();
-    const auto Fa_uhf = reference_wavefunction_->Fa_subset("AO");
-    const auto Fb_uhf = reference_wavefunction_->Fb_subset("AO");
-    const auto Da_uhf = reference_wavefunction_->Da_subset("AO");
-    const auto Db_uhf = reference_wavefunction_->Db_subset("AO");
+    const auto S_ao = matrix_to_tensor(*reference_wavefunction_->S(), "S_ao");
+    const auto Fa_uhf = matrix_to_tensor(*reference_wavefunction_->Fa_subset("AO"), "Fa_uhf");
+    const auto Fb_uhf = matrix_to_tensor(*reference_wavefunction_->Fb_subset("AO"), "Fb_uhf");
+    const auto Da_uhf = matrix_to_tensor(*reference_wavefunction_->Da_subset("AO"), "Da_uhf");
+    const auto Db_uhf = matrix_to_tensor(*reference_wavefunction_->Db_subset("AO"), "Db_uhf");
+    const auto H_ao = matrix_to_tensor(*reference_wavefunction_->H(), "H_ao");
 
-    auto S_half = S_ao->clone();
-    S_half->power(0.5);
+    const auto S_half = la::pow(S_ao, 0.5, 1.0e-12);
 
     // A broken-symmetry singlet cannot be represented by the high-spin
     // restricted determinant assumed by RO_DLPNOCCSD.  A collapsed UHF
     // singlet is allowed and provides a useful closed-shell limit.
-    auto spin_density_orth = Da_uhf->clone();
-    spin_density_orth->subtract(Db_uhf);
-    spin_density_orth->transform(S_half);
-    const double spin_density_norm = std::sqrt(spin_density_orth->sum_of_squares());
+    Tensor<double, 2> spin_density(Da_uhf);
+    la::axpy(-1.0, Db_uhf, &spin_density);
+    const auto spin_density_orth = tensor_project(S_half, spin_density, false, "spin_density_orth");
+    const double spin_density_norm = la::vec_norm(spin_density_orth);
     set_scalar_variable("QRO UHF SPIN DENSITY NORM", spin_density_norm);
     if (nsomo == 0 && spin_density_norm > 1.0e-6) {
         throw PSIEXCEPTION(
@@ -429,55 +424,57 @@ void DLPNO::build_qro_reference() {
 
     // Neese's QRO construction starts from the natural orbitals of the
     // spin-summed UHF density: S^(1/2) (Da + Db) S^(1/2).
-    auto density_orth = Da_uhf->clone();
-    density_orth->add(Db_uhf);
-    density_orth->transform(S_half);
+    Tensor<double, 2> density(Da_uhf);
+    la::axpy(1.0, Db_uhf, &density);
+    const auto density_orth = tensor_project(S_half, density, false, "density_orth");
 
-    auto uno_vectors = std::make_shared<Matrix>("UHF natural-orbital eigenvectors", nbf, nbf);
-    qro_noons_ = std::make_shared<Vector>("UHF natural occupations", nbf);
-    density_orth->diagonalize(uno_vectors, qro_noons_, descending);
+    Tensor<double, 1> qro_noons_t("UHF natural occupations", nbf);
+    const auto uno_vectors = tensor_syev_descending(density_orth, qro_noons_t);
+    qro_noons_ = tensor_to_vector(qro_noons_t, "UHF natural occupations");
 
-    auto S_half_inverse = S_ao->clone();
-    S_half_inverse->power(-0.5);
-    auto C_uno = linalg::doublet(S_half_inverse, uno_vectors, false, false);
+    const auto S_half_inverse = la::pow(S_ao, -0.5, 1.0e-12);
+    const auto C_uno = tensor_gemm<false, false>(S_half_inverse, uno_vectors, "C_uno");
 
-    auto C_docc = column_block(C_uno, 0, nbeta_, "QRO DOMOs");
-    auto C_somo = column_block(C_uno, nbeta_, nsomo, "QRO SOMOs");
-    auto C_virtual = column_block(C_uno, nalpha_, nbf - nalpha_, "QRO virtual orbitals");
+    auto C_docc = tensor_col_block(C_uno, 0, nbeta_, "QRO DOMOs");
+    auto C_somo = tensor_col_block(C_uno, nbeta_, nsomo, "QRO SOMOs");
+    auto C_virtual = tensor_col_block(C_uno, nalpha_, nbf - nalpha_, "QRO virtual orbitals");
 
     // Hansen, Liakos, and Neese, JCP 135, 214102 (2011): DOMOs
     // diagonalize F_beta, virtuals F_alpha, and SOMOs their average.
-    auto F_average = Fa_uhf->clone();
-    F_average->add(Fb_uhf);
-    F_average->scale(0.5);
-    for (const auto& [C, F] : {std::pair{&C_docc, Fb_uhf}, {&C_somo, F_average}, {&C_virtual, Fa_uhf}}) {
-        const int n = (*C)->ncol();
+    Tensor<double, 2> F_average(Fa_uhf);
+    la::axpy(1.0, Fb_uhf, &F_average);
+    la::scale(0.5, &F_average);
+    const std::array<std::pair<Tensor<double, 2>*, const Tensor<double, 2>*>, 3> qro_blocks = {{
+        {&C_docc, &Fb_uhf},
+        {&C_somo, &F_average},
+        {&C_virtual, &Fa_uhf},
+    }};
+    for (const auto& [C, F] : qro_blocks) {
+        const size_t n = C->dim(1);
         if (n <= 1) continue;
-        SharedMatrix F_block = linalg::triplet(*C, F, *C, true, false, false);
-        SharedMatrix U = std::make_shared<Matrix>(n, n);
-        auto epsilon = std::make_shared<Vector>(n);
-        F_block->diagonalize(U, epsilon, ascending);
-        *C = linalg::doublet(*C, U);
+        const auto F_block = tensor_project(*C, *F, true, "F_block");
+        Tensor<double, 1> epsilon("qro_evals", n);
+        const auto U = tensor_syev_ascending(F_block, epsilon);
+        *C = tensor_gemm<false, false>(*C, U, C->name());
     }
 
-    auto C_qro = std::make_shared<Matrix>("Quasi-restricted orbitals", nbf, nbf);
-    for (int mu = 0; mu < nbf; ++mu) {
-        for (int i = 0; i < nbeta_; ++i) C_qro->set(mu, i, C_docc->get(mu, i));
-        for (int u = 0; u < nsomo; ++u) C_qro->set(mu, nbeta_ + u, C_somo->get(mu, u));
-        for (int a = 0; a < nbf - nalpha_; ++a)
-            C_qro->set(mu, nalpha_ + a, C_virtual->get(mu, a));
-    }
+    const auto C_qro =
+        tensor_horzcat(tensor_horzcat(C_docc, C_somo, "QRO occ"), C_virtual, "Quasi-restricted orbitals");
 
-    C_reference_core_ = column_block(C_qro, 0, nfrzc, "Frozen QROs");
-    C_reference_occ_ = column_block(C_qro, 0, nalpha_, "QRO alpha occupied orbitals");
-    C_reference_active_a_ =
-        column_block(C_qro, nfrzc, nalpha_ - nfrzc, "Active QRO alpha occupied orbitals");
-    C_reference_active_b_ =
-        column_block(C_qro, nfrzc, nbeta_ - nfrzc, "Active QRO beta occupied orbitals");
-    auto C_occ_beta = column_block(C_qro, 0, nbeta_, "QRO beta occupied orbitals");
+    const auto C_occ_a_t = tensor_col_block(C_qro, 0, nalpha_, "QRO alpha occupied orbitals");
+    const auto C_occ_b_t = tensor_col_block(C_qro, 0, nbeta_, "QRO beta occupied orbitals");
+    C_reference_core_ = tensor_to_matrix(tensor_col_block(C_qro, 0, nfrzc, "Frozen QROs"), "Frozen QROs");
+    C_reference_occ_ = tensor_to_matrix(C_occ_a_t, "QRO alpha occupied orbitals");
+    C_reference_active_a_ = tensor_to_matrix(
+        tensor_col_block(C_qro, nfrzc, nalpha_ - nfrzc, "Active QRO alpha occupied orbitals"),
+        "Active QRO alpha occupied orbitals");
+    C_reference_active_b_ = tensor_to_matrix(
+        tensor_col_block(C_qro, nfrzc, nbeta_ - nfrzc, "Active QRO beta occupied orbitals"),
+        "Active QRO beta occupied orbitals");
+    auto C_occ_beta = tensor_to_matrix(C_occ_b_t, "QRO beta occupied orbitals");
 
-    auto D_qro_a = linalg::doublet(C_reference_occ_, C_reference_occ_, false, true);
-    auto D_qro_b = linalg::doublet(C_occ_beta, C_occ_beta, false, true);
+    const auto D_qro_a = tensor_gemm<false, true>(C_occ_a_t, C_occ_a_t, "D_qro_a");
+    const auto D_qro_b = tensor_gemm<false, true>(C_occ_b_t, C_occ_b_t, "D_qro_b");
 
     // The input UHF Focks define the QRO rotations above.  The correlation
     // Hamiltonian must instead be normal ordered with respect to the QRO
@@ -497,30 +494,29 @@ void DLPNO::build_qro_reference() {
     const auto& J = jk->J();
     const auto& K = jk->K();
 
-    auto J_total = J[0]->clone();
-    J_total->add(J[1]);
-    F_reference_a_ = reference_wavefunction_->H()->clone();
-    F_reference_a_->add(J_total);
-    F_reference_a_->subtract(K[0]);
-    F_reference_b_ = reference_wavefunction_->H()->clone();
-    F_reference_b_->add(J_total);
-    F_reference_b_->subtract(K[1]);
+    auto J_total = matrix_to_tensor(*J[0], "J_total");
+    la::axpy(1.0, matrix_to_tensor(*J[1], "J_b"), &J_total);
+    F_reference_a_ = H_ao;
+    la::axpy(1.0, J_total, &F_reference_a_);
+    la::axpy(-1.0, matrix_to_tensor(*K[0], "K_a"), &F_reference_a_);
+    F_reference_b_ = H_ao;
+    la::axpy(1.0, J_total, &F_reference_b_);
+    la::axpy(-1.0, matrix_to_tensor(*K[1], "K_b"), &F_reference_b_);
     jk->finalize();
 
     reference_energy_ =
         molecule_->nuclear_repulsion_energy(reference_wavefunction_->get_dipole_field_strength());
-    auto D_qro_total = D_qro_a->clone();
-    D_qro_total->add(D_qro_b);
-    reference_energy_ += 0.5 * D_qro_total->vector_dot(reference_wavefunction_->H());
-    reference_energy_ += 0.5 * D_qro_a->vector_dot(F_reference_a_);
-    reference_energy_ += 0.5 * D_qro_b->vector_dot(F_reference_b_);
+    Tensor<double, 2> D_qro_total(D_qro_a);
+    la::axpy(1.0, D_qro_b, &D_qro_total);
+    reference_energy_ += 0.5 * la::dot(D_qro_total, H_ao);
+    reference_energy_ += 0.5 * la::dot(D_qro_a, F_reference_a_);
+    reference_energy_ += 0.5 * la::dot(D_qro_b, F_reference_b_);
 
-    auto qro_orthogonality = linalg::triplet(C_qro, S_ao, C_qro, true, false, false);
-    for (int p = 0; p < nbf; ++p)
-        qro_orthogonality->set(p, p, qro_orthogonality->get(p, p) - 1.0);
-    const double orthogonality_error = std::sqrt(qro_orthogonality->sum_of_squares());
-    const double qro_nalpha = D_qro_a->vector_dot(S_ao);
-    const double qro_nbeta = D_qro_b->vector_dot(S_ao);
+    auto qro_orthogonality = tensor_project(C_qro, S_ao, true, "qro_orthogonality");
+    for (int p = 0; p < nbf; ++p) qro_orthogonality(p, p) -= 1.0;
+    const double orthogonality_error = la::vec_norm(qro_orthogonality);
+    const double qro_nalpha = la::dot(D_qro_a, S_ao);
+    const double qro_nbeta = la::dot(D_qro_b, S_ao);
     if (orthogonality_error > 1.0e-6 || std::fabs(qro_nalpha - nalpha_) > 1.0e-6 ||
         std::fabs(qro_nbeta - nbeta_) > 1.0e-6) {
         throw PSIEXCEPTION("The UHF -> QRO transformation failed its orthonormality or electron-count check.");
@@ -551,83 +547,6 @@ void DLPNO::build_qro_reference() {
         outfile->Printf("    First virtual occupation:   %20.12f\n", qro_noons_->get(nalpha_));
     outfile->Printf("\n    QROs are not converged ROHF orbitals; nonzero occupied-virtual Fock\n");
     outfile->Printf("    elements and their singles contributions are retained.\n\n");
-}
-
-/* Utility function for making C_DGESV calls
- *
- * C_DGESV solves AX=B for X, given symmetric NxN matrix A and NxM matrix B
- * B is expected in fortran layout, which complicates the call when (M > 1)
- * The workaround used here is to switch the layout of B before and after the call
- */
-void DLPNO::C_DGESV_wrapper(SharedMatrix A, SharedMatrix B) {
-    const int N = B->nrow();
-    const int M = B->ncol();
-    if (N == 0 || M == 0) return;
-
-    // create a copy of B in fortran ordering
-    const auto B_fortran = B->transpose();
-
-    // make the C_DGESV call, solving AX=B for X
-    std::vector<int> ipiv(N);
-    C_DGESV(N, M, A->pointer()[0], N, ipiv.data(), B_fortran->pointer()[0], N);
-
-    // copy the fortran-ordered X into the original matrix, reverting to C-ordering
-    for (int n = 0; n < N; n++) {
-        for (int m = 0; m < M; m++) {
-            B->set(n, m, B_fortran->get(m, n));
-        }
-    }
-}
-
-/*
- * In order to use DIIS to accelerate convergence of the MP2 amplitudes,
- * we need to "flatten" the sparse data structure (list of Matrix objects)
- * into a single Vector
- */
-SharedVector DLPNO::flatten_mats(const std::vector<SharedMatrix>& mat_list) {
-    size_t total_size = 0;
-    for (const auto& mat : mat_list) {
-        if (mat->size() > std::numeric_limits<size_t>::max() - total_size) {
-            throw PSIEXCEPTION("DLPNO flattened matrix-list size overflow.");
-        }
-        total_size += mat->size();
-    }
-
-    if (total_size > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        throw PSIEXCEPTION("DLPNO matrix list exceeds the Psi4 Vector dimension limit; "
-                           "use chunked DIIS storage for this data.");
-    }
-
-    auto flat = std::make_shared<Vector>("flattened matrix list", static_cast<int>(total_size));
-    double* flatp = flat->pointer();
-
-    size_t flat_ind = 0;
-    for (const auto& mat : mat_list) {
-        if (mat->size() == 0) continue;
-        ::memcpy(&flatp[flat_ind], mat->pointer()[0], sizeof(double) * mat->size());
-        flat_ind += mat->size();
-    }
-
-    return flat;
-}
-
-/* This function is a complement to flatten_mats(). A flattened Vector is
- * copied into a list of Matrix objects.
- */
-void DLPNO::copy_flat_mats(SharedVector flat, std::vector<SharedMatrix>& mat_list) {
-    size_t total_size = 0;
-    for (const auto& mat : mat_list) total_size += mat->size();
-    if (total_size != static_cast<size_t>(flat->dim())) {
-        throw PSIEXCEPTION("DLPNO flattened matrix layout does not match the amplitude layout.");
-    }
-
-    double* flatp = flat->pointer();
-    size_t flat_ind = 0;
-    for (const auto& mat : mat_list) {
-        if (mat->size() == 0) continue;
-        ::memcpy(mat->pointer()[0], &flatp[flat_ind], sizeof(double) * mat->size());
-        flat_ind += mat->size();
-    }
 }
 
 std::vector<SharedVector> DLPNO::flatten_diis_blocks(
@@ -717,63 +636,67 @@ void DLPNO::copy_diis_blocks(const std::vector<SharedVector>& chunks,
     }
 }
 
-std::vector<SharedVector> DLPNO::flatten_mats_chunked(
-    const std::vector<SharedMatrix>& mat_list, const std::string& label) const {
-    std::vector<std::pair<const double*, size_t>> blocks;
-    blocks.reserve(mat_list.size());
-    for (const auto& mat : mat_list) {
-        blocks.emplace_back(mat->size() == 0 ? nullptr : mat->pointer()[0], mat->size());
+std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNO::canonicalizer_tensor(
+    const einsums::Tensor<double, 2>& C, const einsums::Tensor<double, 2>& F) {
+    namespace cg = einsums::compute_graph;
+    const size_t nmo = C.dim(1);
+    if (nmo == 0) {
+        return {einsums::Tensor<double, 2>("eigenvectors", 0, 0), einsums::Tensor<double, 1>("eigenvalues", 0)};
     }
-    return flatten_diis_blocks(blocks, label);
-}
-
-void DLPNO::copy_flat_mats_chunked(const std::vector<SharedVector>& chunks,
-                                   std::vector<SharedMatrix>& mat_list) const {
-    std::vector<std::pair<double*, size_t>> blocks;
-    blocks.reserve(mat_list.size());
-    for (auto& mat : mat_list) {
-        blocks.emplace_back(mat->size() == 0 ? nullptr : mat->pointer()[0], mat->size());
+    einsums::Tensor<double, 2> F_mo("F_mo", nmo, nmo);
+    {
+        cg::Graph canon_graph("dlpno_canonicalizer");
+        {
+            cg::CaptureGuard guard(canon_graph);
+            auto& FC = canon_graph.scratch<double, 2>("FC", F.dim(0), nmo);
+            cg::einsum("ua <- uv ; va", &FC, F, C);
+            cg::einsum("ab <- ua ; ub", &F_mo, C, FC);
+        }
+        run_dlpno_graph(canon_graph);
     }
-    copy_diis_blocks(chunks, blocks);
+    einsums::Tensor<double, 1> e("eigenvalues", nmo);
+    einsums::Tensor<double, 2> X = tensor_syev_descending(F_mo, e);
+    return {std::move(X), std::move(e)};
 }
 
-/* Args: orthonormal orbitals C (ao x mo) and fock matrix F (ao x ao)
- * Return: transformation matrix X (mo x mo) and energy vector e (mo)
- *
- * CX are canonical orbitals (i.e. F(CX) = e(CX))
- */
-std::pair<SharedMatrix, SharedVector> DLPNO::canonicalizer(SharedMatrix C, SharedMatrix F) {
-    SharedMatrix X = std::make_shared<Matrix>("eigenvectors", C->ncol(), C->ncol());
-    SharedVector e = std::make_shared<Vector>("eigenvalues", C->ncol());
+std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNO::orthocanonicalizer_tensor(
+    const einsums::Tensor<double, 2>& S, const einsums::Tensor<double, 2>& F) {
+    namespace cg = einsums::compute_graph;
+    // PartialCholesky linear-dependency removal uses Psi4's BasisSetOrthogonalization at S_CUT.
+    auto S_mat = tensor_to_matrix(S, "S_orth");
+    BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S_mat, 0.0,
+                                     options_.get_double("S_CUT"), 0);
+    const einsums::Tensor<double, 2> X_chol = matrix_to_tensor(*orthog.basis_to_orthog_basis(), "X_chol");
+    const size_t nmo_final = X_chol.dim(1);
+    if (nmo_final == 0) {
+        return {einsums::Tensor<double, 2>("X_orth", S.dim(0), 0), einsums::Tensor<double, 1>("e_orth", 0)};
+    }
 
-    auto temp = linalg::triplet(C, F, C, true, false, false);
-    temp->diagonalize(X, e, descending);
+    einsums::Tensor<double, 2> F_orth("F_orth", nmo_final, nmo_final);
+    {
+        cg::Graph forth_graph("dlpno_orthocanonicalizer_fock");
+        {
+            cg::CaptureGuard guard(forth_graph);
+            auto& FX = forth_graph.scratch<double, 2>("FX", F.dim(0), nmo_final);
+            cg::einsum("ua <- uv ; va", &FX, F, X_chol);
+            cg::einsum("ab <- ua ; ub", &F_orth, X_chol, FX);
+        }
+        run_dlpno_graph(forth_graph);
+    }
 
-    return std::make_pair(X, e);
-}
+    einsums::Tensor<double, 1> e("e_orth", nmo_final);
+    const einsums::Tensor<double, 2> U = tensor_syev_descending(F_orth, e);
 
-/* Args: overlap matrix S (mo x mo), fock matrix F (mo x mo)
- * Return: transformation matrix X (mo x mo_new) and energy vector e (mo_new)
- *
- * CX are orthonormal orbitals (i.e. S_ao (CX) = CX) and also canonical (i.e. F_ao (CX) = e(CX))
- * linear dependencies are removed with keyword S_CUT, so (mo_new <= mo)
- */
-std::pair<SharedMatrix, SharedVector> DLPNO::orthocanonicalizer(SharedMatrix S, SharedMatrix F) {
-    BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S, 0.0, options_.get_double("S_CUT"),
-                                     0);
-    auto X = orthog.basis_to_orthog_basis();
-
-    int nmo_final = X->ncol();
-
-    auto U = std::make_shared<Matrix>("eigenvectors", nmo_final, nmo_final);
-    auto e = std::make_shared<Vector>("eigenvalues", nmo_final);
-
-    auto F_orth = linalg::triplet(X, F, X, true, false, false);
-    F_orth->diagonalize(U, e, descending);
-
-    X = linalg::doublet(X, U, false, false);
-
-    return std::make_pair(X, e);
+    einsums::Tensor<double, 2> X_final("X_orth", X_chol.dim(0), nmo_final);
+    {
+        cg::Graph rot_graph("dlpno_orthocanonicalizer_rotate");
+        {
+            cg::CaptureGuard guard(rot_graph);
+            cg::einsum("ua <- ub ; ba", &X_final, X_chol, U);
+        }
+        run_dlpno_graph(rot_graph);
+    }
+    return {std::move(X_final), std::move(e)};
 }
 
 void DLPNO::setup_orbitals() {
@@ -814,59 +737,65 @@ void DLPNO::setup_orbitals() {
     }
 
     timer_on("Local MOs");
+    using einsums::Tensor;
+    namespace la = einsums::linear_algebra;
+    const auto S_ao = matrix_to_tensor(*reference_wavefunction_->S(), "S_ao");
+
     if (!brueckner_iter_) {
-        C_lmo_ = C_reference_active_a_->clone();
+        C_lmo_ = matrix_to_tensor(*C_reference_active_a_, "C_lmo");
         F_ao_ = F_reference_a_;
         if (nsomo) {
-            auto C_aocc = C_reference_active_a_;
-            auto C_docc = C_reference_active_b_;
-            SharedMatrix C_somo;
+            const auto C_aocc = matrix_to_tensor(*C_reference_active_a_, "C_aocc");
+            const auto C_docc = matrix_to_tensor(*C_reference_active_b_, "C_docc");
+            Tensor<double, 2> C_somo;
 
             if (nbocc == 0) {
-                C_somo = C_aocc->clone();
+                C_somo = C_aocc;
             } else {
                 // Obtain the SOMO space without relying on the energy ordering
                 // used by Ca_subset("AO", ...), which can interleave irreps:
                 // C_somo' = (1 - C_docc C_docc^T S) C_aocc.
-                auto docc_overlap_aocc = linalg::triplet(
-                    C_docc, reference_wavefunction_->S(), C_aocc, true, false, false);
-                auto C_somo_projected = C_aocc->clone();
-                C_somo_projected->subtract(linalg::doublet(C_docc, docc_overlap_aocc));
+                const auto docc_overlap_aocc = tensor_overlap(C_docc, S_ao, C_aocc, "docc_overlap_aocc");
+                Tensor<double, 2> C_somo_projected(C_aocc);
+                la::axpy(-1.0, tensor_gemm<false, false>(C_docc, docc_overlap_aocc), &C_somo_projected);
 
-                auto S_somo = linalg::triplet(C_somo_projected, reference_wavefunction_->S(),
-                                              C_somo_projected, true, false, false);
-                auto U_somo = std::make_shared<Matrix>("SOMO subspace eigenvectors", naocc, naocc);
-                auto s_somo = std::make_shared<Vector>("SOMO subspace eigenvalues", naocc);
-                S_somo->diagonalize(U_somo, s_somo, descending);
+                const auto S_somo = tensor_project(C_somo_projected, S_ao, true, "S_somo");
+                Tensor<double, 1> s_somo("SOMO subspace eigenvalues", naocc);
+                const auto U_somo = tensor_syev_descending(S_somo, s_somo);
 
-                auto X_somo = std::make_shared<Matrix>("SOMO orthogonalizer", naocc, nsomo);
+                Tensor<double, 2> X_somo("SOMO orthogonalizer", naocc, nsomo);
                 for (int u = 0; u < nsomo; ++u) {
-                    const double eigenvalue = s_somo->get(u);
+                    const double eigenvalue = s_somo(u);
                     if (eigenvalue <= options_.get_double("S_CUT")) {
                         throw PSIEXCEPTION("Unable to separate the active ROHF DOCC and SOMO subspaces");
                     }
+                    const double inv_sqrt = 1.0 / std::sqrt(eigenvalue);
                     for (int p = 0; p < naocc; ++p) {
-                        X_somo->set(p, u, U_somo->get(p, u) / std::sqrt(eigenvalue));
+                        X_somo(p, u) = U_somo(p, u) * inv_sqrt;
                     }
                 }
-                C_somo = linalg::doublet(C_somo_projected, X_somo);
+                C_somo = tensor_gemm<false, false>(C_somo_projected, X_somo, "C_somo");
             }
 
-            C_lmo_ = linalg::horzcat({C_docc, C_somo});
+            C_lmo_ = tensor_horzcat(C_docc, C_somo, "C_lmo");
         }
     }
-    auto complete_active = C_lmo_->clone();
+    const Tensor<double, 2> complete_active(C_lmo_);
+    const auto C_core_t = matrix_to_tensor(*C_reference_core_, "C_core");
     std::vector<int> do_indices(nbocc), so_indices(nsomo);
     std::iota(do_indices.begin(), do_indices.end(), 0);
     std::iota(so_indices.begin(), so_indices.end(), nbocc);
     brueckner_localization_frame_discontinuous_ = false;
-    std::array<SharedMatrix, 2> C_occ;
+    std::array<Tensor<double, 2>, 2> C_occ;
     for (int s = 0; s < (nsomo ? 2 : 1); ++s) {
         const auto& indices = s == 0 ? do_indices : so_indices;
-        SharedMatrix& L = C_occ[s];
-        L = submatrix_cols(*complete_active, indices);
-        if (L->ncol() <= 1) continue;
-        SharedMatrix previous = C_lmo_previous_ ? submatrix_cols(*C_lmo_previous_, indices) : nullptr;
+        Tensor<double, 2>& L = C_occ[s];
+        L = subtensor_cols(complete_active, indices);
+        const int nloc = static_cast<int>(L.dim(1));
+        if (nloc <= 1) continue;
+        const bool has_previous = C_lmo_previous_.size() > 0;
+        Tensor<double, 2> previous;
+        if (has_previous) previous = subtensor_cols(C_lmo_previous_, indices);
         // Localize active occupied orbitals.  A Brueckner rotation changes the
         // occupied subspace between macroiterations, so the previous localizer U
         // cannot be reused verbatim: it is expressed in the old unlocalized
@@ -877,74 +806,73 @@ void DLPNO::setup_orbitals() {
         // and start the localizer from C_occ(k) U_guess.  All localizers below
         // initialize their internal U to the identity, making this exactly
         // equivalent to a warm start in the transported occupied frame.
-        auto C_localizer_input = L->clone();
+        Tensor<double, 2> C_localizer_input_t(L);
         double transport_sigma_min = 1.0;
-        const bool transport_previous_frame = brueckner_iter_ && L->ncol() > 0 && previous &&
-                                              previous->ncol() == L->ncol();
+        const bool transport_previous_frame = brueckner_iter_ && nloc > 0 && has_previous &&
+                                              static_cast<int>(previous.dim(1)) == nloc;
         if (transport_previous_frame) {
-            auto frame_overlap =
-                linalg::triplet(L, reference_wavefunction_->S(), previous, true, false, false);
-            SharedMatrix X;
-            SharedVector sigma;
-            SharedMatrix Yt;
-            std::tie(X, sigma, Yt) = frame_overlap->svd_temps();
-            frame_overlap->svd(X, sigma, Yt);
-            auto U_guess = linalg::doublet(X, Yt);
-            C_localizer_input = linalg::doublet(L, U_guess);
+            const auto frame_overlap = tensor_overlap(L, S_ao, previous, "frame_overlap");
+            auto [X_opt, sigma, Yt_opt] = la::svd(frame_overlap);
+            const auto& X_svd = X_opt.value();
+            const auto& Yt_svd = Yt_opt.value();
+            Tensor<double, 2> X_rm("X_rm", nloc, nloc);
+            Tensor<double, 2> Yt_rm("Yt_rm", nloc, nloc);
+            for (int r = 0; r < nloc; ++r) {
+                for (int c = 0; c < nloc; ++c) {
+                    X_rm(r, c) = X_svd(r, c);
+                    Yt_rm(r, c) = Yt_svd(r, c);
+                }
+            }
+            const auto U_guess = tensor_gemm<false, false>(X_rm, Yt_rm, "U_guess");
+            C_localizer_input_t = tensor_gemm<false, false>(L, U_guess, "C_localizer_input");
 
             transport_sigma_min = std::numeric_limits<double>::infinity();
-            for (int i = 0; i < L->ncol(); ++i) {
-                transport_sigma_min = std::min(transport_sigma_min, sigma->get(i));
+            for (int i = 0; i < nloc; ++i) {
+                transport_sigma_min = std::min(transport_sigma_min, sigma(i));
             }
         }
+        auto C_localizer_input = tensor_to_matrix(C_localizer_input_t, "C_localizer_input");
 
         // Choose algorithm based on user settings
         if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "BOYS") {
             BoysLocalizer localizer = BoysLocalizer(basisset_, C_localizer_input);
             localizer.configure(options_);
             localizer.localize();
-            L = localizer.L();
+            L = matrix_to_tensor(*localizer.L(), "L");
         } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "PIPEK_MEZEY") {
             PMLocalizer localizer = PMLocalizer(basisset_, C_localizer_input);
             localizer.configure(options_);
             localizer.localize();
-            L = localizer.L();
+            L = matrix_to_tensor(*localizer.L(), "L");
         } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "PIPEK_MEZEY_MBIS") {
             // MBIS is fitted to the current determinant density, not the stale SCF
             // density stored on the reference wavefunction.  Include frozen core
             // orbitals in that density even though only active occupied orbitals
             // participate in the PM rotation.
-            auto mbis_density = linalg::doublet(complete_active, complete_active, false, true);
+            auto mbis_density = tensor_gemm<false, true>(complete_active, complete_active, "mbis_density");
             if (nsomo) {
-                auto C_docc = submatrix_cols(*complete_active, do_indices);
-                mbis_density->add(linalg::doublet(C_docc, C_docc, false, true));
-                mbis_density->scale(0.5);
+                const auto C_docc = subtensor_cols(complete_active, do_indices);
+                la::axpy(1.0, tensor_gemm<false, true>(C_docc, C_docc), &mbis_density);
+                la::scale(0.5, &mbis_density);
             }
-            const auto& C_core = C_reference_core_;
-            if (C_core->ncol() > 0) mbis_density->add(linalg::doublet(C_core, C_core, false, true));
+            if (C_core_t.dim(1) > 0) la::axpy(1.0, tensor_gemm<false, true>(C_core_t, C_core_t), &mbis_density);
 
             PopulationAnalysisCalc mbis(reference_wavefunction_);
-            mbis.set_Da_ao(mbis_density);
+            mbis.set_Da_ao(tensor_to_matrix(mbis_density, "mbis_density"));
             auto populations = mbis.compute_mbis_orbital_populations(C_localizer_input, print_ > 1);
             PMLocalizer localizer = PMLocalizer(basisset_, C_localizer_input, populations, "MBIS");
             localizer.configure(options_);
             localizer.localize();
-            L = localizer.L();
+            L = matrix_to_tensor(*localizer.L(), "L");
         } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "IBO") {
             // Only active occupied orbitals are localized in DLPNO, but Knizia's
             // IAO projector must represent the complete determinant.  Append the
             // unchanged frozen core to the current (possibly Brueckner-rotated)
             // active occupied space without admitting core/valence rotations to
             // the fourth-power IBO optimization.
-            const auto& C_core = C_reference_core_;
-            const int nfrozen = C_core->ncol();
-            auto C_occupied_reference = std::make_shared<Matrix>(
-                "Complete occupied reference for IAO construction", nbf, nfrozen + complete_active->ncol());
-            for (int mu = 0; mu < nbf; ++mu) {
-                for (int i = 0; i < nfrozen; ++i) (*C_occupied_reference)(mu, i) = (*C_core)(mu, i);
-                for (int i = 0; i < complete_active->ncol(); ++i)
-                    (*C_occupied_reference)(mu, nfrozen + i) = (*complete_active)(mu, i);
-            }
+            auto C_occupied_reference = tensor_to_matrix(
+                tensor_horzcat(C_core_t, complete_active, "Complete occupied reference for IAO construction"),
+                "Complete occupied reference for IAO construction");
 
             IBOLocalizer localizer(basisset_, get_basisset("MINAO"), C_localizer_input, C_occupied_reference);
             localizer.configure(options_);
@@ -952,7 +880,7 @@ void DLPNO::setup_orbitals() {
             localizer.set_condition(options_.get_double("LOCAL_IBO_CONDITION"));
             localizer.set_power(options_.get_int("LOCAL_IBO_POWER"));
             localizer.localize();
-            L = localizer.L();
+            L = matrix_to_tensor(*localizer.L(), "L");
         } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "ER") {
             // The LS-THC AO collocation and coupling factors are invariant under
             // occupied-orbital rotations.  Their construction (grid pruning and
@@ -975,7 +903,7 @@ void DLPNO::setup_orbitals() {
             ERLocalizer localizer(basisset_, C_localizer_input, er_thc_x_ao_, er_thc_Z_);
             localizer.configure(options_);
             localizer.localize();
-            L = localizer.L();
+            L = matrix_to_tensor(*localizer.L(), "L");
         } else {
             throw PSIEXCEPTION("Invalid option for DLPNO_LOCAL_ORBITALS");
         }
@@ -986,28 +914,26 @@ void DLPNO::setup_orbitals() {
             // maximum-overlap assignment so that LMO-indexed domains and local
             // amplitudes retain the same identities from one macroiteration to
             // the next.
-            auto localized_overlap = linalg::triplet(previous, reference_wavefunction_->S(), L, true,
-                                                     false, false);
+            const auto localized_overlap = tensor_overlap(previous, S_ao, L, "localized_overlap");
             const auto assignment = maximum_overlap_assignment(localized_overlap);
-            auto Laligned =
-                std::make_shared<Matrix>("Frame-aligned localized occupied orbitals", L->nrow(), L->ncol());
+            Tensor<double, 2> Laligned("Frame-aligned localized occupied orbitals", L.dim(0), L.dim(1));
             double matched_overlap_min = 1.0;
             double matched_overlap_mean = 0.0;
             bool permutation_changed = false;
-            for (int i = 0; i < L->ncol(); ++i) {
+            for (int i = 0; i < nloc; ++i) {
                 const int j = assignment[i];
-                const double signed_overlap = (*localized_overlap)(i, j);
+                const double signed_overlap = localized_overlap(i, j);
                 const double phase = signed_overlap < 0.0 ? -1.0 : 1.0;
                 const double abs_overlap = std::fabs(signed_overlap);
                 matched_overlap_min = std::min(matched_overlap_min, abs_overlap);
                 matched_overlap_mean += abs_overlap;
                 permutation_changed = permutation_changed || i != j;
-                for (int mu = 0; mu < L->nrow(); ++mu) {
-                    (*Laligned)(mu, i) = phase * (*L)(mu, j);
+                for (int mu = 0; mu < nbf; ++mu) {
+                    Laligned(mu, i) = phase * L(mu, j);
                 }
             }
-            matched_overlap_mean /= L->ncol();
-            L = Laligned;
+            matched_overlap_mean /= nloc;
+            L = std::move(Laligned);
 
             outfile->Printf(
                 "    Brueckner LMO frame transport: min singular value = %9.6f, "
@@ -1032,36 +958,38 @@ void DLPNO::setup_orbitals() {
         // The accepted, label- and phase-aligned LMOs define the continuation
         // target for the next Brueckner macroiteration.
     }
-    C_lmo_ = nsomo ? linalg::horzcat({C_occ[0], C_occ[1]}) : C_occ[0];
-    C_lmo_previous_ = C_lmo_->clone();
+    C_lmo_ = nsomo ? tensor_horzcat(C_occ[0], C_occ[1], "C_lmo") : std::move(C_occ[0]);
+    if (C_lmo_.size() > 0) C_lmo_previous_ = C_lmo_;
 
     timer_off("Local MOs");
 
-    F_lmo_ = linalg::triplet(C_lmo_, F_ao_, C_lmo_, true, false, false);
-    F_lmo_a_ = linalg::triplet(C_lmo_, F_reference_a_, C_lmo_, true, false, false);
-    F_lmo_b_ = linalg::triplet(C_lmo_, F_reference_b_, C_lmo_, true, false, false);
+    F_lmo_ = tensor_project(C_lmo_, F_ao_, true, "F_lmo");
+    F_lmo_a_ = tensor_project(C_lmo_, F_reference_a_, true, "F_lmo_a");
+    F_lmo_b_ = tensor_project(C_lmo_, F_reference_b_, true, "F_lmo_b");
 
     timer_on("Projected AOs");
 
     // Form projected atomic orbitals by removing occupied space from the basis
-    C_pao_ = std::make_shared<Matrix>("Projected Atomic Orbitals", nbf, nbf);
-    C_pao_->identity();
-    C_pao_->subtract(linalg::triplet(C_lmo_, C_lmo_, reference_wavefunction_->S(), false, true, false));
-    if (ncore_ == 0) {
-        const auto& C_core = C_reference_core_;
-        C_pao_->subtract(linalg::triplet(C_core, C_core, reference_wavefunction_->S(), false, true, false));
+    C_pao_ = Tensor<double, 2>("Projected Atomic Orbitals", nbf, nbf);
+    C_pao_.zero();
+    for (int mu = 0; mu < nbf; ++mu) C_pao_(mu, mu) = 1.0;
+    const auto D_lmo_S = tensor_gemm<false, false>(tensor_gemm<false, true>(C_lmo_, C_lmo_), S_ao);
+    la::axpy(-1.0, D_lmo_S, &C_pao_);
+    if (ncore_ == 0 && C_core_t.dim(1) > 0) {
+        const auto D_core_S = tensor_gemm<false, false>(tensor_gemm<false, true>(C_core_t, C_core_t), S_ao);
+        la::axpy(-1.0, D_core_S, &C_pao_);
     }
-    S_pao_ = linalg::triplet(C_pao_, reference_wavefunction_->S(), C_pao_, true, false, false);
+    S_pao_ = tensor_project(C_pao_, S_ao, true, "S_pao");
 
     // normalize PAOs
-    for (size_t i = 0; i < C_pao_->ncol(); ++i) {
-        const double norm2 = S_pao_->get(i, i);
-        if (norm2 > 1.0e-20) C_pao_->scale_column(0, i, 1.0 / std::sqrt(norm2));
-        else C_pao_->scale_column(0, i, 0.0);
+    for (int i = 0; i < nbf; ++i) {
+        const double norm2 = S_pao_(i, i);
+        const double scale = (norm2 > 1.0e-20) ? (1.0 / std::sqrt(norm2)) : 0.0;
+        for (int mu = 0; mu < nbf; ++mu) C_pao_(mu, i) *= scale;
     }
-    S_pao_ = linalg::triplet(C_pao_, reference_wavefunction_->S(), C_pao_, true, false, false);
-    F_pao_ = linalg::triplet(C_pao_, F_ao_, C_pao_, true, false, false);
-    F_lmo_pao_ = linalg::triplet(C_lmo_, F_ao_, C_pao_, true, false, false);
+    S_pao_ = tensor_project(C_pao_, S_ao, true, "S_pao");
+    F_pao_ = tensor_project(C_pao_, F_ao_, true, "F_pao");
+    F_lmo_pao_ = tensor_overlap(C_lmo_, F_ao_, C_pao_, "F_lmo_pao");
 
     timer_off("Projected AOs");
 
@@ -1094,8 +1022,10 @@ void DLPNO::setup_orbitals() {
 }
 
 void DLPNO::brueckner_rotation(const SharedMatrix &C_brueckner_ref, const SharedMatrix &kappa_total) {
+    using einsums::Tensor;
+    namespace la = einsums::linear_algebra;
+
     const int naocc = nalpha_ - nfrzc();
-    const int nbf = basisset_->nbf();
 
     // kappa_total is an absolute, anti-Hermitian orbital coordinate measured
     // from the macroiteration-zero active occupied/virtual frame.  Always
@@ -1105,27 +1035,24 @@ void DLPNO::brueckner_rotation(const SharedMatrix &C_brueckner_ref, const Shared
     // kappa_ia = +t_i^a and kappa_ai = -t_i^a used by this module.
     SharedMatrix U = kappa_total->clone();
     U->expm(4, true);
-    SharedMatrix C_brueckner = linalg::doublet(C_brueckner_ref, U, false, true);
+    const auto C_brueckner_t =
+        tensor_gemm<false, true>(matrix_to_tensor(*C_brueckner_ref, "C_brueckner_ref"), matrix_to_tensor(*U, "U"),
+                                 "C_brueckner");
 
-    C_lmo_ = std::make_shared<Matrix>("Unlocalized Brueckner occupied orbitals", nbf, naocc);
-#pragma omp parallel for
-    for (int mu = 0; mu < nbf; ++mu) {
-        for (int i = 0; i < naocc; ++i) {
-            (*C_lmo_)(mu, i) = (*C_brueckner)(mu, i);
-        }
-    }
+    C_lmo_ = tensor_col_block(C_brueckner_t, 0, naocc, "Unlocalized Brueckner occupied orbitals");
 
     // The same spatial orbitals define both spins. Rebuild J[Da+Db], Ka and
     // Kb independently; the RHF limit then reduces to H + 2J - K.
     timer_on("Rebuilding Fock matrix");
     const int nbocc = nbeta_ - nfrzc();
-    const auto& C_core = C_reference_core_;
-    std::vector<int> docc(nbocc);
-    std::iota(docc.begin(), docc.end(), 0);
-    C_reference_active_a_ = C_lmo_->clone();
-    C_reference_active_b_ = submatrix_cols(*C_lmo_, docc);
-    C_reference_occ_ = linalg::horzcat({C_core, C_reference_active_a_});
-    SharedMatrix C_occ_b = linalg::horzcat({C_core, C_reference_active_b_});
+    const auto C_core_t = matrix_to_tensor(*C_reference_core_, "C_core");
+    const auto C_active_b_t = tensor_col_block(C_lmo_, 0, nbocc, "C_active_b");
+    const auto C_occ_a_t = tensor_horzcat(C_core_t, C_lmo_, "C_occ_a");
+    const auto C_occ_b_t = tensor_horzcat(C_core_t, C_active_b_t, "C_occ_b");
+    C_reference_active_a_ = tensor_to_matrix(C_lmo_, "C_reference_active_a");
+    C_reference_active_b_ = tensor_to_matrix(C_active_b_t, "C_reference_active_b");
+    C_reference_occ_ = tensor_to_matrix(C_occ_a_t, "C_reference_occ");
+    SharedMatrix C_occ_b = tensor_to_matrix(C_occ_b_t, "C_occ_b");
     auto& C_left = jk_->C_left();
     auto& C_right = jk_->C_right();
     C_left.clear();
@@ -1134,67 +1061,72 @@ void DLPNO::brueckner_rotation(const SharedMatrix &C_brueckner_ref, const Shared
     C_left.push_back(C_occ_b);
     jk_->compute();
 
-    SharedMatrix J_total = jk_->J()[0]->clone();
-    J_total->add(jk_->J()[1]);
-    F_reference_a_ = H_->clone();
-    F_reference_a_->add(J_total);
-    F_reference_a_->subtract(jk_->K()[0]);
-    F_reference_b_ = H_->clone();
-    F_reference_b_->add(J_total);
-    F_reference_b_->subtract(jk_->K()[1]);
+    const auto H_ao = matrix_to_tensor(*H_, "H_ao");
+    auto J_total = matrix_to_tensor(*jk_->J()[0], "J_total");
+    la::axpy(1.0, matrix_to_tensor(*jk_->J()[1], "J_b"), &J_total);
+    F_reference_a_ = H_ao;
+    la::axpy(1.0, J_total, &F_reference_a_);
+    la::axpy(-1.0, matrix_to_tensor(*jk_->K()[0], "K_a"), &F_reference_a_);
+    F_reference_b_ = H_ao;
+    la::axpy(1.0, J_total, &F_reference_b_);
+    la::axpy(-1.0, matrix_to_tensor(*jk_->K()[1], "K_b"), &F_reference_b_);
     F_ao_ = F_reference_a_;
-    SharedMatrix D_a = linalg::doublet(C_reference_occ_, C_reference_occ_, false, true);
-    SharedMatrix D_b = linalg::doublet(C_occ_b, C_occ_b, false, true);
+
+    const auto D_a = tensor_gemm<false, true>(C_occ_a_t, C_occ_a_t, "D_a");
+    const auto D_b = tensor_gemm<false, true>(C_occ_b_t, C_occ_b_t, "D_b");
     // E_ref = (1/2) sum_sigma Tr[D_sigma (H + F_sigma)] + E_nuc
-    SharedMatrix H_plus_F_a = H_->clone();
-    H_plus_F_a->add(F_reference_a_);
-    SharedMatrix H_plus_F_b = H_->clone();
-    H_plus_F_b->add(F_reference_b_);
-    reference_energy_ = 0.5 * (H_plus_F_a->vector_dot(D_a) + H_plus_F_b->vector_dot(D_b)) +
+    Tensor<double, 2> H_plus_F_a(H_ao);
+    la::axpy(1.0, F_reference_a_, &H_plus_F_a);
+    Tensor<double, 2> H_plus_F_b(H_ao);
+    la::axpy(1.0, F_reference_b_, &H_plus_F_b);
+    reference_energy_ = 0.5 * (la::dot(H_plus_F_a, D_a) + la::dot(H_plus_F_b, D_b)) +
         molecule_->nuclear_repulsion_energy(reference_wavefunction_->get_dipole_field_strength());
     set_scalar_variable("CURRENT REFERENCE ENERGY", reference_energy_);
     set_scalar_variable("BRUECKNER REFERENCE ENERGY", reference_energy_);
     // Preserve the input wavefunction and SCF TOTAL ENERGY for provenance.
-    Ca_ = linalg::horzcat({C_core, C_brueckner});
+    Ca_ = tensor_to_matrix(tensor_horzcat(C_core_t, C_brueckner_t, "Ca_brueckner"), "Ca");
     Cb_ = Ca_->clone();
-    Fa_ = F_reference_a_;
-    Fb_ = F_reference_b_;
-    Da_ = D_a;
-    Db_ = D_b;
+    Fa_ = tensor_to_matrix(F_reference_a_, "Fa");
+    Fb_ = tensor_to_matrix(F_reference_b_, "Fb");
+    Da_ = tensor_to_matrix(D_a, "Da");
+    Db_ = tensor_to_matrix(D_b, "Db");
     outfile->Printf("\n  Updated Brueckner determinant energy: %16.12f\n", reference_energy_);
     timer_off("Rebuilding Fock matrix");
 }
 
 void DLPNO::lmo_canonicalize() {
+    using einsums::Tensor;
+    namespace la = einsums::linear_algebra;
+
     // Never mix different ROHF occupation classes during canonicalization.
     const int nbocc = nbeta_ - nfrzc(), naocc = nalpha_ - nfrzc();
-    auto F_average = F_reference_a_->clone();
-    F_average->add(F_reference_b_);
-    F_average->scale(0.5);
-    std::array<SharedMatrix, 2> C_occ;
+    const auto S_ao = matrix_to_tensor(*reference_wavefunction_->S(), "S_ao");
+    Tensor<double, 2> F_average(F_reference_a_);
+    la::axpy(1.0, F_reference_b_, &F_average);
+    la::scale(0.5, &F_average);
+    std::array<Tensor<double, 2>, 2> C_occ;
     for (int s = 0; s < 2; ++s) {
         const int first = s == 0 ? 0 : nbocc;
         const int count = s == 0 ? nbocc : naocc - nbocc;
         const auto& F = s == 0 ? F_reference_b_ : F_average;
-        std::vector<int> indices(count);
-        std::iota(indices.begin(), indices.end(), first);
         auto& C = C_occ[s];
-        C = submatrix_cols(*C_lmo_, indices);
+        C = tensor_col_block(C_lmo_, static_cast<size_t>(first), static_cast<size_t>(count), "C_occ_s");
         if (count <= 1) continue;
-        auto F_block = linalg::triplet(C, F, C, true, false, false);
-        auto S_block = linalg::triplet(C, reference_wavefunction_->S(), C, true, false, false);
-        SharedMatrix X;
-        SharedVector e;
-        std::tie(X, e) = orthocanonicalizer(S_block, F_block);
-        C = linalg::doublet(C, X);
+        const auto F_block = tensor_project(C, F, true, "F_block");
+        const auto S_block = tensor_project(C, S_ao, true, "S_block");
+        auto [X, e] = orthocanonicalizer_tensor(S_block, F_block);
+        C = tensor_gemm<false, false>(C, X, "C_occ_canon");
     }
-    C_lmo_ = linalg::horzcat({C_occ[0], C_occ[1]});
+    C_lmo_ = tensor_horzcat(C_occ[0], C_occ[1], "C_lmo");
 }
 
 void DLPNO::compute_overlap_ints() {
+    using einsums::Tensor;
+    namespace la = einsums::linear_algebra;
+
     const int nbf = basisset_->nbf();
     const int naocc = nalpha_ - nfrzc();
-    const int npao = C_pao_->ncol();  // same as nbf
+    const int npao = static_cast<int>(C_pao_.dim(1));  // same as nbf
 
     timer_on("Construct Grid");
     // Create a grid for the DOI integrals
@@ -1226,14 +1158,17 @@ void DLPNO::compute_overlap_ints() {
     nthread = omp_get_max_threads();
 #endif
     std::vector<std::shared_ptr<BasisFunctions>> point_funcs(nthread);
-    std::vector<Matrix> DOI_ij_temps(nthread);
-    std::vector<Matrix> DOI_iu_temps(nthread);
-    std::vector<Matrix> DOI_uv_temps(nthread);
+    std::vector<Tensor<double, 2>> DOI_ij_temps(nthread);
+    std::vector<Tensor<double, 2>> DOI_iu_temps(nthread);
+    std::vector<Tensor<double, 2>> DOI_uv_temps(nthread);
     for (size_t thread = 0; thread < nthread; thread++) {
         point_funcs[thread] = std::make_shared<BasisFunctions>(basisset_, grid.max_points(), nbf);
-        DOI_ij_temps[thread] = Matrix("(i,j) Differential Overlap Integrals", naocc, naocc);
-        DOI_iu_temps[thread] = Matrix("(i,u) Differential Overlap Integrals", naocc, nbf);
-        DOI_uv_temps[thread] = Matrix("(u,v) Differential Overlap Integrals", nbf, nbf);
+        DOI_ij_temps[thread] = Tensor<double, 2>("(i,j) Differential Overlap Integrals", naocc, naocc);
+        DOI_iu_temps[thread] = Tensor<double, 2>("(i,u) Differential Overlap Integrals", naocc, nbf);
+        DOI_uv_temps[thread] = Tensor<double, 2>("(u,v) Differential Overlap Integrals", nbf, nbf);
+        DOI_ij_temps[thread].zero();
+        DOI_iu_temps[thread].zero();
+        DOI_uv_temps[thread].zero();
     }
 
     timer_on("Integration");
@@ -1245,77 +1180,84 @@ void DLPNO::compute_overlap_ints() {
 #endif
 
         std::shared_ptr<BlockOPoints> block = grid.blocks()[Q];
-        int nbf_block = block->local_nbf();
-        int npoints_block = block->npoints();
+        const size_t nbf_block = static_cast<size_t>(block->local_nbf());
+        const size_t npoints_block = static_cast<size_t>(block->npoints());
+        if (nbf_block == 0 || npoints_block == 0) continue;
 
         // compute values of each basis function at each point in this block
         point_funcs[thread]->compute_functions(block);
 
         // the values we just computed (max_points x max_functions)
         auto point_values = point_funcs[thread]->basis_values()["PHI"];
+        const double* const* pv_ptr = point_values->pointer();
 
-        std::vector<int> bf_map = block->functions_local_to_global();
+        const std::vector<int>& bf_map = block->functions_local_to_global();
 
         // resize point_values buffer to size of this block
-        auto point_values_trim =
-            std::make_shared<Matrix>("DFTGrid PHI Buffer", npoints_block, nbf_block);  // points x bf_block
+        Tensor<double, 2> point_values_trim("DFTGrid PHI Buffer", npoints_block, nbf_block);
         for (size_t p = 0; p < npoints_block; p++) {
-            for (size_t k = 0; k < nbf_block; k++) {
-                point_values_trim->set(p, k, point_values->get(p, k));
-            }
+            ::memcpy(&point_values_trim(p, 0), pv_ptr[p], nbf_block * sizeof(double));
         }
 
-        auto C_lmo_slice = submatrix_rows(*C_lmo_, bf_map);  // bf_block x naocc
-        auto C_pao_slice = submatrix_rows(*C_pao_, bf_map);  // bf_block x npao
+        const auto C_lmo_slice = subtensor_rows(C_lmo_, bf_map);  // bf_block x naocc
+        const auto C_pao_slice = subtensor_rows(C_pao_, bf_map);  // bf_block x npao
 
         // value of mo at each point squared
-        C_lmo_slice = linalg::doublet(point_values_trim, C_lmo_slice, false, false);  // points x naocc
-        C_pao_slice = linalg::doublet(point_values_trim, C_pao_slice, false, false);  // points x npao
+        auto phi_lmo = tensor_gemm<false, false>(point_values_trim, C_lmo_slice, "phi_lmo");  // points x naocc
+        auto phi_pao = tensor_gemm<false, false>(point_values_trim, C_pao_slice, "phi_pao");  // points x npao
 
+        Tensor<double, 2> phi_lmo_w("phi_lmo_w", npoints_block, naocc);
+        Tensor<double, 2> phi_pao_w("phi_pao_w", npoints_block, npao);
+        const double* w = block->w();
         for (size_t p = 0; p < npoints_block; p++) {
-            for (size_t i = 0; i < naocc; ++i) {
-                C_lmo_slice->set(p, i, pow(C_lmo_slice->get(p, i), 2));
+            const double wp = w[p];
+            for (int i = 0; i < naocc; ++i) {
+                const double val2 = phi_lmo(p, i) * phi_lmo(p, i);
+                phi_lmo(p, i) = val2;
+                phi_lmo_w(p, i) = wp * val2;
             }
-            for (size_t u = 0; u < npao; ++u) {
-                C_pao_slice->set(p, u, pow(C_pao_slice->get(p, u), 2));
+            for (int u = 0; u < npao; ++u) {
+                const double val2 = phi_pao(p, u) * phi_pao(p, u);
+                phi_pao(p, u) = val2;
+                phi_pao_w(p, u) = wp * val2;
             }
         }
 
-        auto C_lmo_slice_w = std::make_shared<Matrix>(C_lmo_slice);  // points x naocc
-        for (size_t p = 0; p < npoints_block; p++) {
-            C_lmo_slice_w->scale_row(0, p, block->w()[p]);
+        if (naocc > 0) {
+            la::gemm<true, false>(1.0, phi_lmo_w, phi_lmo, 1.0, &DOI_ij_temps[thread]);  // naocc x naocc
+            la::gemm<true, false>(1.0, phi_lmo_w, phi_pao, 1.0, &DOI_iu_temps[thread]);  // naocc x npao
         }
-
-        auto C_pao_slice_w = std::make_shared<Matrix>(C_pao_slice);  // points x npao
-        for (size_t p = 0; p < npoints_block; p++) {
-            C_pao_slice_w->scale_row(0, p, block->w()[p]);
+        if (npao > 0) {
+            la::gemm<true, false>(1.0, phi_pao_w, phi_pao, 1.0, &DOI_uv_temps[thread]);  // npao x npao
         }
-
-        DOI_ij_temps[thread].add(linalg::doublet(C_lmo_slice_w, C_lmo_slice, true, false));  // naocc x naocc
-        DOI_iu_temps[thread].add(linalg::doublet(C_lmo_slice_w, C_pao_slice, true, false));  // naocc x npao
-        DOI_uv_temps[thread].add(linalg::doublet(C_pao_slice_w, C_pao_slice, true, false));  // npao x npao
     }
     timer_off("Integration");
 
-    DOI_ij_ = std::make_shared<Matrix>("(i,j) Differential Overlap Integrals", naocc, naocc);
-    DOI_iu_ = std::make_shared<Matrix>("(i,u) Differential Overlap Integrals", naocc, nbf);
-    DOI_uv_ = std::make_shared<Matrix>("(u,v) Differential Overlap Integrals", nbf, nbf);
+    DOI_ij_ = Tensor<double, 2>("(i,j) Differential Overlap Integrals", naocc, naocc);
+    DOI_iu_ = Tensor<double, 2>("(i,u) Differential Overlap Integrals", naocc, nbf);
+    DOI_uv_ = Tensor<double, 2>("(u,v) Differential Overlap Integrals", nbf, nbf);
+    DOI_ij_.zero();
+    DOI_iu_.zero();
+    DOI_uv_.zero();
 
     for (size_t thread = 0; thread < nthread; thread++) {
-        DOI_ij_->add(DOI_ij_temps[thread]);
-        DOI_iu_->add(DOI_iu_temps[thread]);
-        DOI_uv_->add(DOI_uv_temps[thread]);
+        la::axpy(1.0, DOI_ij_temps[thread], &DOI_ij_);
+        la::axpy(1.0, DOI_iu_temps[thread], &DOI_iu_);
+        la::axpy(1.0, DOI_uv_temps[thread], &DOI_uv_);
     }
 
-    DOI_ij_->sqrt_this();
-    DOI_iu_->sqrt_this();
-    DOI_uv_->sqrt_this();
+    for (size_t idx = 0; idx < DOI_ij_.size(); ++idx) DOI_ij_.data()[idx] = std::sqrt(DOI_ij_.data()[idx]);
+    for (size_t idx = 0; idx < DOI_iu_.size(); ++idx) DOI_iu_.data()[idx] = std::sqrt(DOI_iu_.data()[idx]);
+    for (size_t idx = 0; idx < DOI_uv_.size(); ++idx) DOI_uv_.data()[idx] = std::sqrt(DOI_uv_.data()[idx]);
 }
 
 void DLPNO::compute_dipole_ints() {
+    using einsums::Tensor;
+    namespace la = einsums::linear_algebra;
+
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
-    const int nbf = C_lmo_->nrow();
+    const int nbf = static_cast<int>(C_lmo_.dim(0));
     const bool open_shell = naocc != nbocc;
 
     // The dipole estimate is well-defined only for pairs of doubly occupied
@@ -1329,106 +1271,112 @@ void DLPNO::compute_dipole_ints() {
     // determinant this is exactly (F_alpha + F_beta) / 2, giving J - K / 2
     // for each SOMO.  Keep the original matrices in the RHF path so its
     // arithmetic remains unchanged.
-    auto F_lmo_dipole = F_lmo_;
-    auto F_pao_dipole = F_pao_;
+    Tensor<double, 2> F_lmo_rohf, F_pao_rohf;
+    const Tensor<double, 2>* F_lmo_dipole = &F_lmo_;
+    const Tensor<double, 2>* F_pao_dipole = &F_pao_;
     if (open_shell) {
-        auto F_rohf = F_reference_a_->clone();
-        F_rohf->add(F_reference_b_);
-        F_rohf->scale(0.5);
-        F_lmo_dipole = linalg::triplet(C_lmo_, F_rohf, C_lmo_, true, false, false);
-        F_pao_dipole = linalg::triplet(C_pao_, F_rohf, C_pao_, true, false, false);
+        Tensor<double, 2> F_rohf(F_reference_a_);
+        la::axpy(1.0, F_reference_b_, &F_rohf);
+        la::scale(0.5, &F_rohf);
+        F_lmo_rohf = tensor_project(C_lmo_, F_rohf, true, "F_lmo_rohf");
+        F_pao_rohf = tensor_project(C_pao_, F_rohf, true, "F_pao_rohf");
+        F_lmo_dipole = &F_lmo_rohf;
+        F_pao_dipole = &F_pao_rohf;
     }
 
     const auto ao_dipole = MintsHelper(basisset_, options_).ao_dipole();
+    const auto dipx_ao = matrix_to_tensor(*ao_dipole[0], "ao_dipx");
+    const auto dipy_ao = matrix_to_tensor(*ao_dipole[1], "ao_dipy");
+    const auto dipz_ao = matrix_to_tensor(*ao_dipole[2], "ao_dipz");
 
-    auto lmo_lmo_dipx = linalg::triplet(C_lmo_, ao_dipole[0], C_lmo_, true, false, false);
-    auto lmo_lmo_dipy = linalg::triplet(C_lmo_, ao_dipole[1], C_lmo_, true, false, false);
-    auto lmo_lmo_dipz = linalg::triplet(C_lmo_, ao_dipole[2], C_lmo_, true, false, false);
+    const auto lmo_lmo_dipx = tensor_project(C_lmo_, dipx_ao, true, "lmo_lmo_dipx");
+    const auto lmo_lmo_dipy = tensor_project(C_lmo_, dipy_ao, true, "lmo_lmo_dipy");
+    const auto lmo_lmo_dipz = tensor_project(C_lmo_, dipz_ao, true, "lmo_lmo_dipz");
 
-    auto lmo_pao_dipx = linalg::triplet(C_lmo_, ao_dipole[0], C_pao_, true, false, false);
-    auto lmo_pao_dipy = linalg::triplet(C_lmo_, ao_dipole[1], C_pao_, true, false, false);
-    auto lmo_pao_dipz = linalg::triplet(C_lmo_, ao_dipole[2], C_pao_, true, false, false);
+    const auto lmo_pao_dipx = tensor_overlap(C_lmo_, dipx_ao, C_pao_, "lmo_pao_dipx");
+    const auto lmo_pao_dipy = tensor_overlap(C_lmo_, dipy_ao, C_pao_, "lmo_pao_dipy");
+    const auto lmo_pao_dipz = tensor_overlap(C_lmo_, dipz_ao, C_pao_, "lmo_pao_dipz");
 
     // < i | dipole | i >
     std::vector<Vector3> R_i;
+    R_i.reserve(ndipole_occ);
 
     // < i | dipole | u >
     std::vector<std::vector<Vector3>> lmo_pao_dr(ndipole_occ);
 
     // e_u
-    std::vector<SharedVector> lmo_pao_e(ndipole_occ);
+    std::vector<Tensor<double, 1>> lmo_pao_e(ndipole_occ);
 
-    for (size_t i = 0; i < ndipole_occ; ++i) {
-        R_i.push_back(Vector3(lmo_lmo_dipx->get(i, i), lmo_lmo_dipy->get(i, i), lmo_lmo_dipz->get(i, i)));
+    for (int i = 0; i < ndipole_occ; ++i) {
+        R_i.push_back(Vector3(lmo_lmo_dipx(i, i), lmo_lmo_dipy(i, i), lmo_lmo_dipz(i, i)));
     }
 
     if (schur_) {
+        X_dipole_.clear();
         X_dipole_.resize(ndipole_occ);
+        mu_dipole_.clear();
         mu_dipole_.resize(ndipole_occ);
+        eps_dipole_.clear();
+        eps_dipole_.resize(ndipole_occ);
         dipole_paos_.resize(ndipole_occ);
-        dipole_centers_ = std::make_shared<Matrix>(ndipole_occ, 3);
+        dipole_centers_ = Tensor<double, 2>("dipole_centers", ndipole_occ, 3);
+        dipole_centers_.zero();
     }
     const double T_CUT_DO_PRE = options_.get_double("T_CUT_DO_PRE");
 #pragma omp parallel for schedule(dynamic, 1)
-    for (size_t i = 0; i < ndipole_occ; ++i) {
+    for (int i = 0; i < ndipole_occ; ++i) {
         std::vector<int> pao_inds;
-        for (size_t u = 0; u < nbf; u++) {
-            if (fabs(DOI_iu_->get(i, u)) > T_CUT_DO_PRE) {
+        for (int u = 0; u < nbf; u++) {
+            if (fabs(DOI_iu_(i, u)) > T_CUT_DO_PRE) {
                 pao_inds.push_back(u);
             }
         }
         pao_inds = contract_lists(pao_inds, atom_to_bf_);
 
-        auto C_pao_i = submatrix_cols(*C_pao_, pao_inds);
-        auto S_pao_i = submatrix_rows_and_cols(*S_pao_, pao_inds, pao_inds);
-        auto F_pao_i = submatrix_rows_and_cols(*F_pao_dipole, pao_inds, pao_inds);
+        const auto S_pao_i = subtensor_rows_and_cols(S_pao_, pao_inds, pao_inds);
+        const auto F_pao_i = subtensor_rows_and_cols(*F_pao_dipole, pao_inds, pao_inds);
 
-        SharedMatrix X_pao_i;
-        SharedVector e_pao_i;
-        std::tie(X_pao_i, e_pao_i) = orthocanonicalizer(S_pao_i, F_pao_i);
+        auto [X_pao_i, e_pao_i] = orthocanonicalizer_tensor(S_pao_i, F_pao_i);
 
-        auto lmo_pao_dipx_i = submatrix_rows_and_cols(*lmo_pao_dipx, {(int)i}, pao_inds);
-        auto lmo_pao_dipy_i = submatrix_rows_and_cols(*lmo_pao_dipy, {(int)i}, pao_inds);
-        auto lmo_pao_dipz_i = submatrix_rows_and_cols(*lmo_pao_dipz, {(int)i}, pao_inds);
+        const auto lmo_pao_dipx_i = tensor_gemm<false, false>(subtensor_rows_and_cols(lmo_pao_dipx, {i}, pao_inds), X_pao_i);
+        const auto lmo_pao_dipy_i = tensor_gemm<false, false>(subtensor_rows_and_cols(lmo_pao_dipy, {i}, pao_inds), X_pao_i);
+        const auto lmo_pao_dipz_i = tensor_gemm<false, false>(subtensor_rows_and_cols(lmo_pao_dipz, {i}, pao_inds), X_pao_i);
 
-        lmo_pao_dipx_i = linalg::doublet(lmo_pao_dipx_i, X_pao_i);
-        lmo_pao_dipy_i = linalg::doublet(lmo_pao_dipy_i, X_pao_i);
-        lmo_pao_dipz_i = linalg::doublet(lmo_pao_dipz_i, X_pao_i);
-
-        int npao_i = X_pao_i->ncol();
-
-        for (size_t u = 0; u < npao_i; u++) {
-            lmo_pao_dr[i].push_back(
-                Vector3(lmo_pao_dipx_i->get(0, u), lmo_pao_dipy_i->get(0, u), lmo_pao_dipz_i->get(0, u)));
+        const int npao_i = static_cast<int>(X_pao_i.dim(1));
+        lmo_pao_dr[i].reserve(npao_i);
+        for (int u = 0; u < npao_i; u++) {
+            lmo_pao_dr[i].push_back(Vector3(lmo_pao_dipx_i(0, u), lmo_pao_dipy_i(0, u), lmo_pao_dipz_i(0, u)));
         }
-        lmo_pao_e[i] = e_pao_i;
         if (schur_) {
-            X_dipole_[i] = X_pao_i;
+            X_dipole_[i] = std::move(X_pao_i);
+            eps_dipole_[i] = e_pao_i;
             dipole_paos_[i] = std::move(pao_inds);
-            mu_dipole_[i] = std::make_shared<Matrix>(npao_i, 3);
+            mu_dipole_[i] = Tensor<double, 2>("mu_dipole", npao_i, 3);
             for (int d = 0; d < 3; ++d) {
-                dipole_centers_->set(i, d, R_i[i][d]);
-                for (int a = 0; a < npao_i; ++a) mu_dipole_[i]->set(a, d, lmo_pao_dr[i][a][d]);
+                dipole_centers_(i, d) = R_i[i][d];
+                for (int a = 0; a < npao_i; ++a) mu_dipole_[i](a, d) = lmo_pao_dr[i][a][d];
             }
         }
+        lmo_pao_e[i] = std::move(e_pao_i);
     }
 
     if (schur_) {
-        eps_dipole_ = lmo_pao_e;
         fock_neighbors_.assign(naocc, {});
         const double cutoff = options_.get_double("F_CUT");
         for (int i = 0; i < naocc; ++i)
             for (int k = 0; k < naocc; ++k)
-                if (i != k && std::fabs(F_lmo_->get(i, k)) > cutoff) fock_neighbors_[i].push_back(k);
+                if (i != k && std::fabs(F_lmo_(i, k)) > cutoff) fock_neighbors_[i].push_back(k);
     }
-    dipole_pair_e_ = std::make_shared<Matrix>("Dipole SC MP2 Energies", naocc, naocc);
-    dipole_pair_e_bound_ = std::make_shared<Matrix>("Parallel Dipole SC MP2 Energies", naocc, naocc);
+    dipole_pair_e_ = Tensor<double, 2>("Dipole SC MP2 Energies", naocc, naocc);
+    dipole_pair_e_bound_ = Tensor<double, 2>("Parallel Dipole SC MP2 Energies", naocc, naocc);
+    dipole_pair_e_.zero();
+    dipole_pair_e_bound_.zero();
 
     // Each i < j iteration owns both symmetric entries of the dipole pair matrices.
     size_t n_somo_pairs_retained = 0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : n_somo_pairs_retained)
-    for (size_t i = 0; i < naocc; ++i) {
-        for (size_t j = i + 1; j < naocc; ++j) {
+    for (int i = 0; i < naocc; ++i) {
+        for (int j = i + 1; j < naocc; ++j) {
             // In the open-shell dipole/SC-NEVPT prescreen, a pair energy cannot
             // be defined reliably for DOCC-SOMO (ip) or SOMO-SOMO (pq) pairs.
             // Saitow et al., J. Chem. Phys. 146, 164105 (2017),
@@ -1438,8 +1386,8 @@ void DLPNO::compute_dipole_ints() {
             // correction at zero; the later PAO pair-energy screen decides it.
             if (open_shell && (i >= nbocc || j >= nbocc)) {
                 const double keep_pair = std::numeric_limits<double>::infinity();
-                dipole_pair_e_bound_->set(i, j, keep_pair);
-                dipole_pair_e_bound_->set(j, i, keep_pair);
+                dipole_pair_e_bound_(i, j) = keep_pair;
+                dipole_pair_e_bound_(j, i) = keep_pair;
                 ++n_somo_pairs_retained;
                 continue;
             }
@@ -1447,7 +1395,7 @@ void DLPNO::compute_dipole_ints() {
             const auto R_ij = R_i[i] - R_i[j];
             const double r_ij = R_ij.norm();
             const auto Rh_ij = R_ij / r_ij;
-            const double F_ii_jj = F_lmo_dipole->get(i, i) + F_lmo_dipole->get(j, j);
+            const double F_ii_jj = (*F_lmo_dipole)(i, i) + (*F_lmo_dipole)(j, j);
 
             double dipole_pair_e_temp = 0.0;
             double dipole_pair_e_bound_temp = 0.0;
@@ -1467,7 +1415,7 @@ void DLPNO::compute_dipole_ints() {
                     // product is essential: using iu.dot(jv) can vanish for
                     // orthogonal transition dipoles and underestimate a pair.
                     const double num_bound = 4 * iu_sq * jv.dot(jv);
-                    const double denom = (lmo_pao_e[i]->get(u) + lmo_pao_e[j]->get(v)) - F_ii_jj;
+                    const double denom = (lmo_pao_e[i](u) + lmo_pao_e[j](v)) - F_ii_jj;
 
                     dipole_pair_e_temp += (num_actual / denom);
                     dipole_pair_e_bound_temp += (num_bound / denom);
@@ -1478,11 +1426,11 @@ void DLPNO::compute_dipole_ints() {
             dipole_pair_e_temp *= prefactor;
             dipole_pair_e_bound_temp *= prefactor;
 
-            dipole_pair_e_->set(i, j, dipole_pair_e_temp);
-            dipole_pair_e_->set(j, i, dipole_pair_e_temp);
+            dipole_pair_e_(i, j) = dipole_pair_e_temp;
+            dipole_pair_e_(j, i) = dipole_pair_e_temp;
 
-            dipole_pair_e_bound_->set(i, j, dipole_pair_e_bound_temp);
-            dipole_pair_e_bound_->set(j, i, dipole_pair_e_bound_temp);
+            dipole_pair_e_bound_(i, j) = dipole_pair_e_bound_temp;
+            dipole_pair_e_bound_(j, i) = dipole_pair_e_bound_temp;
         }
     }
 
@@ -1493,9 +1441,11 @@ void DLPNO::compute_dipole_ints() {
 
 
 // Jiang Eqs. 63-64. Scale the smaller AO index first, as in the row/column scaling of S.
-SharedMatrix DLPNO::lmo_populations(bool ro_triples) const {
+einsums::Tensor<double, 2> DLPNO::lmo_populations(bool ro_triples) const {
     const int nbf = basisset_->nbf(), naocc = nalpha_ - nfrzc();
-    auto mkn_pop_ia = std::make_shared<Matrix>(naocc, molecule_->natom());
+    const int natom = molecule_->natom();
+    einsums::Tensor<double, 2> mkn_pop_ia("lmo_populations", naocc, natom);
+    mkn_pop_ia.zero();
     const auto S = reference_wavefunction_->S();
     std::vector<int> atom(nbf);
     for (int u = 0; u < nbf; ++u) atom[u] = basisset_->function_to_center(u);
@@ -1504,10 +1454,10 @@ SharedMatrix DLPNO::lmo_populations(bool ro_triples) const {
     for (int i = 0; i < naocc; ++i) {
         std::vector<double> C_i(nbf), p_diag(nbf);
         for (int u = 0; u < nbf; ++u) {
-            C_i[u] = (*C_lmo_)(u, i);
+            C_i[u] = C_lmo_(u, i);
             p_diag[u] = (*S)(u, u) * C_i[u] * C_i[u];
         }
-        double* mkn_pop = mkn_pop_ia->pointer()[i];
+        double* mkn_pop = &mkn_pop_ia(i, 0);
         for (int u = 0; u < nbf; ++u) {
             for (int v = 0; v < nbf; ++v) {
                 // Split p_uv between u and v in proportion to p_uu and p_vv.
@@ -1528,13 +1478,13 @@ SharedMatrix DLPNO::lmo_populations(bool ro_triples) const {
 
 std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cut_do) const {
     const int naocc = nalpha_ - nfrzc(), natom = molecule_->natom();
-    const int nbf = basisset_->nbf(), npao = C_pao_->ncol();
+    const int nbf = basisset_->nbf(), npao = static_cast<int>(C_pao_.dim(1));
     SparseMap lmo_to_ribfs(naocc), lmo_to_paos(naocc);
 
 #pragma omp parallel for schedule(static)
     for (int i = 0; i < naocc; ++i) {
         // Local density fitting domains from atomic Mulliken populations for this orbital.
-        const double* mkn_pop = lmo_populations_->pointer()[i];
+        const double* mkn_pop = &lmo_populations_(i, 0);
         for (int a = 0; a < natom; ++a) {
             // If the population passes the cutoff, take all auxiliary functions on the atom.
             if (std::fabs(mkn_pop[a]) > t_cut_mkn) {
@@ -1546,7 +1496,7 @@ std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cu
         // PAO domains determined by differential overlap integral
         std::vector<int> paos_i;
         for (int u = 0; u < nbf; ++u) {
-            if (std::fabs(DOI_iu_->get(i, u)) > t_cut_do) paos_i.push_back(u);
+            if (std::fabs(DOI_iu_(i, u)) > t_cut_do) paos_i.push_back(u);
         }
         // if any PAO on an atom is in the list, we take all of the PAOs on that atom
         lmo_to_paos[i] = contract_lists(paos_i, atom_to_bf_);
@@ -1564,7 +1514,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     const int nbf = basisset_->nbf();
     const int naux = ribasis_->nbf();
     const int naocc = nalpha_ - nfrzc();
-    const int npao = C_pao_->ncol();  // either nbf or nbf + nsomo, depending on stage of computation
+    const int npao = static_cast<int>(C_pao_.dim(1));  // either nbf or nbf + nsomo, depending on stage of computation
 
     auto bf_to_atom = std::vector<int>(nbf);
     auto ribf_to_atom = std::vector<int>(naux);
@@ -1592,9 +1542,9 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         if (initial) lmo_populations_ = lmo_populations();
 #pragma omp parallel for schedule(static)
         for (int i = 0; i < naocc; ++i) {
-            const double* mkn_pop = lmo_populations_->pointer()[i];
+            const double* mkn_pop = &lmo_populations_(i, 0);
             // if non-zero mulliken pop on atom, include atom in the LMO's fitting domain
-            for (size_t a = 0; a < natom; a++) {
+            for (int a = 0; a < natom; a++) {
                 if (fabs(mkn_pop[a]) > T_CUT_MKN_) {
                     lmo_to_riatoms_[i].push_back(a);
 
@@ -1613,11 +1563,11 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     lmo_to_paos_.resize(naocc);
     lmo_to_paoatoms_.resize(naocc);
 #pragma omp parallel for schedule(static)
-    for (size_t i = 0; i < naocc; ++i) {
+    for (int i = 0; i < naocc; ++i) {
         // PAO domains determined by differential overlap integral
         std::vector<int> lmo_to_paos_temp;
-        for (size_t u = 0; u < nbf; ++u) {
-            if (fabs(DOI_iu_->get(i, u)) > T_CUT_DO_) {
+        for (int u = 0; u < nbf; ++u) {
+            if (fabs(DOI_iu_(i, u)) > T_CUT_DO_) {
                 lmo_to_paos_temp.push_back(u);
             }
         }
@@ -1649,17 +1599,17 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         ij_to_ji_.clear();
         de_dipole_ = 0.0;
 
-        for (size_t i = 0, ij = 0; i < naocc; i++) {
-            for (size_t j = 0; j < naocc; j++) {
-                bool overlap_big = (DOI_ij_->get(i, j) > t_cut_do_ij);
-                bool energy_big = (fabs(dipole_pair_e_bound_->get(i, j)) > T_CUT_PRE_);
+        for (int i = 0, ij = 0; i < naocc; i++) {
+            for (int j = 0; j < naocc; j++) {
+                bool overlap_big = (DOI_ij_(i, j) > t_cut_do_ij);
+                bool energy_big = (fabs(dipole_pair_e_bound_(i, j)) > T_CUT_PRE_);
 
                 if (overlap_big || energy_big || i == j) {
                     i_j_to_ij_[i][j] = ij;
                     ij_to_i_j_.push_back(std::make_pair(i, j));
                     ij++;
                 } else {
-                    de_dipole_ += dipole_pair_e_->get(i, j);
+                    de_dipole_ += dipole_pair_e_(i, j);
                 }
             }
         }
@@ -1739,7 +1689,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 
     for (int i = 0; i < naocc; ++i) {
         for (int bf_ind = 0; bf_ind < nbf; ++bf_ind) {
-            if (fabs(C_lmo_->get(bf_ind, i)) > t_cut_clmo) {
+            if (fabs(C_lmo_(bf_ind, i)) > t_cut_clmo) {
                 lmo_to_bfs_[i].push_back(bf_ind);
             }
         }
@@ -1754,7 +1704,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 
     for (int u = 0; u < npao; ++u) {
         for (int bf_ind = 0; bf_ind < nbf; ++bf_ind) {
-            if (fabs(C_pao_->get(bf_ind, u)) > t_cut_cpao) {
+            if (fabs(C_pao_(bf_ind, u)) > t_cut_cpao) {
                 pao_to_bfs_[u].push_back(bf_ind);
             }
         } // end bf_ind
@@ -1821,16 +1771,18 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 // Solve for C_lmo_slice such that S[local,local] @ C_lmo_slice ~= S[local,all] @ C_lmo_
 // Shells on a center use the same fit. Centers
 // with identical AO lists can solve for the union of their LMO columns.
-std::vector<SharedMatrix> DLPNO::fitted_lmos(bool missing_only) {
+std::vector<einsums::Tensor<double, 2>> DLPNO::fitted_lmos(bool missing_only) {
+    using einsums::Tensor;
     const int natom = molecule_->natom();
-    std::vector<SharedMatrix> C_lmo_ri(natom);
+    std::vector<Tensor<double, 2>> C_lmo_ri(natom);
     std::map<std::vector<int>, std::vector<int>> groups;
     for (int a = 0; a < natom; ++a) {
-        if (atom_to_ribf_[a].empty() || (missing_only && qij_[atom_to_ribf_[a].front()])) continue;
+        if (atom_to_ribf_[a].empty() || (missing_only && qij_[atom_to_ribf_[a].front()].size() > 0)) continue;
         groups[riatom_to_bfs1_[a]].push_back(a);
     }
     if (groups.empty()) return C_lmo_ri;
-    auto SC_lmo = linalg::doublet(reference_wavefunction_->S(), C_lmo_);
+    const auto S_ao = matrix_to_tensor(*reference_wavefunction_->S(), "S_ao");
+    const auto SC_lmo = tensor_gemm<false, false>(S_ao, C_lmo_, "SC_lmo");
     std::vector<int> centers;
     for (const auto& [aos, group] : groups) centers.push_back(group.front());
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1839,17 +1791,23 @@ std::vector<SharedMatrix> DLPNO::fitted_lmos(bool missing_only) {
         const auto& group = groups.at(aos);
         std::vector<int> lmos;
         for (const int a : group) lmos = merge_lists(lmos, riatom_to_lmos_ext_[a]);
-        SharedMatrix C_lmo_fit = submatrix_rows_and_cols(*SC_lmo, aos, lmos);
-        C_DGESV_wrapper(submatrix_rows_and_cols(*reference_wavefunction_->S(), aos, aos), C_lmo_fit);
+        auto C_lmo_fit = subtensor_rows_and_cols(SC_lmo, aos, lmos);
+        solve_linear_system(subtensor_rows_and_cols(S_ao, aos, aos), C_lmo_fit);
         for (const int a : group) {
             const auto& columns = riatom_to_lmos_ext_[a];
-            C_lmo_ri[a] = columns == lmos ? C_lmo_fit : submatrix_cols(*C_lmo_fit, index_list(lmos, columns));
+            if (columns == lmos) {
+                if (C_lmo_fit.size() > 0) C_lmo_ri[a] = C_lmo_fit;
+                else C_lmo_ri[a] = Tensor<double, 2>("C_lmo_ri", aos.size(), 0);
+            } else {
+                C_lmo_ri[a] = subtensor_cols(C_lmo_fit, index_list(lmos, columns));
+            }
         }
     }
     return C_lmo_ri;
 }
 
 void DLPNO::compute_qij() {
+    using einsums::Tensor;
     timer_on("(mn|K)->(ij|K)");
 
     const int nbf = basisset_->nbf();
@@ -1887,18 +1845,25 @@ void DLPNO::compute_qij() {
         thread = omp_get_thread_num();
 #endif
 
-        if (qij_[qstart]) continue;
+        if (qij_[qstart].size() > 0) continue;
         // Sparse lists for LMO/LMO
-        auto bf_map_lmo = riatom_to_bfs1_[centerQ];
+        const auto& bf_map_lmo = riatom_to_bfs1_[centerQ];
+        const size_t nbf_lmo = bf_map_lmo.size();
+        if (nbf_lmo == 0 || riatom_to_lmos_ext_[centerQ].empty()) {
+            for (int q = 0; q < nq; ++q) qij_[qstart + q] = Tensor<double, 2>("(ij|Q)", 0, 0);
+            continue;
+        }
 
         // inverse map, from global basis function index to auxiliary specific index
         std::vector<int> bf_map_lmo_inv(nbf, -1);
-        for (int m_ind = 0; m_ind < bf_map_lmo.size(); m_ind++) {
-            bf_map_lmo_inv[bf_map_lmo[m_ind]] = m_ind;
+        for (size_t m_ind = 0; m_ind < nbf_lmo; m_ind++) {
+            bf_map_lmo_inv[bf_map_lmo[m_ind]] = static_cast<int>(m_ind);
         }
 
-        for (size_t q = 0; q < nq; q++) {
-            qij_[qstart + q] = std::make_shared<Matrix>("(mn|Q)", bf_map_lmo.size(), bf_map_lmo.size());
+        std::vector<Tensor<double, 2>> qij_ao(nq);
+        for (int q = 0; q < nq; q++) {
+            qij_ao[q] = Tensor<double, 2>("(mn|Q)", nbf_lmo, nbf_lmo);
+            qij_ao[q].zero();
         }
 
         for (const int M : riatom_to_shells1_[centerQ]) {
@@ -1927,10 +1892,10 @@ void DLPNO::compute_qij() {
 
                 for (int q = 0, index = 0; q < nq; q++) {
                     for (int m = 0; m < nm; m++) {
+                        const int index_m = bf_map_lmo_inv[mstart + m];
                         for (int n = 0; n < nn; n++, index++) {
-                            int index_m = bf_map_lmo_inv[mstart + m];
-                            int index_n = bf_map_lmo_inv[nstart + n];
-                            qij_[qstart + q]->set(index_m, index_n, buffer[index]);
+                            const int index_n = bf_map_lmo_inv[nstart + n];
+                            qij_ao[q](index_m, index_n) = buffer[index];
                         }
                     }
                 }
@@ -1939,10 +1904,10 @@ void DLPNO::compute_qij() {
                 if (N > M && MN_symmetry) {
                     for (int q = 0, index = 0; q < nq; q++) {
                         for (int m = 0; m < nm; m++) {
+                            const int index_m = bf_map_lmo_inv[mstart + m];
                             for (int n = 0; n < nn; n++, index++) {
-                                int index_m = bf_map_lmo_inv[mstart + m];
-                                int index_n = bf_map_lmo_inv[nstart + n];
-                                qij_[qstart + q]->set(index_n, index_m, buffer[index]);
+                                const int index_n = bf_map_lmo_inv[nstart + n];
+                                qij_ao[q](index_n, index_m) = buffer[index];
                             }
                         }
                     }
@@ -1953,8 +1918,8 @@ void DLPNO::compute_qij() {
 
         const auto& C_lmo_slice = C_lmo_ri[centerQ];
         // (mn|Q) C_mi C_nj ->(ij|Q)
-        for (size_t q = 0; q < nq; q++) {
-            qij_[qstart+q] = linalg::triplet(C_lmo_slice, qij_[qstart+q], C_lmo_slice, true, false, false);
+        for (int q = 0; q < nq; q++) {
+            qij_[qstart + q] = tensor_project(C_lmo_slice, qij_ao[q], true, "(ij|Q)");
         }
     }
 
@@ -1962,6 +1927,7 @@ void DLPNO::compute_qij() {
 }
 
 void DLPNO::compute_qia(bool build_qij) {
+    using einsums::Tensor;
     timer_on("(mn|K) -> (ia|K)");
 
     const int nbf = basisset_->nbf();
@@ -1985,7 +1951,10 @@ void DLPNO::compute_qia(bool build_qij) {
     outfile->Printf("\n  ==> Transforming 3-Index Integrals to LMO/PAO basis <==\n");
 
     const auto C_lmo_ri = fitted_lmos(false);
-    if (build_qij) qij_.assign(naux, nullptr);
+    if (build_qij) {
+        qij_.clear();
+        qij_.resize(naux);
+    }
     qia_.clear();
     qia_.resize(naux);
 
@@ -2000,21 +1969,25 @@ void DLPNO::compute_qia(bool build_qij) {
         thread = omp_get_thread_num();
 #endif
         // sparse lists of non-screened basis functions
-        auto bf_map1 = riatom_to_bfs1_[centerQ];
-        auto bf_map2 = riatom_to_bfs2_[centerQ];
+        const auto& bf_map1 = riatom_to_bfs1_[centerQ];
+        const auto& bf_map2 = riatom_to_bfs2_[centerQ];
+        const size_t nbf1 = bf_map1.size();
+        const size_t nbf2 = bf_map2.size();
 
         // inverse map, from global (non-screened) bf-index to Q-specific (screened) index
         std::vector<int> bf_map1_inv(nbf, -1);
         std::vector<int> bf_map2_inv(nbf, -1);
-        for (int m_ind = 0; m_ind < bf_map1.size(); m_ind++) {
-            bf_map1_inv[bf_map1[m_ind]] = m_ind;
+        for (size_t m_ind = 0; m_ind < nbf1; m_ind++) {
+            bf_map1_inv[bf_map1[m_ind]] = static_cast<int>(m_ind);
         }
-        for (int n_ind = 0; n_ind < bf_map2.size(); n_ind++) {
-            bf_map2_inv[bf_map2[n_ind]] = n_ind;
+        for (size_t n_ind = 0; n_ind < nbf2; n_ind++) {
+            bf_map2_inv[bf_map2[n_ind]] = static_cast<int>(n_ind);
         }
 
-        for (size_t q = 0; q < nq; q++) {
-            qia_[qstart + q] = std::make_shared<Matrix>("(mn|Q)", bf_map1.size(), bf_map2.size());
+        std::vector<Tensor<double, 2>> qia_ao(nq);
+        for (int q = 0; q < nq; q++) {
+            qia_ao[q] = Tensor<double, 2>("(mn|Q)", nbf1, nbf2);
+            qia_ao[q].zero();
         }
 
         for (const int M : riatom_to_shells1_[centerQ]) {
@@ -2042,8 +2015,9 @@ void DLPNO::compute_qia(bool build_qij) {
 
                 for (int q = 0, index = 0; q < nq; q++) {
                     for (int m = 0; m < nm; m++) {
+                        const int idx_m = bf_map1_inv[mstart + m];
                         for (int n = 0; n < nn; n++, index++) {
-                            qia_[qstart + q]->set(bf_map1_inv[mstart + m], bf_map2_inv[nstart + n], buffer[index]);
+                            qia_ao[q](idx_m, bf_map2_inv[nstart + n]) = buffer[index];
                         }
                     }
                 }
@@ -2052,8 +2026,9 @@ void DLPNO::compute_qia(bool build_qij) {
                 if (N > M && MN_symmetry) {
                     for (int q = 0, index = 0; q < nq; q++) {
                         for (int m = 0; m < nm; m++) {
+                            const int idx_m = bf_map2_inv[mstart + m];
                             for (int n = 0; n < nn; n++, index++) {
-                                qia_[qstart + q]->set(bf_map1_inv[nstart + n], bf_map2_inv[mstart + m], buffer[index]);
+                                qia_ao[q](bf_map1_inv[nstart + n], idx_m) = buffer[index];
                             }
                         }
                     }
@@ -2062,7 +2037,7 @@ void DLPNO::compute_qia(bool build_qij) {
             }  // N loop
         }      // M loop
 
-        auto C_pao_slice = submatrix_rows_and_cols(*C_pao_, riatom_to_bfs2_[centerQ], riatom_to_paos_ext_[centerQ]);
+        const auto C_pao_slice = subtensor_rows_and_cols(C_pao_, riatom_to_bfs2_[centerQ], riatom_to_paos_ext_[centerQ]);
 
         const auto& C_lmo_slice = C_lmo_ri[centerQ];
         // (mn|Q) C_mi C_nu -> (iu|Q)
@@ -2071,14 +2046,18 @@ void DLPNO::compute_qia(bool build_qij) {
             build_qij && std::includes(bf_map2.begin(), bf_map2.end(), bf_map1.begin(), bf_map1.end());
         std::vector<int> lmo_ao_idx;
         if (have_qij_aos) lmo_ao_idx = index_list(bf_map2, bf_map1);
-        for (int q = qstart; q < qstart + nq; ++q) {
+        for (int q = 0; q < nq; ++q) {
             if (have_qij_aos) {
-                auto Q_in = linalg::doublet(C_lmo_slice, qia_[q], true, false);
-                auto Q_im = bf_map1 == bf_map2 ? Q_in : submatrix_cols(*Q_in, lmo_ao_idx);
-                qij_[q] = linalg::doublet(Q_im, C_lmo_slice);
-                qia_[q] = linalg::doublet(Q_in, C_pao_slice);
+                const auto Q_in = tensor_gemm<true, false>(C_lmo_slice, qia_ao[q], "Q_in");
+                if (bf_map1 == bf_map2) {
+                    qij_[qstart + q] = tensor_gemm<false, false>(Q_in, C_lmo_slice, "(ij|Q)");
+                } else {
+                    const auto Q_im = subtensor_cols(Q_in, lmo_ao_idx);
+                    qij_[qstart + q] = tensor_gemm<false, false>(Q_im, C_lmo_slice, "(ij|Q)");
+                }
+                qia_[qstart + q] = tensor_gemm<false, false>(Q_in, C_pao_slice, "(ia|Q)");
             } else {
-                qia_[q] = linalg::triplet(C_lmo_slice, qia_[q], C_pao_slice, true, false, false);
+                qia_[qstart + q] = tensor_overlap(C_lmo_slice, qia_ao[q], C_pao_slice, "(ia|Q)");
             }
         }
     }  // Q loop
@@ -2090,18 +2069,19 @@ void DLPNO::compute_qia(bool build_qij) {
     // Compute the full metric, don't invert
     auto metric = FittingMetric(ribasis_, true);
     metric.form_fitting_metric();
-    full_metric_ = std::make_shared<Matrix>(metric.get_metric());
+    full_metric_ = matrix_to_tensor(*metric.get_metric(), "full_metric");
 
     timer_off("(K|L)");
 }
 
 
 void DLPNO::compute_qab() {
+    using einsums::Tensor;
     timer_on("(mn|K)->(ab|K)");
 
     const int nbf = basisset_->nbf();
     const int naux = ribasis_->nbf();
-    int npao = C_pao_->colspi(0);
+    const int npao = static_cast<int>(C_pao_.dim(1));
     const int natom = molecule_->natom();
     double ints_tolerance = options_.get_double("DLPNO_AO_INTS_TOL");
     const double T_CUT_DO_UV = options_.get_double("T_CUT_DO_UV");
@@ -2130,8 +2110,8 @@ void DLPNO::compute_qab() {
                 int v_idx = riatom_to_paos_ext_dense_[Qatom][v];
                 if (v_idx == -1) continue;
 
-                if (u >= nbf || v >= nbf || fabs(DOI_uv_->get(u,v)) > T_CUT_DO_UV) {
-                    riatom_to_pao_pairs_[Qatom].push_back(std::make_pair(u,v));
+                if (u >= nbf || v >= nbf || fabs(DOI_uv_(u, v)) > T_CUT_DO_UV) {
+                    riatom_to_pao_pairs_[Qatom].push_back(std::make_pair(u, v));
                     riatom_to_pao_pairs_dense_[Qatom][u][v] = uv_idx;
                     riatom_to_pao_pairs_dense_[Qatom][v][u] = uv_idx;
                     ++uv_idx;
@@ -2175,16 +2155,19 @@ void DLPNO::compute_qab() {
 #endif
 
         // Sparse lists for PAO/PAO
-        auto bf_map_pao = riatom_to_bfs2_[centerQ];
+        const auto& bf_map_pao = riatom_to_bfs2_[centerQ];
+        const size_t nbf_pao = bf_map_pao.size();
 
         // inverse map, from global basis function index to auxiliary specific index
         std::vector<int> bf_map_pao_inv(nbf, -1);
-        for (int m_ind = 0; m_ind < bf_map_pao.size(); m_ind++) {
-            bf_map_pao_inv[bf_map_pao[m_ind]] = m_ind;
+        for (size_t m_ind = 0; m_ind < nbf_pao; m_ind++) {
+            bf_map_pao_inv[bf_map_pao[m_ind]] = static_cast<int>(m_ind);
         }
 
-        for (size_t q = 0; q < nq; q++) {
-            qab_[qstart + q] = std::make_shared<Matrix>("(mn|Q)", bf_map_pao.size(), bf_map_pao.size());
+        std::vector<Tensor<double, 2>> qab_ao(nq);
+        for (int q = 0; q < nq; q++) {
+            qab_ao[q] = Tensor<double, 2>("(mn|Q)", nbf_pao, nbf_pao);
+            qab_ao[q].zero();
         }
 
         for (const int M : riatom_to_shells2_[centerQ]) {
@@ -2213,10 +2196,10 @@ void DLPNO::compute_qab() {
 
                 for (int q = 0, index = 0; q < nq; q++) {
                     for (int m = 0; m < nm; m++) {
+                        const int index_m = bf_map_pao_inv[mstart + m];
                         for (int n = 0; n < nn; n++, index++) {
-                            int index_m = bf_map_pao_inv[mstart + m];
-                            int index_n = bf_map_pao_inv[nstart + n];
-                            qab_[qstart + q]->set(index_m, index_n, buffer[index]);
+                            const int index_n = bf_map_pao_inv[nstart + n];
+                            qab_ao[q](index_m, index_n) = buffer[index];
                         }
                     }
                 }
@@ -2225,10 +2208,10 @@ void DLPNO::compute_qab() {
                 if (N > M && MN_symmetry) {
                     for (int q = 0, index = 0; q < nq; q++) {
                         for (int m = 0; m < nm; m++) {
+                            const int index_m = bf_map_pao_inv[mstart + m];
                             for (int n = 0; n < nn; n++, index++) {
-                                int index_m = bf_map_pao_inv[mstart + m];
-                                int index_n = bf_map_pao_inv[nstart + n];
-                                qab_[qstart + q]->set(index_n, index_m, buffer[index]);
+                                const int index_n = bf_map_pao_inv[nstart + n];
+                                qab_ao[q](index_n, index_m) = buffer[index];
                             }
                         }
                     }
@@ -2237,20 +2220,22 @@ void DLPNO::compute_qab() {
             }  // N loop
         } // M loop
 
-        auto C_pao_slice = submatrix_rows_and_cols(*C_pao_, riatom_to_bfs2_[centerQ], riatom_to_paos_ext_[centerQ]);
+        const auto C_pao_slice = subtensor_rows_and_cols(C_pao_, riatom_to_bfs2_[centerQ], riatom_to_paos_ext_[centerQ]);
 
         // (mn|Q) C_mi C_nj ->(ij|Q)
-        for (size_t q = 0; q < nq; q++) {
-            qab_[qstart + q] = linalg::triplet(C_pao_slice, qab_[qstart + q], C_pao_slice, true, false, false);
-            SharedMatrix qab_temp = std::make_shared<Matrix>(riatom_to_pao_pairs_[centerQ].size(), 1);
-
-            for (int uv = 0; uv < riatom_to_pao_pairs_[centerQ].size(); ++uv) {
-                auto &[u, v] = riatom_to_pao_pairs_[centerQ][uv];
-                int u_idx = riatom_to_paos_ext_dense_[centerQ][u], v_idx = riatom_to_paos_ext_dense_[centerQ][v];
-                qab_temp->set(uv, 0, qab_[qstart + q]->get(u_idx, v_idx));
-                ++qab_doubles;
+        const auto& pao_pairs = riatom_to_pao_pairs_[centerQ];
+        const size_t n_pao_pairs = pao_pairs.size();
+        for (int q = 0; q < nq; q++) {
+            const auto qab_pao = tensor_project(C_pao_slice, qab_ao[q], true, "(ab|Q)");
+            Tensor<double, 1> qab_packed("qab", n_pao_pairs);
+            for (size_t uv = 0; uv < n_pao_pairs; ++uv) {
+                const auto& [u, v] = pao_pairs[uv];
+                const int u_idx = riatom_to_paos_ext_dense_[centerQ][u];
+                const int v_idx = riatom_to_paos_ext_dense_[centerQ][v];
+                qab_packed(uv) = qab_pao(u_idx, v_idx);
             }
-            qab_[qstart + q] = qab_temp;
+            qab_doubles += n_pao_pairs;
+            qab_[qstart + q] = std::move(qab_packed);
         }
     }
 
@@ -2260,7 +2245,7 @@ void DLPNO::compute_qab() {
     timer_off("(mn|K)->(ab|K)");
     // Subsequent gathers use the dense address tables only.
     riatom_to_pao_pairs_.clear();
-    DOI_uv_.reset();
+    DOI_uv_ = Tensor<double, 2>();
 }
 
 void DLPNO::compute_metric() {
@@ -2269,17 +2254,17 @@ void DLPNO::compute_metric() {
     // Compute the full metric, don't invert
     auto metric = FittingMetric(ribasis_, true);
     metric.form_fitting_metric();
-    full_metric_ = std::make_shared<Matrix>(metric.get_metric());
+    full_metric_ = matrix_to_tensor(*metric.get_metric(), "full_metric");
 
     // Compute max value of diagonal metric element (used in integral screening)
     J_metric_shell_diag_.resize(ribasis_->nshell(), 0.0);
 
 #pragma omp parallel for
-    for (size_t Qshell = 0; Qshell < ribasis_->nshell(); ++Qshell) {
+    for (int Qshell = 0; Qshell < ribasis_->nshell(); ++Qshell) {
         int bf_start = ribasis_->shell(Qshell).function_index();
         int bf_end = bf_start + ribasis_->shell(Qshell).nfunction();
-        for (size_t bf = bf_start; bf < bf_end; bf++) {
-            J_metric_shell_diag_[Qshell] = std::max(J_metric_shell_diag_[Qshell], full_metric_->get(bf, bf));
+        for (int bf = bf_start; bf < bf_end; bf++) {
+            J_metric_shell_diag_[Qshell] = std::max(J_metric_shell_diag_[Qshell], full_metric_(bf, bf));
         }
     }
 
@@ -2327,13 +2312,13 @@ void DLPNO::pno_transform() {
         //                                                   //
 
         // number of PAOs in the pair domain (before removing linear dependencies)
-        const int npao_ij = lmopair_to_paos_[ij].size();  // X_pao_ij->rowspi(0);
+        const int npao_ij = lmopair_to_paos_[ij].size();
 
         // number of auxiliary basis in the domain
         const int naux_ij = lmopair_to_ribfs_[ij].size();
 
-        auto i_qa = std::make_shared<Matrix>("Three-index Integrals", naux_ij, npao_ij);
-        auto j_qa = std::make_shared<Matrix>("Three-index Integrals", naux_ij, npao_ij);
+        einsums::Tensor<double, 2> i_qa("i_qa", naux_ij, npao_ij);
+        einsums::Tensor<double, 2> j_qa("j_qa", naux_ij, npao_ij);
 
         for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
             int q = lmopair_to_ribfs_[ij][q_ij];
@@ -2343,38 +2328,35 @@ void DLPNO::pno_transform() {
                 // riatom_to_lmos_ext_dense_ and riatom_to_paos_ext_dense are guaranteed to not be -1, by construction
                 // since the auxiliary index q is derived from the lmo pair ij, and corresponding PAOs of pair ij are guaranteed
                 // to be in the local, extended domain of the riatom
-                i_qa->set(q_ij, a_ij, qia_[q]->get(riatom_to_lmos_ext_dense_[centerq][i], riatom_to_paos_ext_dense_[centerq][a]));
-                j_qa->set(q_ij, a_ij, qia_[q]->get(riatom_to_lmos_ext_dense_[centerq][j], riatom_to_paos_ext_dense_[centerq][a]));
+                i_qa(q_ij, a_ij) = qia_[q](riatom_to_lmos_ext_dense_[centerq][i], riatom_to_paos_ext_dense_[centerq][a]);
+                j_qa(q_ij, a_ij) = qia_[q](riatom_to_lmos_ext_dense_[centerq][j], riatom_to_paos_ext_dense_[centerq][a]);
             }
         }
 
-        auto A_solve = submatrix_rows_and_cols(*full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
-        C_DGESV_wrapper(A_solve, i_qa);
+        const auto A_solve = subtensor_rows_and_cols(full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
+        solve_linear_system(A_solve, i_qa);
 
-        auto K_pao_ij = linalg::doublet(i_qa, j_qa, true, false);
+        auto K_pao_ij = tensor_gemm<true, false>(i_qa, j_qa, "K_pao_ij");
 
         //                                      //
         // ==> Canonicalize PAOs of pair ij <== //
         //                                      //
 
-        auto S_pao_ij = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-        auto F_pao_ij = submatrix_rows_and_cols(*F_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
+        const auto S_pao_ij = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
+        auto F_pao_ij = subtensor_rows_and_cols(F_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
 
-        SharedMatrix X_pao_ij;  // canonical transformation of this domain's PAOs to
-        SharedVector e_pao_ij;  // energies of the canonical PAOs
-        std::tie(X_pao_ij, e_pao_ij) = orthocanonicalizer(S_pao_ij, F_pao_ij);
+        auto [X_pao_ij, e_pao_ij] = orthocanonicalizer_tensor(S_pao_ij, F_pao_ij);
 
-        // S_pao_ij = linalg::triplet(X_pao_ij, S_pao_ij, X_pao_ij, true, false, false);
-        F_pao_ij = linalg::triplet(X_pao_ij, F_pao_ij, X_pao_ij, true, false, false);
-        K_pao_ij = linalg::triplet(X_pao_ij, K_pao_ij, X_pao_ij, true, false, false);
+        F_pao_ij = tensor_project(X_pao_ij, F_pao_ij, true, "F_pao_can");
+        K_pao_ij = tensor_project(X_pao_ij, K_pao_ij, true, "K_pao_can");
 
         // number of PAOs in the domain after removing linear dependencies
-        int npao_can_ij = X_pao_ij->ncol();
-        auto T_pao_ij = K_pao_ij->clone();
-        for (int a = 0; a < npao_can_ij; ++a) {
-            for (int b = 0; b < npao_can_ij; ++b) {
-                T_pao_ij->set(a, b, T_pao_ij->get(a, b) /
-                                        (-e_pao_ij->get(b) + -e_pao_ij->get(a) + F_lmo_->get(i, i) + F_lmo_->get(j, j)));
+        const size_t npao_can_ij = X_pao_ij.dim(1);
+        einsums::Tensor<double, 2> T_pao_ij("T_pao_ij", npao_can_ij, npao_can_ij);
+        for (size_t a = 0; a < npao_can_ij; ++a) {
+            for (size_t b = 0; b < npao_can_ij; ++b) {
+                T_pao_ij(a, b) = K_pao_ij(a, b) /
+                                 (-e_pao_ij(b) + -e_pao_ij(a) + F_lmo_(i, i) + F_lmo_(j, j));
             }
         }
 
@@ -2384,82 +2366,84 @@ void DLPNO::pno_transform() {
 
         // PNOs defined in (DOI: 10.1063/1.3086717), EQ 17 through EQ 24
 
-        size_t nvir_ij = K_pao_ij->nrow();
+        const size_t nvir_ij = K_pao_ij.dim(0);
 
-        auto Tt_pao_ij = T_pao_ij->clone();
-        Tt_pao_ij->scale(2.0);
-        Tt_pao_ij->subtract(T_pao_ij->transpose());
+        einsums::Tensor<double, 2> Tt_pao_ij("Tt_pao_ij", nvir_ij, nvir_ij);
+        if (nvir_ij > 0) {
+            einsums::compute_graph::permute("ab <- ab", 0.0, &Tt_pao_ij,  2.0, T_pao_ij);
+            einsums::compute_graph::permute("ab <- ba", 1.0, &Tt_pao_ij, -1.0, T_pao_ij);
+        }
 
         // mp2 energy of this LMO pair before transformation to PNOs
-        double e_ij_initial = K_pao_ij->vector_dot(Tt_pao_ij);
-        double e_ij_os_initial = K_pao_ij->vector_dot(T_pao_ij);
-        double e_ij_ss_initial = e_ij_initial - e_ij_os_initial;
+        const double e_ij_initial = (nvir_ij > 0) ? einsums::linear_algebra::dot(K_pao_ij, Tt_pao_ij) : 0.0;
+        const double e_ij_os_initial = (nvir_ij > 0) ? einsums::linear_algebra::dot(K_pao_ij, T_pao_ij) : 0.0;
+        const double e_ij_ss_initial = e_ij_initial - e_ij_os_initial;
 
         // Construct pair density from amplitudes
-        auto D_ij = linalg::doublet(Tt_pao_ij, T_pao_ij, false, true);
-        D_ij->add(linalg::doublet(Tt_pao_ij, T_pao_ij, true, false));
+        auto D_ij = tensor_gemm<false, true>(Tt_pao_ij, T_pao_ij, "D_ij");
+        const auto D_ij_t = tensor_gemm<true, false>(Tt_pao_ij, T_pao_ij);
+        einsums::linear_algebra::axpy(1.0, D_ij_t, &D_ij);
 
         // Diagonalization of pair density gives PNOs (in basis of the LMO's virtual domain) and PNO occ numbers
-        auto X_pno_ij = std::make_shared<Matrix>("eigenvectors", nvir_ij, nvir_ij);
-        Vector pno_occ("eigenvalues", nvir_ij);
-        D_ij->diagonalize(*X_pno_ij, pno_occ, descending);
+        einsums::Tensor<double, 1> pno_occ;
+        auto X_pno_ij = tensor_syev_descending(D_ij, pno_occ);
 
         double pno_scale = 1.0;
         if (i < ncore_ || j < ncore_) pno_scale *= T_CUT_PNO_CORE_SCALE_;
 
-        int nvir_ij_final = std::min(MIN_PNO, nvir_ij);
+        size_t nvir_ij_final = std::min(MIN_PNO, nvir_ij);
         for (size_t a = MIN_PNO; a < nvir_ij; ++a) {
-            if (fabs(pno_occ.get(a)) >= pno_scale * T_CUT_PNO_) {
+            if (fabs(pno_occ(a)) >= pno_scale * T_CUT_PNO_) {
                 nvir_ij_final++;
             }
         }
 
-        Dimension zero(1);
-        Dimension dim_final(1);
-        dim_final.fill(nvir_ij_final);
-
         // This transformation gives orbitals that are orthonormal but not canonical
-        X_pno_ij = X_pno_ij->get_block({zero, X_pno_ij->rowspi()}, {zero, dim_final});
-        pno_occ = pno_occ.get_block({zero, dim_final});
+        X_pno_ij = tensor_subcols(X_pno_ij, nvir_ij_final, "X_pno_trunc");
 
-        SharedMatrix pno_canon;
-        SharedVector e_pno_ij;
-        std::tie(pno_canon, e_pno_ij) = canonicalizer(X_pno_ij, F_pao_ij);
+        auto [pno_canon, e_pno_ij] = canonicalizer_tensor(X_pno_ij, F_pao_ij);
 
         // This transformation gives orbitals that are orthonormal and canonical
-        X_pno_ij = linalg::doublet(X_pno_ij, pno_canon, false, false);
+        X_pno_ij = tensor_gemm<false, false>(X_pno_ij, pno_canon, "X_pno_can");
 
-        auto K_pno_ij = linalg::triplet(X_pno_ij, K_pao_ij, X_pno_ij, true, false, false);
-        auto T_pno_ij = linalg::triplet(X_pno_ij, T_pao_ij, X_pno_ij, true, false, false);
-        auto Tt_pno_ij = linalg::triplet(X_pno_ij, Tt_pao_ij, X_pno_ij, true, false, false);
+        auto K_pno_ij = tensor_project(X_pno_ij, K_pao_ij, true, "K_pno_ij");
+        auto T_pno_ij = tensor_project(X_pno_ij, T_pao_ij, true, "T_pno_ij");
+        auto Tt_pno_ij = tensor_project(X_pno_ij, Tt_pao_ij, true, "Tt_pno_ij");
 
         // mp2 energy of this LMO pair after transformation to PNOs and truncation
-        double e_ij_trunc = K_pno_ij->vector_dot(Tt_pno_ij);
-        double e_ij_os_trunc = K_pno_ij->vector_dot(T_pno_ij);
-        double e_ij_ss_trunc = e_ij_trunc - e_ij_os_trunc;
+        const double e_ij_trunc = (nvir_ij_final > 0) ? einsums::linear_algebra::dot(K_pno_ij, Tt_pno_ij) : 0.0;
+        const double e_ij_os_trunc = (nvir_ij_final > 0) ? einsums::linear_algebra::dot(K_pno_ij, T_pno_ij) : 0.0;
+        const double e_ij_ss_trunc = e_ij_trunc - e_ij_os_trunc;
 
         // truncation error
-        double de_pno_ij = e_ij_initial - e_ij_trunc;
-        double de_pno_ij_os = e_ij_os_initial - e_ij_os_trunc;
-        double de_pno_ij_ss = e_ij_ss_initial - e_ij_ss_trunc;
+        const double de_pno_ij = e_ij_initial - e_ij_trunc;
+        const double de_pno_ij_os = e_ij_os_initial - e_ij_os_trunc;
+        const double de_pno_ij_ss = e_ij_ss_initial - e_ij_ss_trunc;
 
-        X_pno_ij = linalg::doublet(X_pao_ij, X_pno_ij, false, false);
+        X_pno_ij = tensor_gemm<false, false>(X_pao_ij, X_pno_ij, "X_pno");
 
-        K_iajb_[ij] = K_pno_ij;
-        T_iajb_[ij] = T_pno_ij;
-        X_pno_[ij] = X_pno_ij;
-        e_pno_[ij] = e_pno_ij;
-        n_pno_[ij] = X_pno_ij->ncol();
+        K_iajb_[ij] = std::move(K_pno_ij);
+        T_iajb_[ij] = std::move(T_pno_ij);
+        X_pno_[ij] = std::move(X_pno_ij);
+        e_pno_[ij] = std::move(e_pno_ij);
+        n_pno_[ij] = static_cast<int>(nvir_ij_final);
         de_pno_[ij] = de_pno_ij;
         de_pno_os_[ij] = de_pno_ij_os;
         de_pno_ss_[ij] = de_pno_ij_ss;
 
         // account for symmetry
         if (i < j) {
-            K_iajb_[ji] = K_iajb_[ij]->transpose();
-            T_iajb_[ji] = T_iajb_[ij]->transpose();
-            X_pno_[ji] = X_pno_[ij];
-            e_pno_[ji] = e_pno_[ij];
+            K_iajb_[ji] = einsums::Tensor<double, 2>("K_iajb", nvir_ij_final, nvir_ij_final);
+            T_iajb_[ji] = einsums::Tensor<double, 2>("T_iajb", nvir_ij_final, nvir_ij_final);
+            if (nvir_ij_final > 0) {
+                einsums::compute_graph::permute("ba <- ab", 0.0, &K_iajb_[ji], 1.0, K_iajb_[ij]);
+                einsums::compute_graph::permute("ba <- ab", 0.0, &T_iajb_[ji], 1.0, T_iajb_[ij]);
+                X_pno_[ji] = X_pno_[ij];
+                e_pno_[ji] = e_pno_[ij];
+            } else {
+                X_pno_[ji] = einsums::Tensor<double, 2>("X_pno", npao_ij, 0);
+                e_pno_[ji] = einsums::Tensor<double, 1>("e_pno", 0);
+            }
             n_pno_[ji] = n_pno_[ij];
             de_pno_[ji] = de_pno_ij;
             de_pno_os_[ji] = de_pno_ij_os;
@@ -2488,9 +2472,11 @@ void DLPNO::pno_transform() {
 
 #pragma omp parallel for schedule(static, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        Tt_iajb_[ij] = T_iajb_[ij]->clone();
-        Tt_iajb_[ij]->scale(2.0);
-        Tt_iajb_[ij]->subtract(T_iajb_[ij]->transpose());
+        Tt_iajb_[ij] = einsums::Tensor<double, 2>("Tt_iajb", n_pno_[ij], n_pno_[ij]);
+        if (n_pno_[ij] > 0) {
+            einsums::compute_graph::permute("ab <- ab", 0.0, &Tt_iajb_[ij],  2.0, T_iajb_[ij]);
+            einsums::compute_graph::permute("ab <- ba", 1.0, &Tt_iajb_[ij], -1.0, T_iajb_[ij]);
+        }
     }
 }
 
@@ -2552,8 +2538,8 @@ void DLPNO::print_lmo_domains(bool initial) {
             if (i_j_to_ij_[i][j] != -1) {
                 lmos += 1;
             }
-            bool overlap_big = (DOI_ij_->get(i, j) > options_.get_double("T_CUT_DO_IJ"));
-            bool energy_big = (fabs(dipole_pair_e_bound_->get(i, j)) > T_CUT_PRE_);
+            bool overlap_big = (DOI_ij_(i, j) > options_.get_double("T_CUT_DO_IJ"));
+            bool energy_big = (fabs(dipole_pair_e_bound_(i, j)) > T_CUT_PRE_);
             if (!overlap_big) exclude_pairs_overlap++;
             if (!energy_big) exclude_pairs_energy++;
         }

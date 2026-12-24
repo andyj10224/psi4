@@ -53,13 +53,16 @@ namespace {
 
 // Diagonal expectations, without allocating an nMO x nMO matrix or changing
 // the orbital gauge. Local orbitals need not diagonalize their Fock matrix.
-SharedVector dlpno_orbital_energies(const SharedMatrix& C, const SharedMatrix& F) {
-    auto FC = linalg::doublet(F, C);
-    auto energies = std::make_shared<Vector>(C->ncol());
-    for (int a = 0; a < C->ncol(); ++a) {
+einsums::Tensor<double, 1> dlpno_orbital_energies(const einsums::Tensor<double, 2>& C,
+                                                  const einsums::Tensor<double, 2>& F) {
+    const auto FC = tensor_gemm<false, false>(F, C, "FC");
+    const size_t nrows = C.dim(0);
+    const size_t ncols = C.dim(1);
+    einsums::Tensor<double, 1> energies("orbital_energies", ncols);
+    for (size_t a = 0; a < ncols; ++a) {
         double energy = 0.0;
-        for (int mu = 0; mu < C->nrow(); ++mu) energy += C->get(mu, a) * FC->get(mu, a);
-        energies->set(a, energy);
+        for (size_t mu = 0; mu < nrows; ++mu) energy += C(mu, a) * FC(mu, a);
+        energies(a) = energy;
     }
     return energies;
 }
@@ -170,12 +173,14 @@ class DLPNOOrbitalWriter {
         outfile->Printf("\n  ==> DLPNO Orbital Export <==\n\n    Molden files: %s\n", root_.string().c_str());
     }
 
-    void write(const std::string& kind, const std::string& name, const SharedMatrix& C,
-               const SharedVector& energies, const std::vector<double>& occupations = {}) {
-        if (!C || C->nirrep() != 1 || C->nrow() != static_cast<int>(source_row_.size()) || !energies ||
-            energies->dim() != C->ncol() || (!occupations.empty() && occupations.size() != C->ncol()))
+    void write(const std::string& kind, const std::string& name, const einsums::Tensor<double, 2>& C,
+               const einsums::Tensor<double, 1>& energies, const std::vector<double>& occupations = {}) {
+        const size_t nrow = C.dim(0);
+        const size_t ncol = C.dim(1);
+        if (nrow != source_row_.size() || energies.dim(0) != ncol ||
+            (!occupations.empty() && occupations.size() != ncol))
             throw PSIEXCEPTION("Inconsistent dimensions in DLPNO orbital export: " + name);
-        if (C->ncol() == 0) return;
+        if (ncol == 0) return;
         make_directory(root_ / kind);
         const std::string relative = kind + "/" + name + ".molden";
         std::ofstream out(root_ / relative);
@@ -183,17 +188,17 @@ class DLPNOOrbitalWriter {
         if (!out) throw PSIEXCEPTION("Cannot open DLPNO orbital file " + (root_ / relative).string());
         out << std::scientific << std::setprecision(16);
         out << "[Molden Format]\n[Title]\nDLPNO " << name << " (AO coefficients)\n" << header_ << "[MO]\n";
-        for (int a = 0; a < C->ncol(); ++a) {
-            out << " Sym= A\n Ene= " << energies->get(a) << "\n Spin= Alpha\n Occup= "
+        for (size_t a = 0; a < ncol; ++a) {
+            out << " Sym= A\n Ene= " << energies(a) << "\n Spin= Alpha\n Occup= "
                 << (occupations.empty() ? 0.0 : occupations[a]) << "\n";
-            for (int mu = 0; mu < C->nrow(); ++mu) {
+            for (size_t mu = 0; mu < nrow; ++mu) {
                 const int source = source_row_[mu];
-                out << mu + 1 << " " << ao_scale_[source] * C->get(source, a) << "\n";
+                out << mu + 1 << " " << ao_scale_[source] * C(source, a) << "\n";
             }
         }
         out.close();
         if (!out) throw PSIEXCEPTION("Failed writing DLPNO orbital file " + (root_ / relative).string());
-        index_ << relative << "\t" << C->ncol() << "\n";
+        index_ << relative << "\t" << ncol << "\n";
         ++file_count_;
     }
 
@@ -206,15 +211,17 @@ class DLPNOOrbitalWriter {
     }
 };
 
-SharedMatrix DLPNO::orbital_coefficients_ao(const std::vector<int>& domain, const SharedMatrix& X) const {
-    if (!X || X->nirrep() != 1 || X->nrow() != static_cast<int>(domain.size()))
+einsums::Tensor<double, 2> DLPNO::orbital_coefficients_ao(const std::vector<int>& domain,
+                                                          const einsums::Tensor<double, 2>& X) const {
+    if (X.dim(0) != domain.size())
         throw PSIEXCEPTION("DLPNO orbital export: PAO domain and orbital transformation have different dimensions.");
+    const int npao = static_cast<int>(C_pao_.dim(1));
     for (const int u : domain) {
-        if (u < 0 || u >= C_pao_->ncol())
+        if (u < 0 || u >= npao)
             throw PSIEXCEPTION("DLPNO orbital export: invalid PAO/SOMO domain index.");
     }
     // The ROHF final maps include the appended SOMO columns of C_pao_.
-    return linalg::doublet(submatrix_cols(*C_pao_, domain), X);
+    return tensor_gemm<false, false>(subtensor_cols(C_pao_, domain), X, "C_ao");
 }
 
 void DLPNO::write_orbitals() const {
@@ -223,58 +230,51 @@ void DLPNO::write_orbitals() const {
         throw PSIEXCEPTION("DLPNO orbitals can only be exported after Brueckner convergence.");
 
     DLPNOOrbitalWriter writer(basisset_, molecule_, reference_wavefunction_->S());
-    auto F_average = F_reference_a_->clone();
-    F_average->add(F_reference_b_);
-    F_average->scale(0.5);
-    std::vector<double> occupied(C_lmo_->ncol(), 1.0);
+    einsums::Tensor<double, 2> F_average(F_reference_a_);
+    einsums::linear_algebra::axpy(1.0, F_reference_b_, &F_average);
+    einsums::linear_algebra::scale(0.5, &F_average);
+    std::vector<double> occupied(C_lmo_.dim(1), 1.0);
     for (int i = 0; i < nbeta_ - nfrzc(); ++i) occupied[i] = 2.0;
     writer.write("LMO", "lmo", C_lmo_, dlpno_orbital_energies(C_lmo_, F_average), occupied);
 
     if (brueckner_orbs_) {
         // Semicanonicalize the converged Brueckner orbitals
         // without modifying the underlying wavefunction.
-        auto C_brueckner = Ca_->clone();
-        auto epsilon = std::make_shared<Vector>(Ca_->ncol());
+        const einsums::Tensor<double, 2> Ca_t = matrix_to_tensor(*Ca_, "Ca");
+        einsums::Tensor<double, 2> C_brueckner(Ca_t);
+        const int nmo_total = static_cast<int>(Ca_t.dim(1));
+        const int nbf = static_cast<int>(Ca_t.dim(0));
+        einsums::Tensor<double, 1> epsilon("Brueckner semicanonical energies", nmo_total);
 
         // Preserve the different occupation classes.
-        const int first_mo[] = {0, nbeta_, nalpha_, Ca_->ncol()};
-        const SharedMatrix F_spin[] = {F_reference_b_, F_average, F_reference_a_};
+        const int first_mo[] = {0, nbeta_, nalpha_, nmo_total};
+        const std::array<const einsums::Tensor<double, 2>*, 3> F_spin = {
+            &F_reference_b_, &F_average, &F_reference_a_};
         for (int s = 0; s < 3; ++s) {
             const int first = first_mo[s], count = first_mo[s + 1] - first;
             if (!count) continue;
-            const auto& F = F_spin[s];
-            std::vector<int> indices(count);
-            std::iota(indices.begin(), indices.end(), first);
+            const auto& F = *F_spin[s];
+            const auto C = tensor_col_block(Ca_t, static_cast<size_t>(first), static_cast<size_t>(count), "C_block");
+            const auto F_block = tensor_project(C, F, true, "F_block");
 
-            auto C = submatrix_cols(*Ca_, indices);
-            auto F_block = linalg::triplet(
-                C, F, C, true, false, false);
-
-            auto U = std::make_shared<Matrix>(
-                "Semicanonical eigenvectors", count, count);
-            auto e = std::make_shared<Vector>(
-                "Semicanonical energies", count);
-
-            F_block->diagonalize(U, e, ascending);
-
-            auto C_canon = linalg::doublet(C, U, false, false);
+            einsums::Tensor<double, 1> e("Semicanonical energies", count);
+            const auto U = tensor_syev_ascending(F_block, e);
+            const auto C_canon = tensor_gemm<false, false>(C, U, "C_canon");
 
             for (int p = 0; p < count; ++p) {
-                epsilon->set(first + p, e->get(p));
-
-                for (int mu = 0; mu < C_brueckner->nrow(); ++mu) {
-                    C_brueckner->set(
-                        mu, first + p, C_canon->get(mu, p));
+                epsilon(first + p) = e(p);
+                for (int mu = 0; mu < nbf; ++mu) {
+                    C_brueckner(mu, first + p) = C_canon(mu, p);
                 }
             }
         }
 
-        std::vector<double> occupation(Ca_->ncol(), 0.0);
+        std::vector<double> occupation(nmo_total, 0.0);
         for (int p = 0; p < nalpha_; ++p) occupation[p] += 1.0;
         for (int p = 0; p < nbeta_; ++p) occupation[p] += 1.0;
 
         writer.write("Brueckner", "brueckner",
-                    C_brueckner, epsilon, occupation);
+                     C_brueckner, epsilon, occupation);
     }
     write_natural_orbitals(writer);
     writer.finish();
@@ -284,9 +284,10 @@ void DLPNO::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
     for (size_t ij = 0; ij < ij_to_i_j_.size(); ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
         if (i > j) continue;  // ij and ji share the same spatial PNOs.
-        if (!X_pno_.at(ij) || X_pno_[ij]->ncol() == 0) continue;
+        const auto& X = X_pno_.at(ij);
+        if (X.dim(0) == 0 || X.dim(1) == 0) continue;
         writer.write("PNO", dlpno_orbital_tuple_name("pno", {i, j}),
-                     orbital_coefficients_ao(lmopair_to_paos_.at(ij), X_pno_[ij]), e_pno_.at(ij));
+                     orbital_coefficients_ao(lmopair_to_paos_.at(ij), X), e_pno_.at(ij));
     }
 }
 
@@ -294,45 +295,46 @@ void DLPNOCCSD_T::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
     DLPNO::write_natural_orbitals(writer);
     for (size_t ijk = 0; ijk < ijk_to_i_j_k_.size(); ++ijk) {
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
-        if (!X_tno_.at(ijk) || X_tno_[ijk]->ncol() == 0) continue;
+        const auto& X = X_tno_.at(ijk);
+        if (X.dim(0) == 0 || X.dim(1) == 0) continue;
         writer.write("TNO", dlpno_orbital_tuple_name("tno", {i, j, k}),
-                     orbital_coefficients_ao(lmotriplet_to_paos_.at(ijk), X_tno_[ijk]), e_tno_.at(ijk));
+                     orbital_coefficients_ao(lmotriplet_to_paos_.at(ijk), X),
+                     e_tno_.at(ijk));
     }
 }
 
 void RO_DLPNOCCSD_T::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
     DLPNO::write_natural_orbitals(writer);
-    auto F_average = F_pao_a_->clone();
-    F_average->add(F_pao_b_);
-    F_average->scale(0.5);
+    einsums::Tensor<double, 2> F_average(F_pao_a_);
+    einsums::linear_algebra::axpy(1.0, F_pao_b_, &F_average);
+    einsums::linear_algebra::scale(0.5, &F_average);
     for (size_t ijk = 0; ijk < ijk_to_i_j_k_ro_.size(); ++ijk) {
         // Keep oriented RO tuples: permutations need not represent the same
         // retained spin cases. Each file holds the common spatial TNO basis.
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         const auto& X = X_tno_ro_.at(ijk);
-        if (!X || X->ncol() == 0) continue;
+        if (X.dim(0) == 0 || X.dim(1) == 0) continue;
         const auto& domain = lmotriplet_to_paos_ro_.at(ijk);
         // F_tno_spin_ has spin-forbidden SOMO slots masked to zero; use the
         // unmasked physical Fock matrix for meaningful display energies.
-        auto F_domain = submatrix_rows_and_cols(*F_average, domain, domain);
+        const auto F_domain = subtensor_rows_and_cols(F_average, domain, domain);
         writer.write("TNO", dlpno_orbital_tuple_name("tno", {i, j, k}),
                      orbital_coefficients_ao(domain, X), dlpno_orbital_energies(X, F_domain));
     }
 }
 
-#ifdef USING_Einsums
 void RO_DLPNOCCSDT_Q::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
     RO_DLPNOCCSD_T::write_natural_orbitals(writer);
     // All five spin cases share the same SOMO-augmented spatial QNOs.
-    auto F_average = F_pao_a_->clone();
-    F_average->add(F_pao_b_);
-    F_average->scale(0.5);
+    einsums::Tensor<double, 2> F_average(F_pao_a_);
+    einsums::linear_algebra::axpy(1.0, F_pao_b_, &F_average);
+    einsums::linear_algebra::scale(0.5, &F_average);
     for (size_t ijkl = 0; ijkl < ijkl_to_i_j_k_l_ro_.size(); ++ijkl) {
         const auto& [i, j, k, l] = ijkl_to_i_j_k_l_ro_[ijkl];
         const auto& X = X_qno_ro_.at(ijkl);
-        if (!X || X->ncol() == 0) continue;
+        if (X.dim(0) == 0 || X.dim(1) == 0) continue;
         const auto& domain = lmoquadruplet_to_paos_ro_.at(ijkl);
-        auto F_domain = submatrix_rows_and_cols(*F_average, domain, domain);
+        const auto F_domain = subtensor_rows_and_cols(F_average, domain, domain);
         writer.write("QNO", dlpno_orbital_tuple_name("qno", {i, j, k, l}),
                      orbital_coefficients_ao(domain, X), dlpno_orbital_energies(X, F_domain));
     }
@@ -342,12 +344,13 @@ void DLPNOCCSDT_Q::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
     DLPNOCCSD_T::write_natural_orbitals(writer);
     for (size_t ijkl = 0; ijkl < ijkl_to_i_j_k_l_.size(); ++ijkl) {
         const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
-        if (!X_qno_.at(ijkl) || X_qno_[ijkl]->ncol() == 0) continue;
+        const auto& X = X_qno_.at(ijkl);
+        if (X.dim(0) == 0 || X.dim(1) == 0) continue;
         writer.write("QNO", dlpno_orbital_tuple_name("qno", {i, j, k, l}),
-                     orbital_coefficients_ao(lmoquadruplet_to_paos_.at(ijkl), X_qno_[ijkl]), e_qno_.at(ijkl));
+                     orbital_coefficients_ao(lmoquadruplet_to_paos_.at(ijkl), X),
+                     e_qno_.at(ijkl));
     }
 }
-#endif
 
 }  // namespace dlpno
 }  // namespace psi

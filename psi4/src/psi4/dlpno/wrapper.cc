@@ -61,17 +61,12 @@ SharedWavefunction dlpno(SharedWavefunction ref_wfn, Options& options) {
             dlpno = std::make_shared<DLPNOCCSD>(ref_wfn, options);
         } else if (algorithm == "CCSD(T)") {
             dlpno = std::make_shared<DLPNOCCSD_T>(ref_wfn, options);
-#ifdef USING_Einsums
         } else if (algorithm == "CCSDT") {
             dlpno = std::make_shared<DLPNOCCSDT>(ref_wfn, options);
         } else if (algorithm == "CCSDT(Q)") {
             dlpno = std::make_shared<DLPNOCCSDT_Q>(ref_wfn, options);
         } else if (algorithm == "CCSDTQ") {
             dlpno = std::make_shared<DLPNOCCSDTQ>(ref_wfn, options);
-#else
-        } else if (algorithm == "CCSDT" || algorithm == "CCSDT(Q)" || algorithm == "CCSDTQ") {
-            throw PSIEXCEPTION("DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require Psi4 built with Einsums 2.0 support (ENABLE_Einsums=ON).");
-#endif
         } else {
             throw PSIEXCEPTION("Requested DLPNO method is not available: " + algorithm);
         }
@@ -80,17 +75,12 @@ SharedWavefunction dlpno(SharedWavefunction ref_wfn, Options& options) {
             dlpno = std::make_shared<RO_DLPNOCCSD>(ref_wfn, options);
         } else if (algorithm == "CCSD(T)") {
             dlpno = std::make_shared<RO_DLPNOCCSD_T>(ref_wfn, options);
-#ifdef USING_Einsums
         } else if (algorithm == "CCSDT") {
             dlpno = std::make_shared<RO_DLPNOCCSDT>(ref_wfn, options);
         } else if (algorithm == "CCSDT(Q)") {
             dlpno = std::make_shared<RO_DLPNOCCSDT_Q>(ref_wfn, options);
         } else if (algorithm == "CCSDTQ") {
             dlpno = std::make_shared<RO_DLPNOCCSDTQ>(ref_wfn, options);
-#else
-        } else if (algorithm == "CCSDT" || algorithm == "CCSDT(Q)" || algorithm == "CCSDTQ") {
-            throw PSIEXCEPTION("ROHF DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require Psi4 built with Einsums 2.0 support (ENABLE_Einsums=ON).");
-#endif
         } else {
             throw PSIEXCEPTION("Requested DLPNO method is not yet available for ROHF reference!");
         }

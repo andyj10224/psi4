@@ -55,6 +55,9 @@
 namespace psi {
 namespace dlpno {
 
+using namespace einsums;
+namespace cg = einsums::compute_graph;
+
 DLPNOMP2::DLPNOMP2(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_wfn, options) {}
 DLPNOMP2::~DLPNOMP2() {}
 
@@ -63,7 +66,9 @@ void DLPNOMP2::compute_pno_overlaps() {
     const int naocc = nalpha_ - nfrzc();
     const double F_CUT = options_.get_double("F_CUT");
 
+    S_pno_ij_kj_.clear();
     S_pno_ij_kj_.resize(n_lmo_pairs);
+    S_pno_ij_ik_.clear();
     S_pno_ij_ik_.resize(n_lmo_pairs);
 
 #pragma omp parallel for schedule(dynamic, 1)
@@ -74,26 +79,34 @@ void DLPNOMP2::compute_pno_overlaps() {
         if (n_pno_[ij] == 0) continue;
         if (i < j) continue;
 
-        S_pno_ij_kj_[ij] = std::vector<SharedMatrix>(naocc);
-        S_pno_ij_ik_[ij] = std::vector<SharedMatrix>(naocc);
+        S_pno_ij_kj_[ij].clear();
+        S_pno_ij_kj_[ij].resize(naocc);
+        S_pno_ij_ik_[ij].clear();
+        S_pno_ij_ik_[ij].resize(naocc);
 
         for (int k = 0; k < naocc; ++k) {
             int kj = i_j_to_ij_[k][j];
-            if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT && n_pno_[kj] > 0) {
-                S_pno_ij_kj_[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kj]);
-                S_pno_ij_kj_[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_kj_[ij][k], X_pno_[kj], true, false, false);
+            if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT && n_pno_[kj] > 0) {
+                const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kj]);
+                S_pno_ij_kj_[ij][k] = tensor_overlap(X_pno_[ij], S_uv, X_pno_[kj], "S_pno_ij_kj");
             }
 
             int ik = i_j_to_ij_[i][k];
-            if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT && n_pno_[ik] > 0) {
-                S_pno_ij_ik_[ij][k] = submatrix_rows_and_cols(*S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ik]);
-                S_pno_ij_ik_[ij][k] = linalg::triplet(X_pno_[ij], S_pno_ij_ik_[ij][k], X_pno_[ik], true, false, false);
+            if (ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT && n_pno_[ik] > 0) {
+                const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ik]);
+                S_pno_ij_ik_[ij][k] = tensor_overlap(X_pno_[ij], S_uv, X_pno_[ik], "S_pno_ij_ik");
             }
         }
 
         if (i > j) {
-            S_pno_ij_kj_[ji] = S_pno_ij_ik_[ij];
-            S_pno_ij_ik_[ji] = S_pno_ij_kj_[ij];
+            S_pno_ij_kj_[ji].clear();
+            S_pno_ij_kj_[ji].resize(naocc);
+            S_pno_ij_ik_[ji].clear();
+            S_pno_ij_ik_[ji].resize(naocc);
+            for (int k = 0; k < naocc; ++k) {
+                if (S_pno_ij_ik_[ij][k].size() > 0) S_pno_ij_kj_[ji][k] = S_pno_ij_ik_[ij][k];
+                if (S_pno_ij_kj_[ij][k].size() > 0) S_pno_ij_ik_[ji][k] = S_pno_ij_kj_[ij][k];
+            }
         }
     }
 }
@@ -108,7 +121,7 @@ void DLPNOMP2::lmp2_iterations() {
     outfile->Printf("    R_CONVERGENCE = %.2e\n\n", options_.get_double("R_CONVERGENCE"));
     outfile->Printf("                     Corr. Energy    Delta E     Max R\n");
 
-    std::vector<SharedMatrix> R_iajb(n_lmo_pairs);
+    std::vector<Tensor<double, 2>> R_iajb(n_lmo_pairs);
 
     int iteration = 0, max_iteration = options_.get_int("DLPNO_MAXITER");
     double e_curr = 0.0, e_prev = 0.0, r_curr = 0.0;
@@ -124,16 +137,16 @@ void DLPNOMP2::lmp2_iterations() {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
 
-            R_iajb[ij] = std::make_shared<Matrix>("Residual", n_pno_[ij], n_pno_[ij]);
+            R_iajb[ij] = Tensor<double, 2>("Residual", n_pno_[ij], n_pno_[ij]);
+            R_iajb[ij].zero();
 
             if (n_pno_[ij] == 0) continue;
 
             for (int a = 0; a < n_pno_[ij]; ++a) {
                 for (int b = 0; b < n_pno_[ij]; ++b) {
-                    R_iajb[ij]->set(a, b,
-                                    K_iajb_[ij]->get(a, b) +
-                                        (e_pno_[ij]->get(a) + e_pno_[ij]->get(b) - F_lmo_->get(i, i) - F_lmo_->get(j, j)) *
-                                            T_iajb_[ij]->get(a, b));
+                    R_iajb[ij](a, b) = K_iajb_[ij](a, b) +
+                                       (e_pno_[ij](a) + e_pno_[ij](b) - F_lmo_(i, i) - F_lmo_(j, j)) *
+                                           T_iajb_[ij](a, b);
                 }
             }
 
@@ -141,19 +154,19 @@ void DLPNOMP2::lmp2_iterations() {
                 int kj = i_j_to_ij_[k][j];
                 int ik = i_j_to_ij_[i][k];
 
-                if (kj != -1 && i != k && fabs(F_lmo_->get(i, k)) > F_CUT && n_pno_[kj] > 0) {
+                if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT && n_pno_[kj] > 0) {
                     const auto& S_ij_kj = S_pno_ij_kj_[ij][k];
-                    R_iajb[ij]->axpy(-F_lmo_->get(i, k),
-                                     linalg::triplet(S_ij_kj, T_iajb_[kj], S_ij_kj, false, false, true));
+                    const auto proj = tensor_project(S_ij_kj, T_iajb_[kj], false);
+                    linear_algebra::axpy(-F_lmo_(i, k), proj, &R_iajb[ij]);
                 }
-                if (ik != -1 && j != k && fabs(F_lmo_->get(k, j)) > F_CUT && n_pno_[ik] > 0) {
+                if (ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT && n_pno_[ik] > 0) {
                     const auto& S_ij_ik = S_pno_ij_ik_[ij][k];
-                    R_iajb[ij]->axpy(-F_lmo_->get(k, j),
-                                     linalg::triplet(S_ij_ik, T_iajb_[ik], S_ij_ik, false, false, true));
+                    const auto proj = tensor_project(S_ij_ik, T_iajb_[ik], false);
+                    linear_algebra::axpy(-F_lmo_(k, j), proj, &R_iajb[ij]);
                 }
             }
 
-            R_iajb_rms[ij] = R_iajb[ij]->rms();
+            R_iajb_rms[ij] = tensor_rms(R_iajb[ij]);
         }
 
         // evaluate convergence using current amplitudes and residuals
@@ -170,15 +183,15 @@ void DLPNOMP2::lmp2_iterations() {
             const auto& [i, j] = ij_to_i_j_[ij];
             for (int a = 0; a < n_pno_[ij]; ++a) {
                 for (int b = 0; b < n_pno_[ij]; ++b) {
-                    T_iajb_[ij]->add(a, b, -R_iajb[ij]->get(a, b) / ((e_pno_[ij]->get(a) + e_pno_[ij]->get(b)) -
-                                                                    (F_lmo_->get(i, i) + F_lmo_->get(j, j))));
+                    T_iajb_[ij](a, b) += -R_iajb[ij](a, b) / ((e_pno_[ij](a) + e_pno_[ij](b)) -
+                                                              (F_lmo_(i, i) + F_lmo_(j, j)));
                 }
             }
         }
 
         // DIIS extrapolation
-        auto T_iajb_flat = flatten_mats(T_iajb_);
-        auto R_iajb_flat = flatten_mats(R_iajb);
+        auto T_iajb_flat = flatten_tensors_diis<2>(T_iajb_);
+        auto R_iajb_flat = flatten_tensors_diis<2>(R_iajb);
 
         if (iteration == 0) {
             diis.set_error_vector_size(R_iajb_flat.get());
@@ -188,13 +201,13 @@ void DLPNOMP2::lmp2_iterations() {
         diis.add_entry(R_iajb_flat.get(), T_iajb_flat.get());
         diis.extrapolate(T_iajb_flat.get());
 
-        copy_flat_mats(T_iajb_flat, T_iajb_);
+        copy_tensors_diis<2>(T_iajb_flat, T_iajb_);
 
 #pragma omp parallel for schedule(static, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            Tt_iajb_[ij]->copy(T_iajb_[ij]);
-            Tt_iajb_[ij]->scale(2.0);
-            Tt_iajb_[ij]->subtract(T_iajb_[ij]->transpose());
+            if (n_pno_[ij] == 0) continue;
+            cg::permute("ab <- ab", 0.0, &Tt_iajb_[ij],  2.0, T_iajb_[ij]);
+            cg::permute("ab <- ba", 1.0, &Tt_iajb_[ij], -1.0, T_iajb_[ij]);
         }
 
         outfile->Printf("  @LMP2 iter %3d: %16.12f %10.3e %10.3e\n", iteration, e_curr, e_curr - e_prev, r_curr);
@@ -209,18 +222,19 @@ void DLPNOMP2::lmp2_iterations() {
     e_lmp2_ = e_curr;
 
     e_lmp2_os_ = 0.0;
-    for (int ij = 0; ij < T_iajb_.size(); ++ij) {
-        e_lmp2_os_ += K_iajb_[ij]->vector_dot(T_iajb_[ij]);
+    for (size_t ij = 0; ij < T_iajb_.size(); ++ij) {
+        if (n_pno_[ij] > 0) e_lmp2_os_ += linear_algebra::dot(K_iajb_[ij], T_iajb_[ij]);
     }
     e_lmp2_ss_ = e_curr - e_lmp2_os_;
 
 }
 
-double DLPNOMP2::compute_iteration_energy(const std::vector<SharedMatrix> &R_iajb) {
+double DLPNOMP2::compute_iteration_energy(const std::vector<Tensor<double, 2>>& R_iajb) {
     double e_mp2 = 0.0;
-    for (int ij = 0; ij < Tt_iajb_.size(); ++ij) {
-        e_mp2 += K_iajb_[ij]->vector_dot(Tt_iajb_[ij]);
-        e_mp2 += R_iajb[ij]->vector_dot(Tt_iajb_[ij]);
+    for (size_t ij = 0; ij < Tt_iajb_.size(); ++ij) {
+        if (n_pno_[ij] == 0) continue;
+        e_mp2 += linear_algebra::dot(K_iajb_[ij], Tt_iajb_[ij]);
+        e_mp2 += linear_algebra::dot(R_iajb[ij], Tt_iajb_[ij]);
     }
     return e_mp2;
 }

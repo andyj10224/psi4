@@ -28,9 +28,10 @@
 
 #include "sparse.h"
 
-#include "psi4/libqt/qt.h"
+#include "psi4/libpsi4util/exception.h"
 
 #include <algorithm>
+#include <cstring>
 #include <iterator>
 
 namespace psi {
@@ -115,44 +116,56 @@ SparseMap extend_maps(const SparseMap& x_to_y, const std::vector<std::pair<int, 
     return xext_to_y;
 }
 
-SharedMatrix submatrix_rows(const Matrix &mat, const std::vector<int> &row_inds) {
-
-    SharedMatrix mat_new = std::make_shared<Matrix>(mat.name(), row_inds.size(), mat.colspi(0));
-    double** mat_newp = mat_new->pointer();
-    const double* const* matp = mat.pointer();
-    for (size_t r_new = 0; r_new < row_inds.size(); r_new++) {
-        const int r_old = row_inds[r_new];
-        ::memcpy(&mat_newp[r_new][0], &matp[r_old][0], sizeof(double) * mat.colspi(0));
+einsums::Tensor<double, 2> subtensor_rows(const einsums::Tensor<double, 2>& mat, const std::vector<int>& row_inds) {
+    const size_t nrows = row_inds.size();
+    const size_t ncols = mat.dim(1);
+    einsums::Tensor<double, 2> out(mat.name(), nrows, ncols);
+    if (nrows == 0 || ncols == 0) return out;
+    const double* src = mat.data();
+    double* dst = out.data();
+    const size_t row_bytes = ncols * sizeof(double);
+    for (size_t r = 0; r < nrows; ++r) {
+        ::memcpy(dst + r * ncols, src + static_cast<size_t>(row_inds[r]) * ncols, row_bytes);
     }
-    return mat_new;
+    return out;
 }
 
-SharedMatrix submatrix_cols(const Matrix &mat, const std::vector<int> &col_inds) {
-
-    SharedMatrix mat_new = std::make_shared<Matrix>(mat.name(), mat.rowspi(0), col_inds.size());
-    double** mat_newp = mat_new->pointer();
-    double* const* matp = mat.pointer();
-    for (size_t c_new = 0; c_new < col_inds.size(); c_new++) {
-        const int c_old = col_inds[c_new];
-        C_DCOPY(mat.rowspi(0), &matp[0][c_old], mat.colspi(0), &mat_newp[0][c_new], col_inds.size());
-    }
-    return mat_new;
-}
-
-SharedMatrix submatrix_rows_and_cols(const Matrix &mat, const std::vector<int> &row_inds, const std::vector<int> &col_inds) {
-
-    SharedMatrix mat_new = std::make_shared<Matrix>(mat.name(), row_inds.size(), col_inds.size());
-    double** mat_newp = mat_new->pointer();
-    const double* const* matp = mat.pointer();
-
-    for (size_t r_new = 0; r_new < row_inds.size(); r_new++) {
-        const int r_old = row_inds[r_new];
-        for (size_t c_new = 0; c_new < col_inds.size(); c_new++) {
-            const int c_old = col_inds[c_new];
-            mat_newp[r_new][c_new] = matp[r_old][c_old];
+einsums::Tensor<double, 2> subtensor_cols(const einsums::Tensor<double, 2>& mat, const std::vector<int>& col_inds) {
+    const size_t nrows = mat.dim(0);
+    const size_t ncols_old = mat.dim(1);
+    const size_t ncols = col_inds.size();
+    einsums::Tensor<double, 2> out(mat.name(), nrows, ncols);
+    if (nrows == 0 || ncols == 0) return out;
+    const double* src = mat.data();
+    double* dst = out.data();
+    for (size_t r = 0; r < nrows; ++r) {
+        const double* src_row = src + r * ncols_old;
+        double* dst_row = dst + r * ncols;
+        for (size_t c = 0; c < ncols; ++c) {
+            dst_row[c] = src_row[col_inds[c]];
         }
     }
-    return mat_new;
+    return out;
+}
+
+einsums::Tensor<double, 2> subtensor_rows_and_cols(const einsums::Tensor<double, 2>& mat,
+                                                   const std::vector<int>& row_inds,
+                                                   const std::vector<int>& col_inds) {
+    const size_t nrows = row_inds.size();
+    const size_t ncols = col_inds.size();
+    const size_t ncols_old = mat.dim(1);
+    einsums::Tensor<double, 2> out(mat.name(), nrows, ncols);
+    if (nrows == 0 || ncols == 0) return out;
+    const double* src = mat.data();
+    double* dst = out.data();
+    for (size_t r = 0; r < nrows; ++r) {
+        const double* src_row = src + static_cast<size_t>(row_inds[r]) * ncols_old;
+        double* dst_row = dst + r * ncols;
+        for (size_t c = 0; c < ncols; ++c) {
+            dst_row[c] = src_row[col_inds[c]];
+        }
+    }
+    return out;
 }
 
 } // namespace psi
