@@ -37,7 +37,9 @@
 
 #ifdef USING_Einsums
 #include <Einsums/ComputeGraph/Options.hpp>
+#include <Einsums/Profile/Options.hpp>
 #include <Einsums/TensorBase/Options.hpp>
+#include <waggle/Waggle.h>
 #endif
 
 #include "psi4/psi4-dec.h"
@@ -1134,6 +1136,14 @@ bool psi4_python_module_initialize() {
     einsums::config::set(einsums::option::RowMajor, true);
     // Einsums 2.0's GEMMBatching pass assumes column-major leading dimensions.
     einsums::config::set(einsums::option::PassDisable, std::string("GEMMBatching"));
+    // Disable Waggle profiling zones by default to avoid per-call overhead on small local tensor
+    // contractions; set PSI4_EINSUMS_PROFILE=1 to re-enable Einsums/Waggle profiling on demand.
+    const char* einsumsProfileEnv = getenv("PSI4_EINSUMS_PROFILE");
+    if (!einsumsProfileEnv || atoi(einsumsProfileEnv) == 0) {
+        einsums::config::set(einsums::option::ProfileDisable, true);
+        einsums::config::set(einsums::option::ProfileReport, false);
+        waggle_set_enabled(0);
+    }
 #endif
 
 #ifdef INTEL_Fortran_ENABLED

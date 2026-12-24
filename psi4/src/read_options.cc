@@ -2991,6 +2991,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_XPNO_DIAG_SCALE", 1.0);
         /*- Occupation trace sum threshold for removing XPNOs !expert -*/
         options.add_double("T_CUT_TRACE_XPNO", 0.0);
+        /*- Minimum number of XPNOs required in each active extended pair domain !expert -*/
+        options.add_int("MIN_XPNOS", 5);
         /*- Number of T1/T2 microiteration updates per full-quadruples iteration
             (increase this value for systems with strong multireference character) !expert -*/
         options.add_int("DLPNO_QUADS_MICROITERATIONS", 3);

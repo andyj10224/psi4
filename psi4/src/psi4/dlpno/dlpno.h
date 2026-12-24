@@ -165,41 +165,71 @@ struct EtnTensorStore {
     void open_write(const std::string& file_path) {
         cleanup();
         path = file_path;
-        writer = std::make_unique<einsums::tensor_io::TensorFile>(
-            path, einsums::tensor_io::TensorFile::Mode::Write);
+        try {
+            writer = std::make_unique<einsums::tensor_io::TensorFile>(
+                path, einsums::tensor_io::TensorFile::Mode::Write);
+        } catch (...) {
+            cleanup();
+            throw;
+        }
     }
 
     template <size_t Rank>
     void write(std::string_view name, const einsums::Tensor<double, Rank>& tensor) {
         std::lock_guard<std::mutex> lock(write_mutex);
+        if (!writer) {
+            throw PSIEXCEPTION("EtnTensorStore::write called before open_write (or after finish_writes).");
+        }
         writer->write(name, tensor);
     }
 
     void finish_writes_and_open_readers(int nthreads) {
+        if (path.empty()) {
+            throw PSIEXCEPTION("EtnTensorStore::finish_writes_and_open_readers called without an open store.");
+        }
         if (writer) {
             writer->close();
             writer.reset();
         }
-        const int nr = std::max(1, nthreads);
-        readers.resize(nr);
-        for (int t = 0; t < nr; ++t) {
-            readers[t] = std::make_unique<einsums::tensor_io::TensorFile>(
-                path, einsums::tensor_io::TensorFile::Mode::Read);
+        int nr = std::max(1, nthreads);
+#ifdef _OPENMP
+        nr = std::max(nr, omp_get_max_threads());
+#endif
+        readers.clear();
+        readers.reserve(static_cast<size_t>(nr));
+        try {
+            for (int t = 0; t < nr; ++t) {
+                readers.push_back(std::make_unique<einsums::tensor_io::TensorFile>(
+                    path, einsums::tensor_io::TensorFile::Mode::Read));
+            }
+        } catch (...) {
+            cleanup();
+            throw;
         }
     }
 
     template <size_t Rank>
     void read(std::string_view name, einsums::Tensor<double, Rank>& tensor) const {
+        if (readers.empty()) {
+            throw PSIEXCEPTION("EtnTensorStore::read called before finish_writes_and_open_readers.");
+        }
         int tid = 0;
 #ifdef _OPENMP
         tid = omp_get_thread_num();
 #endif
-        readers[static_cast<size_t>(tid) % readers.size()]->read(name, tensor);
+        if (tid < 0 || static_cast<size_t>(tid) >= readers.size() || !readers[static_cast<size_t>(tid)]) {
+            throw PSIEXCEPTION("EtnTensorStore::read thread id " + std::to_string(tid) +
+                               " exceeds configured unique reader pool size " + std::to_string(readers.size()) + ".");
+        }
+        readers[static_cast<size_t>(tid)]->read(name, tensor);
     }
 
-    void cleanup() {
-        readers.clear();
-        writer.reset();
+    void cleanup() noexcept {
+        try {
+            readers.clear();
+            writer.reset();
+        } catch (...) {
+        }
         if (!path.empty()) {
             std::remove(path.c_str());
             path.clear();
@@ -209,6 +239,10 @@ struct EtnTensorStore {
 
 /// Convert a Psi4 C1 Matrix to a row-major Einsums 2.0 Tensor<double, 2>.
 inline einsums::Tensor<double, 2> matrix_to_tensor(const Matrix& mat, const std::string& name = "") {
+    if (mat.nirrep() != 1) {
+        throw PSIEXCEPTION("DLPNO matrix_to_tensor requires C1 symmetry (nirrep == 1), got nirrep=" +
+                           std::to_string(mat.nirrep()) + ".");
+    }
     const size_t nr = static_cast<size_t>(mat.nrow());
     const size_t nc = static_cast<size_t>(mat.ncol());
     einsums::Tensor<double, 2> out(name.empty() ? mat.name() : name, nr, nc);
@@ -220,6 +254,10 @@ inline einsums::Tensor<double, 2> matrix_to_tensor(const Matrix& mat, const std:
 
 /// Convert a Psi4 C1 Vector to an Einsums 2.0 Tensor<double, 1>.
 inline einsums::Tensor<double, 1> vector_to_tensor(const Vector& vec, const std::string& name = "") {
+    if (vec.nirrep() != 1) {
+        throw PSIEXCEPTION("DLPNO vector_to_tensor requires C1 symmetry (nirrep == 1), got nirrep=" +
+                           std::to_string(vec.nirrep()) + ".");
+    }
     const size_t n = static_cast<size_t>(vec.dim());
     einsums::Tensor<double, 1> out(name.empty() ? vec.name() : name, n);
     if (n > 0) {
@@ -230,21 +268,45 @@ inline einsums::Tensor<double, 1> vector_to_tensor(const Vector& vec, const std:
 
 /// Convert a row-major Einsums 2.0 Tensor<double, 2> to a Psi4 C1 SharedMatrix (for external Psi4 boundaries).
 inline SharedMatrix tensor_to_matrix(const einsums::Tensor<double, 2>& tensor, const std::string& name = "") {
-    const int nr = static_cast<int>(tensor.dim(0));
-    const int nc = static_cast<int>(tensor.dim(1));
+    const size_t nr_sz = tensor.dim(0);
+    const size_t nc_sz = tensor.dim(1);
+    const size_t max_int = static_cast<size_t>(std::numeric_limits<int>::max());
+    if (nr_sz > max_int || nc_sz > max_int) {
+        throw PSIEXCEPTION("DLPNO tensor_to_matrix dimension exceeds int range.");
+    }
+    const int nr = static_cast<int>(nr_sz);
+    const int nc = static_cast<int>(nc_sz);
     auto out = std::make_shared<Matrix>(name.empty() ? tensor.name() : name, nr, nc);
-    if (nr > 0 && nc > 0) {
-        ::memcpy(out->pointer()[0], tensor.data(), static_cast<size_t>(nr) * nc * sizeof(double));
+    if (nr_sz > 0 && nc_sz > 0) {
+        const bool contiguous_rm =
+            tensor.is_row_major() && tensor.stride(1) == 1 && (nr_sz == 1 || tensor.stride(0) == nc_sz);
+        if (contiguous_rm) {
+            ::memcpy(out->pointer()[0], tensor.data(), nr_sz * nc_sz * sizeof(double));
+        } else {
+            for (size_t r = 0; r < nr_sz; ++r) {
+                for (size_t c = 0; c < nc_sz; ++c) {
+                    out->set(static_cast<int>(r), static_cast<int>(c), tensor(r, c));
+                }
+            }
+        }
     }
     return out;
 }
 
 /// Convert an Einsums 2.0 Tensor<double, 1> to a Psi4 C1 SharedVector (for external Psi4 boundaries).
 inline SharedVector tensor_to_vector(const einsums::Tensor<double, 1>& tensor, const std::string& name = "") {
-    const int n = static_cast<int>(tensor.dim(0));
+    const size_t n_sz = tensor.dim(0);
+    if (n_sz > static_cast<size_t>(std::numeric_limits<int>::max())) {
+        throw PSIEXCEPTION("DLPNO tensor_to_vector dimension exceeds int range.");
+    }
+    const int n = static_cast<int>(n_sz);
     auto out = std::make_shared<Vector>(name.empty() ? tensor.name() : name, n);
-    if (n > 0) {
-        ::memcpy(out->pointer(), tensor.data(), static_cast<size_t>(n) * sizeof(double));
+    if (n_sz > 0) {
+        if (tensor.stride(0) == 1) {
+            ::memcpy(out->pointer(), tensor.data(), n_sz * sizeof(double));
+        } else {
+            for (size_t i = 0; i < n_sz; ++i) out->set(static_cast<int>(i), tensor(i));
+        }
     }
     return out;
 }
@@ -253,10 +315,19 @@ inline SharedVector tensor_to_vector(const einsums::Tensor<double, 1>& tensor, c
 inline einsums::Tensor<double, 2> tensor_col_block(const einsums::Tensor<double, 2>& A, size_t first, size_t count,
                                                    const std::string& name = "col_block") {
     const size_t nr = A.dim(0);
+    const size_t nc = A.dim(1);
+    if (first > nc || count > nc - first) {
+        throw PSIEXCEPTION("DLPNO tensor_col_block column range out of bounds.");
+    }
     einsums::Tensor<double, 2> out(name, nr, count);
     if (nr == 0 || count == 0) return out;
+    const bool unit_col_stride = A.is_row_major() && A.stride(1) == 1;
     for (size_t r = 0; r < nr; ++r) {
-        ::memcpy(&out(r, 0), &A(r, first), count * sizeof(double));
+        if (unit_col_stride) {
+            ::memcpy(&out(r, 0), &A(r, first), count * sizeof(double));
+        } else {
+            for (size_t c = 0; c < count; ++c) out(r, c) = A(r, first + c);
+        }
     }
     return out;
 }
@@ -265,14 +336,27 @@ inline einsums::Tensor<double, 2> tensor_col_block(const einsums::Tensor<double,
 inline einsums::Tensor<double, 2> tensor_horzcat(const einsums::Tensor<double, 2>& A,
                                                  const einsums::Tensor<double, 2>& B,
                                                  const std::string& name = "horzcat") {
-    const size_t nr = A.dim(0) > 0 ? A.dim(0) : B.dim(0);
+    const size_t nr_a = A.dim(0);
+    const size_t nr_b = B.dim(0);
+    if (nr_a > 0 && nr_b > 0 && nr_a != nr_b) {
+        throw PSIEXCEPTION("DLPNO tensor_horzcat requires matching row counts.");
+    }
+    const size_t nr = nr_a > 0 ? nr_a : nr_b;
     const size_t nc_a = A.dim(1);
     const size_t nc_b = B.dim(1);
     einsums::Tensor<double, 2> out(name, nr, nc_a + nc_b);
     if (nr == 0 || (nc_a + nc_b) == 0) return out;
+    const bool a_unit = A.is_row_major() && A.stride(1) == 1;
+    const bool b_unit = B.is_row_major() && B.stride(1) == 1;
     for (size_t r = 0; r < nr; ++r) {
-        if (nc_a > 0) ::memcpy(&out(r, 0), &A(r, 0), nc_a * sizeof(double));
-        if (nc_b > 0) ::memcpy(&out(r, nc_a), &B(r, 0), nc_b * sizeof(double));
+        if (nc_a > 0) {
+            if (a_unit) ::memcpy(&out(r, 0), &A(r, 0), nc_a * sizeof(double));
+            else for (size_t c = 0; c < nc_a; ++c) out(r, c) = A(r, c);
+        }
+        if (nc_b > 0) {
+            if (b_unit) ::memcpy(&out(r, nc_a), &B(r, 0), nc_b * sizeof(double));
+            else for (size_t c = 0; c < nc_b; ++c) out(r, nc_a + c) = B(r, c);
+        }
     }
     return out;
 }
@@ -438,27 +522,92 @@ inline einsums::Tensor<double, 2> tensor_syev_descending(const einsums::Tensor<d
     return evecs;
 }
 
+/// Throw PSIEXCEPTION on the first non-empty error recorded inside an OpenMP parallel region.
+inline void check_parallel_errors(const std::vector<std::string>& errors) {
+    for (const auto& msg : errors) {
+        if (!msg.empty()) {
+            throw PSIEXCEPTION(msg);
+        }
+    }
+}
+
 /// Solve A X = B for X in-place (overwriting B) using vendor LAPACK via column-major Einsums gesv.
-inline void solve_linear_system(const einsums::Tensor<double, 2>& A, einsums::Tensor<double, 2>& B) {
-    const size_t n = B.dim(0);
-    const size_t m = B.dim(1);
-    if (n == 0 || m == 0) return;
-    einsums::Tensor<double, 2> A_col(false, "A_col", n, n);
-    einsums::Tensor<double, 2> B_col(false, "B_col", n, m);
-    for (size_t r = 0; r < n; ++r) {
-        for (size_t c = 0; c < n; ++c) {
+/// Returns 0 on success, negative for invalid arguments/dimensions, or positive LAPACK info on
+/// singular factorization. Leaves B completely unchanged whenever a nonzero status is returned.
+[[nodiscard]] inline int solve_linear_system(const einsums::Tensor<double, 2>& A,
+                                             einsums::Tensor<double, 2>& B,
+                                             std::string* error_msg = nullptr) {
+    const size_t na0 = A.dim(0);
+    const size_t na1 = A.dim(1);
+    const size_t nb0 = B.dim(0);
+    const size_t nb1 = B.dim(1);
+    if (na0 != na1) {
+        if (error_msg) {
+            *error_msg = "non-square coefficient matrix A (" + std::to_string(na0) + "x" +
+                         std::to_string(na1) + ") for B (" + std::to_string(nb0) + "x" +
+                         std::to_string(nb1) + "), status=-1";
+        }
+        return -1;
+    }
+    if (nb0 != na0) {
+        if (error_msg) {
+            *error_msg = "incompatible RHS row dimension: A is " + std::to_string(na0) + "x" +
+                         std::to_string(na1) + " but B is " + std::to_string(nb0) + "x" +
+                         std::to_string(nb1) + ", status=-2";
+        }
+        return -2;
+    }
+    if (na0 == 0 || nb1 == 0) return 0;
+
+    einsums::Tensor<double, 2> A_col(false, "A_col", na0, na0);
+    einsums::Tensor<double, 2> B_col(false, "B_col", na0, nb1);
+    for (size_t r = 0; r < na0; ++r) {
+        for (size_t c = 0; c < na0; ++c) {
             A_col(r, c) = A(r, c);
         }
-        for (size_t c = 0; c < m; ++c) {
+        for (size_t c = 0; c < nb1; ++c) {
             B_col(r, c) = B(r, c);
         }
     }
-    (void)einsums::linear_algebra::gesv(&A_col, &B_col);
-    for (size_t r = 0; r < n; ++r) {
-        for (size_t c = 0; c < m; ++c) {
+    int info = 0;
+    try {
+        info = einsums::linear_algebra::gesv(&A_col, &B_col);
+    } catch (const std::invalid_argument& e) {
+        if (error_msg) {
+            *error_msg = "gesv invalid argument for A (" + std::to_string(na0) + "x" +
+                         std::to_string(na1) + "), B (" + std::to_string(nb0) + "x" +
+                         std::to_string(nb1) + "): " + e.what();
+        }
+        return -3;
+    } catch (const std::runtime_error& e) {
+        if (error_msg) {
+            *error_msg = "gesv singular/failed for A (" + std::to_string(na0) + "x" +
+                         std::to_string(na1) + "), B (" + std::to_string(nb0) + "x" +
+                         std::to_string(nb1) + "): " + e.what();
+        }
+        return 1;
+    } catch (const std::exception& e) {
+        if (error_msg) {
+            *error_msg = "gesv exception for A (" + std::to_string(na0) + "x" +
+                         std::to_string(na1) + "), B (" + std::to_string(nb0) + "x" +
+                         std::to_string(nb1) + "): " + e.what();
+        }
+        return -4;
+    }
+    if (info != 0) {
+        if (error_msg) {
+            *error_msg = "gesv failed with info=" + std::to_string(info) +
+                         " for A (" + std::to_string(na0) + "x" + std::to_string(na1) +
+                         "), B (" + std::to_string(nb0) + "x" + std::to_string(nb1) + ")";
+        }
+        return info;
+    }
+    for (size_t r = 0; r < na0; ++r) {
+        for (size_t c = 0; c < nb1; ++c) {
             B(r, c) = B_col(r, c);
         }
     }
+    return 0;
 }
 
 /**
@@ -963,9 +1112,10 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     using TripletTensors = std::array<einsums::Tensor<double, 2>, 3>;
     using TripletVecs = std::array<einsums::Tensor<double, 1>, 3>;
-    /// PAO coefficients and energies, or TNO coefficients before Fock rotation and density eigenvalues.
-    using TensorOrbitalEigenpairs =
-        std::vector<std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>>>;
+    using SharedTensor2 = std::shared_ptr<const einsums::Tensor<double, 2>>;
+    using SharedTensor1 = std::shared_ptr<const einsums::Tensor<double, 1>>;
+    /// Shared immutable PAO coefficients/energies or TNO coefficients/eigenvalues (one payload per repeated group).
+    using TensorOrbitalEigenpairs = std::vector<std::pair<SharedTensor2, SharedTensor1>>;
     /// Return the source-axis label ordering ("abc", ..., "cba") for P_(i,j,k).
     static const char* triples_perm_order(int i, int j, int k);
     /// Transform all three virtual indices of a rank-3 tensor between orbital spaces via Einsums 2.0.
@@ -983,14 +1133,16 @@ class PSI_API DLPNOCCSD : public DLPNO {
                      std::vector<einsums::Tensor<double, 2>>& X_tno, std::vector<einsums::Tensor<double, 1>>& e_tno);
     void print_memory_line(const std::string& label, size_t words) const;
     void release_df_integrals();
-    void solve_metric_tensor(const einsums::Tensor<double, 2>& metric,
-                             std::initializer_list<einsums::Tensor<double, 2>*> blocks);
-    std::vector<einsums::Tensor<double, 2>> metric_cache_tensor(const SparseMap& domains, bool pairs);
+    [[nodiscard]] int solve_metric_tensor(const einsums::Tensor<double, 2>& metric,
+                                          std::initializer_list<einsums::Tensor<double, 2>*> blocks,
+                                          std::string* error_msg = nullptr);
+    std::vector<SharedTensor2> metric_cache_tensor(const SparseMap& domains, bool pairs);
     einsums::Tensor<double, 2> tno_q_vv(const std::vector<int>& paos_ijk, const std::vector<int>& ribfs_ijk,
                                         const einsums::Tensor<double, 2>& X_tno_ijk);
     static einsums::Tensor<double, 3> contract_vv(const einsums::Tensor<double, 2>& q_ov,
                                                   const einsums::Tensor<double, 2>& q_vv, int ntno_ijk);
     struct CoulombTNO {
+        std::string error;
         einsums::Tensor<double, 2> X_pao, X_tno, S_pao_tno, q_vv;
         TripletTensors q_ov_metric, q_ov, q_oo;
         std::array<einsums::Tensor<double, 1>, 2> e_pao;

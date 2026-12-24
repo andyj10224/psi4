@@ -76,7 +76,6 @@ void DLPNOMP2::compute_pno_overlaps() {
         const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
 
-        if (n_pno_[ij] == 0) continue;
         if (i < j) continue;
 
         S_pno_ij_kj_[ij].clear();
@@ -86,13 +85,13 @@ void DLPNOMP2::compute_pno_overlaps() {
 
         for (int k = 0; k < naocc; ++k) {
             int kj = i_j_to_ij_[k][j];
-            if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT && n_pno_[kj] > 0) {
+            if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT) {
                 const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kj]);
                 S_pno_ij_kj_[ij][k] = tensor_overlap(X_pno_[ij], S_uv, X_pno_[kj], "S_pno_ij_kj");
             }
 
             int ik = i_j_to_ij_[i][k];
-            if (ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT && n_pno_[ik] > 0) {
+            if (ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT) {
                 const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ik]);
                 S_pno_ij_ik_[ij][k] = tensor_overlap(X_pno_[ij], S_uv, X_pno_[ik], "S_pno_ij_ik");
             }
@@ -140,8 +139,6 @@ void DLPNOMP2::lmp2_iterations() {
             R_iajb[ij] = Tensor<double, 2>("Residual", n_pno_[ij], n_pno_[ij]);
             R_iajb[ij].zero();
 
-            if (n_pno_[ij] == 0) continue;
-
             for (int a = 0; a < n_pno_[ij]; ++a) {
                 for (int b = 0; b < n_pno_[ij]; ++b) {
                     R_iajb[ij](a, b) = K_iajb_[ij](a, b) +
@@ -154,12 +151,12 @@ void DLPNOMP2::lmp2_iterations() {
                 int kj = i_j_to_ij_[k][j];
                 int ik = i_j_to_ij_[i][k];
 
-                if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT && n_pno_[kj] > 0) {
+                if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT) {
                     const auto& S_ij_kj = S_pno_ij_kj_[ij][k];
                     const auto proj = tensor_project(S_ij_kj, T_iajb_[kj], false);
                     linear_algebra::axpy(-F_lmo_(i, k), proj, &R_iajb[ij]);
                 }
-                if (ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT && n_pno_[ik] > 0) {
+                if (ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT) {
                     const auto& S_ij_ik = S_pno_ij_ik_[ij][k];
                     const auto proj = tensor_project(S_ij_ik, T_iajb_[ik], false);
                     linear_algebra::axpy(-F_lmo_(k, j), proj, &R_iajb[ij]);
@@ -205,7 +202,6 @@ void DLPNOMP2::lmp2_iterations() {
 
 #pragma omp parallel for schedule(static, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            if (n_pno_[ij] == 0) continue;
             cg::permute("ab <- ab", 0.0, &Tt_iajb_[ij],  2.0, T_iajb_[ij]);
             cg::permute("ab <- ba", 1.0, &Tt_iajb_[ij], -1.0, T_iajb_[ij]);
         }
@@ -223,7 +219,7 @@ void DLPNOMP2::lmp2_iterations() {
 
     e_lmp2_os_ = 0.0;
     for (size_t ij = 0; ij < T_iajb_.size(); ++ij) {
-        if (n_pno_[ij] > 0) e_lmp2_os_ += linear_algebra::dot(K_iajb_[ij], T_iajb_[ij]);
+        e_lmp2_os_ += linear_algebra::dot(K_iajb_[ij], T_iajb_[ij]);
     }
     e_lmp2_ss_ = e_curr - e_lmp2_os_;
 
@@ -232,7 +228,6 @@ void DLPNOMP2::lmp2_iterations() {
 double DLPNOMP2::compute_iteration_energy(const std::vector<Tensor<double, 2>>& R_iajb) {
     double e_mp2 = 0.0;
     for (size_t ij = 0; ij < Tt_iajb_.size(); ++ij) {
-        if (n_pno_[ij] == 0) continue;
         e_mp2 += linear_algebra::dot(K_iajb_[ij], Tt_iajb_[ij]);
         e_mp2 += linear_algebra::dot(R_iajb[ij], Tt_iajb_[ij]);
     }

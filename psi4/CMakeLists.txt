@@ -149,7 +149,7 @@ if(${ENABLE_Einsums})
     list(APPEND _addons ${_loc})
     message(STATUS "${Cyan}Using Einsums${ColourReset}: ${_loc} (version ${Einsums_VERSION})")
 else()
-    message(STATUS "Disabled Einsums ${Einsums_DIR}")
+    message(FATAL_ERROR "Einsums 2.0+ is required for Psi4's DLPNO module. Configure with -DENABLE_Einsums=ON.")
 endif ()
 
 find_package(gau2grid 2.0.7 CONFIG REQUIRED)  # edit in codedeps

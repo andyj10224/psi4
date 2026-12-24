@@ -10,10 +10,9 @@ A reader should be able to follow the equations in the paper alongside the code.
 4. Avoid splitting a calculation into many small, single-use helper functions.
 5. Introduce abstractions only when they provide meaningful reuse or substantially simplify the implementation.
 6. Choose meaningful variable names that follow the existing mathematical notation and orbital and spin labels.
-7. Prefer `SharedMatrix`, `Matrix`, and existing tensor algebra facilities. For matrix products, prefer
-   `linalg::doublet` or `linalg::triplet` over `Matrix::gemm` or direct BLAS calls when practical.
+7. Prefer `Einsums::Einsums` over other tensor libraries, and using relavent tensor operations and functions from `Einsums::Einsums` over reinventing the wheel or direct BLAS calls.
 8. Prioritize scientific readability, numerical correctness, and computational efficiency.
-9. Prefer range-based `for` loops where practical and use `const` for values that should remain unchanged.
+9. Prefer range-based `for` loops where practical and use `const` for values that should remain         unchanged.
 10. Avoid C++ contracts, concepts, and modules.
 11. Check the existing Psi4 codebase before implementing new functionality. Reuse available routines
     instead of duplicating them.

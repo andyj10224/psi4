@@ -157,6 +157,30 @@ void DLPNO::common_init() {
                            "higher angular momenta are not supported.");
     }
 
+    // Validate user options and orbital spaces up front so every active pair,
+    // triplet, and quadruplet domain is guaranteed to have nonzero size.
+    if (options_.get_int("MIN_PNOS") <= 0) {
+        throw PSIEXCEPTION("DLPNO: MIN_PNOS must be a positive integer (>= 1).");
+    }
+    if (options_.get_int("MIN_TNOS") <= 0) {
+        throw PSIEXCEPTION("DLPNO: MIN_TNOS must be a positive integer (>= 1).");
+    }
+    if (options_.get_int("MIN_QNOS") <= 0) {
+        throw PSIEXCEPTION("DLPNO: MIN_QNOS must be a positive integer (>= 1).");
+    }
+    if (options_.get_int("MIN_XPNOS") <= 0) {
+        throw PSIEXCEPTION("DLPNO: MIN_XPNOS must be a positive integer (>= 1).");
+    }
+    if (options_.get_double("S_CUT") >= 1.0) {
+        throw PSIEXCEPTION("DLPNO: S_CUT must be strictly less than 1.0.");
+    }
+    if (nalpha_ - nfrzc() <= 0) {
+        throw PSIEXCEPTION("DLPNO requires at least one active occupied orbital.");
+    }
+    if (nmo() - nalpha_ <= 0) {
+        throw PSIEXCEPTION("DLPNO requires at least one virtual orbital.");
+    }
+
     // Using Brueckner orbitals?
     const auto orbital_reference = options_.get_str("DLPNO_REFERENCE_ORBITALS");
     brueckner_reference_rank_ = orbital_reference == "BCCDTQ" ? 4 :
@@ -643,17 +667,7 @@ std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNO::canonic
     if (nmo == 0) {
         return {einsums::Tensor<double, 2>("eigenvectors", 0, 0), einsums::Tensor<double, 1>("eigenvalues", 0)};
     }
-    einsums::Tensor<double, 2> F_mo("F_mo", nmo, nmo);
-    {
-        cg::Graph canon_graph("dlpno_canonicalizer");
-        {
-            cg::CaptureGuard guard(canon_graph);
-            auto& FC = canon_graph.scratch<double, 2>("FC", F.dim(0), nmo);
-            cg::einsum("ua <- uv ; va", &FC, F, C);
-            cg::einsum("ab <- ua ; ub", &F_mo, C, FC);
-        }
-        run_dlpno_graph(canon_graph);
-    }
+    einsums::Tensor<double, 2> F_mo = tensor_project(C, F, true, "F_mo");
     einsums::Tensor<double, 1> e("eigenvalues", nmo);
     einsums::Tensor<double, 2> X = tensor_syev_descending(F_mo, e);
     return {std::move(X), std::move(e)};
@@ -662,6 +676,10 @@ std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNO::canonic
 std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNO::orthocanonicalizer_tensor(
     const einsums::Tensor<double, 2>& S, const einsums::Tensor<double, 2>& F) {
     namespace cg = einsums::compute_graph;
+    if (S.dim(0) == 0) {
+        throw PSIEXCEPTION(
+            "DLPNO: empty PAO domain passed to orthocanonicalizer (decrease T_CUT_DO / T_CUT_DO_PRE).");
+    }
     // PartialCholesky linear-dependency removal uses Psi4's BasisSetOrthogonalization at S_CUT.
     auto S_mat = tensor_to_matrix(S, "S_orth");
     BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S_mat, 0.0,
@@ -669,33 +687,17 @@ std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNO::orthoca
     const einsums::Tensor<double, 2> X_chol = matrix_to_tensor(*orthog.basis_to_orthog_basis(), "X_chol");
     const size_t nmo_final = X_chol.dim(1);
     if (nmo_final == 0) {
-        return {einsums::Tensor<double, 2>("X_orth", S.dim(0), 0), einsums::Tensor<double, 1>("e_orth", 0)};
+        throw PSIEXCEPTION(
+            "DLPNO: PAO orthogonalization removed all virtual orbitals in a local domain "
+            "(check S_CUT or T_CUT_DO / T_CUT_DO_TRIPLES / T_CUT_DO_QUADS).");
     }
 
-    einsums::Tensor<double, 2> F_orth("F_orth", nmo_final, nmo_final);
-    {
-        cg::Graph forth_graph("dlpno_orthocanonicalizer_fock");
-        {
-            cg::CaptureGuard guard(forth_graph);
-            auto& FX = forth_graph.scratch<double, 2>("FX", F.dim(0), nmo_final);
-            cg::einsum("ua <- uv ; va", &FX, F, X_chol);
-            cg::einsum("ab <- ua ; ub", &F_orth, X_chol, FX);
-        }
-        run_dlpno_graph(forth_graph);
-    }
+    einsums::Tensor<double, 2> F_orth = tensor_project(X_chol, F, true, "F_orth");
 
     einsums::Tensor<double, 1> e("e_orth", nmo_final);
     const einsums::Tensor<double, 2> U = tensor_syev_descending(F_orth, e);
 
-    einsums::Tensor<double, 2> X_final("X_orth", X_chol.dim(0), nmo_final);
-    {
-        cg::Graph rot_graph("dlpno_orthocanonicalizer_rotate");
-        {
-            cg::CaptureGuard guard(rot_graph);
-            cg::einsum("ua <- ub ; ba", &X_final, X_chol, U);
-        }
-        run_dlpno_graph(rot_graph);
-    }
+    einsums::Tensor<double, 2> X_final = tensor_gemm<false, false>(X_chol, U, "X_orth");
     return {std::move(X_final), std::move(e)};
 }
 
@@ -1227,9 +1229,7 @@ void DLPNO::compute_overlap_ints() {
             la::gemm<true, false>(1.0, phi_lmo_w, phi_lmo, 1.0, &DOI_ij_temps[thread]);  // naocc x naocc
             la::gemm<true, false>(1.0, phi_lmo_w, phi_pao, 1.0, &DOI_iu_temps[thread]);  // naocc x npao
         }
-        if (npao > 0) {
-            la::gemm<true, false>(1.0, phi_pao_w, phi_pao, 1.0, &DOI_uv_temps[thread]);  // npao x npao
-        }
+        la::gemm<true, false>(1.0, phi_pao_w, phi_pao, 1.0, &DOI_uv_temps[thread]);  // npao x npao
     }
     timer_off("Integration");
 
@@ -1503,6 +1503,18 @@ std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cu
         // The appended SOMOs are mandatory beta virtuals and must be present in every triples domain.
         for (int u = nbf; u < npao; ++u) lmo_to_paos[i].push_back(u);
     }
+    for (int i = 0; i < naocc; ++i) {
+        if (lmo_to_ribfs[i].empty()) {
+            throw PSIEXCEPTION(
+                "DLPNO: empty auxiliary fitting domain for LMO " + std::to_string(i) +
+                " (decrease T_CUT_MKN_TRIPLES / T_CUT_MKN_QUADS).");
+        }
+        if (static_cast<int>(lmo_to_paos[i].size()) <= (npao - nbf)) {
+            throw PSIEXCEPTION(
+                "DLPNO: empty external PAO virtual domain for LMO " + std::to_string(i) +
+                " (decrease T_CUT_DO_TRIPLES / T_CUT_DO_QUADS).");
+        }
+    }
     return {std::move(lmo_to_ribfs), std::move(lmo_to_paos)};
 }
 
@@ -1584,6 +1596,19 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
                 lmo_to_paos_[i].push_back(u);
             } // end for
         } // end if
+    }
+
+    for (int i = 0; i < naocc; ++i) {
+        if (lmo_to_ribfs_[i].empty()) {
+            throw PSIEXCEPTION(
+                "DLPNO: empty auxiliary fitting domain for LMO " + std::to_string(i) +
+                " (decrease T_CUT_MKN).");
+        }
+        if (static_cast<int>(lmo_to_paos_[i].size()) <= (final ? (npao - nbf) : 0)) {
+            throw PSIEXCEPTION(
+                "DLPNO: empty external PAO virtual domain for LMO " + std::to_string(i) +
+                " (decrease T_CUT_DO).");
+        }
     }
 
     // map from LMO to local occupied domain (other LMOs)
@@ -1785,6 +1810,7 @@ std::vector<einsums::Tensor<double, 2>> DLPNO::fitted_lmos(bool missing_only) {
     const auto SC_lmo = tensor_gemm<false, false>(S_ao, C_lmo_, "SC_lmo");
     std::vector<int> centers;
     for (const auto& [aos, group] : groups) centers.push_back(group.front());
+    std::vector<std::string> solve_errors(centers.size());
 #pragma omp parallel for schedule(dynamic, 1)
     for (int g = 0; g < static_cast<int>(centers.size()); ++g) {
         const auto& aos = riatom_to_bfs1_[centers[g]];
@@ -1792,7 +1818,12 @@ std::vector<einsums::Tensor<double, 2>> DLPNO::fitted_lmos(bool missing_only) {
         std::vector<int> lmos;
         for (const int a : group) lmos = merge_lists(lmos, riatom_to_lmos_ext_[a]);
         auto C_lmo_fit = subtensor_rows_and_cols(SC_lmo, aos, lmos);
-        solve_linear_system(subtensor_rows_and_cols(S_ao, aos, aos), C_lmo_fit);
+        std::string err;
+        if (solve_linear_system(subtensor_rows_and_cols(S_ao, aos, aos), C_lmo_fit, &err) != 0) {
+            solve_errors[g] = "DLPNO::fit_lmo_ri_coeffs failed for RI center " +
+                              std::to_string(centers[g]) + ": " + err;
+            continue;
+        }
         for (const int a : group) {
             const auto& columns = riatom_to_lmos_ext_[a];
             if (columns == lmos) {
@@ -1803,6 +1834,7 @@ std::vector<einsums::Tensor<double, 2>> DLPNO::fitted_lmos(bool missing_only) {
             }
         }
     }
+    check_parallel_errors(solve_errors);
     return C_lmo_ri;
 }
 
@@ -2300,6 +2332,7 @@ void DLPNO::pno_transform() {
     de_pno_os_.resize(n_lmo_pairs);  // opposite-spin contributions to de_pno_
     de_pno_ss_.resize(n_lmo_pairs);  // same-spin contributions to de_pno_
 
+    std::vector<std::string> solve_errors(n_lmo_pairs);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
@@ -2334,7 +2367,12 @@ void DLPNO::pno_transform() {
         }
 
         const auto A_solve = subtensor_rows_and_cols(full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
-        solve_linear_system(A_solve, i_qa);
+        std::string err;
+        if (solve_linear_system(A_solve, i_qa, &err) != 0) {
+            solve_errors[ij] = "DLPNO::pno_transform failed for pair (" + std::to_string(i) + "," +
+                               std::to_string(j) + ") [ij=" + std::to_string(ij) + "]: " + err;
+            continue;
+        }
 
         auto K_pao_ij = tensor_gemm<true, false>(i_qa, j_qa, "K_pao_ij");
 
@@ -2369,14 +2407,12 @@ void DLPNO::pno_transform() {
         const size_t nvir_ij = K_pao_ij.dim(0);
 
         einsums::Tensor<double, 2> Tt_pao_ij("Tt_pao_ij", nvir_ij, nvir_ij);
-        if (nvir_ij > 0) {
-            einsums::compute_graph::permute("ab <- ab", 0.0, &Tt_pao_ij,  2.0, T_pao_ij);
-            einsums::compute_graph::permute("ab <- ba", 1.0, &Tt_pao_ij, -1.0, T_pao_ij);
-        }
+        einsums::compute_graph::permute("ab <- ab", 0.0, &Tt_pao_ij,  2.0, T_pao_ij);
+        einsums::compute_graph::permute("ab <- ba", 1.0, &Tt_pao_ij, -1.0, T_pao_ij);
 
         // mp2 energy of this LMO pair before transformation to PNOs
-        const double e_ij_initial = (nvir_ij > 0) ? einsums::linear_algebra::dot(K_pao_ij, Tt_pao_ij) : 0.0;
-        const double e_ij_os_initial = (nvir_ij > 0) ? einsums::linear_algebra::dot(K_pao_ij, T_pao_ij) : 0.0;
+        const double e_ij_initial = einsums::linear_algebra::dot(K_pao_ij, Tt_pao_ij);
+        const double e_ij_os_initial = einsums::linear_algebra::dot(K_pao_ij, T_pao_ij);
         const double e_ij_ss_initial = e_ij_initial - e_ij_os_initial;
 
         // Construct pair density from amplitudes
@@ -2411,8 +2447,8 @@ void DLPNO::pno_transform() {
         auto Tt_pno_ij = tensor_project(X_pno_ij, Tt_pao_ij, true, "Tt_pno_ij");
 
         // mp2 energy of this LMO pair after transformation to PNOs and truncation
-        const double e_ij_trunc = (nvir_ij_final > 0) ? einsums::linear_algebra::dot(K_pno_ij, Tt_pno_ij) : 0.0;
-        const double e_ij_os_trunc = (nvir_ij_final > 0) ? einsums::linear_algebra::dot(K_pno_ij, T_pno_ij) : 0.0;
+        const double e_ij_trunc = einsums::linear_algebra::dot(K_pno_ij, Tt_pno_ij);
+        const double e_ij_os_trunc = einsums::linear_algebra::dot(K_pno_ij, T_pno_ij);
         const double e_ij_ss_trunc = e_ij_trunc - e_ij_os_trunc;
 
         // truncation error
@@ -2435,21 +2471,17 @@ void DLPNO::pno_transform() {
         if (i < j) {
             K_iajb_[ji] = einsums::Tensor<double, 2>("K_iajb", nvir_ij_final, nvir_ij_final);
             T_iajb_[ji] = einsums::Tensor<double, 2>("T_iajb", nvir_ij_final, nvir_ij_final);
-            if (nvir_ij_final > 0) {
-                einsums::compute_graph::permute("ba <- ab", 0.0, &K_iajb_[ji], 1.0, K_iajb_[ij]);
-                einsums::compute_graph::permute("ba <- ab", 0.0, &T_iajb_[ji], 1.0, T_iajb_[ij]);
-                X_pno_[ji] = X_pno_[ij];
-                e_pno_[ji] = e_pno_[ij];
-            } else {
-                X_pno_[ji] = einsums::Tensor<double, 2>("X_pno", npao_ij, 0);
-                e_pno_[ji] = einsums::Tensor<double, 1>("e_pno", 0);
-            }
+            einsums::compute_graph::permute("ba <- ab", 0.0, &K_iajb_[ji], 1.0, K_iajb_[ij]);
+            einsums::compute_graph::permute("ba <- ab", 0.0, &T_iajb_[ji], 1.0, T_iajb_[ij]);
+            X_pno_[ji] = X_pno_[ij];
+            e_pno_[ji] = e_pno_[ij];
             n_pno_[ji] = n_pno_[ij];
             de_pno_[ji] = de_pno_ij;
             de_pno_os_[ji] = de_pno_ij_os;
             de_pno_ss_[ji] = de_pno_ij_os;
         }
     }
+    check_parallel_errors(solve_errors);
 
     int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
     de_pno_total_ = 0.0, de_pno_total_os_ = 0.0, de_pno_total_ss_ = 0.0;
@@ -2473,10 +2505,8 @@ void DLPNO::pno_transform() {
 #pragma omp parallel for schedule(static, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         Tt_iajb_[ij] = einsums::Tensor<double, 2>("Tt_iajb", n_pno_[ij], n_pno_[ij]);
-        if (n_pno_[ij] > 0) {
-            einsums::compute_graph::permute("ab <- ab", 0.0, &Tt_iajb_[ij],  2.0, T_iajb_[ij]);
-            einsums::compute_graph::permute("ab <- ba", 1.0, &Tt_iajb_[ij], -1.0, T_iajb_[ij]);
-        }
+        einsums::compute_graph::permute("ab <- ab", 0.0, &Tt_iajb_[ij],  2.0, T_iajb_[ij]);
+        einsums::compute_graph::permute("ab <- ba", 1.0, &Tt_iajb_[ij], -1.0, T_iajb_[ij]);
     }
 }
 
