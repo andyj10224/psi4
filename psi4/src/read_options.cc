@@ -3025,23 +3025,36 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             automatically by ``DLPNO_TOGGLE_MEMORY`` after disk-backed integrals are selected. !expert -*/
         options.add_bool("EXTRAPOLATE_T4", true);
 
-        /*- SUBSECTION Experimental Metric, NAF, and Adaptive PNO Options -*/
+        /*- SUBSECTION Auxiliary Metric, NAF, Adaptive PNO, and Delta-PNO Options -*/
 
-        /*- Auxiliary Coulomb metric treatment for DF whitening: SPECTRAL (default J^{-1/2}),
-            CHOLESKY (RowMajor zero-pack potrf/trsm with automatic spectral fallback), or
-            CHOLESKY_EINSUMS (Einsums linear_algebra potrf/trtrs with fallback). !expert -*/
-        options.add_str("DLPNO_METRIC_SOLVE", "SPECTRAL", "SPECTRAL CHOLESKY CHOLESKY_EINSUMS");
+        /*- Auxiliary Coulomb metric treatment for DF whitening: CHOLESKY (default,
+            RowMajor zero-pack potrf/trsm with O(n^2) dpocon condition guard and automatic
+            spectral fallback), SPECTRAL (J^{-1/2} eigendecomposition), or CHOLESKY_EINSUMS
+            (Einsums compute_graph potrf/trtrs with fallback). !expert -*/
+        options.add_str("DLPNO_METRIC_SOLVE", "CHOLESKY", "CHOLESKY SPECTRAL CHOLESKY_EINSUMS");
         /*- Enable Natural Auxiliary Functions (NAFs, Kallay 2014) compression of local
             whitened DF blocks? Off by default. !expert -*/
         options.add_bool("DLPNO_NAF", false);
         /*- Relative discarded spectral weight threshold for NAF truncation
             (0.0 retains full rank for orthogonal-invariance validation). !expert -*/
         options.add_double("T_CUT_NAF", 0.0);
-        /*- Opt-in adaptive PNO rank selection metric (Project 2): OCCUPATION (default
-            production T_CUT_PNO/trace/energy), ABS_TRACE (absolute discarded occupation),
-            AMP_NORM (M(T) = T T^T + T^T T absolute discarded trace), or RESIDUAL
-            (M(T^MP2) + w M(delta T) beyond-MP2 response). !expert -*/
-        options.add_str("DLPNO_PNO_METRIC", "OCCUPATION", "OCCUPATION ABS_TRACE AMP_NORM RESIDUAL");
+        /*- Opt-in adaptive PNO rank selection metric (Project 2 / Delta-PNOs): OCCUPATION
+            (default production T_CUT_PNO/trace/energy), ABS_TRACE (absolute discarded
+            occupation), AMP_NORM (M(T) = T T^T + T^T T absolute discarded trace), RESIDUAL
+            (M(T^MP2) + w M(delta T) beyond-MP2 response), or DELTA_PNO (exact spin-adapted
+            signed pair-density difference Delta D_RHF augmentation with M(dT) safeguard). !expert -*/
+        options.add_str("DLPNO_PNO_METRIC", "OCCUPATION", "OCCUPATION ABS_TRACE AMP_NORM RESIDUAL DELTA_PNO");
+        /*- Opt-in convenience toggle to enable experimental Delta-PNO augmentation (exact
+            spin-adapted Delta D_RHF signed eigenvectors + M(dT) amplitude safeguard) on top
+            of the baseline PNO basis across all closed/open-shell, Brueckner, Lambda, and
+            higher-order DLPNO methods. Off by default. !expert -*/
+        options.add_bool("DLPNO_DELTA_PNO", false);
+        /*- Signed-eigenvalue nuclear-norm tail threshold tau_{Delta D} for experimental
+            Delta-PNO augmentation (scaled by diag/core factors). !expert -*/
+        options.add_double("T_CUT_DELTA_PNO", 1.0e-6);
+        /*- Include independent M(dT) = dT dT^T + dT^T dT amplitude-error safeguard alongside
+            signed Delta D_RHF eigenvectors when Delta-PNOs are enabled? !expert -*/
+        options.add_bool("DLPNO_DELTA_PNO_GUARD", true);
         /*- Absolute discarded trace budget tau_D for adaptive PNO rank selection. !expert -*/
         options.add_double("T_CUT_PNO_ABS_TRACE", 1.0e-5);
         /*- Weight w on beyond-MP2 residual response M(delta T) when DLPNO_PNO_METRIC=RESIDUAL. !expert -*/

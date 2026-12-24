@@ -3582,7 +3582,10 @@ void DLPNOCCSDT::contract_triples_doubles(std::vector<std::vector<Tensor<double,
     prime_tensor_liveness_tokens(q_vv_);
     prime_tensor_liveness_tokens(T_n_ijk_);
     // Loop over unique triplets as prescribed by DLPNO-CCSDT Algorithm 2.
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
+    {
+    TripletDoublesDfIntGraph df_int_tpl;
+#pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
         int ijk = sorted_triplets_[ijk_sorted];
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
@@ -3648,15 +3651,13 @@ void DLPNOCCSDT::contract_triples_doubles(std::vector<std::vector<Tensor<double,
             const_cast<double*>(q_vv_dQb.data()),
             Dim<2>{static_cast<size_t>(ntno_ijk), static_cast<size_t>(naux_ijk) * ntno_ijk});
 
-        linear_algebra::gemm<true, false>(1.0, q_io_[ijk], q_jv_[ijk], 0.0, &K_iojv);
-        linear_algebra::gemm<true, false>(1.0, q_jo_[ijk], q_iv_[ijk], 0.0, &K_joiv);
-        linear_algebra::gemm<true, false>(1.0, q_jo_[ijk], q_kv_[ijk], 0.0, &K_jokv);
-        linear_algebra::gemm<true, false>(1.0, q_ko_[ijk], q_jv_[ijk], 0.0, &K_kojv);
-        linear_algebra::gemm<true, false>(1.0, q_io_[ijk], q_kv_[ijk], 0.0, &K_iokv);
-        linear_algebra::gemm<true, false>(1.0, q_ko_[ijk], q_iv_[ijk], 0.0, &K_koiv);
-        cg::einsum("mab <- Qma ; Qb", &K_ivov, q_ov_[ijk], q_iv_[ijk]);
-        cg::einsum("mab <- Qma ; Qb", &K_jvov, q_ov_[ijk], q_jv_[ijk]);
-        cg::einsum("mab <- Qma ; Qb", &K_kvov, q_ov_[ijk], q_kv_[ijk]);
+        // Build (i l_{ijk} | j b_{ijk}) and (i a_{ijk} | l_{ijk} d_{ijk}) integrals via symbolic ComputeGraph.
+        df_int_tpl.execute_bound("q_io", q_io_[ijk], "q_jo", q_jo_[ijk], "q_ko", q_ko_[ijk],
+                                 "q_iv", q_iv_[ijk], "q_jv", q_jv_[ijk], "q_kv", q_kv_[ijk],
+                                 "q_ov", q_ov_[ijk],
+                                 "K_iojv", K_iojv, "K_joiv", K_joiv, "K_jokv", K_jokv,
+                                 "K_kojv", K_kojv, "K_iokv", K_iokv, "K_koiv", K_koiv,
+                                 "K_ivov", K_ivov, "K_jvov", K_jvov, "K_kvov", K_kvov);
         if (Z_iajbkc) {
             for (int c = 0; c < 3; ++c) {
                 U_q_aQb[c].zero();
@@ -3922,6 +3923,7 @@ void DLPNOCCSDT::contract_triples_doubles(std::vector<std::vector<Tensor<double,
         }
 
     } // end ijk
+    } // end omp parallel
 
 }
 

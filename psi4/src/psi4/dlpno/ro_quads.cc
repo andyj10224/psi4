@@ -3756,7 +3756,10 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
     //   R_{IJK}^{ABC} += sum_{ME} F_tilde_{ME} t_{IJKM}^{ABCE}
     //                  + 1/2 P(A/BC) sum_{MEF} <AM||EF>_t1 t_{IJKM}^{EFBC}
     //                  + 1/2 P(I/JK) sum_{MNE} <MN||IE>_t1 t_{MNJK}^{EABC}
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
+    {
+    RoQuadT4ToTriplesIntGraph df_int_tpl;
+#pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_triplets; ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
         const int ntno = n_tno_ro_[ijk];
@@ -3803,22 +3806,14 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
                 X_tno_ro_[ijk], "RO F_me");
         }
 
-        {
-            Tensor<double, 1> gamma_Q("gamma_Q", naux);
-            cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov_ro_[ijk], T_n_ijk_spin_[0][ijk]);
-            cg::einsum("Q <- Qme ; me", 1.0, &gamma_Q, 1.0, q_ov_ro_[ijk], T_n_ijk_spin_[1][ijk]);
-
-            Tensor<double, 3> F_K("F_K", naux, nlmo, nlmo);
-            for (int s = 0; s < 2; ++s) {
-                for (int idx = 0; idx < 3; ++idx) {
-                    cg::einsum("Qm <- Qme ; e", 1.0, &q_io_t1[s][idx], 1.0, q_ov_ro_[ijk], T_o_spin[s][idx]);
-                }
-                cg::einsum("Qab <- Qmb ; ma", 1.0, &q_vv_t1[s], -1.0, q_ov_ro_[ijk], T_n_ijk_spin_[s][ijk]);
-                cg::einsum("me <- Qme ; Q", 1.0, &F_me[s], 1.0, q_ov_ro_[ijk], gamma_Q);
-                cg::einsum("Qmn <- Qme ; ne", &F_K, q_ov_ro_[ijk], T_n_ijk_spin_[s][ijk]);
-                cg::einsum("me <- Qmn ; Qne", 1.0, &F_me[s], -1.0, F_K, q_ov_ro_[ijk]);
-            }
-        }
+        df_int_tpl.execute_bound("q_ov", q_ov_ro_[ijk],
+                                 "T_n_a", T_n_ijk_spin_[0][ijk], "T_n_b", T_n_ijk_spin_[1][ijk],
+                                 "T_o_a0", T_o_spin[0][0], "T_o_a1", T_o_spin[0][1], "T_o_a2", T_o_spin[0][2],
+                                 "T_o_b0", T_o_spin[1][0], "T_o_b1", T_o_spin[1][1], "T_o_b2", T_o_spin[1][2],
+                                 "q_io_a0", q_io_t1[0][0], "q_io_a1", q_io_t1[0][1], "q_io_a2", q_io_t1[0][2],
+                                 "q_io_b0", q_io_t1[1][0], "q_io_b1", q_io_t1[1][1], "q_io_b2", q_io_t1[1][2],
+                                 "q_vv_a", q_vv_t1[0], "q_vv_b", q_vv_t1[1],
+                                 "F_me_a", F_me[0], "F_me_b", F_me[1]);
 
         // Mask T1-dressed triplet intermediates on forbidden SOMO slots
         if (nsomo > 0) {
@@ -4076,6 +4071,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
             q_vv_ro_[ijk] = Tensor<double, 3>(q_vv_ro_[ijk].name(), 0, 0, 0);
         }
     }
+    } // end omp parallel
 }
 
 void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_sq) {

@@ -2499,7 +2499,10 @@ void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<
     //                                + (l^dag j|k^dag c)_t1^{b,b} t_{lki}^{bca,bba}
     //                                + (l^dag i|k^dag c)_t1^{a,b} t_{jkl}^{bca,bba}
     //                                + (l^dag i|k^dag c)_t1^{a,a} t_{lkj}^{acb,aab}]
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
+    {
+    TripletDoublesDfIntGraph df_int_tpl;
+#pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
@@ -2555,13 +2558,13 @@ void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<
                 ::memcpy(F_pc_spin[s][p].data(), F_bare.data(), static_cast<size_t>(ntno_ijk) * sizeof(double));
             }
         }
-        for (int p = 0; p < 3; ++p) {
-            for (int q = 0; q < 3; ++q) {
-                if (p == q) continue;
-                linear_algebra::gemm<true, false>(1.0, *q_po[p], *q_pv[q], 0.0, &K_poqv[p][q]);
-            }
-            cg::einsum("mab <- Qma ; Qb", &K_pvov[p], q_ov_ro_[ijk], *q_pv[p]);
-        }
+        df_int_tpl.execute_bound("q_io", q_io_ro_[ijk], "q_jo", q_jo_ro_[ijk], "q_ko", q_ko_ro_[ijk],
+                                 "q_iv", q_iv_ro_[ijk], "q_jv", q_jv_ro_[ijk], "q_kv", q_kv_ro_[ijk],
+                                 "q_ov", q_ov_ro_[ijk],
+                                 "K_iojv", K_poqv[0][1], "K_joiv", K_poqv[1][0],
+                                 "K_jokv", K_poqv[1][2], "K_kojv", K_poqv[2][1],
+                                 "K_iokv", K_poqv[0][2], "K_koiv", K_poqv[2][0],
+                                 "K_ivov", K_pvov[0], "K_jvov", K_pvov[1], "K_kvov", K_pvov[2]);
         for (const SpinCase sigma : kSpins) {
             const int s = static_cast<int>(sigma);
             for (int p = 0; p < 3; ++p) {
@@ -2954,6 +2957,7 @@ void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<
             q_vv_ro_[ijk] = Tensor<double, 3>(q_vv_ro_[ijk].name(), 0, 0, 0);
         }
     }
+    } // end omp parallel
 
 }
 

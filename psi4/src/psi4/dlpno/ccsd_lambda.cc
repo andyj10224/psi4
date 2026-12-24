@@ -329,7 +329,11 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
 
     // Combine Eqs. 82 and 83 with the higher-order doubles-residual intermediates
     // (Toth Eqs. 103 and 105) before contracting with Lambda2 in Eqs. 106 and 107.
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
+    {
+    LambdaGammaHoGraph gamma_ho_tpl;
+    LambdaDeltaHoGraph delta_ho_tpl;
+#pragma omp for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
@@ -348,12 +352,12 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
                 const int kn = i_j_to_ij_[k][n], ik = i_j_to_ij_[i][k];
                 if (kn == -1) continue;
 
-                const auto T_kn = tensor_gemm<false, false>(
-                    tensor_gemm<false, false>(S_PNO(jn, kn), T_iajb_[kn]),
-                    S_PNO(kn, ik));
-                const auto K_ik = tensor_gemm<false, false>(K_iajb_[ik], S_PNO(ik, ij));
-                const auto term = tensor_gemm<false, false>(T_kn, K_ik);
-                linear_algebra::axpy(1.0, term, &gamma_ho);
+                auto S_jn_kn = S_PNO(jn, kn);
+                auto S_kn_ik = S_PNO(kn, ik);
+                auto S_ik_ij = S_PNO(ik, ij);
+                gamma_ho_tpl.execute_bound("S_jn_kn", S_jn_kn, "T_kn", T_iajb_[kn],
+                                           "S_kn_ik", S_kn_ik, "K_ik", K_iajb_[ik],
+                                           "S_ik_ij", S_ik_ij, "gamma_ho", gamma_ho);
             } // end k
 
             // Toth Eq. 88a. Add the non-projected integral contribution before contracting
@@ -379,12 +383,12 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
                 const int nk = i_j_to_ij_[n][k], kj = i_j_to_ij_[k][j];
                 if (nk == -1) continue;
 
-                const auto U_nk = tensor_gemm<false, false>(
-                    tensor_gemm<false, false>(S_PNO(ni, nk), Tt_iajb_[nk]),
-                    S_PNO(nk, kj));
-                const auto L_kj = tensor_gemm<false, false>(L_iajb_[kj], S_PNO(kj, ij));
-                const auto term = tensor_gemm<false, false>(U_nk, L_kj);
-                linear_algebra::axpy(1.0, term, &delta_ho);
+                auto S_ni_nk = S_PNO(ni, nk);
+                auto S_nk_kj = S_PNO(nk, kj);
+                auto S_kj_ij = S_PNO(kj, ij);
+                delta_ho_tpl.execute_bound("S_ni_nk", S_ni_nk, "U_nk", Tt_iajb_[nk],
+                                           "S_nk_kj", S_nk_kj, "L_kj", L_iajb_[kj],
+                                           "S_kj_ij", S_kj_ij, "delta_ho", delta_ho);
             } // end k
 
             // Toth Eq. 89a and its higher-order partner, Toth Eq. 89b (half of Eq. 105).
@@ -409,6 +413,7 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
             delta_ij_n_[ij][n_ij] = std::move(delta_ij_n);
         }
     } // end ij
+    } // end omp parallel
 
     print_lambda_intermediate("gamma(ij,n), delta(ij,n)", "82, 83, 103, 105", "-", time_start);
     outfile->Printf("    ----------------------------------------------------------------------------------\n");
@@ -438,7 +443,10 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
     K_maef_dt_.clear();
     K_maef_dt_.resize(n_lmo_pairs);
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
+    {
+    LambdaKMaefDfGraph k_maef_df_tpl;
+#pragma omp for schedule(dynamic, 1)
     for (int mi = 0; mi < n_lmo_pairs; ++mi) {
         const auto& [m, i] = ij_to_i_j_[mi];
         const int ii = i_j_to_ij_[i][i];
@@ -460,10 +468,10 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
             const auto& Qov = QIA_PNO(mi, qov_buf);
             const auto& Qvv = QAB_PNO(mi, qvv_buf);
 
-            Tensor<double, 3> Qvv_t1(Qvv);
-            cg::einsum("Qfa <- kf ; Qka", 1.0, &Qvv_t1, -1.0, T_n_ij_[mi], Qov);
-            cg::einsum("aef <- Qe ; Qfa", 0.0, &K_mi, 1.0, i_Qa_t1_[mi], Qvv_t1);
-            cg::einsum("kla <- Qk ; Qla", 0.0, &g_tilde, 1.0, i_Qk_t1_[mi], Qov);
+            k_maef_df_tpl.execute_bound("Qov", const_cast<Tensor<double, 3>&>(Qov),
+                                        "Qvv", const_cast<Tensor<double, 3>&>(Qvv),
+                                        "T_n", T_n_ij_[mi], "i_Qa_t1", i_Qa_t1_[mi],
+                                        "i_Qk_t1", i_Qk_t1_[mi], "K_mi", K_mi, "g_tilde", g_tilde);
         }
 
         std::vector<int> pair_ext_domain;
@@ -511,6 +519,7 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
         }
         cg::einsum("aef <- ka ; kef", 1.0, &K_maef_dt_[mi], -1.0, Fkc_sub, T_mk_block);
     } // end mi
+    } // end omp parallel
 
     print_lambda_intermediate("K''(ma,ef)", "59", "-", time_start);
 
@@ -519,12 +528,14 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
     // Toth Eq. 60: \widetilde{\widetilde{K}}_{e_mn i}^{mn}
     K_eimn_dt_.clear();
     K_eimn_dt_.resize(n_lmo_pairs);
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
+    {
+    LambdaKEimnDfGraph k_eimn_df_tpl;
+#pragma omp for schedule(dynamic, 1)
     for (int mn = 0; mn < n_lmo_pairs; ++mn) {
         const auto& [m, n] = ij_to_i_j_[mn];
         const int nm = ij_to_ji_[mn];
 
-        const int naux_mn = static_cast<int>(naux_pno(mn));
         const int nlmo_mn = lmopair_to_lmos_[mn].size();
         const int npno_mn = n_pno_[mn];
         const int mn_idx = (m < n) ? mn : nm;
@@ -533,19 +544,18 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
         Tensor<double, 3> qov_buf, qvv_buf;
         const auto& Qov = QIA_PNO(mn, qov_buf);
         const auto& Qvv = QAB_PNO(mn, qvv_buf);
-        // Toth Eq. 60a: +\widetilde{B}^{Q_mn}_{e_mn m}\widetilde{B}^{Q_mn}_{i_mn n}
-        linear_algebra::gemm<true, false>(1.0, i_Qa_t1_[mn], i_Qk_t1_[nm], 0.0, &K_eimn_dt_[mn]);
 
-        // Toth Eq. 60b: +\widetilde{B}^{Q_mn}_{e_mn c_mn}T_mn^{c_mn d_mn}B^{Q_mn}_{i_mn d_mn}
-        Tensor<double, 3> Qvv_t1(Qvv);
-        Tensor<double, 3> Q_T("Q_T", naux_mn, npno_mn, npno_mn);
-        cg::einsum("Qec <- ke ; Qkc", 1.0, &Qvv_t1, -1.0, T_n_ij_[mn], Qov);
-        cg::einsum("Qed <- Qec ; cd", 0.0, &Q_T, 1.0, Qvv_t1, T_iajb_[mn]);
-        cg::einsum("ei <- Qed ; Qid", 1.0, &K_eimn_dt_[mn], 1.0, Q_T, Qov);
-
-        // Toth Eq. 60c: +T_mn^{e_mn c_mn}\overline{F}_{i_mn c_mn}
-        linear_algebra::gemm<false, true>(1.0, T_iajb_[mn], Fkc_bar_[mn_idx], 1.0, &K_eimn_dt_[mn]);
+        // Toth Eqs. 60a--60c via reusable symbolic ComputeGraph:
+        //   60a: +\widetilde{B}^{Q_mn}_{e_mn m}\widetilde{B}^{Q_mn}_{i_mn n}
+        //   60b: +\widetilde{B}^{Q_mn}_{e_mn c_mn}T_mn^{c_mn d_mn}B^{Q_mn}_{i_mn d_mn}
+        //   60c: +T_mn^{e_mn c_mn}\overline{F}_{i_mn c_mn}
+        k_eimn_df_tpl.execute_bound("Qov", const_cast<Tensor<double, 3>&>(Qov),
+                                    "Qvv", const_cast<Tensor<double, 3>&>(Qvv),
+                                    "T_n", T_n_ij_[mn], "T2", T_iajb_[mn],
+                                    "i_Qa_t1", i_Qa_t1_[mn], "i_Qk_t1", i_Qk_t1_[nm],
+                                    "Fkc_bar", Fkc_bar_[mn_idx], "K_eimn", K_eimn_dt_[mn]);
     } // end mn
+    } // end omp parallel
 
     print_lambda_intermediate("K''(ei,mn)", "60", "-", time_start);
 
@@ -1246,7 +1256,10 @@ void DLPNOCCSD::compute_L_ia(std::vector<Tensor<double, 1>>& L_ia,
         cg::einsum("a <- aef ; ef", 1.0, &buf_v, 1.0, K_maef_dt_[mi], lambda_iajb_[mi]);
     } // end im
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
+    {
+    LambdaSinglesRhoVvGraph rho_vv_df_tpl(orbital_response);
+#pragma omp for schedule(dynamic, 1)
     for (int mn = 0; mn < n_lmo_pairs; ++mn) {
         const auto& [m, n] = ij_to_i_j_[mn];
 
@@ -1255,7 +1268,6 @@ void DLPNOCCSD::compute_L_ia(std::vector<Tensor<double, 1>>& L_ia,
         thread = omp_get_thread_num();
 #endif
 
-        const int naux_mn = static_cast<int>(naux_pno(mn));
         const int nlmo_mn = lmopair_to_lmos_[mn].size();
         const int npno_mn = n_pno_[mn];
 
@@ -1301,24 +1313,19 @@ void DLPNOCCSD::compute_L_ia(std::vector<Tensor<double, 1>>& L_ia,
                 cg::permute("fc <- cf", 1.0, &rho_vv_eff, 1.0, rho_vv_[mn]);
             }
 
-            // rho^VV contribution to l_i^{a_ii} (Toth Eq. 68a).
-            // T1-dressing on Qvv:
-            // B^{Q_{mn}}_{f_{mn}c_{mn}} -= \widetilde{T}_{k_{mn}}^{f_{mn}} B^{Q_{mn}}_{k_{mn}c_{mn}}
-            Tensor<double, 3> Qvv_t1(Qvv);
-            Tensor<double, 1> w_q("w_q", naux_mn);
-            Tensor<double, 3> tmp("Qov_rho", naux_mn, nlmo_mn, npno_mn);
-            cg::einsum("Qfc <- kf ; Qkc", 1.0, &Qvv_t1, -1.0, T_n_ij_[mn], Qov);
-            cg::einsum("Q <- fc ; Qfc", 0.0, &w_q, 2.0, rho_vv_eff, Qvv_t1);
-            cg::einsum("ia <- Q ; Qia", 1.0, &L_ia_mn, 1.0, w_q, Qov);
-            cg::einsum("Qif <- Qic ; fc", 0.0, &tmp, 1.0, Qov, rho_vv_eff);
-            cg::einsum("ia <- Qif ; Qfa", 1.0, &L_ia_mn, -1.0, tmp, Qvv_t1);
+            // rho^VV contribution to l_i^{a_ii} (Toth Eq. 68a) + orbital response term
+            // via reusable symbolic LambdaSinglesRhoVvGraph.
             if (orbital_response) {
-                // -\lambda_{mn}^{ef} (ie|gf) t_{mn}^{ag}
-                Tensor<double, 3> Q_lam("Q_lam", naux_mn, nlmo_mn, npno_mn);
-                Tensor<double, 3> Q_vv_T("Q_vv_T", naux_mn, npno_mn, npno_mn);
-                cg::einsum("Qif <- Qie ; ef", 0.0, &Q_lam, 1.0, Qov, lambda_iajb_[mn]);
-                cg::einsum("Qfa <- Qfg ; ag", 0.0, &Q_vv_T, 1.0, Qvv_t1, T_iajb_[mn]);
-                cg::einsum("ia <- Qif ; Qfa", 1.0, &L_ia_mn, -1.0, Q_lam, Q_vv_T);
+                rho_vv_df_tpl.execute_bound("Qov", const_cast<Tensor<double, 3>&>(Qov),
+                                            "Qvv", const_cast<Tensor<double, 3>&>(Qvv),
+                                            "T_n", T_n_ij_[mn], "rho_vv", rho_vv_eff,
+                                            "lambda_ij", lambda_iajb_[mn], "T2", T_iajb_[mn],
+                                            "L_ia_mn", L_ia_mn);
+            } else {
+                rho_vv_df_tpl.execute_bound("Qov", const_cast<Tensor<double, 3>&>(Qov),
+                                            "Qvv", const_cast<Tensor<double, 3>&>(Qvv),
+                                            "T_n", T_n_ij_[mn], "rho_vv", rho_vv_eff,
+                                            "L_ia_mn", L_ia_mn);
             }
         }
 
@@ -1333,6 +1340,7 @@ void DLPNOCCSD::compute_L_ia(std::vector<Tensor<double, 1>>& L_ia,
             if (orbital_response) linear_algebra::axpy(-rho_oo_(m, n), F_knia_hat_[mn][i_mn], &buf_v);
         }
     } // end mn
+    } // end omp parallel
 
     /* \textcolor{blue}{\begin{equation}
         l^{a_{ii}}_{i} \mathrel{+}= [S^{a_{ii}}_{a_{km}}S^{a_{km}}_{a_{mn}}\overline{\lambda}^{a_{mn}f_{mn}}_{mn}S^{f_{kn}}_{f_{mn}}]T^{f_{kn}c_{kn}}_{kn}S^{c_{km}}_{c_{kn}}\overline{J}^{ic_{km}}_{km} (Toth Eq. 69)

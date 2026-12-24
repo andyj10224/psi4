@@ -97,10 +97,44 @@ constexpr size_t DLPNO_DIIS_CHUNK_WORDS = size_t{1} << 27;
 static_assert(DLPNO_DIIS_CHUNK_WORDS <= static_cast<size_t>(std::numeric_limits<int>::max()),
               "A DLPNO DIIS chunk must fit in one Psi4 Vector.");
 
-/// Optimize and execute a per-domain CPU DLPNO ComputeGraph using a reusable thread-local
-/// lightweight PassManager (PermuteFusion + Materialization + FreeInsertion + MemoryPlanning).
-/// Avoids rebuilding the 30-pass default PassManager (GPU/MPI/AxisTiling/ScalingAnalysis)
-/// on every local domain while retaining zero-copy permute fusion and planned arena reuse.
+/// Optimize a symbolic per-thread DLPNO ComputeGraph ONCE at construction time.
+/// Applies only extent-polymorphic CPU passes (optional DenominatorFusion + PermuteFusion +
+/// Materialization + FreeInsertion). Fixed-extent resource passes (GEMMBatching, MemoryPlanning)
+/// are intentionally omitted here because each domain rebinds distinct (naux, nlmo, npno) extents.
+inline void optimize_dlpno_symbolic_graph(einsums::compute_graph::Graph& graph,
+                                          bool with_denominator_fusion = false) {
+    namespace cg = einsums::compute_graph;
+    if (with_denominator_fusion) {
+        graph.apply<cg::passes::DenominatorFusion>();
+    }
+    graph.apply<cg::passes::PermuteFusion>();
+    graph.apply<cg::passes::Materialization>();
+    graph.apply<cg::passes::FreeInsertion>();
+}
+
+/// Lightweight reusable base for physically named per-thread symbolic DLPNO ComputeGraphs.
+/// Subclasses declare 1-extent interface placeholders, capture operations once in their
+/// constructor, annotate symbolic dimension names, call finalize_symbolic(...), and
+/// invoke execute_bound(...) inside OpenMP domain loops with zero per-domain capture cost.
+struct DlpnoSymbolicGraph {
+    einsums::compute_graph::Graph graph;
+
+    explicit DlpnoSymbolicGraph(std::string name) : graph(std::move(name)) {}
+
+    void finalize_symbolic(bool with_denominator_fusion = false) {
+        optimize_dlpno_symbolic_graph(graph, with_denominator_fusion);
+    }
+
+    template <typename... Args>
+    void execute_bound(Args&&... args) {
+        graph.clear_bindings();
+        graph.bind(std::forward<Args>(args)...);
+        graph.execute();
+    }
+};
+
+/// Optimize and execute a one-off CPU DLPNO ComputeGraph using a reusable thread-local
+/// lightweight PassManager (PermuteFusion + GEMMBatching + Materialization + FreeInsertion + MemoryPlanning).
 inline void run_dlpno_graph(einsums::compute_graph::Graph& graph) {
     namespace cg = einsums::compute_graph;
     thread_local cg::PassManager pm;
@@ -116,6 +150,810 @@ inline void run_dlpno_graph(einsums::compute_graph::Graph& graph) {
     graph.apply(pm);
     graph.execute();
 }
+
+/// Reusable per-thread symbolic ComputeGraph for closed-shell and open-shell T1-dressing
+/// of local pair DF integrals (Jiang 2024 Eqs. 91--92; Jiang & Toth Eqs. 1, 3):
+///   q_ok(Q,k)   += Qma(Q,k,a) t_i(a)
+///   q_ov_o(Q,a) -= q_ok(Q,k) T_n(k,a) - Qab(Q,a,b) t_i(b).
+struct CcsdT1DressDfGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 3> Qma{"Qma", 1, 1, 1};
+    einsums::Tensor<double, 3> Qab{"Qab", 1, 1, 1};
+    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
+    einsums::Tensor<double, 1> t_i{"t_i", 1};
+    einsums::Tensor<double, 2> q_ok{"q_ok", 1, 1};
+    einsums::Tensor<double, 2> q_ov_o{"q_ov_o", 1, 1};
+
+    CcsdT1DressDfGraph() : DlpnoSymbolicGraph("ccsd_t1_dress_df_integrals") {
+        namespace cg = einsums::compute_graph;
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("Qk <- Qka ; a", 1.0, &q_ok, 1.0, Qma, t_i);
+            cg::einsum("Qa <- Qk ; ka", 1.0, &q_ov_o, -1.0, q_ok, T_n);
+            cg::einsum("Qa <- Qab ; b", 1.0, &q_ov_o, 1.0, Qab, t_i);
+        }
+        graph.annotate_dims(Qma, {"naux", "nlmo", "npno"});
+        graph.annotate_dims(Qab, {"naux", "npno", "npno"});
+        graph.annotate_dims(T_n, {"nlmo", "npno"});
+        graph.annotate_dims(t_i, {"npno"});
+        graph.annotate_dims(q_ok, {"naux", "nlmo"});
+        graph.annotate_dims(q_ov_o, {"naux", "npno"});
+        finalize_symbolic(false);
+    }
+
+    void run(const einsums::Tensor<double, 3>& qma, const einsums::Tensor<double, 3>& qab,
+             const einsums::Tensor<double, 2>& tn, einsums::Tensor<double, 1>& ti,
+             einsums::Tensor<double, 2>& qok, einsums::Tensor<double, 2>& qovo) {
+        execute_bound("Qma", const_cast<einsums::Tensor<double, 3>&>(qma),
+                      "Qab", const_cast<einsums::Tensor<double, 3>&>(qab),
+                      "T_n", const_cast<einsums::Tensor<double, 2>&>(tn),
+                      "t_i", ti, "q_ok", qok, "q_ov_o", qovo);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for closed-shell T1-Fock DF dressing
+/// (Jiang 2024 Eqs. 99--101): fuses Coulomb gamma_Q, Fkc_bar, Fab_bar, and diagonal Fai_bar.
+struct CcsdT1FockGraph : DlpnoSymbolicGraph {
+    bool diag_pair = false;
+    einsums::Tensor<double, 3> Qma{"Qma", 1, 1, 1};
+    einsums::Tensor<double, 3> Qab{"Qab", 1, 1, 1};
+    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
+    einsums::Tensor<double, 2> Fkc_bar{"Fkc_bar", 1, 1};
+    einsums::Tensor<double, 2> Fab_bar{"Fab_bar", 1, 1};
+    einsums::Tensor<double, 2> i_Qa{"i_Qa", 1, 1};
+    einsums::Tensor<double, 2> i_Qk{"i_Qk", 1, 1};
+    einsums::Tensor<double, 1> Fai_bar{"Fai_bar", 1};
+
+    explicit CcsdT1FockGraph(bool is_diag)
+        : DlpnoSymbolicGraph(is_diag ? "ccsd_t1_fock_dressing_diag" : "ccsd_t1_fock_dressing_offdiag"),
+          diag_pair(is_diag) {
+        namespace cg = einsums::compute_graph;
+        auto& gamma = graph.scratch<double, 1>("fock_gamma", 1);
+        auto& Qma_T = graph.scratch<double, 3>("fock_Qma_T", 1, 1, 1);
+        auto& Qab_T = graph.scratch<double, 3>("fock_Qab_T", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("Q <- me ; Qme", 0.0, &gamma, 1.0, T_n, Qma);
+            cg::einsum("kc <- Q ; Qkc", 1.0, &Fkc_bar, 2.0, gamma, Qma);
+            cg::einsum("ab <- Q ; Qab", 1.0, &Fab_bar, 2.0, gamma, Qab);
+            cg::einsum("Qkm <- Qke ; me", 0.0, &Qma_T, 1.0, Qma, T_n);
+            cg::einsum("kc <- Qkm ; Qmc", 1.0, &Fkc_bar, -1.0, Qma_T, Qma);
+            cg::einsum("Qam <- Qae ; me", 0.0, &Qab_T, 1.0, Qab, T_n);
+            cg::einsum("ab <- Qam ; Qmb", 1.0, &Fab_bar, -1.0, Qab_T, Qma);
+            if (diag_pair) {
+                cg::einsum("a <- Q ; Qa", 1.0, &Fai_bar, 2.0, gamma, i_Qa);
+                cg::einsum("a <- Qam ; Qm", 1.0, &Fai_bar, -1.0, Qab_T, i_Qk);
+            }
+        }
+        graph.annotate_dims(Qma, {"naux", "nlmo", "npno"});
+        graph.annotate_dims(Qab, {"naux", "npno", "npno"});
+        graph.annotate_dims(T_n, {"nlmo", "npno"});
+        graph.annotate_dims(Fkc_bar, {"nlmo", "npno"});
+        graph.annotate_dims(Fab_bar, {"npno", "npno"});
+        if (diag_pair) {
+            graph.annotate_dims(i_Qa, {"naux", "npno"});
+            graph.annotate_dims(i_Qk, {"naux", "nlmo"});
+            graph.annotate_dims(Fai_bar, {"npno"});
+        }
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for open-shell spin-resolved T1-Fock DF dressing
+/// (Jiang & Toth Eqs. 9--11; analogous to Jiang 2024 Eqs. 99--101).
+struct RoCcsdT1FockGraph : DlpnoSymbolicGraph {
+    bool diag_pair = false;
+    einsums::Tensor<double, 3> Qma{"Qma", 1, 1, 1};
+    einsums::Tensor<double, 3> Qab{"Qab", 1, 1, 1};
+    einsums::Tensor<double, 1> density_q{"density_q", 1};
+    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
+    einsums::Tensor<double, 2> Fkc_bar{"Fkc_bar", 1, 1};
+    einsums::Tensor<double, 2> Fab_bar{"Fab_bar", 1, 1};
+    einsums::Tensor<double, 2> i_Qa{"i_Qa", 1, 1};
+    einsums::Tensor<double, 2> i_Qk{"i_Qk", 1, 1};
+    einsums::Tensor<double, 1> Fai_bar{"Fai_bar", 1};
+
+    explicit RoCcsdT1FockGraph(bool is_diag)
+        : DlpnoSymbolicGraph(is_diag ? "ro_ccsd_t1_fock_diag" : "ro_ccsd_t1_fock_offdiag"),
+          diag_pair(is_diag) {
+        namespace cg = einsums::compute_graph;
+        auto& qkm = graph.scratch<double, 3>("ro_fock_qkm", 1, 1, 1);
+        auto& lam_qam = graph.scratch<double, 3>("ro_fock_qam", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ka <- q ; qka", 1.0, &Fkc_bar, 1.0, density_q, Qma);
+            cg::einsum("ab <- q ; qab", 1.0, &Fab_bar, 1.0, density_q, Qab);
+            cg::einsum("Qkm <- Qke ; me", 0.0, &qkm, 1.0, Qma, T_n);
+            cg::einsum("kc <- Qkm ; Qmc", 1.0, &Fkc_bar, -1.0, qkm, Qma);
+            cg::einsum("Qam <- Qae ; me", 0.0, &lam_qam, 1.0, Qab, T_n);
+            cg::einsum("ab <- Qam ; Qmb", 1.0, &Fab_bar, -1.0, lam_qam, Qma);
+            if (diag_pair) {
+                cg::einsum("a <- q ; qa", 1.0, &Fai_bar, 1.0, density_q, i_Qa);
+                cg::einsum("a <- Qam ; Qm", 1.0, &Fai_bar, -1.0, lam_qam, i_Qk);
+            }
+        }
+        graph.annotate_dims(Qma, {"naux", "nlmo", "npno"});
+        graph.annotate_dims(Qab, {"naux", "npno", "npno"});
+        graph.annotate_dims(density_q, {"naux"});
+        graph.annotate_dims(T_n, {"nlmo", "npno"});
+        graph.annotate_dims(Fkc_bar, {"nlmo", "npno"});
+        graph.annotate_dims(Fab_bar, {"npno", "npno"});
+        if (diag_pair) {
+            graph.annotate_dims(i_Qa, {"naux", "npno"});
+            graph.annotate_dims(i_Qk, {"naux", "nlmo"});
+            graph.annotate_dims(Fai_bar, {"npno"});
+        }
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for the CCSD beta_ijkl (oooo) intermediate
+/// (Jiang 2024 Eq. 82; Jiang & Toth Eq. 13), aliasing-safe across diagonal & off-diagonal pairs.
+struct CcsdBetaOoooGraph : DlpnoSymbolicGraph {
+    bool same_qok = false;
+    einsums::Tensor<double, 2> q_ik{"q_ik", 1, 1};
+    einsums::Tensor<double, 2> q_jk{"q_jk", 1, 1};
+    einsums::Tensor<double, 3> Qma{"Qma", 1, 1, 1};
+    einsums::Tensor<double, 2> T2{"T2", 1, 1};
+    einsums::Tensor<double, 2> beta{"beta", 1, 1};
+
+    CcsdBetaOoooGraph(bool same_q, double t2_prefactor)
+        : DlpnoSymbolicGraph(same_q ? "ccsd_beta_oooo_diag" : "ccsd_beta_oooo_offdiag"),
+          same_qok(same_q) {
+        namespace cg = einsums::compute_graph;
+        auto& Qma_T = graph.scratch<double, 3>("beta_Qma_T", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            if (same_qok) {
+                cg::einsum("kl <- Qk ; Ql", 0.0, &beta, 1.0, q_ik, q_ik);
+            } else {
+                cg::einsum("kl <- Qk ; Ql", 0.0, &beta, 1.0, q_ik, q_jk);
+            }
+            cg::einsum("Qkd <- Qkc ; cd", 0.0, &Qma_T, 1.0, Qma, T2);
+            cg::einsum("kl <- Qkd ; Qld", 1.0, &beta, t2_prefactor, Qma_T, Qma);
+        }
+        graph.annotate_dims(q_ik, {"naux", "nlmo"});
+        if (!same_qok) graph.annotate_dims(q_jk, {"naux", "nlmo"});
+        graph.annotate_dims(Qma, {"naux", "nlmo", "npno"});
+        graph.annotate_dims(T2, {"npno", "npno"});
+        graph.annotate_dims(beta, {"nlmo", "nlmo"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for CCSD gamma local terms (Eqs. 83a--b / 14a--b).
+struct CcsdGammaLocalGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
+    einsums::Tensor<double, 2> J_ijmb{"J_ijmb", 1, 1};
+    einsums::Tensor<double, 2> S_ki_ii{"S_ki_ii", 1, 1};
+    einsums::Tensor<double, 1> T_i{"T_i", 1};
+    einsums::Tensor<double, 3> K_ivvv{"K_ivvv", 1, 1, 1};
+    einsums::Tensor<double, 2> gamma{"gamma", 1, 1};
+
+    CcsdGammaLocalGraph() : DlpnoSymbolicGraph("ccsd_gamma_local_terms") {
+        namespace cg = einsums::compute_graph;
+        auto& T_i_ki = graph.scratch<double, 1>("gamma_T_i_ki", 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ac <- la ; lc", 0.0, &gamma, -1.0, T_n, J_ijmb);
+            cg::einsum("b <- bp ; p", 0.0, &T_i_ki, 1.0, S_ki_ii, T_i);
+            cg::einsum("ac <- b ; bac", 1.0, &gamma, 1.0, T_i_ki, K_ivvv);
+        }
+        graph.annotate_dims(T_n, {"nlmo", "npno"});
+        graph.annotate_dims(J_ijmb, {"nlmo", "npno"});
+        graph.annotate_dims(S_ki_ii, {"npno", "npno_ii"});
+        graph.annotate_dims(T_i, {"npno_ii"});
+        graph.annotate_dims(K_ivvv, {"npno", "npno", "npno"});
+        graph.annotate_dims(gamma, {"npno", "npno"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for CCSD gamma singles-ring term
+/// (Jiang 2024 Eq. 83c; Jiang & Toth Eq. 14c):
+///   gamma(a,c) -= (S_ki_ll * T_l)(a) * (S_ki_kl * K_kl * S_kl_ii * T_i)(c).
+struct CcsdGammaSinglesRingGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 2> S_ki_ll{"S_ki_ll", 1, 1};
+    einsums::Tensor<double, 1> T_l{"T_l", 1};
+    einsums::Tensor<double, 2> S_kl_ii{"S_kl_ii", 1, 1};
+    einsums::Tensor<double, 1> T_i{"T_i", 1};
+    einsums::Tensor<double, 2> K_kl{"K_kl", 1, 1};
+    einsums::Tensor<double, 2> S_ki_kl{"S_ki_kl", 1, 1};
+    einsums::Tensor<double, 2> gamma{"gamma", 1, 1};
+
+    CcsdGammaSinglesRingGraph() : DlpnoSymbolicGraph("ccsd_gamma_singles_ring") {
+        namespace cg = einsums::compute_graph;
+        auto& T_l_ki = graph.scratch<double, 1>("T_l_ki", 1);
+        auto& T_i_kl = graph.scratch<double, 1>("T_i_kl", 1);
+        auto& K_t = graph.scratch<double, 1>("K_t", 1);
+        auto& K_kl_ki = graph.scratch<double, 1>("K_kl_ki", 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("a <- ap ; p", 0.0, &T_l_ki, 1.0, S_ki_ll, T_l);
+            cg::einsum("b <- bp ; p", 0.0, &T_i_kl, 1.0, S_kl_ii, T_i);
+            cg::einsum("c <- bc ; b", 0.0, &K_t, 1.0, K_kl, T_i_kl);
+            cg::einsum("c <- cp ; p", 0.0, &K_kl_ki, 1.0, S_ki_kl, K_t);
+            cg::einsum("ac <- a ; c", 1.0, &gamma, -1.0, T_l_ki, K_kl_ki);
+        }
+        graph.annotate_dims(S_ki_ll, {"npno_ki", "npno_ll"});
+        graph.annotate_dims(T_l, {"npno_ll"});
+        graph.annotate_dims(S_kl_ii, {"npno_kl", "npno_ii"});
+        graph.annotate_dims(T_i, {"npno_ii"});
+        graph.annotate_dims(K_kl, {"npno_kl", "npno_kl"});
+        graph.annotate_dims(S_ki_kl, {"npno_ki", "npno_kl"});
+        graph.annotate_dims(gamma, {"npno_ki", "npno_ki"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for CCSD delta singles-ring term
+/// (Jiang 2024 Eq. 84c; Jiang & Toth Eq. 15c):
+///   delta(a,c) -= (S_ik_ll * T_l)(a) * (S_lk_ik^T * L_lk * S_lk_ii * T_i)(c).
+struct CcsdDeltaSinglesRingGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 2> S_ik_ll{"S_ik_ll", 1, 1};
+    einsums::Tensor<double, 1> T_l{"T_l", 1};
+    einsums::Tensor<double, 2> S_lk_ii{"S_lk_ii", 1, 1};
+    einsums::Tensor<double, 1> T_i{"T_i", 1};
+    einsums::Tensor<double, 2> L_lk{"L_lk", 1, 1};
+    einsums::Tensor<double, 2> S_lk_ik{"S_lk_ik", 1, 1};
+    einsums::Tensor<double, 2> delta{"delta", 1, 1};
+
+    CcsdDeltaSinglesRingGraph() : DlpnoSymbolicGraph("ccsd_delta_singles_ring") {
+        namespace cg = einsums::compute_graph;
+        auto& T_l_ik = graph.scratch<double, 1>("T_l_ik", 1);
+        auto& T_i_lk = graph.scratch<double, 1>("T_i_lk", 1);
+        auto& t_L = graph.scratch<double, 1>("t_L", 1);
+        auto& L_lk_ik = graph.scratch<double, 1>("L_lk_ik", 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("a <- ap ; p", 0.0, &T_l_ik, 1.0, S_ik_ll, T_l);
+            cg::einsum("b <- bp ; p", 0.0, &T_i_lk, 1.0, S_lk_ii, T_i);
+            cg::einsum("c <- bc ; b", 0.0, &t_L, 1.0, L_lk, T_i_lk);
+            cg::einsum("c <- pc ; p", 0.0, &L_lk_ik, 1.0, S_lk_ik, t_L);
+            cg::einsum("ac <- a ; c", 1.0, &delta, -1.0, T_l_ik, L_lk_ik);
+        }
+        graph.annotate_dims(S_ik_ll, {"npno_ik", "npno_ll"});
+        graph.annotate_dims(T_l, {"npno_ll"});
+        graph.annotate_dims(S_lk_ii, {"npno_lk", "npno_ii"});
+        graph.annotate_dims(T_i, {"npno_ii"});
+        graph.annotate_dims(L_lk, {"npno_lk", "npno_lk"});
+        graph.annotate_dims(S_lk_ik, {"npno_lk", "npno_ik"});
+        graph.annotate_dims(delta, {"npno_ik", "npno_ik"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for CCSD gamma doubles-ring term
+/// (Jiang 2024 Eq. 83d; Jiang & Toth Eq. 14d):
+///   gamma(a,c) -= 0.5 * (S_ki_li * T_li * S_li_kl * K_kl * S_kl_ki)(a,c).
+struct CcsdGammaDoublesRingGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 2> S_ki_li{"S_ki_li", 1, 1};
+    einsums::Tensor<double, 2> T_li{"T_li", 1, 1};
+    einsums::Tensor<double, 2> S_li_kl{"S_li_kl", 1, 1};
+    einsums::Tensor<double, 2> K_kl{"K_kl", 1, 1};
+    einsums::Tensor<double, 2> S_kl_ki{"S_kl_ki", 1, 1};
+    einsums::Tensor<double, 2> gamma{"gamma", 1, 1};
+
+    CcsdGammaDoublesRingGraph() : DlpnoSymbolicGraph("ccsd_gamma_doubles_ring") {
+        namespace cg = einsums::compute_graph;
+        auto& T_S = graph.scratch<double, 2>("T_li_S_li_kl", 1, 1);
+        auto& T_K = graph.scratch<double, 2>("T_li_K_kl", 1, 1);
+        auto& S_TK = graph.scratch<double, 2>("S_ki_li_T_K", 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ad <- ae ; ed", 0.0, &T_S, 1.0, T_li, S_li_kl);
+            cg::einsum("ac <- ad ; dc", 0.0, &T_K, 1.0, T_S, K_kl);
+            cg::einsum("ac <- ae ; ec", 0.0, &S_TK, 1.0, S_ki_li, T_K);
+            cg::einsum("ac <- ae ; ec", 1.0, &gamma, -0.5, S_TK, S_kl_ki);
+        }
+        graph.annotate_dims(S_ki_li, {"npno_ki", "npno_li"});
+        graph.annotate_dims(T_li, {"npno_li", "npno_li"});
+        graph.annotate_dims(S_li_kl, {"npno_li", "npno_kl"});
+        graph.annotate_dims(K_kl, {"npno_kl", "npno_kl"});
+        graph.annotate_dims(S_kl_ki, {"npno_kl", "npno_ki"});
+        graph.annotate_dims(gamma, {"npno_ki", "npno_ki"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for CCSD delta doubles-ring term
+/// (Jiang 2024 Eq. 84d; Jiang & Toth Eq. 16):
+///   delta(a,c) += 0.5 * (S_ik_il * U_il * S_il_lk * L_lk * S_lk_ik)(a,c).
+struct CcsdDeltaDoublesRingGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 2> S_ik_il{"S_ik_il", 1, 1};
+    einsums::Tensor<double, 2> U_il{"U_il", 1, 1};
+    einsums::Tensor<double, 2> S_il_lk{"S_il_lk", 1, 1};
+    einsums::Tensor<double, 2> L_lk{"L_lk", 1, 1};
+    einsums::Tensor<double, 2> S_lk_ik{"S_lk_ik", 1, 1};
+    einsums::Tensor<double, 2> delta{"delta", 1, 1};
+
+    CcsdDeltaDoublesRingGraph() : DlpnoSymbolicGraph("ccsd_delta_doubles_ring") {
+        namespace cg = einsums::compute_graph;
+        auto& U_S = graph.scratch<double, 2>("U_il_S_il_lk", 1, 1);
+        auto& U_L = graph.scratch<double, 2>("U_il_L_lk", 1, 1);
+        auto& S_UL = graph.scratch<double, 2>("S_ik_il_U_L", 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ad <- ae ; ed", 0.0, &U_S, 1.0, U_il, S_il_lk);
+            cg::einsum("ac <- ad ; dc", 0.0, &U_L, 1.0, U_S, L_lk);
+            cg::einsum("ac <- ae ; ec", 0.0, &S_UL, 1.0, S_ik_il, U_L);
+            cg::einsum("ac <- ae ; ec", 1.0, &delta, 0.5, S_UL, S_lk_ik);
+        }
+        graph.annotate_dims(S_ik_il, {"npno_ik", "npno_il"});
+        graph.annotate_dims(U_il, {"npno_il", "npno_il"});
+        graph.annotate_dims(S_il_lk, {"npno_il", "npno_lk"});
+        graph.annotate_dims(L_lk, {"npno_lk", "npno_lk"});
+        graph.annotate_dims(S_lk_ik, {"npno_lk", "npno_ik"});
+        graph.annotate_dims(delta, {"npno_ik", "npno_ik"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for Lambda higher-order gamma_ho intermediate
+/// (Toth 2026 Eq. 103): gamma_ho += S_jn_kn * T_kn * S_kn_ik * K_ik * S_ik_ij.
+struct LambdaGammaHoGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 2> S_jn_kn{"S_jn_kn", 1, 1};
+    einsums::Tensor<double, 2> T_kn{"T_kn", 1, 1};
+    einsums::Tensor<double, 2> S_kn_ik{"S_kn_ik", 1, 1};
+    einsums::Tensor<double, 2> K_ik{"K_ik", 1, 1};
+    einsums::Tensor<double, 2> S_ik_ij{"S_ik_ij", 1, 1};
+    einsums::Tensor<double, 2> gamma_ho{"gamma_ho", 1, 1};
+
+    LambdaGammaHoGraph() : DlpnoSymbolicGraph("lambda_gamma_ho") {
+        namespace cg = einsums::compute_graph;
+        auto& S_T = graph.scratch<double, 2>("S_jn_kn_T_kn", 1, 1);
+        auto& T_proj = graph.scratch<double, 2>("T_kn_proj", 1, 1);
+        auto& K_proj = graph.scratch<double, 2>("K_ik_proj", 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ab <- ac ; cb", 0.0, &S_T, 1.0, S_jn_kn, T_kn);
+            cg::einsum("ab <- ac ; cb", 0.0, &T_proj, 1.0, S_T, S_kn_ik);
+            cg::einsum("ab <- ac ; cb", 0.0, &K_proj, 1.0, K_ik, S_ik_ij);
+            cg::einsum("ab <- ac ; cb", 1.0, &gamma_ho, 1.0, T_proj, K_proj);
+        }
+        graph.annotate_dims(S_jn_kn, {"npno_jn", "npno_kn"});
+        graph.annotate_dims(T_kn, {"npno_kn", "npno_kn"});
+        graph.annotate_dims(S_kn_ik, {"npno_kn", "npno_ik"});
+        graph.annotate_dims(K_ik, {"npno_ik", "npno_ik"});
+        graph.annotate_dims(S_ik_ij, {"npno_ik", "npno_ij"});
+        graph.annotate_dims(gamma_ho, {"npno_jn", "npno_ij"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for Lambda higher-order delta_ho intermediate
+/// (Toth 2026 Eq. 105): delta_ho += S_ni_nk * U_nk * S_nk_kj * L_kj * S_kj_ij.
+struct LambdaDeltaHoGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 2> S_ni_nk{"S_ni_nk", 1, 1};
+    einsums::Tensor<double, 2> U_nk{"U_nk", 1, 1};
+    einsums::Tensor<double, 2> S_nk_kj{"S_nk_kj", 1, 1};
+    einsums::Tensor<double, 2> L_kj{"L_kj", 1, 1};
+    einsums::Tensor<double, 2> S_kj_ij{"S_kj_ij", 1, 1};
+    einsums::Tensor<double, 2> delta_ho{"delta_ho", 1, 1};
+
+    LambdaDeltaHoGraph() : DlpnoSymbolicGraph("lambda_delta_ho") {
+        namespace cg = einsums::compute_graph;
+        auto& S_U = graph.scratch<double, 2>("S_ni_nk_U_nk", 1, 1);
+        auto& U_proj = graph.scratch<double, 2>("U_nk_proj", 1, 1);
+        auto& L_proj = graph.scratch<double, 2>("L_kj_proj", 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ab <- ac ; cb", 0.0, &S_U, 1.0, S_ni_nk, U_nk);
+            cg::einsum("ab <- ac ; cb", 0.0, &U_proj, 1.0, S_U, S_nk_kj);
+            cg::einsum("ab <- ac ; cb", 0.0, &L_proj, 1.0, L_kj, S_kj_ij);
+            cg::einsum("ab <- ac ; cb", 1.0, &delta_ho, 1.0, U_proj, L_proj);
+        }
+        graph.annotate_dims(S_ni_nk, {"npno_ni", "npno_nk"});
+        graph.annotate_dims(U_nk, {"npno_nk", "npno_nk"});
+        graph.annotate_dims(S_nk_kj, {"npno_nk", "npno_kj"});
+        graph.annotate_dims(L_kj, {"npno_kj", "npno_kj"});
+        graph.annotate_dims(S_kj_ij, {"npno_kj", "npno_ij"});
+        graph.annotate_dims(delta_ho, {"npno_ni", "npno_ij"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for CCSD delta local terms (Eqs. 84a--b / 15a--b).
+struct CcsdDeltaLocalGraph : DlpnoSymbolicGraph {
+    bool with_exchange = true;
+    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
+    einsums::Tensor<double, 2> K_mibj{"K_mibj", 1, 1};
+    einsums::Tensor<double, 2> J_ijmb{"J_ijmb", 1, 1};
+    einsums::Tensor<double, 2> S_ik_ii{"S_ik_ii", 1, 1};
+    einsums::Tensor<double, 1> T_i{"T_i", 1};
+    einsums::Tensor<double, 3> K_ivvv{"K_ivvv", 1, 1, 1};
+    einsums::Tensor<double, 2> delta{"delta", 1, 1};
+
+    CcsdDeltaLocalGraph(double k_scale, double j_scale, double cab_scale, double bac_scale)
+        : DlpnoSymbolicGraph("ccsd_delta_local_terms"), with_exchange(j_scale != 0.0 || bac_scale != 0.0) {
+        namespace cg = einsums::compute_graph;
+        auto& T_i_ik = graph.scratch<double, 1>("delta_T_i_ik", 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ac <- la ; lc", 0.0, &delta, -k_scale, T_n, K_mibj);
+            if (j_scale != 0.0) {
+                cg::einsum("ac <- la ; lc", 1.0, &delta, -j_scale, T_n, J_ijmb);
+            }
+            cg::einsum("b <- bp ; p", 0.0, &T_i_ik, 1.0, S_ik_ii, T_i);
+            cg::einsum("ac <- b ; cab", 1.0, &delta, cab_scale, T_i_ik, K_ivvv);
+            if (bac_scale != 0.0) {
+                cg::einsum("ac <- b ; bac", 1.0, &delta, bac_scale, T_i_ik, K_ivvv);
+            }
+        }
+        graph.annotate_dims(T_n, {"nlmo", "npno"});
+        graph.annotate_dims(K_mibj, {"nlmo", "npno"});
+        if (j_scale != 0.0) graph.annotate_dims(J_ijmb, {"nlmo", "npno"});
+        graph.annotate_dims(S_ik_ii, {"npno", "npno_ii"});
+        graph.annotate_dims(T_i, {"npno_ii"});
+        graph.annotate_dims(K_ivvv, {"npno", "npno", "npno"});
+        graph.annotate_dims(delta, {"npno", "npno"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for CCSD singles A(3-ext) + C(F*T2) terms
+/// (Jiang 2024 Eqs. 88a, 90; Jiang & Toth Eq. 12).
+struct CcsdSinglesACGraph : DlpnoSymbolicGraph {
+    bool same_amp = false;
+    einsums::Tensor<double, 3> K_ivvv{"K_ivvv", 1, 1, 1};
+    einsums::Tensor<double, 2> U_ki{"U_ki", 1, 1};
+    einsums::Tensor<double, 2> S_ki_ii{"S_ki_ii", 1, 1};
+    einsums::Tensor<double, 2> T_ik{"T_ik", 1, 1};
+    einsums::Tensor<double, 1> Fkc{"Fkc", 1};
+    einsums::Tensor<double, 2> S_ik_ii{"S_ik_ii", 1, 1};
+    einsums::Tensor<double, 1> R_buf{"R_buf", 1};
+
+    explicit CcsdSinglesACGraph(bool same_t = false, double k_pref = 1.0)
+        : DlpnoSymbolicGraph(same_t ? "ccsd_singles_ac_diag" : "ccsd_singles_ac_offdiag"),
+          same_amp(same_t) {
+        namespace cg = einsums::compute_graph;
+        auto& K_U = graph.scratch<double, 1>("r1_K_U", 1);
+        auto& U_F = graph.scratch<double, 1>("r1_U_F", 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("a <- cda ; cd", 0.0, &K_U, k_pref, K_ivvv, U_ki);
+            cg::einsum("p <- ap ; a", 1.0, &R_buf, 1.0, S_ki_ii, K_U);
+            if (same_amp) {
+                cg::einsum("a <- ac ; c", 0.0, &U_F, 1.0, U_ki, Fkc);
+                cg::einsum("p <- ap ; a", 1.0, &R_buf, 1.0, S_ki_ii, U_F);
+            } else {
+                cg::einsum("a <- ac ; c", 0.0, &U_F, 1.0, T_ik, Fkc);
+                cg::einsum("p <- ap ; a", 1.0, &R_buf, 1.0, S_ik_ii, U_F);
+            }
+        }
+        graph.annotate_dims(K_ivvv, {"npno_ik", "npno_ik", "npno_ik"});
+        graph.annotate_dims(U_ki, {"npno_ik", "npno_ik"});
+        graph.annotate_dims(S_ki_ii, {"npno_ik", "npno_ii"});
+        if (!same_amp) {
+            graph.annotate_dims(T_ik, {"npno_ik", "npno_ik"});
+            graph.annotate_dims(S_ik_ii, {"npno_ik", "npno_ii"});
+        }
+        graph.annotate_dims(Fkc, {"npno_ik"});
+        graph.annotate_dims(R_buf, {"npno_ii"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for CCSD singles B-term (Jiang Eq. 89 / Jiang & Toth Eq. 12):
+///   B_ia(i_kl, a_kl) = pref * (K_mibj + T_n * K_iajb) * U_kl^T.
+struct CcsdSinglesBGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 2> K_mibj{"K_mibj", 1, 1};
+    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
+    einsums::Tensor<double, 2> K_iajb{"K_iajb", 1, 1};
+    einsums::Tensor<double, 2> U_kl{"U_kl", 1, 1};
+    einsums::Tensor<double, 2> B_ia{"B_ia", 1, 1};
+
+    explicit CcsdSinglesBGraph(double pref = 1.0) : DlpnoSymbolicGraph("ccsd_singles_b_residual") {
+        namespace cg = einsums::compute_graph;
+        auto& K_kilc = graph.scratch<double, 2>("r1_K_kilc", 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ic <- ib ; bc", 0.0, &K_kilc, 1.0, T_n, K_iajb);
+            cg::axpby(1.0, K_mibj, 1.0, &K_kilc);
+            cg::einsum("ia <- ic ; ac", 0.0, &B_ia, pref, K_kilc, U_kl);
+        }
+        graph.annotate_dims(K_mibj, {"nlmo", "npno"});
+        graph.annotate_dims(T_n, {"nlmo", "npno"});
+        graph.annotate_dims(K_iajb, {"npno", "npno"});
+        graph.annotate_dims(U_kl, {"npno", "npno"});
+        graph.annotate_dims(B_ia, {"nlmo", "npno"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for Lambda1 K''(ma,ef) DF kernel (Toth 2026 Eqs. 59a--b).
+struct LambdaKMaefDfGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 3> Qov{"Qov", 1, 1, 1};
+    einsums::Tensor<double, 3> Qvv{"Qvv", 1, 1, 1};
+    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
+    einsums::Tensor<double, 2> i_Qa_t1{"i_Qa_t1", 1, 1};
+    einsums::Tensor<double, 2> i_Qk_t1{"i_Qk_t1", 1, 1};
+    einsums::Tensor<double, 3> K_mi{"K_mi", 1, 1, 1};
+    einsums::Tensor<double, 3> g_tilde{"g_tilde", 1, 1, 1};
+
+    LambdaKMaefDfGraph() : DlpnoSymbolicGraph("lambda_K_maef_df") {
+        namespace cg = einsums::compute_graph;
+        auto& Qvv_t1 = graph.scratch<double, 3>("lkm_Qvv_t1", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::axpby(1.0, Qvv, 0.0, &Qvv_t1);
+            cg::einsum("Qfa <- kf ; Qka", 1.0, &Qvv_t1, -1.0, T_n, Qov);
+            cg::einsum("aef <- Qe ; Qfa", 0.0, &K_mi, 1.0, i_Qa_t1, Qvv_t1);
+            cg::einsum("kla <- Qk ; Qla", 0.0, &g_tilde, 1.0, i_Qk_t1, Qov);
+        }
+        graph.annotate_dims(Qov, {"naux", "nlmo", "npno"});
+        graph.annotate_dims(Qvv, {"naux", "npno", "npno"});
+        graph.annotate_dims(T_n, {"nlmo", "npno"});
+        graph.annotate_dims(i_Qa_t1, {"naux", "npno"});
+        graph.annotate_dims(i_Qk_t1, {"naux", "nlmo"});
+        graph.annotate_dims(K_mi, {"npno", "npno", "npno"});
+        graph.annotate_dims(g_tilde, {"nlmo", "nlmo", "npno"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for Lambda1 K''(ei,mn) DF kernel (Toth 2026 Eqs. 60a--c).
+struct LambdaKEimnDfGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 3> Qov{"Qov", 1, 1, 1};
+    einsums::Tensor<double, 3> Qvv{"Qvv", 1, 1, 1};
+    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
+    einsums::Tensor<double, 2> T2{"T2", 1, 1};
+    einsums::Tensor<double, 2> i_Qa_t1{"i_Qa_t1", 1, 1};
+    einsums::Tensor<double, 2> i_Qk_t1{"i_Qk_t1", 1, 1};
+    einsums::Tensor<double, 2> Fkc_bar{"Fkc_bar", 1, 1};
+    einsums::Tensor<double, 2> K_eimn{"K_eimn", 1, 1};
+
+    LambdaKEimnDfGraph() : DlpnoSymbolicGraph("lambda_K_eimn_df") {
+        namespace cg = einsums::compute_graph;
+        auto& Qvv_t1 = graph.scratch<double, 3>("lke_Qvv_t1", 1, 1, 1);
+        auto& Q_T = graph.scratch<double, 3>("lke_Q_T", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("ei <- Qe ; Qi", 0.0, &K_eimn, 1.0, i_Qa_t1, i_Qk_t1);
+            cg::axpby(1.0, Qvv, 0.0, &Qvv_t1);
+            cg::einsum("Qec <- ke ; Qkc", 1.0, &Qvv_t1, -1.0, T_n, Qov);
+            cg::einsum("Qed <- Qec ; cd", 0.0, &Q_T, 1.0, Qvv_t1, T2);
+            cg::einsum("ei <- Qed ; Qid", 1.0, &K_eimn, 1.0, Q_T, Qov);
+            cg::einsum("ei <- ec ; ic", 1.0, &K_eimn, 1.0, T2, Fkc_bar);
+        }
+        graph.annotate_dims(Qov, {"naux", "nlmo", "npno"});
+        graph.annotate_dims(Qvv, {"naux", "npno", "npno"});
+        graph.annotate_dims(T_n, {"nlmo", "npno"});
+        graph.annotate_dims(T2, {"npno", "npno"});
+        graph.annotate_dims(i_Qa_t1, {"naux", "npno"});
+        graph.annotate_dims(i_Qk_t1, {"naux", "nlmo"});
+        graph.annotate_dims(Fkc_bar, {"nlmo", "npno"});
+        graph.annotate_dims(K_eimn, {"npno", "nlmo"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for Lambda1 rho^VV DF residual (Toth 2026 Eq. 68a + orbital response).
+struct LambdaSinglesRhoVvGraph : DlpnoSymbolicGraph {
+    bool orbital_resp = false;
+    einsums::Tensor<double, 3> Qov{"Qov", 1, 1, 1};
+    einsums::Tensor<double, 3> Qvv{"Qvv", 1, 1, 1};
+    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
+    einsums::Tensor<double, 2> rho_vv{"rho_vv", 1, 1};
+    einsums::Tensor<double, 2> lambda_ij{"lambda_ij", 1, 1};
+    einsums::Tensor<double, 2> T2{"T2", 1, 1};
+    einsums::Tensor<double, 2> L_ia_mn{"L_ia_mn", 1, 1};
+
+    explicit LambdaSinglesRhoVvGraph(bool with_orbital_response = false)
+        : DlpnoSymbolicGraph(with_orbital_response ? "lambda_singles_rho_vv_orb_resp" : "lambda_singles_rho_vv_df"),
+          orbital_resp(with_orbital_response) {
+        namespace cg = einsums::compute_graph;
+        auto& Qvv_t1 = graph.scratch<double, 3>("lrv_Qvv_t1", 1, 1, 1);
+        auto& w_q = graph.scratch<double, 1>("lrv_w_q", 1);
+        auto& Qov_rho = graph.scratch<double, 3>("lrv_Qov_rho", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::axpby(1.0, Qvv, 0.0, &Qvv_t1);
+            cg::einsum("Qfc <- kf ; Qkc", 1.0, &Qvv_t1, -1.0, T_n, Qov);
+            cg::einsum("Q <- fc ; Qfc", 0.0, &w_q, 2.0, rho_vv, Qvv_t1);
+            cg::einsum("ia <- Q ; Qia", 1.0, &L_ia_mn, 1.0, w_q, Qov);
+            cg::einsum("Qif <- Qic ; fc", 0.0, &Qov_rho, 1.0, Qov, rho_vv);
+            cg::einsum("ia <- Qif ; Qfa", 1.0, &L_ia_mn, -1.0, Qov_rho, Qvv_t1);
+            if (orbital_resp) {
+                auto& Q_lam = graph.scratch<double, 3>("lrv_Q_lam", 1, 1, 1);
+                auto& Q_vv_T = graph.scratch<double, 3>("lrv_Q_vv_T", 1, 1, 1);
+                cg::einsum("Qif <- Qie ; ef", 0.0, &Q_lam, 1.0, Qov, lambda_ij);
+                cg::einsum("Qfa <- Qfg ; ag", 0.0, &Q_vv_T, 1.0, Qvv_t1, T2);
+                cg::einsum("ia <- Qif ; Qfa", 1.0, &L_ia_mn, -1.0, Q_lam, Q_vv_T);
+            }
+        }
+        graph.annotate_dims(Qov, {"naux", "nlmo", "npno"});
+        graph.annotate_dims(Qvv, {"naux", "npno", "npno"});
+        graph.annotate_dims(T_n, {"nlmo", "npno"});
+        graph.annotate_dims(rho_vv, {"npno", "npno"});
+        if (orbital_resp) {
+            graph.annotate_dims(lambda_ij, {"npno", "npno"});
+            graph.annotate_dims(T2, {"npno", "npno"});
+        }
+        graph.annotate_dims(L_ia_mn, {"nlmo", "npno"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for closed-shell T4 -> R3 Step 0 DF integral dressing
+/// (Jiang 2026 Eqs. 94--96): builds q_io_t1[0..2], q_vv_t1, F_ld, K_menj[0..2], and K_ledb.
+struct QuadT4ToTriplesIntGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 3> q_ov{"q_ov", 1, 1, 1};
+    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
+    einsums::Tensor<double, 1> T_o0{"T_o0", 1};
+    einsums::Tensor<double, 1> T_o1{"T_o1", 1};
+    einsums::Tensor<double, 1> T_o2{"T_o2", 1};
+    einsums::Tensor<double, 2> q_io0{"q_io0", 1, 1};
+    einsums::Tensor<double, 2> q_io1{"q_io1", 1, 1};
+    einsums::Tensor<double, 2> q_io2{"q_io2", 1, 1};
+    einsums::Tensor<double, 3> q_vv_t1{"q_vv_t1", 1, 1, 1};
+    einsums::Tensor<double, 2> F_ld{"F_ld", 1, 1};
+    einsums::Tensor<double, 3> K_menj0{"K_menj0", 1, 1, 1};
+    einsums::Tensor<double, 3> K_menj1{"K_menj1", 1, 1, 1};
+    einsums::Tensor<double, 3> K_menj2{"K_menj2", 1, 1, 1};
+    einsums::Tensor<double, 4> K_ledb{"K_ledb", 1, 1, 1, 1};
+
+    QuadT4ToTriplesIntGraph() : DlpnoSymbolicGraph("quads_t4_to_r3_df_ints") {
+        namespace cg = einsums::compute_graph;
+        auto& gamma_Q = graph.scratch<double, 1>("q4r3_gamma_Q", 1);
+        auto& F_ld_K = graph.scratch<double, 3>("q4r3_F_ld_K", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("Ql <- Qla ; a", 1.0, &q_io0, 1.0, q_ov, T_o0);
+            cg::einsum("Ql <- Qla ; a", 1.0, &q_io1, 1.0, q_ov, T_o1);
+            cg::einsum("Ql <- Qla ; a", 1.0, &q_io2, 1.0, q_ov, T_o2);
+            cg::einsum("Qab <- Qla ; lb", 1.0, &q_vv_t1, -1.0, q_ov, T_n);
+            cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_n);
+            cg::einsum("ld <- Qld ; Q", 1.0, &F_ld, 2.0, q_ov, gamma_Q);
+            cg::einsum("Qlm <- Qle ; me", 0.0, &F_ld_K, 1.0, q_ov, T_n);
+            cg::einsum("ld <- Qlm ; Qmd", 1.0, &F_ld, -1.0, F_ld_K, q_ov);
+            cg::einsum("mne <- Qme ; Qn", 0.0, &K_menj0, 1.0, q_ov, q_io0);
+            cg::einsum("mne <- Qme ; Qn", 0.0, &K_menj1, 1.0, q_ov, q_io1);
+            cg::einsum("mne <- Qme ; Qn", 0.0, &K_menj2, 1.0, q_ov, q_io2);
+            cg::einsum("ledb <- Qle ; Qdb", 0.0, &K_ledb, 1.0, q_ov, q_vv_t1);
+        }
+        graph.annotate_dims(q_ov, {"naux", "nlmo", "ntno"});
+        graph.annotate_dims(T_n, {"nlmo", "ntno"});
+        graph.annotate_dims(T_o0, {"ntno"});
+        graph.annotate_dims(T_o1, {"ntno"});
+        graph.annotate_dims(T_o2, {"ntno"});
+        graph.annotate_dims(q_io0, {"naux", "nlmo"});
+        graph.annotate_dims(q_io1, {"naux", "nlmo"});
+        graph.annotate_dims(q_io2, {"naux", "nlmo"});
+        graph.annotate_dims(q_vv_t1, {"naux", "ntno", "ntno"});
+        graph.annotate_dims(F_ld, {"nlmo", "ntno"});
+        graph.annotate_dims(K_menj0, {"nlmo", "nlmo", "ntno"});
+        graph.annotate_dims(K_menj1, {"nlmo", "nlmo", "ntno"});
+        graph.annotate_dims(K_menj2, {"nlmo", "nlmo", "ntno"});
+        graph.annotate_dims(K_ledb, {"nlmo", "ntno", "ntno", "ntno"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for open-shell T4 -> R3 Step 0 spin-resolved DF dressing
+/// (spin-integrated analogue of Jiang 2026 Eqs. 94--96).
+struct RoQuadT4ToTriplesIntGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 3> q_ov{"q_ov", 1, 1, 1};
+    einsums::Tensor<double, 2> T_n_a{"T_n_a", 1, 1};
+    einsums::Tensor<double, 2> T_n_b{"T_n_b", 1, 1};
+    einsums::Tensor<double, 1> T_o_a0{"T_o_a0", 1};
+    einsums::Tensor<double, 1> T_o_a1{"T_o_a1", 1};
+    einsums::Tensor<double, 1> T_o_a2{"T_o_a2", 1};
+    einsums::Tensor<double, 1> T_o_b0{"T_o_b0", 1};
+    einsums::Tensor<double, 1> T_o_b1{"T_o_b1", 1};
+    einsums::Tensor<double, 1> T_o_b2{"T_o_b2", 1};
+    einsums::Tensor<double, 2> q_io_a0{"q_io_a0", 1, 1};
+    einsums::Tensor<double, 2> q_io_a1{"q_io_a1", 1, 1};
+    einsums::Tensor<double, 2> q_io_a2{"q_io_a2", 1, 1};
+    einsums::Tensor<double, 2> q_io_b0{"q_io_b0", 1, 1};
+    einsums::Tensor<double, 2> q_io_b1{"q_io_b1", 1, 1};
+    einsums::Tensor<double, 2> q_io_b2{"q_io_b2", 1, 1};
+    einsums::Tensor<double, 3> q_vv_a{"q_vv_a", 1, 1, 1};
+    einsums::Tensor<double, 3> q_vv_b{"q_vv_b", 1, 1, 1};
+    einsums::Tensor<double, 2> F_me_a{"F_me_a", 1, 1};
+    einsums::Tensor<double, 2> F_me_b{"F_me_b", 1, 1};
+
+    RoQuadT4ToTriplesIntGraph() : DlpnoSymbolicGraph("ro_quads_t4_to_r3_df_ints") {
+        namespace cg = einsums::compute_graph;
+        auto& gamma_Q = graph.scratch<double, 1>("roq4r3_gamma_Q", 1);
+        auto& F_K_a = graph.scratch<double, 3>("roq4r3_F_K_a", 1, 1, 1);
+        auto& F_K_b = graph.scratch<double, 3>("roq4r3_F_K_b", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_n_a);
+            cg::einsum("Q <- Qme ; me", 1.0, &gamma_Q, 1.0, q_ov, T_n_b);
+
+            cg::einsum("Qm <- Qme ; e", 1.0, &q_io_a0, 1.0, q_ov, T_o_a0);
+            cg::einsum("Qm <- Qme ; e", 1.0, &q_io_a1, 1.0, q_ov, T_o_a1);
+            cg::einsum("Qm <- Qme ; e", 1.0, &q_io_a2, 1.0, q_ov, T_o_a2);
+            cg::einsum("Qab <- Qmb ; ma", 1.0, &q_vv_a, -1.0, q_ov, T_n_a);
+            cg::einsum("me <- Qme ; Q", 1.0, &F_me_a, 1.0, q_ov, gamma_Q);
+            cg::einsum("Qmn <- Qme ; ne", 0.0, &F_K_a, 1.0, q_ov, T_n_a);
+            cg::einsum("me <- Qmn ; Qne", 1.0, &F_me_a, -1.0, F_K_a, q_ov);
+
+            cg::einsum("Qm <- Qme ; e", 1.0, &q_io_b0, 1.0, q_ov, T_o_b0);
+            cg::einsum("Qm <- Qme ; e", 1.0, &q_io_b1, 1.0, q_ov, T_o_b1);
+            cg::einsum("Qm <- Qme ; e", 1.0, &q_io_b2, 1.0, q_ov, T_o_b2);
+            cg::einsum("Qab <- Qmb ; ma", 1.0, &q_vv_b, -1.0, q_ov, T_n_b);
+            cg::einsum("me <- Qme ; Q", 1.0, &F_me_b, 1.0, q_ov, gamma_Q);
+            cg::einsum("Qmn <- Qme ; ne", 0.0, &F_K_b, 1.0, q_ov, T_n_b);
+            cg::einsum("me <- Qmn ; Qne", 1.0, &F_me_b, -1.0, F_K_b, q_ov);
+        }
+        graph.annotate_dims(q_ov, {"naux", "nlmo", "ntno"});
+        graph.annotate_dims(T_n_a, {"nlmo", "ntno"});
+        graph.annotate_dims(T_n_b, {"nlmo", "ntno"});
+        graph.annotate_dims(T_o_a0, {"ntno"});
+        graph.annotate_dims(T_o_a1, {"ntno"});
+        graph.annotate_dims(T_o_a2, {"ntno"});
+        graph.annotate_dims(T_o_b0, {"ntno"});
+        graph.annotate_dims(T_o_b1, {"ntno"});
+        graph.annotate_dims(T_o_b2, {"ntno"});
+        graph.annotate_dims(q_io_a0, {"naux", "nlmo"});
+        graph.annotate_dims(q_io_a1, {"naux", "nlmo"});
+        graph.annotate_dims(q_io_a2, {"naux", "nlmo"});
+        graph.annotate_dims(q_io_b0, {"naux", "nlmo"});
+        graph.annotate_dims(q_io_b1, {"naux", "nlmo"});
+        graph.annotate_dims(q_io_b2, {"naux", "nlmo"});
+        graph.annotate_dims(q_vv_a, {"naux", "ntno", "ntno"});
+        graph.annotate_dims(q_vv_b, {"naux", "ntno", "ntno"});
+        graph.annotate_dims(F_me_a, {"nlmo", "ntno"});
+        graph.annotate_dims(F_me_b, {"nlmo", "ntno"});
+        finalize_symbolic(false);
+    }
+};
+
+/// Reusable per-thread symbolic ComputeGraph for triplet spatial DF integrals entering T3 -> R2
+/// (Jiang 2025 Eqs. 87--90; shared by closed-shell DLPNOCCSDT and open-shell RO_DLPNOCCSDT).
+struct TripletDoublesDfIntGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 2> q_io{"q_io", 1, 1};
+    einsums::Tensor<double, 2> q_jo{"q_jo", 1, 1};
+    einsums::Tensor<double, 2> q_ko{"q_ko", 1, 1};
+    einsums::Tensor<double, 2> q_iv{"q_iv", 1, 1};
+    einsums::Tensor<double, 2> q_jv{"q_jv", 1, 1};
+    einsums::Tensor<double, 2> q_kv{"q_kv", 1, 1};
+    einsums::Tensor<double, 3> q_ov{"q_ov", 1, 1, 1};
+    einsums::Tensor<double, 2> K_iojv{"K_iojv", 1, 1};
+    einsums::Tensor<double, 2> K_joiv{"K_joiv", 1, 1};
+    einsums::Tensor<double, 2> K_jokv{"K_jokv", 1, 1};
+    einsums::Tensor<double, 2> K_kojv{"K_kojv", 1, 1};
+    einsums::Tensor<double, 2> K_iokv{"K_iokv", 1, 1};
+    einsums::Tensor<double, 2> K_koiv{"K_koiv", 1, 1};
+    einsums::Tensor<double, 3> K_ivov{"K_ivov", 1, 1, 1};
+    einsums::Tensor<double, 3> K_jvov{"K_jvov", 1, 1, 1};
+    einsums::Tensor<double, 3> K_kvov{"K_kvov", 1, 1, 1};
+
+    TripletDoublesDfIntGraph() : DlpnoSymbolicGraph("triples_t3_to_r2_df_ints") {
+        namespace cg = einsums::compute_graph;
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("la <- Ql ; Qa", 0.0, &K_iojv, 1.0, q_io, q_jv);
+            cg::einsum("la <- Ql ; Qa", 0.0, &K_joiv, 1.0, q_jo, q_iv);
+            cg::einsum("la <- Ql ; Qa", 0.0, &K_jokv, 1.0, q_jo, q_kv);
+            cg::einsum("la <- Ql ; Qa", 0.0, &K_kojv, 1.0, q_ko, q_jv);
+            cg::einsum("la <- Ql ; Qa", 0.0, &K_iokv, 1.0, q_io, q_kv);
+            cg::einsum("la <- Ql ; Qa", 0.0, &K_koiv, 1.0, q_ko, q_iv);
+            cg::einsum("mab <- Qma ; Qb", 0.0, &K_ivov, 1.0, q_ov, q_iv);
+            cg::einsum("mab <- Qma ; Qb", 0.0, &K_jvov, 1.0, q_ov, q_jv);
+            cg::einsum("mab <- Qma ; Qb", 0.0, &K_kvov, 1.0, q_ov, q_kv);
+        }
+        graph.annotate_dims(q_io, {"naux", "nlmo"});
+        graph.annotate_dims(q_jo, {"naux", "nlmo"});
+        graph.annotate_dims(q_ko, {"naux", "nlmo"});
+        graph.annotate_dims(q_iv, {"naux", "ntno"});
+        graph.annotate_dims(q_jv, {"naux", "ntno"});
+        graph.annotate_dims(q_kv, {"naux", "ntno"});
+        graph.annotate_dims(q_ov, {"naux", "nlmo", "ntno"});
+        graph.annotate_dims(K_iojv, {"nlmo", "ntno"});
+        graph.annotate_dims(K_joiv, {"nlmo", "ntno"});
+        graph.annotate_dims(K_jokv, {"nlmo", "ntno"});
+        graph.annotate_dims(K_kojv, {"nlmo", "ntno"});
+        graph.annotate_dims(K_iokv, {"nlmo", "ntno"});
+        graph.annotate_dims(K_koiv, {"nlmo", "ntno"});
+        graph.annotate_dims(K_ivov, {"nlmo", "ntno", "ntno"});
+        graph.annotate_dims(K_jvov, {"nlmo", "ntno", "ntno"});
+        graph.annotate_dims(K_kvov, {"nlmo", "ntno", "ntno"});
+        finalize_symbolic(false);
+    }
+};
 
 /// Reusable per-thread symbolic ComputeGraph for closed-shell 2D T2/L2 Jacobi updates via DenominatorFusion:
 ///   T_io(a,b) -= R_in(a,b) / (e_shift(a) + e_shift(b)).
@@ -911,6 +1749,13 @@ struct LocalMetricFactor {
         }
         const double min_l_diag = std::sqrt(cond_tol * max_diag);
 
+        // Compute 1-norm of symmetric J before factorization for O(n^2) dpocon conditioning guard.
+        std::vector<double> pocon_work(std::max<size_t>(1, 3 * n));
+        std::vector<int> pocon_iwork(std::max<size_t>(1, n));
+        const double anorm = einsums::blas::lange<double>(
+            '1', static_cast<einsums::blas::int_t>(n), static_cast<einsums::blas::int_t>(n),
+            J.data(), static_cast<einsums::blas::int_t>(n), pocon_work.data());
+
         einsums::Tensor<double, 2> L(J);
         int info = 0;
         if (mode == MetricSolveMode::Cholesky) {
@@ -923,7 +1768,7 @@ struct LocalMetricFactor {
             info = einsums::compute_graph::potrf(&L);
         }
 
-        bool ok = (info == 0);
+        bool ok = (info == 0 && std::isfinite(anorm) && anorm > 0.0);
         if (ok) {
             for (size_t i = 0; i < n; ++i) {
                 const double lii = L(i, i);
@@ -931,6 +1776,17 @@ struct LocalMetricFactor {
                     ok = false;
                     break;
                 }
+            }
+        }
+        if (ok) {
+            // O(n^2) LAPACK 1-norm condition estimate: catches general near-singular directions
+            // even when individual Cholesky diagonals stay above min_l_diag.
+            // RowMajor lower L viewed as ColMajor is upper U = L^T, matching uplo = 'U'.
+            double rcond = 0.0;
+            const int pocon_info = C_DPOCON('U', static_cast<int>(n), L.data(), static_cast<int>(n),
+                                            anorm, &rcond, pocon_work.data(), pocon_iwork.data());
+            if (pocon_info != 0 || !std::isfinite(rcond) || rcond < cond_tol) {
+                ok = false;
             }
         }
         if (!ok) {

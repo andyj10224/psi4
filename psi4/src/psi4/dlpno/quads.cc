@@ -3656,7 +3656,10 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
     prime_tensor_liveness_tokens(T_iajbkcld_);
     prime_tensor_liveness_tokens(Qma_ij_);
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
+    {
+    QuadT4ToTriplesIntGraph df_int_tpl;
+#pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
         int ijk = sorted_triplets_[ijk_sorted];
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
@@ -3694,24 +3697,12 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
         }
         Tensor<double, 4> K_ledb("K_ledb", nlmo_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
 
-        {
-            for (int idx = 0; idx < 3; ++idx) {
-                cg::einsum("Ql <- Qla ; a", 1.0, &q_io_t1_list[idx], 1.0, q_ov_[ijk], T_o_list[idx]);
-            }
-            cg::einsum("Qab <- Qla ; lb", 1.0, &q_vv_t1, -1.0, q_ov_[ijk], T_n_ijk_[ijk]);
-
-            Tensor<double, 1> gamma_Q("gamma_Q", naux_ijk);
-            cg::einsum("Q <- Qme ; me", &gamma_Q, q_ov_[ijk], T_n_ijk_[ijk]);
-            cg::einsum("ld <- Qld ; Q", 1.0, &F_ld, 2.0, q_ov_[ijk], gamma_Q);
-            Tensor<double, 3> F_ld_K_temp("F_ld_K_temp", naux_ijk, nlmo_ijk, nlmo_ijk);
-            cg::einsum("Qlm <- Qle ; me", &F_ld_K_temp, q_ov_[ijk], T_n_ijk_[ijk]);
-            cg::einsum("ld <- Qlm ; Qmd", 1.0, &F_ld, -1.0, F_ld_K_temp, q_ov_[ijk]);
-
-            for (int idx = 0; idx < 3; ++idx) {
-                cg::einsum("mne <- Qme ; Qn", &K_menj_list[idx], q_ov_[ijk], q_io_t1_list[idx]);
-            }
-            cg::einsum("ledb <- Qle ; Qdb", &K_ledb, q_ov_[ijk], q_vv_t1);
-        }
+        df_int_tpl.execute_bound("q_ov", q_ov_[ijk], "T_n", T_n_ijk_[ijk],
+                                 "T_o0", T_o_list[0], "T_o1", T_o_list[1], "T_o2", T_o_list[2],
+                                 "q_io0", q_io_t1_list[0], "q_io1", q_io_t1_list[1], "q_io2", q_io_t1_list[2],
+                                 "q_vv_t1", q_vv_t1, "F_ld", F_ld,
+                                 "K_menj0", K_menj_list[0], "K_menj1", K_menj_list[1], "K_menj2", K_menj_list[2],
+                                 "K_ledb", K_ledb);
 
         // Accumulate all three short permutations directly into R_iajbkc[ijk].
         // Cache canonical T_q_tno projections per unique quadruplet domain q so
@@ -3792,6 +3783,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
             q_vv_[ijk] = Tensor<double, 3>(q_vv_[ijk].name(), 0, 0, 0);
         }
     }
+    } // end omp parallel
 }
 
 // Pair-domain delta L/M of main-text Eqs. (98)--(102) and SI Eqs. (S13),(S15).
