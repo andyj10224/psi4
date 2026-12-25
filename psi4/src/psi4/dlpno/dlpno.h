@@ -133,23 +133,97 @@ struct DlpnoSymbolicGraph {
     }
 };
 
-/// Optimize and execute a one-off CPU DLPNO ComputeGraph using a reusable thread-local
-/// lightweight PassManager (PermuteFusion + GEMMBatching + Materialization + FreeInsertion + MemoryPlanning).
-inline void run_dlpno_graph(einsums::compute_graph::Graph& graph) {
-    namespace cg = einsums::compute_graph;
-    thread_local cg::PassManager pm;
-    thread_local bool initialized = false;
-    if (!initialized) {
-        pm.add<cg::passes::PermuteFusion>();
-        pm.add<cg::passes::GEMMBatching>();
-        pm.add<cg::passes::Materialization>();
-        pm.add<cg::passes::FreeInsertion>();
-        pm.add<cg::passes::MemoryPlanning>();
-        initialized = true;
+/// Checked size_t arithmetic helpers for peak memory preflight estimates.
+inline size_t checked_mul_size(size_t a, size_t b) {
+    if (a == 0 || b == 0) return 0;
+    if (a > std::numeric_limits<size_t>::max() / b) {
+        throw PSIEXCEPTION("DLPNO memory estimate overflowed size_t.");
     }
-    graph.apply(pm);
-    graph.execute();
+    return a * b;
 }
+
+inline size_t checked_add_size(size_t a, size_t b) {
+    if (a > std::numeric_limits<size_t>::max() - b) {
+        throw PSIEXCEPTION("DLPNO memory estimate overflowed size_t.");
+    }
+    return a + b;
+}
+
+/// RAII guard ensuring a PSIO unit opened for DLPNO scratch is closed cleanly on every exit path.
+struct ScopedPsioFile {
+    std::shared_ptr<PSIO> psio;
+    size_t unit = 0;
+    bool keep_on_close = false;
+    bool active = false;
+
+    ScopedPsioFile() = default;
+    ScopedPsioFile(std::shared_ptr<PSIO> p, size_t u, int status, bool keep = false)
+        : psio(std::move(p)), unit(u), keep_on_close(keep) {
+        psio->open(unit, status);
+        active = true;
+    }
+    ~ScopedPsioFile() {
+        try {
+            close(keep_on_close);
+        } catch (...) {
+        }
+    }
+
+    ScopedPsioFile(const ScopedPsioFile&) = delete;
+    ScopedPsioFile& operator=(const ScopedPsioFile&) = delete;
+
+    void open(std::shared_ptr<PSIO> p, size_t u, int status, bool keep = false) {
+        close(keep_on_close);
+        psio = std::move(p);
+        unit = u;
+        keep_on_close = keep;
+        psio->open(unit, status);
+        active = true;
+    }
+
+    void close(bool keep) {
+        if (active && psio) {
+            if (psio->open_check(unit)) psio->close(unit, keep ? 1 : 0);
+            active = false;
+        }
+    }
+};
+
+/// Thread-safe first-error capture for OpenMP parallel regions so exceptions never escape a worker.
+struct OmpFirstError {
+    std::atomic<bool> failed{false};
+    std::mutex mutex;
+    std::string message;
+
+    bool has_error() const { return failed.load(std::memory_order_relaxed); }
+
+    void record(const std::string& context, const std::exception& e) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!failed.exchange(true, std::memory_order_relaxed)) {
+            message = context + ": " + e.what();
+        }
+    }
+
+    void record_message(const std::string& msg) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!failed.exchange(true, std::memory_order_relaxed)) {
+            message = msg;
+        }
+    }
+
+    void record_unknown(const std::string& context) {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (!failed.exchange(true, std::memory_order_relaxed)) {
+            message = context + ": unknown exception";
+        }
+    }
+
+    void rethrow_if_failed() const {
+        if (failed.load(std::memory_order_relaxed)) {
+            throw PSIEXCEPTION(message);
+        }
+    }
+};
 
 /// Reusable per-thread symbolic ComputeGraph for closed-shell and open-shell T1-dressing
 /// of local pair DF integrals (Jiang 2024 Eqs. 91--92; Jiang & Toth Eqs. 1, 3):
@@ -183,10 +257,7 @@ struct CcsdT1DressDfGraph : DlpnoSymbolicGraph {
     void run(const einsums::Tensor<double, 3>& qma, const einsums::Tensor<double, 3>& qab,
              const einsums::Tensor<double, 2>& tn, einsums::Tensor<double, 1>& ti,
              einsums::Tensor<double, 2>& qok, einsums::Tensor<double, 2>& qovo) {
-        execute_bound("Qma", const_cast<einsums::Tensor<double, 3>&>(qma),
-                      "Qab", const_cast<einsums::Tensor<double, 3>&>(qab),
-                      "T_n", const_cast<einsums::Tensor<double, 2>&>(tn),
-                      "t_i", ti, "q_ok", qok, "q_ov_o", qovo);
+        execute_bound("Qma", qma, "Qab", qab, "T_n", tn, "t_i", ti, "q_ok", qok, "q_ov_o", qovo);
     }
 };
 
@@ -1016,7 +1087,7 @@ struct DlpnoTripletUpdateGraph {
         graph.apply<cg::passes::FreeInsertion>();
     }
 
-    void run(einsums::Tensor<double, 3>& R_ijk, einsums::RuntimeTensor<double>& e_s,
+    void run(const einsums::Tensor<double, 3>& R_ijk, const einsums::RuntimeTensor<double>& e_s,
              einsums::Tensor<double, 3>& T_ijk) {
         graph.clear_bindings();
         graph.bind("R_in", R_ijk, "e_shift", e_s, "T_io", T_ijk);
@@ -1054,8 +1125,8 @@ struct DlpnoRoTripletUpdateGraph {
         graph.apply<cg::passes::FreeInsertion>();
     }
 
-    void run(einsums::Tensor<double, 3>& R_ijk, einsums::RuntimeTensor<double>& ea,
-             einsums::RuntimeTensor<double>& eb, einsums::RuntimeTensor<double>& ec,
+    void run(const einsums::Tensor<double, 3>& R_ijk, const einsums::RuntimeTensor<double>& ea,
+             const einsums::RuntimeTensor<double>& eb, const einsums::RuntimeTensor<double>& ec,
              einsums::Tensor<double, 3>& T_ijk) {
         graph.clear_bindings();
         graph.bind("R_in", R_ijk, "e0", ea, "e1", eb, "e2", ec, "T_io", T_ijk);
@@ -1093,9 +1164,7 @@ struct DlpnoQuadProj4Graph {
     template <typename OutTensor>
     void run(const einsums::Tensor<double, 4>& A, const einsums::Tensor<double, 2>& S_ovlp, OutTensor& out) {
         graph.clear_bindings();
-        graph.bind("T_in", const_cast<einsums::Tensor<double, 4>&>(A),
-                   "S", const_cast<einsums::Tensor<double, 2>&>(S_ovlp),
-                   "T_out", out);
+        graph.bind("T_in", A, "S", S_ovlp, "T_out", out);
         graph.execute();
     }
 };
@@ -1130,14 +1199,13 @@ struct DlpnoQuadProj4TransGraph {
     template <typename OutTensor>
     void run(const einsums::Tensor<double, 4>& A, const einsums::Tensor<double, 2>& S_ovlp, OutTensor& out) {
         graph.clear_bindings();
-        graph.bind("T_in", const_cast<einsums::Tensor<double, 4>&>(A),
-                   "S", const_cast<einsums::Tensor<double, 2>&>(S_ovlp),
-                   "T_out", out);
+        graph.bind("T_in", A, "S", S_ovlp, "T_out", out);
         graph.execute();
     }
 };
 
-/// Reusable per-thread symbolic ComputeGraph for closed-shell 4D T4 Jacobi update + ||R||^2 via DenominatorFusion.
+/// Reusable per-thread symbolic ComputeGraph for closed-shell 4D T4 Jacobi update (+ optional ||R||^2)
+/// via DenominatorFusion. Pass compute_norm = false when the caller already computed ||R||^2 before damping.
 struct DlpnoQuadUpdateGraph {
     einsums::compute_graph::Graph graph{"dlpno_T4_update_tpl"};
     einsums::Tensor<double, 4> R_in{"R_in", 1, 1, 1, 1};
@@ -1145,7 +1213,7 @@ struct DlpnoQuadUpdateGraph {
     einsums::Tensor<double, 4> T_io{"T_io", 1, 1, 1, 1};
     double r_norm2 = 0.0;
 
-    DlpnoQuadUpdateGraph() {
+    explicit DlpnoQuadUpdateGraph(bool compute_norm = true) {
         namespace cg = einsums::compute_graph;
         auto& D_upd = graph.declare_runtime_tensor<double>("D_upd", {1, 1, 1, 1}, true);
         auto& step_ijkl = graph.declare_runtime_tensor<double>("step_ijkl", {1, 1, 1, 1}, true);
@@ -1156,7 +1224,7 @@ struct DlpnoQuadUpdateGraph {
                           {1.0, 1.0, 1.0, 1.0});
             cg::direct_division(1.0, R_in, D_upd, 0.0, &step_ijkl);
             cg::axpby(-1.0, step_ijkl, 1.0, &T_io);
-            cg::dot(&r_norm2, R_in, R_in);
+            if (compute_norm) cg::dot(&r_norm2, R_in, R_in);
         }
         graph.annotate_dims(R_in, {"nqno", "nqno", "nqno", "nqno"});
         graph.annotate_dims(e_shift, {"nqno"});
@@ -1166,7 +1234,7 @@ struct DlpnoQuadUpdateGraph {
         graph.apply<cg::passes::FreeInsertion>();
     }
 
-    double run(einsums::Tensor<double, 4>& R_ijkl, einsums::RuntimeTensor<double>& e_s,
+    double run(const einsums::Tensor<double, 4>& R_ijkl, const einsums::RuntimeTensor<double>& e_s,
                einsums::Tensor<double, 4>& T_ijkl) {
         graph.clear_bindings();
         graph.bind("R_in", R_ijkl, "e_shift", e_s, "T_io", T_ijkl);
@@ -1175,7 +1243,7 @@ struct DlpnoQuadUpdateGraph {
     }
 };
 
-/// Reusable per-thread symbolic ComputeGraph for open-shell spin-resolved 4D T4 Jacobi update + ||R||^2
+/// Reusable per-thread symbolic ComputeGraph for open-shell spin-resolved 4D T4 Jacobi update (+ optional ||R||^2)
 /// via DenominatorFusion: T_io(a,b,c,d) -= R_in(a,b,c,d) / (e0(a) + e1(b) + e2(c) + e3(d)).
 struct DlpnoRoQuadUpdateGraph {
     einsums::compute_graph::Graph graph{"dlpno_ro_T4_update_tpl"};
@@ -1187,7 +1255,7 @@ struct DlpnoRoQuadUpdateGraph {
     einsums::Tensor<double, 4> T_io{"T_io", 1, 1, 1, 1};
     double r_norm2 = 0.0;
 
-    DlpnoRoQuadUpdateGraph() {
+    explicit DlpnoRoQuadUpdateGraph(bool compute_norm = true) {
         namespace cg = einsums::compute_graph;
         auto& D_upd = graph.declare_runtime_tensor<double>("D_upd", {1, 1, 1, 1}, true);
         auto& step_ijkl = graph.declare_runtime_tensor<double>("step_ijkl", {1, 1, 1, 1}, true);
@@ -1198,7 +1266,7 @@ struct DlpnoRoQuadUpdateGraph {
                           {1.0, 1.0, 1.0, 1.0});
             cg::direct_division(1.0, R_in, D_upd, 0.0, &step_ijkl);
             cg::axpby(-1.0, step_ijkl, 1.0, &T_io);
-            cg::dot(&r_norm2, R_in, R_in);
+            if (compute_norm) cg::dot(&r_norm2, R_in, R_in);
         }
         graph.annotate_dims(R_in, {"nqno", "nqno", "nqno", "nqno"});
         graph.annotate_dims(e0, {"nqno"});
@@ -1211,9 +1279,9 @@ struct DlpnoRoQuadUpdateGraph {
         graph.apply<cg::passes::FreeInsertion>();
     }
 
-    double run(einsums::Tensor<double, 4>& R_ijkl, einsums::RuntimeTensor<double>& ea,
-               einsums::RuntimeTensor<double>& eb, einsums::RuntimeTensor<double>& ec,
-               einsums::RuntimeTensor<double>& ed, einsums::Tensor<double, 4>& T_ijkl) {
+    double run(const einsums::Tensor<double, 4>& R_ijkl, const einsums::RuntimeTensor<double>& ea,
+               const einsums::RuntimeTensor<double>& eb, const einsums::RuntimeTensor<double>& ec,
+               const einsums::RuntimeTensor<double>& ed, einsums::Tensor<double, 4>& T_ijkl) {
         graph.clear_bindings();
         graph.bind("R_in", R_ijkl, "e0", ea, "e1", eb, "e2", ec, "e3", ed, "T_io", T_ijkl);
         graph.execute();
@@ -1381,6 +1449,13 @@ struct EtnTensorStore {
         if (tid < 0 || static_cast<size_t>(tid) >= readers.size() || !readers[static_cast<size_t>(tid)]) {
             throw PSIEXCEPTION("EtnTensorStore::read thread id " + std::to_string(tid) +
                                " exceeds configured unique reader pool size " + std::to_string(readers.size()) + ".");
+        }
+        // Guard against Einsums Tensor::resize(Dim<Rank>) returning early on a default-constructed
+        // tensor whose internal _impl.dims() vector is empty (3-arg std::equal vacuously returns true).
+        if (tensor.data() == nullptr) {
+            einsums::Dim<Rank> one_dims;
+            one_dims.fill(1);
+            tensor = einsums::Tensor<double, Rank>("etn_read_buf", one_dims);
         }
         readers[static_cast<size_t>(tid)]->read(name, tensor);
     }

@@ -468,8 +468,7 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
             const auto& Qov = QIA_PNO(mi, qov_buf);
             const auto& Qvv = QAB_PNO(mi, qvv_buf);
 
-            k_maef_df_tpl.execute_bound("Qov", const_cast<Tensor<double, 3>&>(Qov),
-                                        "Qvv", const_cast<Tensor<double, 3>&>(Qvv),
+            k_maef_df_tpl.execute_bound("Qov", Qov, "Qvv", Qvv,
                                         "T_n", T_n_ij_[mi], "i_Qa_t1", i_Qa_t1_[mi],
                                         "i_Qk_t1", i_Qk_t1_[mi], "K_mi", K_mi, "g_tilde", g_tilde);
         }
@@ -549,8 +548,7 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
         //   60a: +\widetilde{B}^{Q_mn}_{e_mn m}\widetilde{B}^{Q_mn}_{i_mn n}
         //   60b: +\widetilde{B}^{Q_mn}_{e_mn c_mn}T_mn^{c_mn d_mn}B^{Q_mn}_{i_mn d_mn}
         //   60c: +T_mn^{e_mn c_mn}\overline{F}_{i_mn c_mn}
-        k_eimn_df_tpl.execute_bound("Qov", const_cast<Tensor<double, 3>&>(Qov),
-                                    "Qvv", const_cast<Tensor<double, 3>&>(Qvv),
+        k_eimn_df_tpl.execute_bound("Qov", Qov, "Qvv", Qvv,
                                     "T_n", T_n_ij_[mn], "T2", T_iajb_[mn],
                                     "i_Qa_t1", i_Qa_t1_[mn], "i_Qk_t1", i_Qk_t1_[nm],
                                     "Fkc_bar", Fkc_bar_[mn_idx], "K_eimn", K_eimn_dt_[mn]);
@@ -1316,14 +1314,12 @@ void DLPNOCCSD::compute_L_ia(std::vector<Tensor<double, 1>>& L_ia,
             // rho^VV contribution to l_i^{a_ii} (Toth Eq. 68a) + orbital response term
             // via reusable symbolic LambdaSinglesRhoVvGraph.
             if (orbital_response) {
-                rho_vv_df_tpl.execute_bound("Qov", const_cast<Tensor<double, 3>&>(Qov),
-                                            "Qvv", const_cast<Tensor<double, 3>&>(Qvv),
+                rho_vv_df_tpl.execute_bound("Qov", Qov, "Qvv", Qvv,
                                             "T_n", T_n_ij_[mn], "rho_vv", rho_vv_eff,
                                             "lambda_ij", lambda_iajb_[mn], "T2", T_iajb_[mn],
                                             "L_ia_mn", L_ia_mn);
             } else {
-                rho_vv_df_tpl.execute_bound("Qov", const_cast<Tensor<double, 3>&>(Qov),
-                                            "Qvv", const_cast<Tensor<double, 3>&>(Qvv),
+                rho_vv_df_tpl.execute_bound("Qov", Qov, "Qvv", Qvv,
                                             "T_n", T_n_ij_[mn], "rho_vv", rho_vv_eff,
                                             "L_ia_mn", L_ia_mn);
             }
@@ -1604,8 +1600,8 @@ void DLPNOCCSD::compute_L_iajb(std::vector<Tensor<double, 2>>& L_iajb, std::vect
                 // via per-thread symbolic LambdaPairLadderGraph.
                 lam_ladder_tpl.graph.clear_bindings();
                 lam_ladder_tpl.graph.bind_begin();
-                lam_ladder_tpl.graph.bind_add("Qma", const_cast<Tensor<double, 3>&>(Qma));
-                lam_ladder_tpl.graph.bind_add("Qab", const_cast<Tensor<double, 3>&>(Qab));
+                lam_ladder_tpl.graph.bind_add("Qma", Qma);
+                lam_ladder_tpl.graph.bind_add("Qab", Qab);
                 lam_ladder_tpl.graph.bind_add("T_n", T_n_ij_[ij]);
                 lam_ladder_tpl.graph.bind_add("lambda_ij", lambda_iajb_[ij]);
                 lam_ladder_tpl.graph.bind_add("alpha_ij", alpha_ij);
@@ -3128,12 +3124,12 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     tpl.graph.bind_begin();
                     tpl.graph.bind_add("A", Qab_t1_s[s]);
                     if (s != t) tpl.graph.bind_add("B", Qab_t1_s[t]);
-                    tpl.graph.bind_add("Qma", const_cast<Tensor<double, 3>&>(Qma));
-                    tpl.graph.bind_add("L", const_cast<Tensor<double, 2>&>(L));
+                    tpl.graph.bind_add("Qma", Qma);
+                    tpl.graph.bind_add("L", L);
                     tpl.graph.bind_add("dBeta", dBeta[ds]);
                     tpl.graph.bind_add("dT", dT);
                     if (include_singles) {
-                        tpl.graph.bind_add("T", const_cast<Tensor<double, 2>&>(T));
+                        tpl.graph.bind_add("T", T);
                         tpl.graph.bind_add("dTn_s", dT_n[s]);
                         if (s != t) tpl.graph.bind_add("dTn_t", dT_n[t]);
                     }

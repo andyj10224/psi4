@@ -461,8 +461,18 @@ void DLPNOCCSD::estimate_memory() {
             if (ro) eri_buffer = std::max(eri_buffer, 3 * V * lmopair_to_ribfs_[ij].size());
         }
     }
+    const size_t diis_vecs = static_cast<size_t>(std::max(0, options_.get_int("DIIS_MAX_VECS")));
     const size_t diis_size = spins * singles + spin_pairs * strong_doubles;
-    const size_t history = 2 * diis_size * std::max(0, options_.get_int("DIIS_MAX_VECS"));
+    const size_t history = 2 * diis_size * diis_vecs;
+    size_t max_pno2 = 0;
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const size_t v = static_cast<size_t>(n_pno_[ij]);
+        max_pno2 = std::max(max_pno2, checked_mul_size(v, v));
+    }
+    // In-core ComputeGraph DIIS operates directly on registered tensor views without flat packing buffers;
+    // its solve scratch is bounded by the Pulay B-matrix and one pair working block.
+    const size_t diis_solve_scratch =
+        checked_add_size(checked_mul_size(diis_vecs + 1, diis_vecs + 1), checked_mul_size(2, max_pno2));
     const size_t limit = static_cast<size_t>(0.9 * memory_ / sizeof(double));
     const size_t common = df + pno + eri + amplitudes + completion;
 
@@ -490,7 +500,7 @@ void DLPNOCCSD::estimate_memory() {
         const size_t integral_peak = common + stored + metric + nthreads * eri_buffer;
         const size_t overlap_peak = common + stored + cached + nthreads * overlap_buffer;
         const size_t iteration_peak = baseline + iteration + history + ro_lambda +
-                                      std::max(workspace, 4 * diis_size);
+                                      std::max(workspace, diis_solve_scratch);
         const size_t peak = std::max({integral_peak, overlap_peak, iteration_peak});
         if (peak >= ccsd_peak_memory_doubles_) continue;
         low_memory_overlap_ = direct;
@@ -526,7 +536,7 @@ void DLPNOCCSD::estimate_memory() {
     print_memory_line("Iterations / DIIS history (maximum)", history);
     print_memory_line("Iterations / Fock or residual workspace", ccsd_iteration_workspace_doubles_);
     print_memory_line("  Disk read buffers included in contractions", nthreads * reload);
-    print_memory_line("Iterations / DIIS packing and dot products", 4 * diis_size);
+    print_memory_line("Iterations / ComputeGraph DIIS solve scratch", diis_solve_scratch);
     outfile->Printf("\n    Peaks include only the workspace needed at each stage.\n");
     print_memory_line("Integral build peak", build);
     print_memory_line("Overlap build peak", project);
@@ -2834,14 +2844,12 @@ void DLPNOCCSD::t1_fock() {
             //   \overline{F}_{ab} += 2 B^{Q}_{ab} \Gamma_{Q} - B^{Q}_{ae} T_{m}^{e} B^{Q}_{mb},
             //   \overline{F}_{ai} += 2 B^{Q}_{ai} \Gamma_{Q} - B^{Q}_{ae} T_{m}^{e} B^{Q}_{mi} (i == j).
             if (i == j) {
-                fock_diag_tpl.execute_bound("Qma", const_cast<Tensor<double, 3>&>(Qma),
-                                            "Qab", const_cast<Tensor<double, 3>&>(Qab),
+                fock_diag_tpl.execute_bound("Qma", Qma, "Qab", Qab,
                                             "T_n", T_n_ij_[ij], "Fkc_bar", Fkc_bar_[ij],
                                             "Fab_bar", Fab_bar[ij], "i_Qa", i_Qa_ij_[ij],
                                             "i_Qk", i_Qk_ij_[ij], "Fai_bar", Fai_bar[i]);
             } else {
-                fock_offdiag_tpl.execute_bound("Qma", const_cast<Tensor<double, 3>&>(Qma),
-                                               "Qab", const_cast<Tensor<double, 3>&>(Qab),
+                fock_offdiag_tpl.execute_bound("Qma", Qma, "Qab", Qab,
                                                "T_n", T_n_ij_[ij], "Fkc_bar", Fkc_bar_[ij],
                                                "Fab_bar", Fab_bar[ij]);
             }
@@ -2963,11 +2971,11 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_beta() {
 
         // Jiang Eqs. 82a--b via reusable symbolic CcsdBetaOoooGraph
         if (i == j) {
-            beta_diag_tpl.execute_bound("q_ik", i_Qk_t1_[ij], "Qma", const_cast<Tensor<double, 3>&>(Qma),
+            beta_diag_tpl.execute_bound("q_ik", i_Qk_t1_[ij], "Qma", Qma,
                                         "T2", T_iajb_[ij], "beta", beta[ij]);
         } else {
             beta_offdiag_tpl.execute_bound("q_ik", i_Qk_t1_[ij], "q_jk", i_Qk_t1_[ji],
-                                           "Qma", const_cast<Tensor<double, 3>&>(Qma),
+                                           "Qma", Qma,
                                            "T2", T_iajb_[ij], "beta", beta[ij]);
         }
     }
@@ -3449,8 +3457,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<Tensor<double, 2>>& R_iajb, std::vect
                     ladder_tpl.graph.bind_add("q_jb", q_jb_copy);
                     ladder_tpl.graph.bind_add("T_n", T_n_ij_[ij]);
                     ladder_tpl.graph.bind_add("T_ij", T_iajb_[ij]);
-                    ladder_tpl.graph.bind_add("Qma", const_cast<Tensor<double, 3>&>(Qma));
-                    ladder_tpl.graph.bind_add("Qab", const_cast<Tensor<double, 3>&>(Qab));
+                    ladder_tpl.graph.bind_add("Qma", Qma);
+                    ladder_tpl.graph.bind_add("Qab", Qab);
                     ladder_tpl.graph.bind_add("R_ij", R_iajb[ij]);
                     ladder_tpl.graph.bind_commit();
                     ladder_tpl.graph.execute();
@@ -3458,8 +3466,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<Tensor<double, 2>>& R_iajb, std::vect
                     ladder_tpl.graph.bind_add("q_jb", i_Qa_t1_[ji]);
                     ladder_tpl.graph.bind_add("T_n", T_n_ij_[ij]);
                     ladder_tpl.graph.bind_add("T_ij", T_iajb_[ij]);
-                    ladder_tpl.graph.bind_add("Qma", const_cast<Tensor<double, 3>&>(Qma));
-                    ladder_tpl.graph.bind_add("Qab", const_cast<Tensor<double, 3>&>(Qab));
+                    ladder_tpl.graph.bind_add("Qma", Qma);
+                    ladder_tpl.graph.bind_add("Qab", Qab);
                     ladder_tpl.graph.bind_add("R_ij", R_iajb[ij]);
                     ladder_tpl.graph.bind_commit();
                     ladder_tpl.graph.execute();
@@ -5615,15 +5623,13 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<Tensor<double, 2>, 2>& F_lmo_pa
                 // Coulomb + same-spin exchange dressing for Fkc_bar, Fab_bar, and Fai_bar
                 // via reusable symbolic RoCcsdT1FockGraph (reuses lam_qam between Fab_bar and Fai_bar).
                 if (i == j) {
-                    ro_fock_diag_tpl.execute_bound("Qma", const_cast<Tensor<double, 3>&>(Qma),
-                                                   "Qab", const_cast<Tensor<double, 3>&>(Qab),
+                    ro_fock_diag_tpl.execute_bound("Qma", Qma, "Qab", Qab,
                                                    "density_q", density_q, "T_n", T_n_ij_spin_[s][ij],
                                                    "Fkc_bar", Fkc_bar[s][ij], "Fab_bar", Fab_bar[s][ij],
                                                    "i_Qa", i_Qa_ij_[ij], "i_Qk", i_Qk_ij_[ij],
                                                    "Fai_bar", Fai_bar[s][i]);
                 } else {
-                    ro_fock_offdiag_tpl.execute_bound("Qma", const_cast<Tensor<double, 3>&>(Qma),
-                                                      "Qab", const_cast<Tensor<double, 3>&>(Qab),
+                    ro_fock_offdiag_tpl.execute_bound("Qma", Qma, "Qab", Qab,
                                                       "density_q", density_q, "T_n", T_n_ij_spin_[s][ij],
                                                       "Fkc_bar", Fkc_bar[s][ij], "Fab_bar", Fab_bar[s][ij]);
                 }
@@ -5835,15 +5841,15 @@ std::array<std::vector<Tensor<double, 2>>, 3> RO_DLPNOCCSD::compute_beta() {
             // Eqs. 13a--b (analogous to Jiang 2024 Eqs. 82a--b) via reusable symbolic CcsdBetaOoooGraph
             if (s1 == s2 && i == j) {
                 beta_ss_diag_tpl.execute_bound("q_ik", i_Qk_t1_spin_[s1][ij],
-                                               "Qma", const_cast<Tensor<double, 3>&>(Qma),
+                                               "Qma", Qma,
                                                "T2", T_iajb_spin_[ds][ij], "beta", beta_ijkl[ds][ij]);
             } else if (s1 == s2) {
                 beta_ss_offdiag_tpl.execute_bound("q_ik", i_Qk_t1_spin_[s1][ij], "q_jk", i_Qk_t1_spin_[s2][ji],
-                                                  "Qma", const_cast<Tensor<double, 3>&>(Qma),
+                                                  "Qma", Qma,
                                                   "T2", T_iajb_spin_[ds][ij], "beta", beta_ijkl[ds][ij]);
             } else {
                 beta_ab_tpl.execute_bound("q_ik", i_Qk_t1_spin_[s1][ij], "q_jk", i_Qk_t1_spin_[s2][ji],
-                                          "Qma", const_cast<Tensor<double, 3>&>(Qma),
+                                          "Qma", Qma,
                                           "T2", T_iajb_spin_[ds][ij], "beta", beta_ijkl[ds][ij]);
             }
 
@@ -6540,8 +6546,8 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<Tensor<double, 2>>, 3>&
             // Inactive spin blocks (e.g., beta index >= nbocc) have zeroed T_iajb_spin_ and are enforced after the loop.
             ro_ladder_tpl.graph.clear_bindings();
             ro_ladder_tpl.graph.bind_begin();
-            ro_ladder_tpl.graph.bind_add("Qma", const_cast<Tensor<double, 3>&>(Qma));
-            ro_ladder_tpl.graph.bind_add("Qab", const_cast<Tensor<double, 3>&>(Qab));
+            ro_ladder_tpl.graph.bind_add("Qma", Qma);
+            ro_ladder_tpl.graph.bind_add("Qab", Qab);
             ro_ladder_tpl.graph.bind_add("T_n_a", T_n_ij_spin_[0][ij]);
             ro_ladder_tpl.graph.bind_add("T_n_b", T_n_ij_spin_[1][ij]);
             ro_ladder_tpl.graph.bind_add("T_aa", T_iajb_spin_[static_cast<int>(DoubleSpinCase::AA)][ij]);

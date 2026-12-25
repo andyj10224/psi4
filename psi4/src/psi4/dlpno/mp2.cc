@@ -176,27 +176,60 @@ void DLPNOMP2::lmp2_iterations() {
         // evaluate convergence using current amplitudes and residuals
         e_prev = e_curr;
         e_curr = compute_iteration_energy(R_iajb);
-        r_curr = *max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+        r_curr = R_iajb_rms.empty() ? 0.0 : *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+        if (!std::isfinite(e_curr) || !std::isfinite(r_curr)) {
+            throw PSIEXCEPTION("Nonfinite DLPNO-MP2 energy or residual.");
+        }
 
         r_converged = (fabs(r_curr) < options_.get_double("R_CONVERGENCE"));
         e_converged = (fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE"));
 
         // use residuals to get next amplitudes via per-thread symbolic DlpnoPairUpdateGraph (DenominatorFusion)
+        OmpFirstError omp_err;
 #pragma omp parallel
         {
             DlpnoPairUpdateGraph upd_tpl;
 #pragma omp for schedule(static, 1)
             for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-                const auto& [i, j] = ij_to_i_j_[ij];
-                const int npno = n_pno_[ij];
-                const double f_occ_half = 0.5 * (F_lmo_(i, i) + F_lmo_(j, j));
-                RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(npno)});
-                for (int a = 0; a < npno; ++a) {
-                    e_shift(a) = e_pno_[ij](a) - f_occ_half;
+                if (omp_err.has_error()) continue;
+                try {
+                    const auto& [i, j] = ij_to_i_j_[ij];
+                    const int npno = n_pno_[ij];
+                    const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j);
+                    const double f_occ_half = 0.5 * f_occ_sum;
+                    RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(npno)});
+                    double min_e = std::numeric_limits<double>::infinity();
+                    bool finite_denom = std::isfinite(f_occ_sum);
+                    for (int a = 0; a < npno; ++a) {
+                        const double d = e_pno_[ij](a) - f_occ_half;
+                        if (!std::isfinite(d)) finite_denom = false;
+                        e_shift(a) = d;
+                        min_e = std::min(min_e, d);
+                    }
+                    if (!finite_denom) {
+                        throw PSIEXCEPTION("Nonfinite orbital denominator in DLPNO-MP2 pair update.");
+                    }
+                    if (2.0 * min_e > 1.0e-12) {
+                        upd_tpl.run(R_iajb[ij], e_shift, T_iajb_[ij]);
+                    } else {
+                        for (int a = 0; a < npno; ++a) {
+                            const double ea = e_pno_[ij](a) - f_occ_sum;
+                            for (int b = 0; b < npno; ++b) {
+                                const double denom = ea + e_pno_[ij](b);
+                                if (std::fabs(denom) > 1.0e-14) {
+                                    T_iajb_[ij](a, b) -= R_iajb[ij](a, b) / denom;
+                                }
+                            }
+                        }
+                    }
+                } catch (const std::exception& e) {
+                    omp_err.record("DLPNO-MP2 update ij=" + std::to_string(ij), e);
+                } catch (...) {
+                    omp_err.record_unknown("DLPNO-MP2 update ij=" + std::to_string(ij));
                 }
-                upd_tpl.run(R_iajb[ij], e_shift, T_iajb_[ij]);
             }
         }
+        omp_err.rethrow_if_failed();
 
         // ComputeGraph Pulay DIIS extrapolation directly in-place on T_iajb_
         diis.step();

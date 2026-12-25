@@ -174,6 +174,24 @@ void DLPNO::common_init() {
     if (options_.get_double("S_CUT") >= 1.0) {
         throw PSIEXCEPTION("DLPNO: S_CUT must be strictly less than 1.0.");
     }
+    for (const char* damp_opt : {"DLPNO_T1_DAMPING", "DLPNO_T2_DAMPING", "DLPNO_LAMBDA_DAMPING",
+                                 "TRIPLES_DAMPING_RATIO", "QUADRUPLES_DAMPING_RATIO"}) {
+        const double v = options_.get_double(damp_opt);
+        if (!std::isfinite(v) || v < 0.0 || v >= 1.0) {
+            throw PSIEXCEPTION(std::string("DLPNO: ") + damp_opt + " must be finite and in [0.0, 1.0).");
+        }
+    }
+    for (const char* micro_opt : {"DLPNO_TRIPLES_MICROITERATIONS", "DLPNO_QUADS_MICROITERATIONS"}) {
+        if (options_.get_int(micro_opt) <= 0) {
+            throw PSIEXCEPTION(std::string("DLPNO: ") + micro_opt + " must be a positive integer (>= 1).");
+        }
+    }
+    for (const char* iter_opt : {"T_CUT_ITER", "T_CUT_ITER_Q"}) {
+        const double v = options_.get_double(iter_opt);
+        if (!std::isfinite(v) || v < 0.0) {
+            throw PSIEXCEPTION(std::string("DLPNO: ") + iter_opt + " must be finite and non-negative.");
+        }
+    }
     if (nalpha_ - nfrzc() <= 0) {
         throw PSIEXCEPTION("DLPNO requires at least one active occupied orbital.");
     }

@@ -1,0 +1,302 @@
+"""Regression tests for DLPNO ComputeGraph audit findings:
+- Option boundary validation and clean same-process recovery
+- Adaptive damping history across macroiterations (RHF/ROHF CCSDT & CCSDTQ)
+- Unscreened fixed-state residual verification in iterative (T) and (Q)
+- Unconfounded single-flag storage & fixed-storage thread parity (including streamed disk RHF/ROHF (Q) and ETN reader pool)
+- Complete high-rank domain screening (0 surviving triplets/quadruplets)
+- Metric solver parity across CHOLESKY, CHOLESKY_EINSUMS (in-place row-major), and SPECTRAL
+"""
+
+import math
+import pytest
+import psi4
+from addons import using
+from utils import compare_values
+
+pytestmark = [pytest.mark.psi, pytest.mark.api, pytest.mark.dlpno, *using("einsums")]
+
+H2O = """
+0 1
+O 0.0  0.000  0.000
+H 0.0  0.757  0.586
+H 0.0 -0.757  0.586
+symmetry c1
+"""
+
+OH = """
+0 2
+O 0.0 0.0 0.0
+H 0.0 0.0 0.97
+symmetry c1
+"""
+
+BH = """
+0 1
+B 0.0 0.0 0.0
+H 0.0 0.0 1.232
+symmetry c1
+"""
+
+
+@pytest.mark.parametrize(
+    "bad_opt",
+    [
+        {"triples_damping_ratio": 1.0},
+        {"triples_damping_ratio": -0.1},
+        {"quadruples_damping_ratio": 1.0},
+        {"dlpno_t1_damping": 1.0},
+        {"dlpno_t2_damping": -0.05},
+        {"dlpno_lambda_damping": 1.0},
+        {"dlpno_triples_microiterations": 0},
+        {"dlpno_quads_microiterations": 0},
+        {"t_cut_iter": -1.0e-4},
+        {"t_cut_iter_q": -1.0e-4},
+    ],
+)
+def test_invalid_option_bounds_and_clean_recovery(bad_opt):
+    """Invalid damping, microiteration, and iteration-screening options fail upfront cleanly,
+    and a subsequent valid job succeeds in the same process."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.geometry(H2O)
+    opts = {
+        "basis": "6-31g",
+        "df_basis_mp2": "cc-pvdz-ri",
+        "df_basis_cc": "cc-pvdz-ri",
+        "scf_type": "df",
+        "freeze_core": True,
+    }
+    opts.update(bad_opt)
+    psi4.set_options(opts)
+    with pytest.raises((RuntimeError, psi4.PsiException)):
+        psi4.energy("dlpno-mp2")
+
+    # Clean recovery in the same process
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.geometry(H2O)
+    psi4.set_options(
+        {
+            "basis": "6-31g",
+            "df_basis_mp2": "cc-pvdz-ri",
+            "df_basis_cc": "cc-pvdz-ri",
+            "scf_type": "df",
+            "freeze_core": True,
+            "e_convergence": 1.0e-9,
+            "r_convergence": 1.0e-8,
+        }
+    )
+    e_ok = psi4.energy("dlpno-ccsd(t)")
+    assert math.isfinite(e_ok)
+
+
+@pytest.mark.parametrize(
+    "method, reference, mol_str, damp_key",
+    [
+        ("dlpno-ccsdt", "rhf", BH, "triples_damping_ratio"),
+        ("dlpno-ccsdt", "rohf", OH, "triples_damping_ratio"),
+        ("dlpno-ccsdtq", "rhf", BH, "quadruples_damping_ratio"),
+    ],
+)
+def test_adaptive_damping_convergence_parity(method, reference, mol_str, damp_key):
+    """Persistent adaptive damping history converges to the exact same energy as undamped runs."""
+    base_opts = {
+        "reference": reference,
+        "basis": "6-31g",
+        "df_basis_mp2": "cc-pvdz-ri",
+        "df_basis_cc": "cc-pvdz-ri",
+        "scf_type": "df",
+        "freeze_core": True,
+        "e_convergence": 1.0e-10,
+        "r_convergence": 1.0e-9,
+        "d_convergence": 1.0e-10,
+        "dlpno_toggle_memory": False,
+    }
+    energies = {}
+    for damp in (0.0, 0.25):
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.geometry(mol_str)
+        psi4.set_options(dict(base_opts, **{damp_key: damp}))
+        energies[damp] = psi4.energy(method)
+
+    assert compare_values(energies[0.0], energies[0.25], 9, f"{method} ({reference}) damp=0 vs damp=0.25")
+
+
+@pytest.mark.parametrize(
+    "method, reference, mol_str, screen_key",
+    [
+        ("dlpno-ccsd(t)", "rhf", H2O, "t_cut_iter"),
+        ("dlpno-ccsd(t)", "rohf", OH, "t_cut_iter"),
+        ("dlpno-ccsdt(q)", "rhf", H2O, "t_cut_iter_q"),
+        ("dlpno-ccsdt(q)", "rohf", OH, "t_cut_iter_q"),
+    ],
+)
+def test_unscreened_residual_verification_parity(method, reference, mol_str, screen_key):
+    """Iterative (T) and (Q) with aggressive screening must still pass the unscreened fixed-state
+    residual verification and match the unscreened (cutoff=0) energy."""
+    base_opts = {
+        "reference": reference,
+        "basis": "6-31g",
+        "df_basis_mp2": "cc-pvdz-ri",
+        "df_basis_cc": "cc-pvdz-ri",
+        "scf_type": "df",
+        "freeze_core": True,
+        "e_convergence": 1.0e-10,
+        "r_convergence": 1.0e-9,
+        "d_convergence": 1.0e-10,
+        "dlpno_toggle_memory": False,
+    }
+    energies = {}
+    for cut in (0.0, 1.0e-2):
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.geometry(mol_str)
+        psi4.set_options(dict(base_opts, **{screen_key: cut}))
+        energies[cut] = psi4.energy(method)
+
+    assert compare_values(energies[0.0], energies[1.0e-2], 9, f"{method} ({reference}) {screen_key}=0 vs 1e-2")
+
+
+def test_unconfounded_storage_and_thread_matrix():
+    """Verify single-flag storage toggles (streamed disk RHF (Q), ETN TNO reader pool,
+    disk QIA, semi-direct overlaps) at fixed thread count and 1/2/4-thread invariance
+    against a true all-RAM baseline (DLPNO_TOGGLE_MEMORY=False)."""
+    prev_threads = psi4.get_num_threads()
+    try:
+        base_opts = {
+            "reference": "rhf",
+            "basis": "6-31g",
+            "df_basis_mp2": "cc-pvdz-ri",
+            "df_basis_cc": "cc-pvdz-ri",
+            "scf_type": "df",
+            "freeze_core": True,
+            "e_convergence": 1.0e-10,
+            "r_convergence": 1.0e-9,
+            "d_convergence": 1.0e-10,
+            "dlpno_toggle_memory": False,
+            "low_memory_overlap": False,
+            "write_qia_pno": False,
+            "write_qab_pno": False,
+            "write_triples_intermediates": False,
+            "write_triples_amplitudes": False,
+            "write_quadruples_intermediates": False,
+            "dlpno_ccsdt_disk_ints": False,
+        }
+
+        def run_case(nthreads, overrides=None):
+            psi4.core.clean()
+            psi4.core.clean_options()
+            psi4.set_num_threads(nthreads)
+            psi4.geometry(H2O)
+            opts = dict(base_opts)
+            if overrides:
+                opts.update(overrides)
+            psi4.set_options(opts)
+            e_tot = psi4.energy("dlpno-ccsdt(q)")
+            return e_tot, psi4.variable("(Q) CORRECTION ENERGY")
+
+        # 1. All-RAM baseline at 2 threads
+        ref_tot, ref_q = run_case(2)
+
+        # 2. Single-flag storage toggles at fixed 2 threads
+        for label, flag in [
+            ("streamed disk (Q)", {"write_quadruples_intermediates": True}),
+            ("ETN TNO disk ints", {"dlpno_ccsdt_disk_ints": True}),
+            ("disk QIA_PNO", {"write_qia_pno": True}),
+            ("low_memory_overlap", {"low_memory_overlap": True}),
+        ]:
+            e_tot, e_q = run_case(2, flag)
+            assert compare_values(ref_tot, e_tot, 9, f"RHF CCSDT(Q) total: all-RAM vs {label}")
+            assert compare_values(ref_q, e_q, 10, f"RHF (Q) corr: all-RAM vs {label}")
+
+        # 3. Fixed all-RAM storage across 1 and 4 threads
+        for nthreads in (1, 4):
+            e_tot, e_q = run_case(nthreads)
+            assert compare_values(ref_tot, e_tot, 9, f"RHF CCSDT(Q) total: 2t vs {nthreads}t")
+            assert compare_values(ref_q, e_q, 10, f"RHF (Q) corr: 2t vs {nthreads}t")
+    finally:
+        psi4.set_num_threads(prev_threads)
+
+
+def test_rohf_disk_q_and_triples_fock_graph_parity():
+    """Verify ROHF iterative (T) (RoTripletFockActionGraph) and streamed disk-backed (Q)
+    match all-RAM across total, (Q), and all 5 spin-resolved components."""
+    base_opts = {
+        "reference": "rohf",
+        "basis": "6-31g",
+        "df_basis_mp2": "cc-pvdz-ri",
+        "df_basis_cc": "cc-pvdz-ri",
+        "scf_type": "df",
+        "freeze_core": True,
+        "e_convergence": 1.0e-10,
+        "r_convergence": 1.0e-9,
+        "d_convergence": 1.0e-10,
+        "dlpno_toggle_memory": False,
+    }
+    res = {}
+    for mode, overrides in [
+        ("ram", {"write_triples_amplitudes": False, "write_quadruples_intermediates": False}),
+        ("disk", {"write_triples_amplitudes": True, "write_quadruples_intermediates": True}),
+    ]:
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.geometry(OH)
+        psi4.set_options(dict(base_opts, **overrides))
+        e_tot = psi4.energy("dlpno-ccsdt(q)")
+        spins = tuple(psi4.variable(f"{s} (Q) CORRECTION ENERGY") for s in ("AAAA", "AAAB", "AABB", "BBBA", "BBBB"))
+        res[mode] = (e_tot, psi4.variable("(Q) CORRECTION ENERGY"), spins)
+
+    assert compare_values(res["ram"][0], res["disk"][0], 9, "ROHF CCSDT(Q) total RAM vs disk")
+    assert compare_values(res["ram"][1], res["disk"][1], 10, "ROHF (Q) corr RAM vs disk")
+    for s, v_ram, v_disk in zip(("AAAA", "AAAB", "AABB", "BBBA", "BBBB"), res["ram"][2], res["disk"][2]):
+        assert compare_values(v_ram, v_disk, 10, f"ROHF {s} (Q) corr RAM vs disk")
+
+
+def test_complete_high_rank_screening():
+    """Verify clean execution without divide-by-zero when all triplets and quadruplets are screened."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    psi4.geometry(BH)
+    psi4.set_options(
+        {
+            "reference": "rhf",
+            "basis": "6-31g",
+            "df_basis_mp2": "cc-pvdz-ri",
+            "df_basis_cc": "cc-pvdz-ri",
+            "scf_type": "df",
+            "freeze_core": True,
+            "e_convergence": 1.0e-9,
+            "r_convergence": 1.0e-8,
+            "t_cut_triples_weak": 1.0,
+            "t_cut_quads_weak": 1.0,
+        }
+    )
+    e_q = psi4.energy("dlpno-ccsdtq")
+    assert math.isfinite(e_q)
+
+
+def test_metric_solve_cholesky_einsums_parity():
+    """Verify CHOLESKY, CHOLESKY_EINSUMS (in-place row-major potrf/trtrs), and SPECTRAL agree."""
+    base_opts = {
+        "reference": "rhf",
+        "basis": "6-31g",
+        "df_basis_mp2": "cc-pvdz-ri",
+        "df_basis_cc": "cc-pvdz-ri",
+        "scf_type": "df",
+        "freeze_core": True,
+        "e_convergence": 1.0e-10,
+        "r_convergence": 1.0e-9,
+        "d_convergence": 1.0e-10,
+        "dlpno_toggle_memory": False,
+    }
+    res = {}
+    for mode in ("CHOLESKY", "CHOLESKY_EINSUMS", "SPECTRAL"):
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.geometry(H2O)
+        psi4.set_options(dict(base_opts, dlpno_metric_solve=mode))
+        res[mode] = psi4.energy("dlpno-ccsdt(q)")
+
+    assert compare_values(res["CHOLESKY"], res["CHOLESKY_EINSUMS"], 10, "CHOLESKY vs CHOLESKY_EINSUMS")
+    assert compare_values(res["CHOLESKY"], res["SPECTRAL"], 10, "CHOLESKY vs SPECTRAL")

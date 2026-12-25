@@ -38,8 +38,8 @@
 #ifdef USING_Einsums
 #include <Einsums/ComputeGraph/Options.hpp>
 #include <Einsums/Profile/Options.hpp>
+#include <Einsums/Profile/Profile.hpp>
 #include <Einsums/TensorBase/Options.hpp>
-#include <waggle/Waggle.h>
 #endif
 
 #include "psi4/psi4-dec.h"
@@ -1140,7 +1140,9 @@ bool psi4_python_module_initialize() {
     if (!einsumsProfileEnv || atoi(einsumsProfileEnv) == 0) {
         einsums::config::set(einsums::option::ProfileDisable, true);
         einsums::config::set(einsums::option::ProfileReport, false);
+#if defined(EINSUMS_HAVE_PROFILER)
         waggle_set_enabled(0);
+#endif
     }
 #endif
 

@@ -1438,7 +1438,7 @@ data:
       host: github
       account: Einsums
       name: Einsums
-      commit: 2607434361b1042c71e5fe7b12d86bae514aaecf
+      commit: 72f5973ad532755a56bef6cc1fb2c962a4cffee4
     cmake:
       name: Einsums
       constraint: 2.0.0

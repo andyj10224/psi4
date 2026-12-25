@@ -43,7 +43,7 @@ if(${ENABLE_Einsums})
             DEPENDS lapack_external
                     hdf5_external
                     ${_mimalloc_dep}
-            URL https://github.com/Einsums/Einsums/archive/2607434361b1042c71e5fe7b12d86bae514aaecf.tar.gz  # edit in codedeps
+            URL https://github.com/Einsums/Einsums/archive/72f5973ad532755a56bef6cc1fb2c962a4cffee4.tar.gz  # edit in codedeps
             UPDATE_COMMAND ""
             CMAKE_ARGS -DCMAKE_INSTALL_PREFIX=${STAGED_INSTALL_PREFIX}
                        -DCMAKE_BUILD_TYPE=${CMAKE_BUILD_TYPE}

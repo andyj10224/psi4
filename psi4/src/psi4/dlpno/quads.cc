@@ -510,7 +510,7 @@ constexpr int quad_pair_pos(int i, int j) {
 }
 
 // Reusable per-thread symbolic ComputeGraph for Algorithm 1-2 Gamma + semicanonical T4
-// (Jiang et al., J. Chem. Phys. 162, 174104 (2025), Eqs. (19)-(20), (47)-(50)).
+// (Jiang et al., J. Chem. Phys. 162, 144102 (2025), Eqs. (19)-(20), (47)-(50)).
 // Keyed by the 3-bit canonical quadruplet equality mask (at most 5 distinct patterns exist).
 struct QuadGammaGraph {
     cg::Graph graph{"ccsdt_q_gamma_tpl"};
@@ -1493,19 +1493,33 @@ void DLPNOCCSDT_Q::qno_transform(double t_cut_qno, bool use_tuple_cutoffs) {
 }
 
 static size_t fock_energy_workspace(size_t nq, size_t npao, size_t max_ntno, size_t max_triplet_npao) {
-    const size_t nt2 = max_ntno * max_ntno, nt3 = nt2 * max_ntno;
-    const size_t nq2 = nq * nq, nq3 = nq2 * nq, nq4 = nq2 * nq2;
-    const size_t transform = std::max({2 * nt2 * nq, nt2 * nq + max_ntno * nq2,
-                                      2 * max_ntno * nq2, max_ntno * nq2 + nq3, 2 * nq3});
-    return 2 * nq4 + nt3 + transform + 2 * nq3 +
-           npao * max_triplet_npao + npao * max_ntno + 2 * nq * max_ntno + 4 * (npao + nq);
+    const size_t nt2 = checked_mul_size(max_ntno, max_ntno);
+    const size_t nt3 = checked_mul_size(nt2, max_ntno);
+    const size_t nq2 = checked_mul_size(nq, nq);
+    const size_t nq3 = checked_mul_size(nq2, nq);
+    const size_t nq4 = checked_mul_size(nq2, nq2);
+    const size_t transform = std::max({checked_mul_size(2, checked_mul_size(nt2, nq)),
+                                       checked_add_size(checked_mul_size(nt2, nq), checked_mul_size(max_ntno, nq2)),
+                                       checked_mul_size(2, checked_mul_size(max_ntno, nq2)),
+                                       checked_add_size(checked_mul_size(max_ntno, nq2), nq3),
+                                       checked_mul_size(2, nq3)});
+    size_t total = checked_mul_size(2, nq4);
+    total = checked_add_size(total, nt3);
+    total = checked_add_size(total, transform);
+    total = checked_add_size(total, checked_mul_size(2, nq3));
+    total = checked_add_size(total, checked_mul_size(npao, max_triplet_npao));
+    total = checked_add_size(total, checked_mul_size(npao, max_ntno));
+    total = checked_add_size(total, checked_mul_size(2, checked_mul_size(nq, max_ntno)));
+    total = checked_add_size(total, checked_mul_size(4, checked_add_size(npao, nq)));
+    return total;
 }
 
 void DLPNOCCSDT_Q::estimate_memory() {
     const size_t n_lmo_quadruplets = ijkl_to_i_j_k_l_.size();
     const size_t n_lmo_pairs = ij_to_i_j_.size();
     const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
-    const size_t nthreads = static_cast<size_t>(nthread_);
+    const size_t nthreads = static_cast<size_t>(std::max(1, nthread_));
+    const size_t total_paos = S_pao_.dim(0);
 
     size_t qno_basis_memory = 0;
     size_t energy_intermediate_memory = 0;
@@ -1529,71 +1543,129 @@ void DLPNOCCSDT_Q::estimate_memory() {
         const size_t naux = lmoquadruplet_to_ribfs_[ijkl].size();
         const size_t nlmo = lmoquadruplet_to_lmos_[ijkl].size();
         const size_t npao = lmoquadruplet_to_paos_[ijkl].size();
-        const size_t nqno = n_qno_[ijkl];
-        const size_t nqno2 = nqno * nqno;
-        const size_t nqno3 = nqno2 * nqno;
-        const size_t nqno4 = nqno2 * nqno2;
-        const size_t nlmo2 = nlmo * nlmo;
+        const size_t nqno = static_cast<size_t>(n_qno_[ijkl]);
+        const size_t nqno2 = checked_mul_size(nqno, nqno);
+        const size_t nqno3 = checked_mul_size(nqno2, nqno);
+        const size_t nqno4 = checked_mul_size(nqno2, nqno2);
+        const size_t nlmo2 = checked_mul_size(nlmo, nlmo);
+
+        // Count the exact number of active unordered occupied pairs (<= 6) for this quadruplet.
+        const auto& [qi, qj, qk, ql] = ijkl_to_i_j_k_l_[ijkl];
+        const std::array<int, 4> qocc = {qi, qj, qk, ql};
+        std::array<bool, 10> active_pair{};
+        std::unordered_set<size_t> seen_perms;
+        const size_t naocc_s = i_j_to_ij_.size();
+        for (const auto& [pi, pj, pk, pl] : quadruple_permutations_) {
+            const size_t key = quadruplet_key(qocc[pi], qocc[pj], qocc[pk], qocc[pl], naocc_s);
+            if (!seen_perms.insert(key).second) continue;
+            active_pair[pair_position(pi, pj)] = true;
+        }
+        size_t n_active_pairs = 0;
+        for (const bool flag : active_pair) n_active_pairs += flag ? 1 : 0;
+        n_active_pairs = std::max<size_t>(1, n_active_pairs);
 
         // PAO-to-QNO transformations and QNO orbital energies, Eq. (41).
-        qno_basis_memory += npao * nqno + nqno;
+        qno_basis_memory = checked_add_size(qno_basis_memory, checked_add_size(checked_mul_size(npao, nqno), nqno));
 
         // Algorithm 1 quantities reused by Algorithms 3 and 4 in every energy evaluation.
-        const size_t energy_intermediates =
-            4 * nqno3 + 16 * nqno * nlmo + 20 * nqno2;
-        energy_intermediate_memory += energy_intermediates;
-        quadruples_tensor_memory += 2 * nqno4;  // Gamma and T4
+        const size_t energy_intermediates = checked_add_size(
+            checked_mul_size(4, nqno3),
+            checked_add_size(checked_mul_size(16, checked_mul_size(nqno, nlmo)), checked_mul_size(20, nqno2)));
+        energy_intermediate_memory = checked_add_size(energy_intermediate_memory, energy_intermediates);
+        quadruples_tensor_memory = checked_add_size(quadruples_tensor_memory, checked_mul_size(2, nqno4));  // Gamma and T4
 
-        // Conservative peak for one Algorithm 2 task.  The four Gamma families
-        // are now constructed and released sequentially, so use their maximum
-        // lexical lifetime rather than their sum.
-        const size_t df_workspace =
-            8 * naux * nlmo + 4 * naux * (npao + nqno) +
-            2 * naux * nlmo * nqno + 2 * naux * nqno2 + 2 * naux * naux +
-            npao * npao;
+        // Conservative peak for one Algorithm 2 task. The four Gamma families are constructed
+        // and released sequentially, so use their maximum lexical lifetime rather than their sum.
+        size_t df_workspace = checked_mul_size(8, checked_mul_size(naux, nlmo));
+        df_workspace = checked_add_size(df_workspace, checked_mul_size(4, checked_mul_size(naux, checked_add_size(npao, nqno))));
+        df_workspace = checked_add_size(df_workspace, checked_mul_size(2, checked_mul_size(naux, checked_mul_size(nlmo, nqno))));
+        df_workspace = checked_add_size(df_workspace, checked_mul_size(2, checked_mul_size(naux, nqno2)));
+        df_workspace = checked_add_size(df_workspace, checked_mul_size(2, checked_mul_size(naux, naux)));
+        df_workspace = checked_add_size(df_workspace, checked_mul_size(npao, npao));
+
         const size_t gamma_terms_12_workspace =
-            10 * nlmo * nqno3 + 2 * nqno4;
-        const size_t gamma_term_3_workspace =
-            10 * nlmo2 + 5 * nlmo * nqno2 + 3 * nqno4;
-        const size_t gamma_terms_45_workspace =
-            15 * nlmo * nqno2 + 10 * nqno2 + 3 * nqno4;
-        const size_t gamma_term_6_workspace =
-            12 * naux * nqno2 + 10 * nqno2 + 2 * nqno4;
-        const size_t gamma_contraction_workspace =
-            std::max({gamma_terms_12_workspace, gamma_term_3_workspace,
-                      gamma_terms_45_workspace, gamma_term_6_workspace});
-        const size_t energy_contraction_workspace = std::max(
-            2 * nlmo * nqno3 + 5 * nqno4 + 8 * nlmo * nqno + 8 * nqno3 + 4 * nqno2,
-            fock_energy_workspace(nqno, npao, max_ntno, max_triplet_npao));
-        gamma_workspace_per_thread =
-            std::max(gamma_workspace_per_thread,
-                     df_workspace + energy_intermediates +
-                         std::max(gamma_contraction_workspace,
-                                  energy_contraction_workspace));
+            checked_add_size(checked_mul_size(10, checked_mul_size(nlmo, nqno3)), checked_mul_size(2, nqno4));
+        const size_t gamma_term_3_workspace = checked_add_size(
+            checked_mul_size(10, nlmo2),
+            checked_add_size(checked_mul_size(5, checked_mul_size(nlmo, nqno2)), checked_mul_size(3, nqno4)));
+        const size_t gamma_terms_45_workspace = checked_add_size(
+            checked_mul_size(15, checked_mul_size(nlmo, nqno2)),
+            checked_add_size(checked_mul_size(10, nqno2), checked_mul_size(3, nqno4)));
+        const size_t gamma_term_6_workspace = checked_add_size(
+            checked_mul_size(12, checked_mul_size(naux, nqno2)),
+            checked_add_size(checked_mul_size(10, nqno2), checked_mul_size(2, nqno4)));
+        const size_t gamma_contraction_workspace = std::max(
+            {gamma_terms_12_workspace, gamma_term_3_workspace, gamma_terms_45_workspace, gamma_term_6_workspace});
 
-        // Algorithm 5 updates T4 in place. Only the disk path loads the target
-        // and neighboring T4 blocks into scratch. Both paths need the residual
-        // and two mixed-dimension rank-4 buffers for matmul_4d_permuted().
+        // Compute non-overlapping peak workspace for compute_quadruplet_energy() separately
+        // for direct, preprojected (Gamma non-Lambda), and Lambda paths:
+        //   T_ijm_pairs:     n_active_pairs * nlmo * nqno^3 (up to 6 pairs)
+        //   T_tno_proj_cache (only for quadruplet-occ triplets, cleared before T3_slot_bufs): <= 16 * nqno^3
+        //   T3_slot_bufs:    2 * n_active_pairs * nqno^3 (up to 12 cubes)
+        //   QuadEnergyGraph: 4 * nqno^4 + 5 * nqno^3 + 4 * nqno^2 + 2 * nlmo * nqno
+        const size_t pair_t3_bank = checked_mul_size(n_active_pairs, checked_mul_size(nlmo, nqno3));
+        const size_t t3_slot_bufs = checked_mul_size(2 * n_active_pairs, nqno3);
+        const size_t energy_graph_scratch = checked_add_size(
+            checked_mul_size(4, nqno4),
+            checked_add_size(checked_mul_size(5, nqno3),
+                             checked_add_size(checked_mul_size(4, nqno2), checked_mul_size(2, checked_mul_size(nlmo, nqno)))));
+        const size_t direct_proj_phase = checked_add_size(
+            pair_t3_bank, checked_add_size(checked_mul_size(16, nqno3), checked_mul_size(total_paos, nqno)));
+        const size_t energy_eval_phase = checked_add_size(pair_t3_bank, checked_add_size(t3_slot_bufs, energy_graph_scratch));
+        const size_t fock_ws = fock_energy_workspace(nqno, npao, max_ntno, max_triplet_npao);
+
+        // Standalone direct iterative (Q) or (Q)_L energy pass (T_mkl_list does not exist):
+        const size_t direct_energy_ws = std::max({fock_ws, direct_proj_phase, energy_eval_phase});
+        // Gamma/(Q0) build energy call:
+        //   - Non-Lambda retains T_mkl_list (pair_t3_bank) across compute_quadruplet_energy (preprojected path).
+        //   - Lambda releases T_mkl_list before compute_quadruplet_energy and projects L3 directly.
+        const size_t build_energy_ws =
+            lambda_requested_
+                ? checked_add_size(checked_mul_size(2, nqno4), direct_energy_ws)
+                : checked_add_size(checked_mul_size(2, nqno4),
+                                   checked_add_size(pair_t3_bank, std::max(fock_ws, energy_eval_phase)));
+
+        const size_t gamma_build_stage = checked_add_size(df_workspace, checked_add_size(energy_intermediates, gamma_contraction_workspace));
+        const size_t energy_build_stage = checked_add_size(energy_intermediates, build_energy_ws);
+        gamma_workspace_per_thread =
+            std::max(gamma_workspace_per_thread, std::max(gamma_build_stage, energy_build_stage));
+
+        // Algorithm 5 updates T4 in place across three non-overlapping phases per task:
+        //   Phase A (diagonal):  R_ijkl (q^4) + D_ijkl (q^4) + S_ijkl + [disk: T_ijkl (q^4)]
+        //   Phase B (streamed single neighbor; D_ijkl is already freed):
+        //                        R_ijkl (q^4) + T_proj (q^4) + transform_buffers + S_ijkl + S_nb +
+        //                        [disk: T_ijkl (q^4) + ONE T_disk (p_max^4)]
+        //   Phase C (update):    R_ijkl (q^4) + e_shift (q) + [disk: T_ijkl (q^4)]
         const size_t old_dim = max_nqno;
         const size_t new_dim = nqno;
-        const size_t old2 = old_dim * old_dim;
-        const size_t old3 = old2 * old_dim;
-        const size_t old4 = old2 * old2;
-        const size_t new2 = new_dim * new_dim;
-        const size_t new3 = new2 * new_dim;
-        const size_t new4 = new2 * new2;
+        const size_t old2 = checked_mul_size(old_dim, old_dim);
+        const size_t old3 = checked_mul_size(old2, old_dim);
+        const size_t old4 = checked_mul_size(old2, old2);
+        const size_t new2 = nqno2;
+        const size_t new3 = nqno3;
+        const size_t new4 = nqno4;
         const size_t transform_buffers = std::max(
-            {2 * old3 * new_dim,
-             old3 * new_dim + old2 * new2,
-             2 * old2 * new2,
-             old2 * new2 + old_dim * new3,
-             2 * old_dim * new3,
-             old_dim * new3 + new4,
-             2 * new4});
-        const size_t residual_workspace = nqno4 + old_dim * new_dim + transform_buffers;
-        in_core_workspace = std::max({in_core_workspace, residual_workspace, energy_contraction_workspace});
-        disk_workspace = std::max({disk_workspace, residual_workspace + nqno4 + old4,
-                                   energy_contraction_workspace + energy_intermediates + nqno4});
+            {checked_mul_size(2, checked_mul_size(old3, new_dim)),
+             checked_add_size(checked_mul_size(old3, new_dim), checked_mul_size(old2, new2)),
+             checked_mul_size(2, checked_mul_size(old2, new2)),
+             checked_add_size(checked_mul_size(old2, new2), checked_mul_size(old_dim, new3)),
+             checked_mul_size(2, checked_mul_size(old_dim, new3)),
+             checked_add_size(checked_mul_size(old_dim, new3), new4),
+             checked_mul_size(2, new4)});
+        const size_t s_ext_buf = checked_mul_size(total_paos, new_dim);
+        const size_t phase_a_incore = checked_add_size(checked_mul_size(2, new4), s_ext_buf);
+        const size_t phase_b_incore = checked_add_size(
+            checked_mul_size(2, new4),
+            checked_add_size(transform_buffers, checked_add_size(s_ext_buf, checked_mul_size(old_dim, new_dim))));
+        const size_t residual_incore = std::max(phase_a_incore, phase_b_incore);
+        const size_t phase_a_disk = checked_add_size(phase_a_incore, new4);
+        const size_t phase_b_disk = checked_add_size(phase_b_incore, checked_add_size(new4, old4));
+        const size_t residual_disk = std::max(phase_a_disk, phase_b_disk);
+
+        in_core_workspace = std::max({in_core_workspace, residual_incore, direct_energy_ws});
+        disk_workspace = std::max(
+            {disk_workspace, residual_disk,
+             checked_add_size(direct_energy_ws, checked_add_size(energy_intermediates, new4))});
     }
 
     // Standalone CCSDT(Q) releases the CCSD/CCSDT residual intermediates before this stage.
@@ -1604,38 +1676,48 @@ void DLPNOCCSDT_Q::estimate_memory() {
     if (algorithm_ == DLPNOMethod::CCSDTQ) {
         retained_lower_rank_memory = ccsdt_resident_memory_doubles_;
     } else {
-        retained_lower_rank_memory = qij_memory_ + qia_memory_ + qab_memory_;
+        retained_lower_rank_memory = checked_add_size(qij_memory_, checked_add_size(qia_memory_, qab_memory_));
 
         // T1 is retained through print_results() for the diagnostic. K_iajb_,
         // by contrast, is released before this estimate and is not counted.
         for (size_t i = 0; i < i_j_to_ij_.size(); ++i) {
             const int ii = i_j_to_ij_[i][i];
-            retained_lower_rank_memory += (1 + lambda_requested_) * n_pno_[ii];
+            retained_lower_rank_memory = checked_add_size(
+                retained_lower_rank_memory, checked_mul_size(1 + (lambda_requested_ ? 1 : 0), n_pno_[ii]));
         }
         for (size_t ij = 0; ij < n_lmo_pairs; ++ij) {
             const size_t npao = lmopair_to_paos_[ij].size();
-            const size_t npno = n_pno_[ij];
-            retained_lower_rank_memory += npao * npno + npno + (2 + lambda_requested_) * npno * npno;
-            if (schur_ && lambda_requested_) retained_lower_rank_memory += lambda_iajb_large_[ij].size();
+            const size_t npno = static_cast<size_t>(n_pno_[ij]);
+            const size_t pair_words = checked_add_size(
+                checked_add_size(checked_mul_size(npao, npno), npno),
+                checked_mul_size(2 + (lambda_requested_ ? 1 : 0), checked_mul_size(npno, npno)));
+            retained_lower_rank_memory = checked_add_size(retained_lower_rank_memory, pair_words);
+            if (schur_ && lambda_requested_) {
+                retained_lower_rank_memory = checked_add_size(retained_lower_rank_memory, lambda_iajb_large_[ij].size());
+            }
         }
         for (size_t ijk = 0; ijk < n_lmo_triplets; ++ijk) {
             const size_t npao = lmotriplet_to_paos_[ijk].size();
-            const size_t ntno = n_tno_[ijk];
-            retained_lower_rank_memory += npao * ntno + ntno + (1 + lambda_requested_) * ntno * ntno * ntno;
+            const size_t ntno = static_cast<size_t>(n_tno_[ijk]);
+            const size_t ntno3 = checked_mul_size(ntno, checked_mul_size(ntno, ntno));
+            const size_t trip_words = checked_add_size(
+                checked_add_size(checked_mul_size(npao, ntno), ntno),
+                checked_mul_size(1 + (lambda_requested_ ? 1 : 0), ntno3));
+            retained_lower_rank_memory = checked_add_size(retained_lower_rank_memory, trip_words);
         }
     }
 
     const double BYTES_TO_GB = 1.0e-9;
     const char* title = "DLPNO-CCSDT(Q) Memory Requirements";
-    size_t required_memory;
+    size_t required_memory = 0;
     while (true) {
         const size_t disk_eligible_resident =
-            write_quadruples_intermediates_ ? 0 : energy_intermediate_memory + quadruples_tensor_memory;
+            write_quadruples_intermediates_ ? 0 : checked_add_size(energy_intermediate_memory, quadruples_tensor_memory);
         const size_t resident_memory =
-            retained_lower_rank_memory + qno_basis_memory + disk_eligible_resident;
-        const size_t build_peak = resident_memory + nthreads * gamma_workspace_per_thread;
+            checked_add_size(retained_lower_rank_memory, checked_add_size(qno_basis_memory, disk_eligible_resident));
+        const size_t build_peak = checked_add_size(resident_memory, checked_mul_size(nthreads, gamma_workspace_per_thread));
         const size_t iteration_workspace_per_thread = write_quadruples_intermediates_ ? disk_workspace : in_core_workspace;
-        const size_t iteration_peak = resident_memory + nthreads * iteration_workspace_per_thread;
+        const size_t iteration_peak = checked_add_size(resident_memory, checked_mul_size(nthreads, iteration_workspace_per_thread));
         outfile->Printf("\n  ==> %s <==\n\n", title);
         print_memory_line(
             algorithm_ == DLPNOMethod::CCSDTQ
@@ -1712,7 +1794,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
     double E_Q0 = 0.0;
 
     // Per-thread symbolic Einsums 2.0 ComputeGraph + bind() replay for Algorithms 1-4
-    // (Jiang et al., J. Chem. Phys. 162, 174104 (2025), DOI: 10.1063/5.0257672):
+    // (Jiang et al., J. Chem. Phys. 162, 144102 (2025), DOI: 10.1063/5.0257672):
     // Lazily captures and optimizes at most 5 canonical QuadGammaGraph / QuadEnergyGraph
     // templates per thread (O(1) capture and planning overhead regardless of molecule size),
     // then replays across all quadruplets via bind().
@@ -1724,6 +1806,8 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
     const double t_cut_naf = options_.get_double("T_CUT_NAF");
     const bool prewhitened_metric = (metric_mode != MetricSolveMode::Spectral) || use_naf;
 
+    OmpFirstError gamma_err;
+
 #pragma omp parallel reduction(+ : E_Q0)
     {
         std::array<std::unique_ptr<QuadGammaGraph>, 8> gamma_cache;
@@ -1732,6 +1816,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
 
 #pragma omp for schedule(dynamic, 1)
         for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
+            if (gamma_err.has_error()) continue;
             const int ijkl = sorted_quadruplets_[ijkl_sorted];
             const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
             const std::array<int, 4> ijkl_list = {i, j, k, l};
@@ -1741,6 +1826,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
             const int naux = static_cast<int>(lmoquadruplet_to_ribfs_[ijkl].size());
             const int nqno = n_qno_[ijkl];
             const auto& lmos_ijkl = lmoquadruplet_to_lmos_[ijkl];
+            try {
 
             // Lazily capture and optimize the symbolic QuadGammaGraph template for this mask once per thread.
             if (!gamma_cache[mask]) {
@@ -2002,11 +2088,14 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
             gamma_tpl.graph.execute();
 
             // Release Gamma-only inputs before energy evaluation to minimize peak memory.
-            // Retain T_mkl_list when !lambda_requested_ so compute_quadruplet_energy reuses it
+            // Retain T_mkl_list only when !lambda_requested_ so compute_quadruplet_energy reuses it
             // directly without rebuilding S_ijkl_ext or re-projecting triplets.
             for (auto& t : T_mkac_list) t = Tensor<double, 3>("released", 0, 0, 0);
             for (auto& t : T_jkl_list) t = Tensor<double, 3>("released", 0, 0, 0);
             for (auto& t : T_ijab_list) t = Tensor<double, 2>("released", 0, 0);
+            if (lambda_requested_) {
+                for (auto& t : T_mkl_list) t = Tensor<double, 4>("released", 0, 0, 0, 0);
+            }
             q_ov_raw = Tensor<double, 3>("released", 0, 0, 0);
             q_vv_raw = Tensor<double, 3>("released", 0, 0, 0);
             T_pair_proj_cache.clear();
@@ -2041,8 +2130,17 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                     time_lap = time_curr;
                 }
             }
+            } catch (const std::exception& e) {
+                gamma_err.record("DLPNO-CCSDT(Q) compute_gamma_ijkl failed for quadruplet " + std::to_string(ijkl) +
+                                     " (nqno=" + std::to_string(nqno) + ")",
+                                 e);
+            } catch (...) {
+                gamma_err.record_unknown("DLPNO-CCSDT(Q) compute_gamma_ijkl failed for quadruplet " +
+                                         std::to_string(ijkl));
+            }
         }
     } // end [Q0] parallel region
+    gamma_err.rethrow_if_failed();
 
     const double time_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start).count();
     outfile->Printf("    Computation of T4 amplitudes complete!!! Time Elapsed: %.2f seconds\n\n", time_elapsed);
@@ -2174,8 +2272,9 @@ double DLPNOCCSDT_Q::compute_quadruplet_energy(
         return tensor_gemm<false, false>(subtensor_cols(S_ijkl_ext, cols), X_other, "S_qno_other");
     };
 
-    // Project T_ijm (or L_ijm for (Q)_L) once per active unordered pair, deduplicating shared
-    // canonical triplet domains across pairs via T_tno_proj_cache.
+    // Project T_ijm (or L_ijm for (Q)_L) once per active unordered pair. Only triplets whose
+    // third index m belongs to {i, j, k, l} can be shared across distinct pairs, so cache only
+    // those (<= 16 cubes) and release the cache before allocating T3_slot_bufs.
     std::array<Tensor<double, 4>, 10> T_ijm_pairs;
     std::unordered_map<int, Tensor<double, 3>> T_tno_proj_cache;
     const auto& L3 = lambda_requested_ ? L_iajbkc_q_ : T_iajbkc_;
@@ -2195,22 +2294,33 @@ double DLPNOCCSDT_Q::compute_quadruplet_energy(
             const int m = lmos_ijkl[m_ijkl];
             const int ijm = domain_index(i_j_k_to_ijk_, triplet_key(pair_i, pair_j, m, naocc));
             if (ijm == -1) continue;
-            auto it_t = T_tno_proj_cache.find(ijm);
-            if (it_t == T_tno_proj_cache.end()) {
+            const bool shared_across_pairs = (m == i || m == j || m == k || m == l);
+            Tensor<double, 3> T_proj_local;
+            const Tensor<double, 3>* T_proj_ptr = nullptr;
+            if (shared_across_pairs) {
+                auto it_t = T_tno_proj_cache.find(ijm);
+                if (it_t == T_tno_proj_cache.end()) {
+                    auto S_ijkl_ijm = qno_overlap_with(lmotriplet_to_paos_[ijm], X_tno_[ijm]);
+                    it_t = T_tno_proj_cache.emplace(
+                        ijm, matmul_3d_einsums(L3[ijm], S_ijkl_ijm, n_tno_[ijm], nqno_ijkl)).first;
+                }
+                T_proj_ptr = &it_t->second;
+            } else {
                 auto S_ijkl_ijm = qno_overlap_with(lmotriplet_to_paos_[ijm], X_tno_[ijm]);
-                it_t = T_tno_proj_cache.emplace(
-                    ijm, matmul_3d_einsums(L3[ijm], S_ijkl_ijm, n_tno_[ijm], nqno_ijkl)).first;
+                T_proj_local = matmul_3d_einsums(L3[ijm], S_ijkl_ijm, n_tno_[ijm], nqno_ijkl);
+                T_proj_ptr = &T_proj_local;
             }
             auto slice = T_ijm_pairs[scheduled_pair](m_ijkl, All, All, All);
             const char* perm_src = triples_perm_order(pair_i, pair_j, m);
             if (perm_src[0] == 'a' && perm_src[1] == 'b' && perm_src[2] == 'c') {
-                cg::axpby(1.0, it_t->second, 0.0, &slice);
+                cg::axpby(1.0, *T_proj_ptr, 0.0, &slice);
             } else {
                 cg::permute(cg::PermuteFormatString(std::string("abc <- ") + perm_src),
-                            0.0, &slice, 1.0, it_t->second);
+                            0.0, &slice, 1.0, *T_proj_ptr);
             }
         }
     }
+    T_tno_proj_cache.clear();
 
     // Extract contiguous T3_slot slices for each active scheduled pair (2 per pair) and bind to
     // the thread's cached symbolic QuadEnergyGraph for this canonical equality mask.
@@ -2222,10 +2332,14 @@ double DLPNOCCSDT_Q::compute_quadruplet_energy(
         const auto& first_perm = quadruple_permutations_[perms.front()];
         const int k0_idx = std::min(std::get<2>(first_perm), std::get<3>(first_perm));
         const int l0_idx = std::max(std::get<2>(first_perm), std::get<3>(first_perm));
-        const int k0_ijkl = static_cast<int>(
-            std::find(lmos_ijkl.begin(), lmos_ijkl.end(), ijkl_list[k0_idx]) - lmos_ijkl.begin());
-        const int l0_ijkl = static_cast<int>(
-            std::find(lmos_ijkl.begin(), lmos_ijkl.end(), ijkl_list[l0_idx]) - lmos_ijkl.begin());
+        const auto k0_it = std::find(lmos_ijkl.begin(), lmos_ijkl.end(), ijkl_list[k0_idx]);
+        const auto l0_it = std::find(lmos_ijkl.begin(), lmos_ijkl.end(), ijkl_list[l0_idx]);
+        if (k0_it == lmos_ijkl.end() || l0_it == lmos_ijkl.end()) {
+            throw PSIEXCEPTION("Occupied orbital missing from quadruplet LMO domain in compute_quadruplet_energy "
+                               "(ijkl=" + std::to_string(ijkl) + ", nlmo=" + std::to_string(nlmo_ijkl) + ").");
+        }
+        const int k0_ijkl = static_cast<int>(k0_it - lmos_ijkl.begin());
+        const int l0_ijkl = static_cast<int>(l0_it - lmos_ijkl.begin());
         const std::array<int, 2> dce_T_pos = {k0_ijkl, l0_ijkl};
         for (int slot = 0; slot < 2; ++slot) {
             T3_slot_bufs[scheduled_pair * 2 + slot] = Tensor<double, 3>("T3_slot", nqno_ijkl, nqno_ijkl, nqno_ijkl);
@@ -2249,20 +2363,18 @@ double DLPNOCCSDT_Q::compute_quadruplet_energy(
     }
     auto& ene_tpl = *ene_tpl_ptr;
 
-    auto& nonconst_T4 = const_cast<Tensor<double, 4>&>(T4);
-    auto& nonconst_ints = const_cast<QuadrupletEnergyIntermediates&>(intermediates);
     ene_tpl.graph.clear_bindings();
     ene_tpl.graph.bind_begin();
-    auto bind_if = [&](const std::string& name, auto& tensor) {
+    auto bind_if = [&](const std::string& name, const auto& tensor) {
         if (ene_tpl.active_slots.count(name)) ene_tpl.graph.bind_add(name, tensor);
     };
-    bind_if("T4", nonconst_T4);
-    for (int p = 0; p < 4; ++p) bind_if("K_iabe_" + std::to_string(p), nonconst_ints.K_iabe[p]);
-    for (int p = 0; p < 16; ++p) bind_if("K_iajm_" + std::to_string(p), nonconst_ints.K_iajm[p]);
+    bind_if("T4", T4);
+    for (int p = 0; p < 4; ++p) bind_if("K_iabe_" + std::to_string(p), intermediates.K_iabe[p]);
+    for (int p = 0; p < 16; ++p) bind_if("K_iajm_" + std::to_string(p), intermediates.K_iajm[p]);
     for (int p = 0; p < 10; ++p) {
         const std::string s = std::to_string(p);
-        bind_if("K_iajb_" + s, nonconst_ints.K_iajb[p]);
-        bind_if("U_iajb_" + s, nonconst_ints.U_iajb[p]);
+        bind_if("K_iajb_" + s, intermediates.K_iajb[p]);
+        bind_if("U_iajb_" + s, intermediates.U_iajb[p]);
         bind_if("T_ijm_" + s, T_ijm_pairs[p]);
     }
     for (int p = 0; p < 20; ++p) bind_if("T3_slot_" + std::to_string(p), T3_slot_bufs[p]);
@@ -2312,18 +2424,110 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
         quadruplets_by_color[(i + j + k + l) % naocc].push_back(ijkl);
     }
 
+    // Shared streamed residual evaluation for Algorithm 5 (canonical Eqs. (23)-(24), Eq. (62)),
+    // reused by both the colored Gauss-Seidel sweep and the unscreened read-only fixed-state
+    // convergence verification. Scopes D_ijkl before neighbor projection and streams ONE disk
+    // neighbor T4 block + overlap at a time so live peak memory stays bounded by max_u p_u^4.
+    struct NeighborMeta {
+        int uvwx = -1;
+        int nq_old = 0;
+        const char* perm_src = nullptr;
+        double f_val = 0.0;
+        int ord = 0;
+    };
+
+    auto eval_quadruplet_residual = [&](int ijkl, const Tensor<double, 4>& T_ijkl,
+                                        const RuntimeTensor<double>& e_shift,
+                                        Tensor<double, 4>& R_ijkl, DlpnoQuadProj4Graph& proj4_tpl) {
+        const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
+        const int nqno_ijkl = n_qno_[ijkl];
+
+        // Gather PAO union of coupled neighbors and collect lightweight metadata (no T4 buffers).
+        std::vector<int> quadruplet_ext_domain;
+        std::vector<NeighborMeta> neighbors;
+        int ord = 0;
+        for (int m = 0; m < naocc; ++m) {
+            // -F_lm T_ijkm - F_km T_ijml - F_jm T_imkl - F_im T_mjkl
+            for (int p = 3; p >= 0; --p) {
+                std::array<int, 4> occ = {i, j, k, l};
+                const int ip = occ[p];
+                if (ip == m || std::fabs(F_lmo_(ip, m)) < f_cut) continue;
+                occ[p] = m;
+                const auto& [u, v, w, x] = occ;
+                const int uvwx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(u, v, w, x, naocc));
+                if (uvwx == -1) continue;
+                quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[uvwx]);
+                neighbors.push_back(NeighborMeta{uvwx, n_qno_[uvwx], quadruples_perm_order(u, v, w, x),
+                                                 -F_lmo_(ip, m), ord++});
+            }
+        }
+        std::stable_sort(neighbors.begin(), neighbors.end(), [](const NeighborMeta& a, const NeighborMeta& b) {
+            return a.nq_old < b.nq_old;
+        });
+
+        Tensor<double, 2> S_ijkl;
+        if (!quadruplet_ext_domain.empty()) {
+            S_ijkl = tensor_gemm<false, false>(
+                subtensor_rows_and_cols(S_pao_, quadruplet_ext_domain, lmoquadruplet_to_paos_[ijkl]),
+                X_qno_[ijkl], "S_ijkl");
+        }
+
+        // Phase A: Load Gamma and apply diagonal orbital-energy action; scope D_ijkl so it dies
+        // before neighbor projection begins.
+        R_ijkl = write_quadruples_intermediates_ ? load_quadruples_tensor("Gamma", ijkl) : gamma_ijkl_[ijkl];
+        {
+            const size_t nq_s = static_cast<size_t>(nqno_ijkl);
+            RuntimeTensor<double> D_ijkl("D_ijkl", {nq_s, nq_s, nq_s, nq_s});
+            cg::outer_sum(&D_ijkl,
+                          std::vector<RuntimeTensor<double> const*>{&e_shift, &e_shift, &e_shift, &e_shift},
+                          {1.0, 1.0, 1.0, 1.0});
+            cg::direct_product(1.0, T_ijkl, D_ijkl, 1.0, &R_ijkl);
+        }
+
+        // Phase B: Stream ONE coupled neighbor at a time through DlpnoQuadProj4Graph.
+        if (!neighbors.empty()) {
+            Tensor<double, 4> T_proj("T_nb_proj", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            for (const auto& nb : neighbors) {
+                const auto paos_uvwx = index_list(quadruplet_ext_domain, lmoquadruplet_to_paos_[nb.uvwx]);
+                auto S_ijkl_uvwx = tensor_gemm<true, false>(
+                    subtensor_rows(S_ijkl, paos_uvwx), X_qno_[nb.uvwx], "S_ijkl_uvwx");
+                Tensor<double, 4> T_disk;
+                if (write_quadruples_intermediates_) T_disk = load_quadruples_tensor("T4", nb.uvwx);
+                const Tensor<double, 4>& T_uvwx =
+                    write_quadruples_intermediates_ ? T_disk : T_iajbkcld_[nb.uvwx];
+
+                proj4_tpl.run(T_uvwx, S_ijkl_uvwx, T_proj);
+                const bool is_id = (nb.perm_src[0] == 'a' && nb.perm_src[1] == 'b' &&
+                                    nb.perm_src[2] == 'c' && nb.perm_src[3] == 'd');
+                if (is_id) {
+                    cg::axpy(nb.f_val, T_proj, &R_ijkl);
+                } else {
+                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + nb.perm_src),
+                                1.0, &R_ijkl, nb.f_val, T_proj);
+                }
+            }
+        }
+    };
+
+    const double e_tol = options_.get_double("E_CONVERGENCE");
+    const double r_tol = options_.get_double("R_CONVERGENCE");
+    std::vector<bool> force_unscreened(n_lmo_quadruplets, false);
+
     while (!(e_converged && r_converged)) {
         if (!write_quadruples_intermediates_) {
             prime_tensor_liveness_tokens(T_iajbkcld_);
-    prime_tensor_liveness_tokens(Qma_ij_);
+            prime_tensor_liveness_tokens(Qma_ij_);
             prime_tensor_liveness_tokens(gamma_ijkl_);
         }
         // RMS residual for each LMO quadruplet, used to assess convergence.
         std::vector<double> R_iajbkcld_rms(n_lmo_quadruplets, 0.0);
+        int active_count = 0;
+        int skipped_count = 0;
+        OmpFirstError omp_err;
 
         const auto time_start = std::chrono::steady_clock::now();
 
-#pragma omp parallel
+#pragma omp parallel reduction(+ : active_count, skipped_count)
         {
             DlpnoQuadProj4Graph proj4_tpl;
             DlpnoQuadUpdateGraph upd_tpl;
@@ -2332,117 +2536,79 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
                 // Finish all writes, including PSIO records, before the next color.
 #pragma omp for schedule(dynamic, 1)
                 for (int rank = 0; rank < static_cast<int>(quadruplets.size()); ++rank) {
+                    if (omp_err.has_error()) continue;
                     const int ijkl = quadruplets[rank];
-                    if (std::fabs(e_ijkl_[ijkl] - e_ijkl_old[ijkl]) < std::fabs(e_ijkl_old[ijkl] * t_cut_iter))
+                    if (!force_unscreened[ijkl] &&
+                        std::fabs(e_ijkl_[ijkl] - e_ijkl_old[ijkl]) < std::fabs(e_ijkl_old[ijkl] * t_cut_iter)) {
+                        ++skipped_count;
                         continue;
+                    }
+                    ++active_count;
+                    force_unscreened[ijkl] = false;
 
                     const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
                     const int nqno_ijkl = n_qno_[ijkl];
 
-                    // S integrals
-                    std::vector<int> quadruplet_ext_domain;
-                    for (int m = 0; m < naocc; ++m) {
-                        const int ijkm = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(i, j, k, m, naocc));
-                        const int ijml = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(i, j, m, l, naocc));
-                        const int imkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(i, m, k, l, naocc));
-                        const int mjkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, j, k, l, naocc));
+                    try {
+                        Tensor<double, 4> T_ijkl_disk;
+                        if (write_quadruples_intermediates_) T_ijkl_disk = load_quadruples_tensor("T4", ijkl);
+                        auto& T_ijkl = write_quadruples_intermediates_ ? T_ijkl_disk : T_iajbkcld_[ijkl];
 
-                        if (l != m && ijkm != -1 && std::fabs(F_lmo_(l, m)) >= f_cut) {
-                            quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[ijkm]);
+                        const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k) + F_lmo_(l, l);
+                        const double f_occ_quarter = 0.25 * f_occ_sum;
+                        RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(nqno_ijkl)});
+                        double min_e = std::numeric_limits<double>::infinity();
+                        bool finite_e = std::isfinite(f_occ_sum);
+                        for (int a = 0; a < nqno_ijkl; ++a) {
+                            const double ea = e_qno_[ijkl](a) - f_occ_quarter;
+                            finite_e = finite_e && std::isfinite(ea);
+                            e_shift(a) = ea;
+                            min_e = std::min(min_e, ea);
                         }
 
-                        if (k != m && ijml != -1 && std::fabs(F_lmo_(k, m)) >= f_cut) {
-                            quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[ijml]);
-                        }
+                        Tensor<double, 4> R_ijkl;
+                        eval_quadruplet_residual(ijkl, T_ijkl, e_shift, R_ijkl, proj4_tpl);
 
-                        if (j != m && imkl != -1 && std::fabs(F_lmo_(j, m)) >= f_cut) {
-                            quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[imkl]);
-                        }
-
-                        if (i != m && mjkl != -1 && std::fabs(F_lmo_(i, m)) >= f_cut) {
-                            quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[mjkl]);
-                        }
-                    }
-                    auto S_ijkl = tensor_gemm<false, false>(
-                        subtensor_rows_and_cols(S_pao_, quadruplet_ext_domain, lmoquadruplet_to_paos_[ijkl]),
-                        X_qno_[ijkl], "S_ijkl");
-
-                    // Algorithm 5 implements canonical Eqs. (23)-(24) via reusable per-thread symbolic
-                    // ComputeGraphs (QuadIterInitGraph, QuadProj4Graph, QuadIterUpdateGraph with DenominatorFusion).
-                    Tensor<double, 4> R_ijkl =
-                        write_quadruples_intermediates_ ? load_quadruples_tensor("Gamma", ijkl) : gamma_ijkl_[ijkl];
-                    Tensor<double, 4> T_ijkl_disk;
-                    if (write_quadruples_intermediates_) T_ijkl_disk = load_quadruples_tensor("T4", ijkl);
-                    auto& T_ijkl = write_quadruples_intermediates_ ? T_ijkl_disk : T_iajbkcld_[ijkl];
-
-                    RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(nqno_ijkl)});
-                    const double f_occ_quarter = 0.25 * (F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k) + F_lmo_(l, l));
-                    for (int a = 0; a < nqno_ijkl; ++a) {
-                        e_shift(a) = e_qno_[ijkl](a) - f_occ_quarter;
-                    }
-                    const size_t nq_s = static_cast<size_t>(nqno_ijkl);
-                    RuntimeTensor<double> D_ijkl("D_ijkl", {nq_s, nq_s, nq_s, nq_s});
-                    cg::outer_sum(&D_ijkl, std::vector<RuntimeTensor<double> const *>{&e_shift, &e_shift, &e_shift, &e_shift}, {1.0, 1.0, 1.0, 1.0});
-                    cg::direct_product(1.0, T_ijkl, D_ijkl, 1.0, &R_ijkl);
-
-                    struct NeighborProj {
-                        Tensor<double, 2> S_ijkl_uvwx;
-                        Tensor<double, 4> T_disk;
-                        const Tensor<double, 4>* T_ptr = nullptr;
-                        const char* perm_src = nullptr;
-                        double f_val = 0.0;
-                        int nq_old = 0;
-                    };
-                    std::vector<NeighborProj> neighbors;
-                    for (int m = 0; m < naocc; ++m) {
-                        // -F_lm T_ijkm - F_km T_ijml - F_jm T_imkl - F_im T_mjkl
-                        for (int p = 3; p >= 0; --p) {
-                            std::array<int, 4> occ = {i, j, k, l};
-                            const int ip = occ[p];
-                            if (ip == m || std::fabs(F_lmo_(ip, m)) < f_cut) continue;
-                            occ[p] = m;
-                            const auto& [u, v, w, x] = occ;
-                            const int uvwx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(u, v, w, x, naocc));
-                            if (uvwx == -1) continue;
-                            NeighborProj nb;
-                            auto paos_uvwx = index_list(quadruplet_ext_domain, lmoquadruplet_to_paos_[uvwx]);
-                            nb.S_ijkl_uvwx = tensor_gemm<true, false>(
-                                subtensor_rows(S_ijkl, paos_uvwx), X_qno_[uvwx], "S_ijkl_uvwx");
-                            if (write_quadruples_intermediates_) nb.T_disk = load_quadruples_tensor("T4", uvwx);
-                            nb.T_ptr = write_quadruples_intermediates_ ? nullptr : &T_iajbkcld_[uvwx];
-                            nb.perm_src = quadruples_perm_order(u, v, w, x);
-                            nb.f_val = -F_lmo_(ip, m);
-                            nb.nq_old = n_qno_[uvwx];
-                            neighbors.push_back(std::move(nb));
-                        }
-                    }
-                    std::sort(neighbors.begin(), neighbors.end(), [](const NeighborProj& a, const NeighborProj& b) {
-                        return a.nq_old < b.nq_old;
-                    });
-
-                    if (!neighbors.empty()) {
-                        Tensor<double, 4> T_proj("T_nb_proj", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
-                        for (const auto& nb : neighbors) {
-                            const Tensor<double, 4>& T_uvwx = nb.T_ptr ? *nb.T_ptr : nb.T_disk;
-                            proj4_tpl.run(T_uvwx, nb.S_ijkl_uvwx, T_proj);
-                            const bool is_id = (nb.perm_src[0] == 'a' && nb.perm_src[1] == 'b' &&
-                                                nb.perm_src[2] == 'c' && nb.perm_src[3] == 'd');
-                            if (is_id) {
-                                cg::axpy(nb.f_val, T_proj, &R_ijkl);
-                            } else {
-                                cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + nb.perm_src),
-                                            1.0, &R_ijkl, nb.f_val, T_proj);
+                        // => Phase C: Update T4 Amplitudes via DenominatorFusion (guarded) <= //
+                        double r_norm2 = 0.0;
+                        if (finite_e && 4.0 * min_e > 1.0e-12) {
+                            r_norm2 = upd_tpl.run(R_ijkl, e_shift, T_ijkl);
+                        } else {
+                            r_norm2 = cg::dot(R_ijkl, R_ijkl);
+                            for (int a = 0; a < nqno_ijkl; ++a) {
+                                const double da = e_qno_[ijkl](a) - f_occ_sum;
+                                for (int b = 0; b < nqno_ijkl; ++b) {
+                                    const double dab = da + e_qno_[ijkl](b);
+                                    for (int c = 0; c < nqno_ijkl; ++c) {
+                                        const double dabc = dab + e_qno_[ijkl](c);
+                                        for (int d = 0; d < nqno_ijkl; ++d) {
+                                            const double denom = dabc + e_qno_[ijkl](d);
+                                            if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
+                                                T_ijkl(a, b, c, d) -= R_ijkl(a, b, c, d) / denom;
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
+                        if (!std::isfinite(r_norm2)) {
+                            omp_err.record_message("Nonfinite residual encountered in LCCSDT(Q) for quadruplet " +
+                                                   std::to_string(ijkl) + " (nqno=" + std::to_string(nqno_ijkl) + ").");
+                            continue;
+                        }
+                        if (write_quadruples_intermediates_) save_quadruples_tensor(T_ijkl, "T4", ijkl);
+                        R_iajbkcld_rms[ijkl] = std::sqrt(r_norm2) / (static_cast<double>(nqno_ijkl) * nqno_ijkl);
+                    } catch (const std::exception& e) {
+                        omp_err.record("LCCSDT(Q) iteration failed for quadruplet " + std::to_string(ijkl) +
+                                           " (nqno=" + std::to_string(nqno_ijkl) + ")",
+                                       e);
+                    } catch (...) {
+                        omp_err.record_unknown("LCCSDT(Q) iteration failed for quadruplet " + std::to_string(ijkl));
                     }
-
-                    // => Update T4 Amplitudes via DenominatorFusion <= //
-                    const double r_norm2 = upd_tpl.run(R_ijkl, e_shift, T_ijkl);
-                    if (write_quadruples_intermediates_) save_quadruples_tensor(T_ijkl, "T4", ijkl);
-                    R_iajbkcld_rms[ijkl] = std::sqrt(r_norm2) / (nqno_ijkl * nqno_ijkl);
                 }
             }
         }
+        omp_err.rethrow_if_failed();
 
         // evaluate convergence
         e_prev = e_curr;
@@ -2451,42 +2617,134 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
         // Compute LCCSDT(Q) energy
         timer_on("Compute (Q) Energy");
         e_curr = 0.0;
+        OmpFirstError ene_err;
 #pragma omp parallel reduction(+ : e_curr)
         {
             QuadEnergyGraphCache energy_cache;
             ScopedQuadEnergyCache scoped_ene_cache(&energy_cache);
 #pragma omp for schedule(dynamic, 1)
             for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
-                int ijkl = sorted_quadruplets_[ijkl_sorted];
-                double e_ijkl = 0.0;
-                if (write_quadruples_intermediates_) {
-                    auto T_ijkl = load_quadruples_tensor("T4", ijkl);
-                    auto energy_intermediates = load_quadruplet_energy_intermediates(ijkl);
-                    e_ijkl = compute_quadruplet_energy(ijkl, T_ijkl, energy_intermediates);
-                } else {
-                    e_ijkl = compute_quadruplet_energy(
-                        ijkl, T_iajbkcld_[ijkl], quadruplet_energy_intermediates_[ijkl]);
+                if (ene_err.has_error()) continue;
+                const int ijkl = sorted_quadruplets_[ijkl_sorted];
+                try {
+                    double e_ijkl = 0.0;
+                    if (write_quadruples_intermediates_) {
+                        auto T_ijkl = load_quadruples_tensor("T4", ijkl);
+                        auto energy_intermediates = load_quadruplet_energy_intermediates(ijkl);
+                        e_ijkl = compute_quadruplet_energy(ijkl, T_ijkl, energy_intermediates);
+                    } else {
+                        e_ijkl = compute_quadruplet_energy(
+                            ijkl, T_iajbkcld_[ijkl], quadruplet_energy_intermediates_[ijkl]);
+                    }
+                    e_ijkl_[ijkl] = e_ijkl;
+                    e_curr += e_ijkl;
+                } catch (const std::exception& e) {
+                    ene_err.record("LCCSDT(Q) energy evaluation failed for quadruplet " + std::to_string(ijkl), e);
+                } catch (...) {
+                    ene_err.record_unknown("LCCSDT(Q) energy evaluation failed for quadruplet " + std::to_string(ijkl));
                 }
-                e_ijkl_[ijkl] = e_ijkl;
-                e_curr += e_ijkl;
             }
         }
         timer_off("Compute (Q) Energy");
+        ene_err.rethrow_if_failed();
 
-        double r_curr = *max_element(R_iajbkcld_rms.begin(), R_iajbkcld_rms.end());
+        const double r_curr =
+            R_iajbkcld_rms.empty() ? 0.0 : *std::max_element(R_iajbkcld_rms.begin(), R_iajbkcld_rms.end());
+        if (!std::isfinite(e_curr) || !std::isfinite(r_curr)) {
+            throw PSIEXCEPTION("Nonfinite energy or residual encountered in LCCSDT(Q) iterations.");
+        }
 
-        r_converged = fabs(r_curr) < options_.get_double("R_CONVERGENCE");
-        e_converged = fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE");
+        r_converged = std::fabs(r_curr) < r_tol;
+        e_converged = std::fabs(e_curr - e_prev) < e_tol;
 
         const double iter_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start).count();
 
         outfile->Printf("  @LCCSDT(Q)%s iter %3d: %16.12f %10.3e %10.3e %8.2f\n", lambda_requested_ ? "_L" : "", iteration, e_curr, e_curr - e_prev, r_curr, iter_elapsed);
 
-        iteration++;
+        // On tentative convergence, run an unscreened, read-only fixed-state residual check
+        // streaming one target and one neighbor at a time (no writes to T4 or PSIO).
+        if (e_converged && r_converged && n_lmo_quadruplets > 0) {
+            std::vector<double> R_check_rms(n_lmo_quadruplets, 0.0);
+            OmpFirstError check_err;
+#pragma omp parallel
+            {
+                DlpnoQuadProj4Graph proj4_tpl;
+#pragma omp for schedule(dynamic, 1)
+                for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
+                    if (check_err.has_error()) continue;
+                    const int ijkl = sorted_quadruplets_[ijkl_sorted];
+                    const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
+                    const int nqno_ijkl = n_qno_[ijkl];
+                    try {
+                        Tensor<double, 4> T_ijkl_disk;
+                        if (write_quadruples_intermediates_) T_ijkl_disk = load_quadruples_tensor("T4", ijkl);
+                        const Tensor<double, 4>& T_ijkl =
+                            write_quadruples_intermediates_ ? T_ijkl_disk : T_iajbkcld_[ijkl];
 
-        if (iteration > max_iteration) {
+                        RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(nqno_ijkl)});
+                        const double f_occ_quarter = 0.25 * (F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k) + F_lmo_(l, l));
+                        for (int a = 0; a < nqno_ijkl; ++a) e_shift(a) = e_qno_[ijkl](a) - f_occ_quarter;
+
+                        Tensor<double, 4> R_ijkl;
+                        eval_quadruplet_residual(ijkl, T_ijkl, e_shift, R_ijkl, proj4_tpl);
+                        const double r_norm2 = cg::dot(R_ijkl, R_ijkl);
+                        if (!std::isfinite(r_norm2)) {
+                            check_err.record_message("Nonfinite unscreened residual in LCCSDT(Q) for quadruplet " +
+                                                     std::to_string(ijkl) + ".");
+                            continue;
+                        }
+                        R_check_rms[ijkl] = std::sqrt(r_norm2) / (static_cast<double>(nqno_ijkl) * nqno_ijkl);
+                    } catch (const std::exception& e) {
+                        check_err.record("LCCSDT(Q) unscreened check failed for quadruplet " + std::to_string(ijkl), e);
+                    } catch (...) {
+                        check_err.record_unknown("LCCSDT(Q) unscreened check failed for quadruplet " +
+                                                 std::to_string(ijkl));
+                    }
+                }
+            }
+            check_err.rethrow_if_failed();
+
+            double max_checked_rms = 0.0;
+            int worst_ijkl = 0;
+            int reactivated = 0;
+            for (int ijkl = 0; ijkl < n_lmo_quadruplets; ++ijkl) {
+                if (R_check_rms[ijkl] > max_checked_rms) {
+                    max_checked_rms = R_check_rms[ijkl];
+                    worst_ijkl = ijkl;
+                }
+                if (R_check_rms[ijkl] >= r_tol) {
+                    ++reactivated;
+                    force_unscreened[ijkl] = true;
+                    const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
+                    for (int m = 0; m < naocc; ++m) {
+                        for (int p = 3; p >= 0; --p) {
+                            std::array<int, 4> occ = {i, j, k, l};
+                            const int ip = occ[p];
+                            if (ip == m || std::fabs(F_lmo_(ip, m)) < f_cut) continue;
+                            occ[p] = m;
+                            const int uvwx = domain_index(i_j_k_l_to_ijkl_,
+                                                          quadruplet_key(occ[0], occ[1], occ[2], occ[3], naocc));
+                            if (uvwx != -1) force_unscreened[uvwx] = true;
+                        }
+                    }
+                }
+            }
+            if (reactivated > 0) {
+                r_converged = false;
+                outfile->Printf(
+                    "    Unscreened residual check: active=%d skipped=%d reactivated=%d max_R=%.3e (quadruplet %d) -> resuming\n",
+                    active_count, skipped_count, reactivated, max_checked_rms, worst_ijkl);
+            } else {
+                outfile->Printf(
+                    "    Unscreened residual check passed: active=%d skipped=%d reactivated=0 max_R=%.3e (quadruplet %d)\n",
+                    active_count, skipped_count, max_checked_rms, worst_ijkl);
+            }
+        }
+
+        if (!(e_converged && r_converged) && iteration >= max_iteration) {
             throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
         }
+        iteration++;
     }
 
     timer_off("LCCSDT(Q) Iterations");
@@ -2666,8 +2924,9 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
         qno_transform(t_cut_qno_full, false);
         estimate_memory();
 
+        ScopedPsioFile quads_psio;
         if (write_quadruples_intermediates_) {
-            psio_->open(PSIF_DLPNO_QUADS, PSIO_OPEN_NEW);
+            quads_psio.open(psio_, PSIF_DLPNO_QUADS, PSIO_OPEN_NEW, false);
         }
 
         const double E_Q0_iter = compute_gamma_ijkl(true);
@@ -2679,11 +2938,20 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
             // The full-quadruples stage directly consumes T_iajbkcld_. Rehydrate only
             // T4; Gamma and the perturbative energy tensors are no longer needed.
             T_iajbkcld_.resize(ijkl_to_i_j_k_l_.size());
+            OmpFirstError hydrate_err;
 #pragma omp parallel for schedule(dynamic, 1)
             for (int ijkl = 0; ijkl < static_cast<int>(ijkl_to_i_j_k_l_.size()); ++ijkl) {
-                T_iajbkcld_[ijkl] = load_quadruples_tensor("T4", ijkl);
+                if (hydrate_err.has_error()) continue;
+                try {
+                    T_iajbkcld_[ijkl] = load_quadruples_tensor("T4", ijkl);
+                } catch (const std::exception& e) {
+                    hydrate_err.record("Failed to hydrate T4 amplitude for quadruplet " + std::to_string(ijkl), e);
+                } catch (...) {
+                    hydrate_err.record_unknown("Failed to hydrate T4 amplitude for quadruplet " + std::to_string(ijkl));
+                }
             }
-            psio_->close(PSIF_DLPNO_QUADS, 0);
+            hydrate_err.rethrow_if_failed();
+            quads_psio.close(false);
         }
 
         gamma_ijkl_.clear();
@@ -2731,8 +2999,9 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
             qno_transform(t_cut_qno, true);
             estimate_memory();
 
+            ScopedPsioFile quads_psio;
             if (write_quadruples_intermediates_) {
-                psio_->open(PSIF_DLPNO_QUADS, PSIO_OPEN_NEW);
+                quads_psio.open(psio_, PSIF_DLPNO_QUADS, PSIO_OPEN_NEW, false);
             }
 
             double E_Q0_iteration_domains = compute_gamma_ijkl(true);
@@ -2742,7 +3011,7 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
             e_lccsdt_q_ = E_Q0 + dE_Q;
 
             if (write_quadruples_intermediates_) {
-                psio_->close(PSIF_DLPNO_QUADS, 0);
+                quads_psio.close(false);
             }
 
             gamma_ijkl_.clear();
@@ -4624,8 +4893,8 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         {
             prep_tpl.graph.clear_bindings();
             prep_tpl.graph.bind_begin();
-            prep_tpl.graph.bind_add("q_ov", const_cast<Tensor<double, 3>&>(q_ov));
-            prep_tpl.graph.bind_add("q_vv_raw", const_cast<Tensor<double, 3>&>(q_vv));
+            prep_tpl.graph.bind_add("q_ov", q_ov);
+            prep_tpl.graph.bind_add("q_vv_raw", q_vv);
             prep_tpl.graph.bind_add("q_vv_t1", q_vv_t1);
             prep_tpl.graph.bind_add("T_m", T_m_ijkl_[ijkl]);
             prep_tpl.graph.bind_add("F_me", F_me);
@@ -5397,16 +5666,16 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
             DIISManager::StoragePolicy::OnDisk);
     }
 
-    while (!(e_converged && r_converged)) {
-        // RMS of residual per LMO orbital, for assessing convergence
-        std::vector<double> R_ia_rms(naocc, 0.0);
-        // RMS of residual per LMO pair, for assessing convergence
-        std::vector<double> R_iajb_rms(n_lmo_pairs, 0.0);
-        // RMS of residual per LMO triplet, for assessing convergence
-        std::vector<double> R_iajbkc_rms(n_lmo_triplets, 0.0);
-        // RMS of residual per LMO quadruplet, for assessing convergence
-        std::vector<double> R_iajbkcld_rms(n_lmo_quadruplets, 0.0);
+    // Adaptive damping history persisted across macroiterations for each orbital/pair/triplet/quadruplet.
+    // Initialized to +inf so iteration 1 takes an undamped step; subsequent updates damp a block
+    // only when its RMS residual increases relative to its previous update.
+    constexpr double kInfRms = std::numeric_limits<double>::infinity();
+    std::vector<double> R_ia_rms(naocc, kInfRms);
+    std::vector<double> R_iajb_rms(n_lmo_pairs, kInfRms);
+    std::vector<double> R_iajbkc_rms(n_lmo_triplets, kInfRms);
+    std::vector<double> R_iajbkcld_rms(n_lmo_quadruplets, kInfRms);
 
+    while (!(e_converged && r_converged)) {
         const auto time_start = std::chrono::steady_clock::now();
 
         for (int miter = 0; miter < n_microiterations; ++miter) {
@@ -5490,10 +5759,11 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                 }
 
                 // Update quadruples amplitude via per-thread symbolic DlpnoQuadUpdateGraph (DenominatorFusion).
+                // Pass compute_norm = false since ||R||^2 is evaluated above prior to damping.
                 r_curr4 = 0.0;
 #pragma omp parallel reduction(+ : r_curr4)
                 {
-                    DlpnoQuadUpdateGraph q4_upd_tpl;
+                    DlpnoQuadUpdateGraph q4_upd_tpl(false);
 #pragma omp for schedule(dynamic, 1)
                     for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
                         const int ijkl = sorted_quadruplets_[ijkl_sorted];
@@ -5506,12 +5776,37 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                                                  ? quadruples_damping_ratio_
                                                  : 0.0;
                         const double inv_scale = 1.0 / (1.0 - alpha);
-                        const double f_occ_quarter = 0.25 * (F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k) + F_lmo_(l, l));
+                        const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k) + F_lmo_(l, l);
+                        const double f_occ_quarter = 0.25 * f_occ_sum;
                         RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(nqno)});
+                        double min_e = std::numeric_limits<double>::infinity();
+                        bool finite_e = std::isfinite(f_occ_sum);
                         for (int a = 0; a < nqno; ++a) {
-                            e_shift(a) = (e_qno_[ijkl](a) - f_occ_quarter) * inv_scale;
+                            const double ea = e_qno_[ijkl](a) - f_occ_quarter;
+                            finite_e = finite_e && std::isfinite(ea);
+                            min_e = std::min(min_e, ea);
+                            e_shift(a) = ea * inv_scale;
                         }
-                        q4_upd_tpl.run(R_iajbkcld[ijkl], e_shift, T_iajbkcld_[ijkl]);
+                        if (finite_e && 4.0 * min_e > 1.0e-12) {
+                            q4_upd_tpl.run(R_iajbkcld[ijkl], e_shift, T_iajbkcld_[ijkl]);
+                        } else {
+                            for (int a = 0; a < nqno; ++a) {
+                                const double da = e_qno_[ijkl](a) - f_occ_sum;
+                                for (int b = 0; b < nqno; ++b) {
+                                    const double dab = da + e_qno_[ijkl](b);
+                                    for (int c = 0; c < nqno; ++c) {
+                                        const double dabc = dab + e_qno_[ijkl](c);
+                                        for (int d = 0; d < nqno; ++d) {
+                                            const double denom = dabc + e_qno_[ijkl](d);
+                                            if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
+                                                T_iajbkcld_[ijkl](a, b, c, d) -=
+                                                    (1.0 - alpha) * R_iajbkcld[ijkl](a, b, c, d) / denom;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
 
                         R_iajbkcld_rms[ijkl] = residual_rms;
                         r_curr4 += R_iajbkcld_rms[ijkl] * R_iajbkcld_rms[ijkl];
@@ -5550,19 +5845,41 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                         const double rms = tensor_rms(R_iajbkc[ijk]);
                         const double alpha = (fabs(rms) > fabs(R_iajbkc_rms[ijk])) ? quadruples_damping_ratio_ : 0.0;
                         const double inv_scale = 1.0 / (1.0 - alpha);
-                        const double f_occ_third = (F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k)) / 3.0;
+                        const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k);
+                        const double f_occ_third = f_occ_sum / 3.0;
                         RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(ntno)});
+                        double min_e = std::numeric_limits<double>::infinity();
+                        bool finite_e = std::isfinite(f_occ_sum);
                         for (int a_ijk = 0; a_ijk < ntno; ++a_ijk) {
-                            e_shift(a_ijk) = (e_tno_[ijk](a_ijk) - f_occ_third) * inv_scale;
+                            const double ea = e_tno_[ijk](a_ijk) - f_occ_third;
+                            finite_e = finite_e && std::isfinite(ea);
+                            min_e = std::min(min_e, ea);
+                            e_shift(a_ijk) = ea * inv_scale;
                         }
-                        t3_upd_tpl.run(R_iajbkc[ijk], e_shift, T_iajbkc_[ijk]);
+                        if (finite_e && 3.0 * min_e > 1.0e-12) {
+                            t3_upd_tpl.run(R_iajbkc[ijk], e_shift, T_iajbkc_[ijk]);
+                        } else {
+                            for (int a_ijk = 0; a_ijk < ntno; ++a_ijk) {
+                                const double ea = e_tno_[ijk](a_ijk) - f_occ_sum;
+                                for (int b_ijk = 0; b_ijk < ntno; ++b_ijk) {
+                                    const double eab = ea + e_tno_[ijk](b_ijk);
+                                    for (int c_ijk = 0; c_ijk < ntno; ++c_ijk) {
+                                        const double denom = eab + e_tno_[ijk](c_ijk);
+                                        if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
+                                            T_iajbkc_[ijk](a_ijk, b_ijk, c_ijk) -=
+                                                (1.0 - alpha) * R_iajbkc[ijk](a_ijk, b_ijk, c_ijk) / denom;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         U_iajbkc_[ijk] = triples_spin_summation(T_iajbkc_[ijk]);
 
                         R_iajbkc_rms[ijk] = rms;
                         r_curr3 += R_iajbkc_rms[ijk] * R_iajbkc_rms[ijk];
                     }
                 }
-                r_curr3 = std::sqrt(r_curr3 / n_lmo_triplets);
+                r_curr3 = n_lmo_triplets > 0 ? std::sqrt(r_curr3 / n_lmo_triplets) : 0.0;
             }
             timer_off("DLPNO-CCSDTQ : R_iajbkc");
 
@@ -5585,8 +5902,10 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
 
                 for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
                     for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
-                        T_iajb_[ij](a_ij, b_ij) -= (1.0 - alpha) * R_iajb[ij](a_ij, b_ij) /
-                                        (e_pno_[ij](a_ij) + e_pno_[ij](b_ij) - F_lmo_(i, i) - F_lmo_(j, j));
+                        const double denom = e_pno_[ij](a_ij) + e_pno_[ij](b_ij) - F_lmo_(i, i) - F_lmo_(j, j);
+                        if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
+                            T_iajb_[ij](a_ij, b_ij) -= (1.0 - alpha) * R_iajb[ij](a_ij, b_ij) / denom;
+                        }
                     }
                 }
                 cg::permute("ab <- ab", 0.0, &Tt_iajb_[ij], 2.0, T_iajb_[ij]);
@@ -5595,7 +5914,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                 R_iajb_rms[ij] = rms;
                 r_curr2 += R_iajb_rms[ij] * R_iajb_rms[ij];
             }
-            r_curr2 = std::sqrt(r_curr2 / n_lmo_pairs);
+            r_curr2 = n_lmo_pairs > 0 ? std::sqrt(r_curr2 / n_lmo_pairs) : 0.0;
             timer_off("DLPNO-CCSDTQ : R_iajb");
 
             // compute singles amplitude
@@ -5611,12 +5930,15 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                 double alpha = (fabs(rms) > fabs(R_ia_rms[i])) ? quadruples_damping_ratio_ : 0.0;
 
                 for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
-                    T_ia_[i](a_ii) -= (1.0 - alpha) * R_ia[i](a_ii) / (e_pno_[ii](a_ii) - F_lmo_(i, i));
+                    const double denom = e_pno_[ii](a_ii) - F_lmo_(i, i);
+                    if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
+                        T_ia_[i](a_ii) -= (1.0 - alpha) * R_ia[i](a_ii) / denom;
+                    }
                 }
                 R_ia_rms[i] = rms;
                 r_curr1 += R_ia_rms[i] * R_ia_rms[i];
             }
-            r_curr1 = std::sqrt(r_curr1 / naocc);
+            r_curr1 = naocc > 0 ? std::sqrt(r_curr1 / naocc) : 0.0;
             timer_off("DLPNO-CCSDTQ : R_ia");
 
         } // end miter

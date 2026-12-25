@@ -182,9 +182,9 @@ def test_ccsd_storage(reference, first_monomer, tmp_path):
                   for line in report.splitlines() if line.endswith("[GB]")}
         assert memory["Estimated peak"] == max(memory["Integral build peak"], memory["Overlap build peak"],
                                                memory["CCSD iteration peak"])
-        # Eight solution/error pairs vs four packing and dot-product buffers, rounded to 1.e-3 GB.
-        assert memory["Iterations / DIIS history (maximum)"] == pytest.approx(
-            4 * memory["Iterations / DIIS packing and dot products"], abs=3.e-3)
+        # In-core ComputeGraph DIIS works directly on registered tensor views without
+        # allocating four full flat packing/dot-product copies of the amplitude space.
+        assert memory["Iterations / ComputeGraph DIIS solve scratch"] <= memory["Iterations / DIIS history (maximum)"]
         for block in ("(Q|ma) in RAM", "(Q|ab) in RAM"):
             assert (memory[block] == 0) == disk
         if disk:

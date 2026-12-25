@@ -274,7 +274,6 @@ struct TripletMainGraph {
         }
         auto& q_vv_t1 = graph.scratch<double, 3>("q_vv_t1", 1, 1, 1);
         auto& gamma_Q = graph.scratch<double, 1>("gamma_Q", 1);
-        auto& q_iv_t1_temp = graph.scratch<double, 2>("q_iv_t1_temp", 1, 1);
         auto& F_li_K_temp = graph.scratch<double, 2>("F_li_K_temp", 1, 1);
         auto& F_ld_t1 = graph.scratch<double, 2>("F_ld_t1", 1, 1);
         auto& F_ld_K_temp = graph.scratch<double, 3>("F_ld_K_temp", 1, 1, 1);
@@ -322,14 +321,17 @@ struct TripletMainGraph {
 
             // => DF T1-dressing (Eqs. (20)-(26), Alg. S1), dressed Fock (Eqs. (27)-(31), Alg. S2),
             //    and K_ldme / K_lmde / K_mled <= //
+            // Algebraic factorization reusing the dressed occupied integral q_io_t1:
+            //   \bar{q}_{il}^Q = q_{il}^Q + sum_b q_{lb}^Q t_i^b
+            //   \bar{q}_{ia}^Q = q_{ia}^Q - sum_l q_{il}^Q t_l^a + sum_b q_{ab}^Q t_i^b - sum_{lb} q_{lb}^Q t_i^b t_l^a
+            //                  = q_{ia}^Q - sum_l \bar{q}_{il}^Q t_l^a + sum_b q_{ab}^Q t_i^b
+            // Bare q_io[idx] is retained separately for F_li_t1 below.
             for (int idx = 0; idx < 3; ++idx) {
-                cg::axpby(1.0, q_iv[idx], 0.0, q_iv_t1[idx]);
-                cg::einsum("Qa <- Ql ; la", 1.0, q_iv_t1[idx], -1.0, q_io[idx], T_n);
-                cg::einsum("Qa <- Qab ; b", 1.0, q_iv_t1[idx], 1.0, q_vv, T_i[idx]);
-                cg::einsum("Ql <- Qlb ; b", 0.0, &q_iv_t1_temp, 1.0, q_ov, T_i[idx]);
-                cg::einsum("Qa <- Ql ; la", 1.0, q_iv_t1[idx], -1.0, q_iv_t1_temp, T_n);
                 cg::axpby(1.0, q_io[idx], 0.0, q_io_t1[idx]);
-                cg::einsum("Ql <- Qla ; a", 1.0, q_io_t1[idx], 1.0, q_ov, T_i[idx]);
+                cg::einsum("Ql <- Qlb ; b", 1.0, q_io_t1[idx], 1.0, q_ov, T_i[idx]);
+                cg::axpby(1.0, q_iv[idx], 0.0, q_iv_t1[idx]);
+                cg::einsum("Qa <- Ql ; la", 1.0, q_iv_t1[idx], -1.0, *q_io_t1[idx], T_n);
+                cg::einsum("Qa <- Qab ; b", 1.0, q_iv_t1[idx], 1.0, q_vv, T_i[idx]);
             }
             cg::axpby(1.0, q_vv, 0.0, &q_vv_t1);
             cg::einsum("Qab <- Qla ; lb", 1.0, &q_vv_t1, -1.0, q_ov, T_n);
@@ -2031,13 +2033,119 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
 
     if (!write_amplitudes_) prime_tensor_liveness_tokens(T_iajbkc_);
 
+    // Shared residual evaluation (Jiang Eq. 111) reused by both the colored Gauss-Seidel
+    // sweep and the unscreened read-only fixed-state residual check on tentative convergence.
+    auto eval_triplet_residual = [&](int ijk, const Tensor<double, 3>& T_ijk, Tensor<double, 3>& R_ijk) {
+        const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
+        const int ntno_ijk = n_tno_[ijk];
+
+        // S integrals
+        std::vector<int> triplet_ext_domain;
+        for (const int l : neighbors[ijk]) {
+            const int ijl = domain_index(i_j_k_to_ijk_, triplet_key(i, j, l, naocc));
+            const int ilk = domain_index(i_j_k_to_ijk_, triplet_key(i, l, k, naocc));
+            const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, j, k, naocc));
+
+            if (l != k && ijl != -1 && std::fabs(F_lmo_(l, k)) >= F_CUT) {
+                triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ijl]);
+            }
+            if (l != j && ilk != -1 && std::fabs(F_lmo_(l, j)) >= F_CUT) {
+                triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ilk]);
+            }
+            if (l != i && ljk != -1 && std::fabs(F_lmo_(l, i)) >= F_CUT) {
+                triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ljk]);
+            }
+        }
+
+        // Overlap integrals are formed using semi-direct algorithm
+        Tensor<double, 2> S_ijk;
+        if (!triplet_ext_domain.empty()) {
+            S_ijk = tensor_gemm<false, false>(
+                subtensor_rows_and_cols(S_pao_, triplet_ext_domain, lmotriplet_to_paos_[ijk]),
+                X_tno_[ijk], "S_ijk");
+        }
+
+        Tensor<double, 3> W_disk;
+        const Tensor<double, 3>& W_ijk =
+            write_intermediates_ ? (W_disk = load_triples_tensor("W", ijk, ntno_ijk)) : W_iajbkc_[ijk];
+
+        // => Jiang Eq. 111 <= //
+        // R_{ijk}^{abc} = W_{ijk}^{abc} + (typo in original work, plus, not minus)
+        // T_{ijk}^{abc} (e_{a} + e_{b} + e_{c} - f_{ii} - f_{jj} - f_{kk})
+        // - f_{il} t_{ljk}^{abc} - f_{jl} t_{ilk}^{abc} - f_{kl} t_{ijl}^{abc}
+        R_ijk = Tensor<double, 3>(W_ijk);
+        const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k);
+        for (int a_ijk = 0; a_ijk < ntno_ijk; ++a_ijk) {
+            const double ea = e_tno_[ijk](a_ijk) - f_occ_sum;
+            for (int b_ijk = 0; b_ijk < ntno_ijk; ++b_ijk) {
+                const double eab = ea + e_tno_[ijk](b_ijk);
+                for (int c_ijk = 0; c_ijk < ntno_ijk; ++c_ijk) {
+                    R_ijk(a_ijk, b_ijk, c_ijk) += T_ijk(a_ijk, b_ijk, c_ijk) * (eab + e_tno_[ijk](c_ijk));
+                }
+            }
+        }
+
+        // This inner loop performs the operation
+        // R_{ijk}^{abc} += - f_{il} t_{ljk}^{abc} - f_{jl} t_{ilk}^{abc} - f_{kl} t_{ijl}^{abc}
+        for (const int l : neighbors[ijk]) {
+            const int ijl = domain_index(i_j_k_to_ijk_, triplet_key(i, j, l, naocc));
+            if (l != k && ijl != -1 && std::fabs(F_lmo_(l, k)) >= F_CUT) {
+                // S(a_{ijk}, a_{ijl})
+                auto S_ijk_ijl = tensor_gemm<true, false>(
+                    subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ijl])),
+                    X_tno_[ijl], "S_ijk_ijl");
+                Tensor<double, 3> T_ijl_disk;
+                const Tensor<double, 3>& T_ijl =
+                    write_amplitudes_ ? (T_ijl_disk = load_triples_tensor("T", ijl, n_tno_[ijl])) : T_iajbkc_[ijl];
+                // (a_{ijl}, b_{ijl}, c_{ijl}) -> (a_{ijk}, b_{ijk}, c_{ijk})
+                auto T_temp1 = matmul_3d_permuted(T_ijl, S_ijk_ijl, n_tno_[ijl], ntno_ijk, i, j, l);
+                cg::axpy(-F_lmo_(l, k), T_temp1, &R_ijk);
+            }
+
+            const int ilk = domain_index(i_j_k_to_ijk_, triplet_key(i, l, k, naocc));
+            if (l != j && ilk != -1 && std::fabs(F_lmo_(l, j)) >= F_CUT) {
+                // S(a_{ijk}, a_{ilk})
+                auto S_ijk_ilk = tensor_gemm<true, false>(
+                    subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ilk])),
+                    X_tno_[ilk], "S_ijk_ilk");
+                Tensor<double, 3> T_ilk_disk;
+                const Tensor<double, 3>& T_ilk =
+                    write_amplitudes_ ? (T_ilk_disk = load_triples_tensor("T", ilk, n_tno_[ilk])) : T_iajbkc_[ilk];
+                // (a_{ilk}, b_{ilk}, c_{ilk}) -> (a_{ijk}, b_{ijk}, c_{ijk})
+                auto T_temp1 = matmul_3d_permuted(T_ilk, S_ijk_ilk, n_tno_[ilk], ntno_ijk, i, l, k);
+                cg::axpy(-F_lmo_(l, j), T_temp1, &R_ijk);
+            }
+
+            const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, j, k, naocc));
+            if (l != i && ljk != -1 && std::fabs(F_lmo_(l, i)) >= F_CUT) {
+                // S(a_{ijk}, a_{ljk})
+                auto S_ijk_ljk = tensor_gemm<true, false>(
+                    subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ljk])),
+                    X_tno_[ljk], "S_ijk_ljk");
+                Tensor<double, 3> T_ljk_disk;
+                const Tensor<double, 3>& T_ljk =
+                    write_amplitudes_ ? (T_ljk_disk = load_triples_tensor("T", ljk, n_tno_[ljk])) : T_iajbkc_[ljk];
+                // (a_{ljk}, b_{ljk}, c_{ljk}) -> (a_{ijk}, b_{ijk}, c_{ijk})
+                auto T_temp1 = matmul_3d_permuted(T_ljk, S_ijk_ljk, n_tno_[ljk], ntno_ijk, l, j, k);
+                cg::axpy(-F_lmo_(l, i), T_temp1, &R_ijk);
+            }
+        }
+    };
+
+    const double e_tol = options_.get_double("E_CONVERGENCE");
+    const double r_tol = options_.get_double("R_CONVERGENCE");
+    std::vector<bool> force_unscreened(n_lmo_triplets, false);
+
     while (!(e_converged && r_converged)) {
         // RMS of residual per LMO triplet, for assessing convergence
         std::vector<double> R_iajbkc_rms(n_lmo_triplets, 0.0);
+        int active_count = 0;
+        int skipped_count = 0;
+        OmpFirstError omp_err;
 
         const auto time_start = std::chrono::steady_clock::now();
 
-#pragma omp parallel
+#pragma omp parallel reduction(+ : active_count, skipped_count)
         {
             DlpnoTripletUpdateGraph iter_upd_tpl;
             for (const auto& triplets : triplets_by_color) {
@@ -2045,122 +2153,79 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
                 // The implicit barrier completes all writes before the next color reads T3.
 #pragma omp for schedule(dynamic, 1)
                 for (int rank = 0; rank < static_cast<int>(triplets.size()); ++rank) {
+                    if (omp_err.has_error()) continue;
                     const int ijk = triplets[rank];
                     const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
-
                     const int ntno_ijk = n_tno_[ijk];
 
-                    if (std::fabs(e_ijk_[ijk] - e_ijk_old[ijk]) < std::fabs(e_ijk_old[ijk] * T_CUT_ITER)) continue;
-
-                    // S integrals
-                    std::vector<int> triplet_ext_domain;
-                    for (const int l : neighbors[ijk]) {
-                        const int ijl = domain_index(i_j_k_to_ijk_, triplet_key(i, j, l, naocc));
-                        const int ilk = domain_index(i_j_k_to_ijk_, triplet_key(i, l, k, naocc));
-                        const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, j, k, naocc));
-
-                        if (l != k && ijl != -1 && std::fabs(F_lmo_(l, k)) >= F_CUT) {
-                            triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ijl]);
-                        }
-
-                        if (l != j && ilk != -1 && std::fabs(F_lmo_(l, j)) >= F_CUT) {
-                            triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ilk]);
-                        }
-
-                        if (l != i && ljk != -1 && std::fabs(F_lmo_(l, i)) >= F_CUT) {
-                            triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ljk]);
-                        }
+                    if (!force_unscreened[ijk] &&
+                        std::fabs(e_ijk_[ijk] - e_ijk_old[ijk]) < std::fabs(e_ijk_old[ijk] * T_CUT_ITER)) {
+                        ++skipped_count;
+                        continue;
                     }
+                    ++active_count;
+                    force_unscreened[ijk] = false;
 
-                    // Overlap integrals are formed using semi-direct algorithm
-                    auto S_ijk = tensor_gemm<false, false>(
-                        subtensor_rows_and_cols(S_pao_, triplet_ext_domain, lmotriplet_to_paos_[ijk]),
-                        X_tno_[ijk], "S_ijk");
+                    try {
+                        Tensor<double, 3> T_disk;
+                        Tensor<double, 3>& T_ijk =
+                            write_amplitudes_ ? (T_disk = load_triples_tensor("T", ijk, ntno_ijk)) : T_iajbkc_[ijk];
 
-                    Tensor<double, 3> W_disk, T_disk;
-                    const Tensor<double, 3>& W_ijk =
-                        write_intermediates_ ? (W_disk = load_triples_tensor("W", ijk, ntno_ijk)) : W_iajbkc_[ijk];
-                    Tensor<double, 3>& T_ijk =
-                        write_amplitudes_ ? (T_disk = load_triples_tensor("T", ijk, ntno_ijk)) : T_iajbkc_[ijk];
+                        Tensor<double, 3> R_ijk;
+                        eval_triplet_residual(ijk, T_ijk, R_ijk);
 
-                    // => Jiang Eq. 111 <= //
-                    // R_{ijk}^{abc} = W_{ijk}^{abc} + (typo in original work, plus, not minus)
-                    // T_{ijk}^{abc} (e_{a} + e_{b} + e_{c} - f_{ii} - f_{jj} - f_{kk})
-                    // - f_{il} t_{ljk}^{abc} - f_{jl} t_{ilk}^{abc} - f_{kl} t_{ijl}^{abc}
-                    Tensor<double, 3> R_ijk(W_ijk);
-                    const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k);
-                    for (int a_ijk = 0; a_ijk < ntno_ijk; ++a_ijk) {
-                        const double ea = e_tno_[ijk](a_ijk) - f_occ_sum;
-                        for (int b_ijk = 0; b_ijk < ntno_ijk; ++b_ijk) {
-                            const double eab = ea + e_tno_[ijk](b_ijk);
-                            for (int c_ijk = 0; c_ijk < ntno_ijk; ++c_ijk) {
-                                R_ijk(a_ijk, b_ijk, c_ijk) += T_ijk(a_ijk, b_ijk, c_ijk) * (eab + e_tno_[ijk](c_ijk));
+                        const double r_rms = tensor_rms(R_ijk);
+                        if (!std::isfinite(r_rms)) {
+                            omp_err.record_message("Nonfinite residual encountered in LCCSD(T) for triplet " +
+                                                   std::to_string(ijk) + " (ntno=" + std::to_string(ntno_ijk) + ").");
+                            continue;
+                        }
+
+                        // => Update T3 Amplitudes (Jiang Eq. 112) via DenominatorFusion ComputeGraph <= //
+                        const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k);
+                        const double f_occ_third = f_occ_sum / 3.0;
+                        RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(ntno_ijk)});
+                        double min_e = std::numeric_limits<double>::infinity();
+                        bool finite_e = std::isfinite(f_occ_sum);
+                        for (int a_ijk = 0; a_ijk < ntno_ijk; ++a_ijk) {
+                            const double ea = e_tno_[ijk](a_ijk) - f_occ_third;
+                            finite_e = finite_e && std::isfinite(ea);
+                            e_shift(a_ijk) = ea;
+                            min_e = std::min(min_e, ea);
+                        }
+                        if (finite_e && 3.0 * min_e > 1.0e-12) {
+                            iter_upd_tpl.run(R_ijk, e_shift, T_ijk);
+                        } else {
+                            for (int a_ijk = 0; a_ijk < ntno_ijk; ++a_ijk) {
+                                const double ea = e_tno_[ijk](a_ijk) - f_occ_sum;
+                                for (int b_ijk = 0; b_ijk < ntno_ijk; ++b_ijk) {
+                                    const double eab = ea + e_tno_[ijk](b_ijk);
+                                    for (int c_ijk = 0; c_ijk < ntno_ijk; ++c_ijk) {
+                                        const double denom = eab + e_tno_[ijk](c_ijk);
+                                        if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
+                                            T_ijk(a_ijk, b_ijk, c_ijk) -= R_ijk(a_ijk, b_ijk, c_ijk) / denom;
+                                        }
+                                    }
+                                }
                             }
                         }
-                    }
 
-                    // This inner loop performs the operation
-                    // R_{ijk}^{abc} += - f_{il} t_{ljk}^{abc} - f_{jl} t_{ilk}^{abc} - f_{kl} t_{ijl}^{abc}
-                    for (const int l : neighbors[ijk]) {
-                        const int ijl = domain_index(i_j_k_to_ijk_, triplet_key(i, j, l, naocc));
-                        if (l != k && ijl != -1 && std::fabs(F_lmo_(l, k)) >= F_CUT) {
-                            // S(a_{ijk}, a_{ijl})
-                            auto S_ijk_ijl = tensor_gemm<true, false>(
-                                subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ijl])),
-                                X_tno_[ijl], "S_ijk_ijl");
-                            Tensor<double, 3> T_ijl_disk;
-                            const Tensor<double, 3>& T_ijl =
-                                write_amplitudes_ ? (T_ijl_disk = load_triples_tensor("T", ijl, n_tno_[ijl])) : T_iajbkc_[ijl];
-                            // (a_{ijl}, b_{ijl}, c_{ijl}) -> (a_{ijk}, b_{ijk}, c_{ijk})
-                            auto T_temp1 = matmul_3d_permuted(T_ijl, S_ijk_ijl, n_tno_[ijl], ntno_ijk, i, j, l);
-                            cg::axpy(-F_lmo_(l, k), T_temp1, &R_ijk);
+                        if (write_amplitudes_) {
+                            save_triples_tensor(T_ijk, "T", ijk);
                         }
 
-                        const int ilk = domain_index(i_j_k_to_ijk_, triplet_key(i, l, k, naocc));
-                        if (l != j && ilk != -1 && std::fabs(F_lmo_(l, j)) >= F_CUT) {
-                            // S(a_{ijk}, a_{ilk})
-                            auto S_ijk_ilk = tensor_gemm<true, false>(
-                                subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ilk])),
-                                X_tno_[ilk], "S_ijk_ilk");
-                            Tensor<double, 3> T_ilk_disk;
-                            const Tensor<double, 3>& T_ilk =
-                                write_amplitudes_ ? (T_ilk_disk = load_triples_tensor("T", ilk, n_tno_[ilk])) : T_iajbkc_[ilk];
-                            // (a_{ilk}, b_{ilk}, c_{ilk}) -> (a_{ijk}, b_{ijk}, c_{ijk})
-                            auto T_temp1 = matmul_3d_permuted(T_ilk, S_ijk_ilk, n_tno_[ilk], ntno_ijk, i, l, k);
-                            cg::axpy(-F_lmo_(l, j), T_temp1, &R_ijk);
-                        }
-
-                        const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, j, k, naocc));
-                        if (l != i && ljk != -1 && std::fabs(F_lmo_(l, i)) >= F_CUT) {
-                            // S(a_{ijk}, a_{ljk})
-                            auto S_ijk_ljk = tensor_gemm<true, false>(
-                                subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ljk])),
-                                X_tno_[ljk], "S_ijk_ljk");
-                            Tensor<double, 3> T_ljk_disk;
-                            const Tensor<double, 3>& T_ljk =
-                                write_amplitudes_ ? (T_ljk_disk = load_triples_tensor("T", ljk, n_tno_[ljk])) : T_iajbkc_[ljk];
-                            // (a_{ljk}, b_{ljk}, c_{ljk}) -> (a_{ijk}, b_{ijk}, c_{ijk})
-                            auto T_temp1 = matmul_3d_permuted(T_ljk, S_ijk_ljk, n_tno_[ljk], ntno_ijk, l, j, k);
-                            cg::axpy(-F_lmo_(l, i), T_temp1, &R_ijk);
-                        }
+                        R_iajbkc_rms[ijk] = r_rms;
+                    } catch (const std::exception& e) {
+                        omp_err.record("LCCSD(T) iteration failed for triplet " + std::to_string(ijk) +
+                                           " (ntno=" + std::to_string(ntno_ijk) + ")",
+                                       e);
+                    } catch (...) {
+                        omp_err.record_unknown("LCCSD(T) iteration failed for triplet " + std::to_string(ijk));
                     }
-
-                    // => Update T3 Amplitudes (Jiang Eq. 112) via DenominatorFusion ComputeGraph <= //
-                    RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(ntno_ijk)});
-                    const double f_occ_third = f_occ_sum / 3.0;
-                    for (int a_ijk = 0; a_ijk < ntno_ijk; ++a_ijk) {
-                        e_shift(a_ijk) = e_tno_[ijk](a_ijk) - f_occ_third;
-                    }
-                    iter_upd_tpl.run(R_ijk, e_shift, T_ijk);
-
-                    if (write_amplitudes_) {
-                        save_triples_tensor(T_ijk, "T", ijk);
-                    }
-
-                    R_iajbkc_rms[ijk] = tensor_rms(R_ijk);
                 }
             }
         }
+        omp_err.rethrow_if_failed();
 
         // evaluate convergence
         e_prev = e_curr;
@@ -2170,10 +2235,14 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
         if (lambda_requested_) e_t_lambda = compute_t_l_iteration_energy();
         e_curr = lambda_requested_ ? e_t_lambda : e_t;
 
-        double r_curr = *max_element(R_iajbkc_rms.begin(), R_iajbkc_rms.end());
+        const double r_curr =
+            R_iajbkc_rms.empty() ? 0.0 : *std::max_element(R_iajbkc_rms.begin(), R_iajbkc_rms.end());
+        if (!std::isfinite(e_curr) || !std::isfinite(r_curr)) {
+            throw PSIEXCEPTION("Nonfinite energy or residual encountered in LCCSD(T) iterations.");
+        }
 
-        r_converged = fabs(r_curr) < options_.get_double("R_CONVERGENCE");
-        e_converged = fabs(e_curr - e_prev) < options_.get_double("E_CONVERGENCE");
+        r_converged = std::fabs(r_curr) < r_tol;
+        e_converged = std::fabs(e_curr - e_prev) < e_tol;
 
         const double iter_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start).count();
 
@@ -2185,11 +2254,76 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
                             e_curr - e_prev, r_curr, iter_elapsed);
         }
 
-        iteration++;
+        // On tentative convergence, evaluate an unscreened, read-only residual at this fixed
+        // amplitude state across every active triplet so neither T_CUT_ITER screening nor
+        // multi-color Gauss-Seidel ordering can mask a nonzero residual.
+        if (e_converged && r_converged && n_lmo_triplets > 0) {
+            std::vector<double> R_check_rms(n_lmo_triplets, 0.0);
+            OmpFirstError check_err;
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int ijk_rank = 0; ijk_rank < n_lmo_triplets; ++ijk_rank) {
+                if (check_err.has_error()) continue;
+                const int ijk = ijk_cost_tuple[ijk_rank].first;
+                const int ntno_ijk = n_tno_[ijk];
+                try {
+                    Tensor<double, 3> T_disk;
+                    const Tensor<double, 3>& T_ijk =
+                        write_amplitudes_ ? (T_disk = load_triples_tensor("T", ijk, ntno_ijk)) : T_iajbkc_[ijk];
+                    Tensor<double, 3> R_ijk;
+                    eval_triplet_residual(ijk, T_ijk, R_ijk);
+                    const double r_chk = tensor_rms(R_ijk);
+                    if (!std::isfinite(r_chk)) {
+                        check_err.record_message("Nonfinite unscreened residual in LCCSD(T) for triplet " +
+                                                 std::to_string(ijk) + ".");
+                        continue;
+                    }
+                    R_check_rms[ijk] = r_chk;
+                } catch (const std::exception& e) {
+                    check_err.record("LCCSD(T) unscreened check failed for triplet " + std::to_string(ijk), e);
+                } catch (...) {
+                    check_err.record_unknown("LCCSD(T) unscreened check failed for triplet " + std::to_string(ijk));
+                }
+            }
+            check_err.rethrow_if_failed();
 
-        if (iteration > max_iteration + 1) {
+            double max_checked_rms = 0.0;
+            int worst_ijk = 0;
+            int reactivated = 0;
+            for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+                if (R_check_rms[ijk] > max_checked_rms) {
+                    max_checked_rms = R_check_rms[ijk];
+                    worst_ijk = ijk;
+                }
+                if (R_check_rms[ijk] >= r_tol) {
+                    ++reactivated;
+                    force_unscreened[ijk] = true;
+                    const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
+                    for (const int l : neighbors[ijk]) {
+                        const int ijl = domain_index(i_j_k_to_ijk_, triplet_key(i, j, l, naocc));
+                        const int ilk = domain_index(i_j_k_to_ijk_, triplet_key(i, l, k, naocc));
+                        const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, j, k, naocc));
+                        if (l != k && ijl != -1 && std::fabs(F_lmo_(l, k)) >= F_CUT) force_unscreened[ijl] = true;
+                        if (l != j && ilk != -1 && std::fabs(F_lmo_(l, j)) >= F_CUT) force_unscreened[ilk] = true;
+                        if (l != i && ljk != -1 && std::fabs(F_lmo_(l, i)) >= F_CUT) force_unscreened[ljk] = true;
+                    }
+                }
+            }
+            if (reactivated > 0) {
+                r_converged = false;
+                outfile->Printf(
+                    "    Unscreened residual check: active=%d skipped=%d reactivated=%d max_R=%.3e (triplet %d) -> resuming\n",
+                    active_count, skipped_count, reactivated, max_checked_rms, worst_ijk);
+            } else {
+                outfile->Printf(
+                    "    Unscreened residual check passed: active=%d skipped=%d reactivated=0 max_R=%.3e (triplet %d)\n",
+                    active_count, skipped_count, max_checked_rms, worst_ijk);
+            }
+        }
+
+        if (!(e_converged && r_converged) && iteration >= max_iteration) {
             throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
         }
+        iteration++;
     }
 
     timer_off("LCCSD(T) Iterations");
@@ -2289,7 +2423,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     e_lccsd_t_l_ = 0.0;
     E_T_L_ = 0.0;
 
-    psio_->open(PSIF_DLPNO_TRIPLES, PSIO_OPEN_NEW);
+    ScopedPsioFile triples_psio(psio_, PSIF_DLPNO_TRIPLES, PSIO_OPEN_NEW, false);
 
     const double t_cut_tno_pre = options_.get_double("T_CUT_TNO_PRE");
     const double t_cut_tno = options_.get_double("T_CUT_TNO");
@@ -2457,10 +2591,19 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     // before deleting its PSIO file.
     if (full_triples_follow && write_amplitudes_) {
         const int n_lmo_triplets = ijk_to_i_j_k_.size();
+        OmpFirstError hydrate_err;
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-            T_iajbkc_[ijk] = load_triples_tensor("T", ijk, n_tno_[ijk]);
+            if (hydrate_err.has_error()) continue;
+            try {
+                T_iajbkc_[ijk] = load_triples_tensor("T", ijk, n_tno_[ijk]);
+            } catch (const std::exception& e) {
+                hydrate_err.record("Failed to hydrate T3 amplitude for triplet " + std::to_string(ijk), e);
+            } catch (...) {
+                hydrate_err.record_unknown("Failed to hydrate T3 amplitude for triplet " + std::to_string(ijk));
+            }
         }
+        hydrate_err.rethrow_if_failed();
     }
 
     if (lambda_requested_) {
@@ -2493,7 +2636,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     }
 
     print_results(phase);
-    psio_->close(PSIF_DLPNO_TRIPLES, 0);
+    triples_psio.close(false);
     timer_off("DLPNO-CCSD(T)");
 }
 
@@ -3986,6 +4129,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             std::make_pair(0, 1), std::make_pair(0, 2), std::make_pair(1, 0),
             std::make_pair(2, 0), std::make_pair(1, 2), std::make_pair(2, 1)};
 
+        OmpFirstError omp_err;
+
 #pragma omp parallel
         {
             TripletMainGraph main_tpl;
@@ -3995,6 +4140,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
 
 #pragma omp for schedule(dynamic, 1)
             for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
+                if (omp_err.has_error()) continue;
                 const int ijk = sorted_triplets_[ijk_sorted];
                 const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
                 const std::array<int, 3> ijk_idx = {i, j, k};
@@ -4002,6 +4148,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 const int naux_ijk = static_cast<int>(q_io_[ijk].dim(0));
                 const int nlmo_ijk = static_cast<int>(lmotriplet_to_lmos_[ijk].size());
                 const auto& lmos_ijk = lmotriplet_to_lmos_[ijk];
+                try {
 
                 const int ij = i_j_to_ij_[i][j], jk = i_j_to_ij_[j][k], ik = i_j_to_ij_[i][k];
                 std::vector<int> triplet_ext_domain = merge_lists(merge_lists(lmopair_to_paos_[ij], lmopair_to_paos_[jk]), lmopair_to_paos_[ik]);
@@ -4154,14 +4301,38 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     }
                 }
 
-                // Read disk-backed DF integrals via Einsums TensorIO if disk_ints_ is enabled.
+                // Read disk-backed DF integrals via the persistent per-worker ETN reader pool.
                 Tensor<double, 3>* q_ov_ptr = &q_ov_[ijk];
                 Tensor<double, 3>* q_vv_ptr = &q_vv_[ijk];
                 if (disk_ints_) {
-                    q_ov_disk = Tensor<double, 3>("q_ov_disk", naux_ijk, nlmo_ijk, ntno_ijk);
-                    q_vv_disk = Tensor<double, 3>("q_vv_disk", naux_ijk, ntno_ijk, ntno_ijk);
-                    einsums::tensor_io::read_etn(tno_ints_etn_.path, "qov_" + std::to_string(ijk), &q_ov_disk);
-                    einsums::tensor_io::read_etn(tno_ints_etn_.path, "qvv_" + std::to_string(ijk), &q_vv_disk);
+                    const std::string qov_entry = "qov_" + std::to_string(ijk);
+                    const std::string qvv_entry = "qvv_" + std::to_string(ijk);
+                    if (q_ov_disk.data() == nullptr || q_ov_disk.dim(0) != static_cast<size_t>(naux_ijk) ||
+                        q_ov_disk.dim(1) != static_cast<size_t>(nlmo_ijk) ||
+                        q_ov_disk.dim(2) != static_cast<size_t>(ntno_ijk)) {
+                        q_ov_disk = Tensor<double, 3>("q_ov_disk", naux_ijk, nlmo_ijk, ntno_ijk);
+                    }
+                    if (q_vv_disk.data() == nullptr || q_vv_disk.dim(0) != static_cast<size_t>(naux_ijk) ||
+                        q_vv_disk.dim(1) != static_cast<size_t>(ntno_ijk) ||
+                        q_vv_disk.dim(2) != static_cast<size_t>(ntno_ijk)) {
+                        q_vv_disk = Tensor<double, 3>("q_vv_disk", naux_ijk, ntno_ijk, ntno_ijk);
+                    }
+                    tno_ints_etn_.read(qov_entry, q_ov_disk);
+                    tno_ints_etn_.read(qvv_entry, q_vv_disk);
+                    if (q_ov_disk.dim(0) != static_cast<size_t>(naux_ijk) ||
+                        q_ov_disk.dim(1) != static_cast<size_t>(nlmo_ijk) ||
+                        q_ov_disk.dim(2) != static_cast<size_t>(ntno_ijk)) {
+                        throw PSIEXCEPTION("ETN entry " + qov_entry + " extent mismatch for triplet " +
+                                           std::to_string(ijk) + ": expected (" + std::to_string(naux_ijk) + ", " +
+                                           std::to_string(nlmo_ijk) + ", " + std::to_string(ntno_ijk) + ").");
+                    }
+                    if (q_vv_disk.dim(0) != static_cast<size_t>(naux_ijk) ||
+                        q_vv_disk.dim(1) != static_cast<size_t>(ntno_ijk) ||
+                        q_vv_disk.dim(2) != static_cast<size_t>(ntno_ijk)) {
+                        throw PSIEXCEPTION("ETN entry " + qvv_entry + " extent mismatch for triplet " +
+                                           std::to_string(ijk) + ": expected (" + std::to_string(naux_ijk) + ", " +
+                                           std::to_string(ntno_ijk) + ", " + std::to_string(ntno_ijk) + ").");
+                    }
                     q_ov_ptr = &q_ov_disk;
                     q_vv_ptr = &q_vv_disk;
                 }
@@ -4287,14 +4458,25 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     cg::permute(cg::PermuteFormatString(std::string("abc <- ") + kTriplesPermStrs[p]),
                                 1.0, &R_ijk, 1.0, H_acc_bufs[p - 1]);
                 }
+                } catch (const std::exception& e) {
+                    omp_err.record("DLPNO-CCSDT compute_R_iajbkc failed for triplet " + std::to_string(ijk) +
+                                       " (naux=" + std::to_string(naux_ijk) + ", nlmo=" + std::to_string(nlmo_ijk) +
+                                       ", ntno=" + std::to_string(ntno_ijk) + ")",
+                                   e);
+                } catch (...) {
+                    omp_err.record_unknown("DLPNO-CCSDT compute_R_iajbkc failed for triplet " + std::to_string(ijk));
+                }
             }
         }
+        omp_err.rethrow_if_failed();
         return;
     }
 
     // === Adjoint Lambda3 path ===
+    OmpFirstError adj_err;
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
+        if (adj_err.has_error()) continue;
         int ijk = sorted_triplets_[ijk_sorted];
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
         int ij = i_j_to_ij_[i][j], jk = i_j_to_ij_[j][k], ik = i_j_to_ij_[i][k];
@@ -4302,6 +4484,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
         const int ntno_ijk = n_tno_[ijk];
         const int naux_ijk = static_cast<int>(q_io_[ijk].dim(0));
         const int nlmo_ijk = lmotriplet_to_lmos_[ijk].size();
+        try {
 
         Tensor<double, 3>& R_ijk = R_iajbkc[ijk];
 
@@ -4913,8 +5096,14 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             q_ov_[ijk] = Tensor<double, 3>(q_ov_[ijk].name(), 0, 0, 0);
             q_vv_[ijk] = Tensor<double, 3>(q_vv_[ijk].name(), 0, 0, 0);
         }
+        } catch (const std::exception& e) {
+            adj_err.record("DLPNO-CCSDT adjoint compute_R_iajbkc failed for triplet " + std::to_string(ijk), e);
+        } catch (...) {
+            adj_err.record_unknown("DLPNO-CCSDT adjoint compute_R_iajbkc failed for triplet " + std::to_string(ijk));
+        }
 
     } // end ijk
+    adj_err.rethrow_if_failed();
     rho_dbck_contribution(D_dbck_cont, &R_iajbkc);
 }
 
@@ -5122,14 +5311,14 @@ void DLPNOCCSDT::lccsdt_iterations() {
     }
     diis.finalize();
 
-    while (!(e_converged && r_converged)) {
-        // RMS of residual per LMO orbital, for assessing convergence
-        std::vector<double> R_ia_rms(naocc, 0.0);
-        // RMS of residual per LMO pair, for assessing convergence
-        std::vector<double> R_iajb_rms(n_lmo_pairs, 0.0);
-        // RMS of residual per LMO triplet, for assessing convergence
-        std::vector<double> R_iajbkc_rms(n_lmo_triplets, 0.0);
+    // Adaptive damping history persisted across macroiterations for each orbital/pair/triplet.
+    // Initialized to +inf so iteration 1 takes an undamped step; subsequent updates damp a block
+    // only when its RMS residual increases relative to its previous update.
+    std::vector<double> R_ia_rms(naocc, std::numeric_limits<double>::infinity());
+    std::vector<double> R_iajb_rms(n_lmo_pairs, std::numeric_limits<double>::infinity());
+    std::vector<double> R_iajbkc_rms(n_lmo_triplets, std::numeric_limits<double>::infinity());
 
+    while (!(e_converged && r_converged)) {
         const auto time_start = std::chrono::steady_clock::now();
 
         for (int miter = 0; miter < n_microiterations; ++miter) {
@@ -5171,12 +5360,34 @@ void DLPNOCCSDT::lccsdt_iterations() {
                         R_iajbkc_rms[ijk] = r3_rms;
                         r_curr3 += r3_rms * r3_rms;
 
-                        const double f_occ_third = (F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k)) / 3.0;
+                        const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k);
+                        const double f_occ_third = f_occ_sum / 3.0;
                         RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(n_tno_[ijk])});
+                        double min_e = std::numeric_limits<double>::infinity();
+                        bool finite_e = std::isfinite(f_occ_sum);
                         for (int a_ijk = 0; a_ijk < n_tno_[ijk]; ++a_ijk) {
-                            e_shift(a_ijk) = (e_tno_[ijk](a_ijk) - f_occ_third) * inv_scale;
+                            const double ea = e_tno_[ijk](a_ijk) - f_occ_third;
+                            finite_e = finite_e && std::isfinite(ea);
+                            min_e = std::min(min_e, ea);
+                            e_shift(a_ijk) = ea * inv_scale;
                         }
-                        upd_tpl.run(R_iajbkc[ijk], e_shift, T_iajbkc_[ijk]);
+                        if (finite_e && 3.0 * min_e > 1.0e-12) {
+                            upd_tpl.run(R_iajbkc[ijk], e_shift, T_iajbkc_[ijk]);
+                        } else {
+                            for (int a_ijk = 0; a_ijk < n_tno_[ijk]; ++a_ijk) {
+                                const double ea = e_tno_[ijk](a_ijk) - f_occ_sum;
+                                for (int b_ijk = 0; b_ijk < n_tno_[ijk]; ++b_ijk) {
+                                    const double eab = ea + e_tno_[ijk](b_ijk);
+                                    for (int c_ijk = 0; c_ijk < n_tno_[ijk]; ++c_ijk) {
+                                        const double denom = eab + e_tno_[ijk](c_ijk);
+                                        if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
+                                            T_iajbkc_[ijk](a_ijk, b_ijk, c_ijk) -=
+                                                (1.0 - alpha) * R_iajbkc[ijk](a_ijk, b_ijk, c_ijk) / denom;
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         U_iajbkc_[ijk] = triples_spin_summation(T_iajbkc_[ijk]);
                     }
                 }
@@ -5203,8 +5414,10 @@ void DLPNOCCSDT::lccsdt_iterations() {
 
                 for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
                     for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
-                        T_iajb_[ij](a_ij, b_ij) -= (1.0 - alpha) * R_iajb[ij](a_ij, b_ij) /
-                                        (e_pno_[ij](a_ij) + e_pno_[ij](b_ij) - F_lmo_(i, i) - F_lmo_(j, j));
+                        const double denom = e_pno_[ij](a_ij) + e_pno_[ij](b_ij) - F_lmo_(i, i) - F_lmo_(j, j);
+                        if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
+                            T_iajb_[ij](a_ij, b_ij) -= (1.0 - alpha) * R_iajb[ij](a_ij, b_ij) / denom;
+                        }
                     }
                 }
                 cg::permute("ab <- ab", 0.0, &Tt_iajb_[ij],  2.0, T_iajb_[ij]);
@@ -5213,7 +5426,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
                 R_iajb_rms[ij] = r2_rms;
                 r_curr2 += R_iajb_rms[ij] * R_iajb_rms[ij];
             }
-            r_curr2 = std::sqrt(r_curr2 / n_lmo_pairs);
+            r_curr2 = n_lmo_pairs > 0 ? std::sqrt(r_curr2 / n_lmo_pairs) : 0.0;
             timer_off("DLPNO-CCSDT : R_iajb");
 
             // Singles residual: canonical Eq. (32), DLPNO Eq. (80).
@@ -5229,12 +5442,15 @@ void DLPNOCCSDT::lccsdt_iterations() {
                 double alpha = (fabs(r1_rms) > fabs(R_ia_rms[i])) ? damping_ratio_ : 0.0;
 
                 for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
-                    T_ia_[i](a_ii) -= (1.0 - alpha) * R_ia[i](a_ii) / (e_pno_[ii](a_ii) - F_lmo_(i, i));
+                    const double denom = e_pno_[ii](a_ii) - F_lmo_(i, i);
+                    if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
+                        T_ia_[i](a_ii) -= (1.0 - alpha) * R_ia[i](a_ii) / denom;
+                    }
                 }
                 R_ia_rms[i] = r1_rms;
                 r_curr1 += R_ia_rms[i] * R_ia_rms[i];
             }
-            r_curr1 = std::sqrt(r_curr1 / naocc);
+            r_curr1 = naocc > 0 ? std::sqrt(r_curr1 / naocc) : 0.0;
             timer_off("DLPNO-CCSDT : R_ia");
         } // end miter
 

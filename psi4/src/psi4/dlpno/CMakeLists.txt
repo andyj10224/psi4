@@ -2,6 +2,56 @@ if(NOT TARGET Einsums::Einsums)
     message(FATAL_ERROR "Psi4 DLPNO module requires Einsums 2.0 (ENABLE_Einsums=ON).")
 endif()
 
+include(CMakePushCheckState)
+include(CheckCXXSourceCompiles)
+
+cmake_push_check_state(RESET)
+set(CMAKE_REQUIRED_LIBRARIES Einsums::Einsums)
+check_cxx_source_compiles("
+#include <Einsums/ComputeGraph.hpp>
+#include <Einsums/Profile/Profile.hpp>
+#include <Einsums/TensorIO.hpp>
+#include <memory>
+
+int main() {
+    namespace cg = einsums::compute_graph;
+    einsums::Tensor<double, 2> A(\"A\", 2, 2);
+    einsums::Tensor<double, 2> B(\"B\", 2, 2);
+    (void)cg::potrf(&A);
+    (void)cg::trtrs(A, &B, true, einsums::linear_algebra::Transpose::N, false);
+    cg::Graph g(\"probe\");
+    {
+        cg::CaptureGuard const guard(g);
+        cg::einsum(\"ij <- ik ; kj\", 0.0, &B, 1.0, A, A);
+    }
+    g.annotate_dims(A, {\"n\", \"n\"});
+    g.annotate_dims(B, {\"n\", \"n\"});
+    g.bind(\"A\", A, \"B\", B);
+    auto acc = std::make_shared<cg::DiisAccelerator<double>>(4);
+    einsums::RuntimeTensorView<double> va(A), vb(B);
+    cg::diis_add_pair(acc.get(), &va, &vb);
+    cg::Graph dg(\"diis_probe\");
+    {
+        cg::CaptureGuard const guard(dg);
+        cg::diis_step(acc);
+    }
+    (void)sizeof(einsums::tensor_io::TensorFile);
+#if defined(EINSUMS_HAVE_PROFILER)
+    waggle_set_enabled(0);
+#endif
+    return 0;
+}
+" PSI4_DLPNO_EINSUMS_API_OK)
+cmake_pop_check_state()
+
+if(NOT PSI4_DLPNO_EINSUMS_API_OK)
+    message(FATAL_ERROR
+        "Installed Einsums::Einsums failed the Psi4 DLPNO API compile/link check "
+        "(requires cg::potrf, cg::trtrs, symbolic Graph::bind, cg::DiisAccelerator, "
+        "TensorIO::TensorFile, and <Einsums/Profile/Profile.hpp>). "
+        "Update Einsums to commit 72f5973ad532755a56bef6cc1fb2c962a4cffee4 or newer.")
+endif()
+
 list(APPEND sources
   dlpno.cc
   orbitals.cc

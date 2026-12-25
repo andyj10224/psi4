@@ -919,9 +919,9 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
                         ro_ssb_tpl.graph.bind_add("T_l_ab", T_l_ab);
                         ro_ssb_tpl.graph.bind_add("T_qm_sk", T_qm_sk);
                         ro_ssb_tpl.graph.bind_add("T_pm_sk", T_pm_sk);
-                        ro_ssb_tpl.graph.bind_add("s_p", const_cast<Tensor<double, 1>&>(singles[p]));
-                        ro_ssb_tpl.graph.bind_add("s_q", const_cast<Tensor<double, 1>&>(singles[q]));
-                        ro_ssb_tpl.graph.bind_add("s_r", const_cast<Tensor<double, 1>&>(singles[r]));
+                        ro_ssb_tpl.graph.bind_add("s_p", singles[p]);
+                        ro_ssb_tpl.graph.bind_add("s_q", singles[q]);
+                        ro_ssb_tpl.graph.bind_add("s_r", singles[r]);
                         ro_ssb_tpl.graph.bind_add("f_p", F_ov[p]);
                         ro_ssb_tpl.graph.bind_add("f_q", F_ov[q]);
                         ro_ssb_tpl.graph.bind_add("K_ovov_qr", K_ovov[q][r]);
@@ -1295,142 +1295,246 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
     }
     for (int s = 0; s < 2; ++s) prime_tensor_liveness_tokens(F_tno_spin_[s]);
 
+    // Reusable per-thread symbolic ComputeGraph for RO-LCCSD(T) spin-dependent virtual Fock action:
+    //   R_ijk += F_ad * T + F_bd * T + F_cd * T, keyed by TripleSpinCase so same-spin axes share 1 Fock slot.
+    struct RoTripletFockActionGraph {
+        cg::Graph graph{"ro_t_fock_tpl"};
+        bool mixed = false;
+        Tensor<double, 2> Fa{"Fa", 1, 1};
+        Tensor<double, 2> Fb{"Fb", 1, 1};
+        Tensor<double, 3> T_in{"T_in", 1, 1, 1};
+        Tensor<double, 3> R_io{"R_io", 1, 1, 1};
+
+        explicit RoTripletFockActionGraph(TripleSpinCase spin) {
+            const auto sp = get_spin_triple(spin);
+            mixed = !(sp[0] == sp[1] && sp[1] == sp[2]);
+            const Tensor<double, 2>& F0 = (!mixed || sp[0] == SpinCase::Alpha) ? Fa : Fb;
+            const Tensor<double, 2>& F1 = (!mixed || sp[1] == SpinCase::Alpha) ? Fa : Fb;
+            const Tensor<double, 2>& F2 = (!mixed || sp[2] == SpinCase::Alpha) ? Fa : Fb;
+            {
+                cg::CaptureGuard const guard(graph);
+                cg::einsum("abc <- ad ; dbc", 1.0, &R_io, 1.0, F0, T_in);
+                cg::einsum("abc <- bd ; adc", 1.0, &R_io, 1.0, F1, T_in);
+                cg::einsum("abc <- cd ; abd", 1.0, &R_io, 1.0, F2, T_in);
+            }
+            graph.annotate_dims(Fa, {"ntno", "ntno"});
+            if (mixed) graph.annotate_dims(Fb, {"ntno", "ntno"});
+            graph.annotate_dims(T_in, {"ntno", "ntno", "ntno"});
+            graph.annotate_dims(R_io, {"ntno", "ntno", "ntno"});
+            graph.apply<cg::passes::PermuteFusion>();
+            graph.apply<cg::passes::Materialization>();
+            graph.apply<cg::passes::FreeInsertion>();
+        }
+    };
+
+    // Shared residual evaluation for RO-LCCSD(T), reused by both the colored sweep and the
+    // unscreened fixed-state residual check on tentative convergence.
+    auto eval_ro_triplet_residual = [&](int ijk, TripleSpinCase spin, const Tensor<double, 3>& T_ijk,
+                                        Tensor<double, 3>& R_ijk,
+                                        std::array<std::unique_ptr<RoTripletFockActionGraph>, 4>& fock_tpls) {
+        const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
+        const std::array<int, 3> occ = {i, j, k};
+        const int ntno = n_tno_ro_[ijk];
+        const int ts = static_cast<int>(spin);
+        const auto spins = get_spin_triple(spin);
+
+        Tensor<double, 3> W_disk;
+        const std::string label = std::string(triple_spin_label(spin)) + " " + std::to_string(ijk);
+        const Tensor<double, 3>& W_ijk =
+            write_intermediates_ro_ ? (W_disk = load_ro_triples_tensor("RO W " + label, ntno))
+                                    : W_iajbkc_spin_[ts][ijk];
+
+        R_ijk = Tensor<double, 3>(W_ijk);
+        R_ijk.set_name("RO triples residual");
+
+        // R_ijk^{abc} = W_ijk^{abc} - (F_ii + F_jj + F_kk) t_ijk^{abc}
+        //             + sum_d (F_ad t_ijk^{dbc} + F_bd t_ijk^{adc} + F_cd t_ijk^{abd})
+        // Full spin-dependent virtual Fock action in the common RO TNO basis, without spin averaging.
+        // Its diagonal gives the T0 denominator;
+        // retaining the off-diagonal part makes the iterative result invariant to the common spatial basis.
+        const double F_ii_jj_kk = (*F_lmo_spin[static_cast<int>(spins[0])])(i, i) +
+                                  (*F_lmo_spin[static_cast<int>(spins[1])])(j, j) +
+                                  (*F_lmo_spin[static_cast<int>(spins[2])])(k, k);
+        if (!fock_tpls[ts]) {
+            fock_tpls[ts] = std::make_unique<RoTripletFockActionGraph>(spin);
+        }
+        auto& ftpl = *fock_tpls[ts];
+        ftpl.graph.clear_bindings();
+        ftpl.graph.bind_begin();
+        if (ftpl.mixed) {
+            ftpl.graph.bind_add("Fa", F_tno_spin_[0][ijk]);
+            ftpl.graph.bind_add("Fb", F_tno_spin_[1][ijk]);
+        } else {
+            ftpl.graph.bind_add("Fa", F_tno_spin_[static_cast<int>(spins[0])][ijk]);
+        }
+        ftpl.graph.bind_add("T_in", T_ijk);
+        ftpl.graph.bind_add("R_io", R_ijk);
+        ftpl.graph.bind_commit();
+        ftpl.graph.execute();
+        cg::axpy(-F_ii_jj_kk, T_ijk, &R_ijk);
+
+        // R_ijk^{abc} -= sum_{l != i} F_li t_ljk^{abc} + sum_{l != j} F_lj t_ilk^{abc}
+        //              + sum_{l != k} F_lk t_ijl^{abc}
+        // S_{ijk,lmn} transforms each neighboring amplitude into the TNOs of ijk.
+        const bool is_mixed = (spin == TripleSpinCase::AAB || spin == TripleSpinCase::BBA);
+        for (int axis = 0; axis < 3; ++axis) {
+            const int s = static_cast<int>(spins[axis]);
+            const int noccupied = spins[axis] == SpinCase::Alpha ? naocc : nbocc;
+            for (int l = 0; l < noccupied; ++l) {
+                if (l == occ[axis]) continue;
+                const double F_lp = (*F_lmo_spin[s])(l, occ[axis]);
+                if (std::fabs(F_lp) < F_cut) continue;
+
+                auto occ_l = occ;
+                occ_l[axis] = l;
+                const size_t key = triplet_key(occ_l[0], occ_l[1], occ_l[2], naocc);
+                const int lmn = domain_index(i_j_k_to_ijk_spin_[ts], key);
+                if (lmn == -1) continue;
+
+                Tensor<double, 3> T_lmn_disk;
+                const Tensor<double, 3>& T_lmn =
+                    write_amplitudes_ro_
+                        ? (T_lmn_disk = load_ro_triples_tensor(ro_t_amplitude_name(spin, lmn), n_tno_ro_[lmn]))
+                        : T_iajbkc_spin_[ts][lmn];
+                auto S_ijk_lmn = tensor_overlap(
+                    X_tno_ro_[ijk],
+                    subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_ro_[ijk], lmotriplet_to_paos_ro_[lmn]),
+                    X_tno_ro_[lmn], "S_ijk_lmn");
+                auto T_lmn_ijk = is_mixed
+                                     ? matmul_3d_permuted(T_lmn, S_ijk_lmn, n_tno_ro_[lmn], ntno,
+                                                          occ_l[0] > occ_l[1] ? 1 : 0,
+                                                          occ_l[0] > occ_l[1] ? 0 : 1, 2)
+                                     : matmul_3d_permuted(T_lmn, S_ijk_lmn, n_tno_ro_[lmn], ntno,
+                                                          occ_l[0], occ_l[1], occ_l[2]);
+                cg::axpy(-F_lp, T_lmn_ijk, &R_ijk);
+            }
+        }
+        triples_spin_enforcer(R_ijk, spin, i, j, k);
+    };
+
+    const double e_tol = options_.get_double("E_CONVERGENCE");
+    const double r_tol = options_.get_double("R_CONVERGENCE");
+    std::array<std::vector<bool>, 4> force_unscreened;
+    for (auto& flags : force_unscreened) flags.assign(ntriplets, false);
+
     while (!(energy_converged && residual_converged)) {
         const auto iteration_start = std::chrono::steady_clock::now();
         std::array<std::vector<double>, 4> R_ijk_rms;
         for (auto& residuals : R_ijk_rms) residuals.assign(ntriplets, 0.0);
+        int active_count = 0;
+        int skipped_count = 0;
+        OmpFirstError omp_err;
 
-#pragma omp parallel
+#pragma omp parallel reduction(+ : active_count, skipped_count)
         {
+            std::array<std::unique_ptr<RoTripletFockActionGraph>, 4> fock_tpls;
             DlpnoRoTripletUpdateGraph upd_tpl;
             for (const auto& triplets : triplets_by_color) {
                 // The implicit barrier makes the updated amplitudes available to the next color.
 #pragma omp for schedule(dynamic, 1)
                 for (int rank = 0; rank < static_cast<int>(triplets.size()); ++rank) {
+                    if (omp_err.has_error()) continue;
                     const int ijk = triplets[rank];
                     const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
-                    const std::array<int, 3> occ = {i, j, k};
                     const int ntno = n_tno_ro_[ijk];
 
                     for (const TripleSpinCase spin : kTripleSpins) {
+                        if (omp_err.has_error()) break;
                         const int ts = static_cast<int>(spin);
                         if (!active_ijk_spin_[ts][ijk]) continue;
-                        if (iteration > 1 && std::fabs(e_ijk_spin_[ts][ijk] - e_ijk_spin_old[ts][ijk]) <
-                                                 std::fabs(e_ijk_spin_old[ts][ijk] * t_cut_iter))
+                        if (iteration > 1 && !force_unscreened[ts][ijk] &&
+                            std::fabs(e_ijk_spin_[ts][ijk] - e_ijk_spin_old[ts][ijk]) <
+                                std::fabs(e_ijk_spin_old[ts][ijk] * t_cut_iter)) {
+                            ++skipped_count;
                             continue;
+                        }
+                        ++active_count;
+                        force_unscreened[ts][ijk] = false;
 
-                        Tensor<double, 3> W_disk, T_disk;
-                        const std::string label = std::string(triple_spin_label(spin)) + " " + std::to_string(ijk);
-                        const Tensor<double, 3>& W_ijk =
-                            write_intermediates_ro_ ? (W_disk = load_ro_triples_tensor("RO W " + label, ntno))
-                                                    : W_iajbkc_spin_[ts][ijk];
-                        Tensor<double, 3>& T_ijk =
-                            write_amplitudes_ro_
-                                ? (T_disk = load_ro_triples_tensor(ro_t_amplitude_name(spin, ijk), ntno))
-                                : T_iajbkc_spin_[ts][ijk];
+                        try {
+                            Tensor<double, 3> T_disk;
+                            Tensor<double, 3>& T_ijk =
+                                write_amplitudes_ro_
+                                    ? (T_disk = load_ro_triples_tensor(ro_t_amplitude_name(spin, ijk), ntno))
+                                    : T_iajbkc_spin_[ts][ijk];
 
-                        Tensor<double, 3> R_ijk(W_ijk);
-                        R_ijk.set_name("RO triples residual");
-                        const auto spins = get_spin_triple(spin);
+                            Tensor<double, 3> R_ijk;
+                            eval_ro_triplet_residual(ijk, spin, T_ijk, R_ijk, fock_tpls);
 
-                        // R_ijk^{abc} = W_ijk^{abc} - (F_ii + F_jj + F_kk) t_ijk^{abc}
-                        //             + sum_d (F_ad t_ijk^{dbc} + F_bd t_ijk^{adc} + F_cd t_ijk^{abd})
-                        // Full spin-dependent virtual Fock action in the common RO TNO basis, without spin averaging.
-                        // Its diagonal gives the T0 denominator;
-                        // retaining the off-diagonal part makes the iterative result invariant to the common spatial basis.
-                        const auto& F_ad = F_tno_spin_[static_cast<int>(spins[0])][ijk];
-                        const auto& F_bd = F_tno_spin_[static_cast<int>(spins[1])][ijk];
-                        const auto& F_cd = F_tno_spin_[static_cast<int>(spins[2])][ijk];
-                        const double F_ii_jj_kk = (*F_lmo_spin[static_cast<int>(spins[0])])(i, i) +
-                                                  (*F_lmo_spin[static_cast<int>(spins[1])])(j, j) +
-                                                  (*F_lmo_spin[static_cast<int>(spins[2])])(k, k);
-                        cg::axpy(-F_ii_jj_kk, T_ijk, &R_ijk);
-                        cg::einsum("abc <- ad ; dbc", 1.0, &R_ijk, 1.0, F_ad, T_ijk);
-                        cg::einsum("abc <- bd ; adc", 1.0, &R_ijk, 1.0, F_bd, T_ijk);
-                        cg::einsum("abc <- cd ; abd", 1.0, &R_ijk, 1.0, F_cd, T_ijk);
+                            const auto spins = get_spin_triple(spin);
+                            const auto& F_ad = F_tno_spin_[static_cast<int>(spins[0])][ijk];
+                            const auto& F_bd = F_tno_spin_[static_cast<int>(spins[1])][ijk];
+                            const auto& F_cd = F_tno_spin_[static_cast<int>(spins[2])][ijk];
+                            const double F_ii_jj_kk = (*F_lmo_spin[static_cast<int>(spins[0])])(i, i) +
+                                                      (*F_lmo_spin[static_cast<int>(spins[1])])(j, j) +
+                                                      (*F_lmo_spin[static_cast<int>(spins[2])])(k, k);
 
-                        // R_ijk^{abc} -= sum_{l != i} F_li t_ljk^{abc} + sum_{l != j} F_lj t_ilk^{abc}
-                        //              + sum_{l != k} F_lk t_ijl^{abc}
-                        // S_{ijk,lmn} transforms each neighboring amplitude into the TNOs of ijk.
-                        const bool is_mixed = (spin == TripleSpinCase::AAB || spin == TripleSpinCase::BBA);
-                        for (int axis = 0; axis < 3; ++axis) {
-                            const int s = static_cast<int>(spins[axis]);
-                            const int noccupied = spins[axis] == SpinCase::Alpha ? naocc : nbocc;
-                            for (int l = 0; l < noccupied; ++l) {
-                                if (l == occ[axis]) continue;
-                                const double F_lp = (*F_lmo_spin[s])(l, occ[axis]);
-                                if (std::fabs(F_lp) < F_cut) continue;
-
-                                auto occ_l = occ;
-                                occ_l[axis] = l;
-                                const size_t key = triplet_key(occ_l[0], occ_l[1], occ_l[2], naocc);
-                                const int lmn = domain_index(i_j_k_to_ijk_spin_[ts], key);
-                                if (lmn == -1) continue;
-
-                                Tensor<double, 3> T_lmn_disk;
-                                const Tensor<double, 3>& T_lmn =
-                                    write_amplitudes_ro_
-                                        ? (T_lmn_disk = load_ro_triples_tensor(ro_t_amplitude_name(spin, lmn), n_tno_ro_[lmn]))
-                                        : T_iajbkc_spin_[ts][lmn];
-                                auto S_ijk_lmn = tensor_overlap(
-                                    X_tno_ro_[ijk],
-                                    subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_ro_[ijk], lmotriplet_to_paos_ro_[lmn]),
-                                    X_tno_ro_[lmn], "S_ijk_lmn");
-                                auto T_lmn_ijk = is_mixed
-                                                     ? matmul_3d_permuted(T_lmn, S_ijk_lmn, n_tno_ro_[lmn], ntno,
-                                                                          occ_l[0] > occ_l[1] ? 1 : 0,
-                                                                          occ_l[0] > occ_l[1] ? 0 : 1, 2)
-                                                     : matmul_3d_permuted(T_lmn, S_ijk_lmn, n_tno_ro_[lmn], ntno,
-                                                                          occ_l[0], occ_l[1], occ_l[2]);
-                                cg::axpy(-F_lp, T_lmn_ijk, &R_ijk);
+                            const int a_end = (spins[0] == SpinCase::Alpha) ? ntno - nsomo : ntno;
+                            const int b_end = (spins[1] == SpinCase::Alpha) ? ntno - nsomo : ntno;
+                            const int c_end = (spins[2] == SpinCase::Alpha) ? ntno - nsomo : ntno;
+                            const size_t nabc = static_cast<size_t>(a_end) * b_end * c_end;
+                            const double R_ijk_squared = cg::dot(R_ijk, R_ijk);
+                            if (!std::isfinite(R_ijk_squared)) {
+                                omp_err.record_message("Nonfinite residual in RO-LCCSD(T) for spin " +
+                                                       std::string(triple_spin_label(spin)) + " triplet " +
+                                                       std::to_string(ijk) + ".");
+                                break;
                             }
-                        }
 
-                        triples_spin_enforcer(R_ijk, spin, i, j, k);
-                        const int a_end = (spins[0] == SpinCase::Alpha) ? ntno - nsomo : ntno;
-                        const int b_end = (spins[1] == SpinCase::Alpha) ? ntno - nsomo : ntno;
-                        const int c_end = (spins[2] == SpinCase::Alpha) ? ntno - nsomo : ntno;
-                        const size_t nabc = static_cast<size_t>(a_end) * b_end * c_end;
-                        const double R_ijk_squared = cg::dot(R_ijk, R_ijk);
-                        const double f_occ_third = F_ii_jj_kk / 3.0;
-                        RuntimeTensor<double> ea("e0", {static_cast<size_t>(ntno)});
-                        RuntimeTensor<double> eb("e1", {static_cast<size_t>(ntno)});
-                        RuntimeTensor<double> ec("e2", {static_cast<size_t>(ntno)});
-                        double min_a = std::numeric_limits<double>::infinity();
-                        double min_b = std::numeric_limits<double>::infinity();
-                        double min_c = std::numeric_limits<double>::infinity();
-                        for (int a = 0; a < ntno; ++a) {
-                            ea(a) = (a < a_end) ? (F_ad(a, a) - f_occ_third) : 1.0;
-                            eb(a) = (a < b_end) ? (F_bd(a, a) - f_occ_third) : 1.0;
-                            ec(a) = (a < c_end) ? (F_cd(a, a) - f_occ_third) : 1.0;
-                            min_a = std::min(min_a, ea(a));
-                            min_b = std::min(min_b, eb(a));
-                            min_c = std::min(min_c, ec(a));
-                        }
-                        if (min_a + min_b + min_c > 1.0e-12) {
-                            upd_tpl.run(R_ijk, ea, eb, ec, T_ijk);
-                        } else {
-                            for (int a = 0; a < a_end; ++a) {
-                                const double fa = F_ad(a, a) - F_ii_jj_kk;
-                                for (int b = 0; b < b_end; ++b) {
-                                    const double fab = fa + F_bd(b, b);
-                                    for (int c = 0; c < c_end; ++c) {
-                                        const double D_abc_ijk = fab + F_cd(c, c);
-                                        if (std::fabs(D_abc_ijk) > 1.0e-14) T_ijk(a, b, c) -= R_ijk(a, b, c) / D_abc_ijk;
+                            const double f_occ_third = F_ii_jj_kk / 3.0;
+                            RuntimeTensor<double> ea("e0", {static_cast<size_t>(ntno)});
+                            RuntimeTensor<double> eb("e1", {static_cast<size_t>(ntno)});
+                            RuntimeTensor<double> ec("e2", {static_cast<size_t>(ntno)});
+                            double min_a = std::numeric_limits<double>::infinity();
+                            double min_b = std::numeric_limits<double>::infinity();
+                            double min_c = std::numeric_limits<double>::infinity();
+                            bool finite_e = std::isfinite(F_ii_jj_kk);
+                            for (int a = 0; a < ntno; ++a) {
+                                ea(a) = (a < a_end) ? (F_ad(a, a) - f_occ_third) : 1.0;
+                                eb(a) = (a < b_end) ? (F_bd(a, a) - f_occ_third) : 1.0;
+                                ec(a) = (a < c_end) ? (F_cd(a, a) - f_occ_third) : 1.0;
+                                finite_e = finite_e && std::isfinite(ea(a)) && std::isfinite(eb(a)) && std::isfinite(ec(a));
+                                min_a = std::min(min_a, ea(a));
+                                min_b = std::min(min_b, eb(a));
+                                min_c = std::min(min_c, ec(a));
+                            }
+                            if (finite_e && min_a + min_b + min_c > 1.0e-12) {
+                                upd_tpl.run(R_ijk, ea, eb, ec, T_ijk);
+                            } else {
+                                for (int a = 0; a < a_end; ++a) {
+                                    const double fa = F_ad(a, a) - F_ii_jj_kk;
+                                    for (int b = 0; b < b_end; ++b) {
+                                        const double fab = fa + F_bd(b, b);
+                                        for (int c = 0; c < c_end; ++c) {
+                                            const double D_abc_ijk = fab + F_cd(c, c);
+                                            if (std::isfinite(D_abc_ijk) && std::fabs(D_abc_ijk) > 1.0e-14) {
+                                                T_ijk(a, b, c) -= R_ijk(a, b, c) / D_abc_ijk;
+                                            }
+                                        }
                                     }
                                 }
                             }
-                        }
-                        triples_spin_enforcer(T_ijk, spin, i, j, k);
-                        R_ijk_rms[ts][ijk] = nabc == 0 ? 0.0 : std::sqrt(R_ijk_squared / nabc);
+                            triples_spin_enforcer(T_ijk, spin, i, j, k);
+                            R_ijk_rms[ts][ijk] = nabc == 0 ? 0.0 : std::sqrt(R_ijk_squared / nabc);
 
-                        if (write_amplitudes_ro_) {
-                            save_ro_triples_tensor(T_ijk, ro_t_amplitude_name(spin, ijk));
+                            if (write_amplitudes_ro_) {
+                                save_ro_triples_tensor(T_ijk, ro_t_amplitude_name(spin, ijk));
+                            }
+                        } catch (const std::exception& e) {
+                            omp_err.record("RO-LCCSD(T) iteration failed for spin " +
+                                               std::string(triple_spin_label(spin)) + " triplet " +
+                                               std::to_string(ijk) + " (ntno=" + std::to_string(ntno) + ")",
+                                           e);
+                        } catch (...) {
+                            omp_err.record_unknown("RO-LCCSD(T) iteration failed for spin " +
+                                                   std::string(triple_spin_label(spin)) + " triplet " +
+                                                   std::to_string(ijk));
                         }
                     }
                 }
             }
         }
+        omp_err.rethrow_if_failed();
 
         const double E_T_old = E_T;
         e_ijk_spin_old = e_ijk_spin_;
@@ -1441,14 +1545,117 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
         double max_residual = 0.0;
         for (const auto& residuals : R_ijk_rms)
             for (const double value : residuals) max_residual = std::max(max_residual, value);
+        if (!std::isfinite(E_T) || !std::isfinite(new_lambda) || !std::isfinite(max_residual)) {
+            throw PSIEXCEPTION("Nonfinite energy or residual encountered in RO-LCCSD(T) iterations.");
+        }
 
-        energy_converged = std::fabs(E_T - E_T_old) < options_.get_double("E_CONVERGENCE");
-        energy_converged &= std::fabs(new_lambda - old_lambda) < options_.get_double("E_CONVERGENCE");
-        residual_converged = max_residual < options_.get_double("R_CONVERGENCE");
+        energy_converged = std::fabs(E_T - E_T_old) < e_tol;
+        energy_converged &= std::fabs(new_lambda - old_lambda) < e_tol;
+        residual_converged = max_residual < r_tol;
         const double iter_elapsed =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - iteration_start).count();
         outfile->Printf("  @RO-LCCSD(T) iter %3d: %16.12f %10.3e %10.3e %8.2f\n", iteration, E_T,
                         E_T - E_T_old, max_residual, iter_elapsed);
+
+        // On tentative convergence, evaluate an unscreened, read-only residual at this fixed
+        // amplitude state across all active spin triplets.
+        if (energy_converged && residual_converged && ntriplets > 0) {
+            std::array<std::vector<double>, 4> R_check_rms;
+            for (auto& residuals : R_check_rms) residuals.assign(ntriplets, 0.0);
+            OmpFirstError check_err;
+#pragma omp parallel
+            {
+                std::array<std::unique_ptr<RoTripletFockActionGraph>, 4> fock_tpls;
+#pragma omp for schedule(dynamic, 1)
+                for (int ijk = 0; ijk < ntriplets; ++ijk) {
+                    if (check_err.has_error()) continue;
+                    const int ntno = n_tno_ro_[ijk];
+                    for (const TripleSpinCase spin : kTripleSpins) {
+                        if (check_err.has_error()) break;
+                        const int ts = static_cast<int>(spin);
+                        if (!active_ijk_spin_[ts][ijk]) continue;
+                        try {
+                            Tensor<double, 3> T_disk;
+                            const Tensor<double, 3>& T_ijk =
+                                write_amplitudes_ro_
+                                    ? (T_disk = load_ro_triples_tensor(ro_t_amplitude_name(spin, ijk), ntno))
+                                    : T_iajbkc_spin_[ts][ijk];
+                            Tensor<double, 3> R_ijk;
+                            eval_ro_triplet_residual(ijk, spin, T_ijk, R_ijk, fock_tpls);
+                            const auto spins = get_spin_triple(spin);
+                            const int a_end = (spins[0] == SpinCase::Alpha) ? ntno - nsomo : ntno;
+                            const int b_end = (spins[1] == SpinCase::Alpha) ? ntno - nsomo : ntno;
+                            const int c_end = (spins[2] == SpinCase::Alpha) ? ntno - nsomo : ntno;
+                            const size_t nabc = static_cast<size_t>(a_end) * b_end * c_end;
+                            const double r_sq = cg::dot(R_ijk, R_ijk);
+                            if (!std::isfinite(r_sq)) {
+                                check_err.record_message("Nonfinite unscreened residual in RO-LCCSD(T) for spin " +
+                                                         std::string(triple_spin_label(spin)) + " triplet " +
+                                                         std::to_string(ijk) + ".");
+                                break;
+                            }
+                            R_check_rms[ts][ijk] = nabc == 0 ? 0.0 : std::sqrt(r_sq / nabc);
+                        } catch (const std::exception& e) {
+                            check_err.record("RO-LCCSD(T) unscreened check failed for spin " +
+                                                 std::string(triple_spin_label(spin)) + " triplet " +
+                                                 std::to_string(ijk),
+                                             e);
+                        } catch (...) {
+                            check_err.record_unknown("RO-LCCSD(T) unscreened check failed for triplet " +
+                                                     std::to_string(ijk));
+                        }
+                    }
+                }
+            }
+            check_err.rethrow_if_failed();
+
+            double max_checked_rms = 0.0;
+            int worst_ijk = 0;
+            TripleSpinCase worst_spin = TripleSpinCase::AAA;
+            int reactivated = 0;
+            for (const TripleSpinCase spin : kTripleSpins) {
+                const int ts = static_cast<int>(spin);
+                const auto spins = get_spin_triple(spin);
+                for (int ijk = 0; ijk < ntriplets; ++ijk) {
+                    if (!active_ijk_spin_[ts][ijk]) continue;
+                    if (R_check_rms[ts][ijk] > max_checked_rms) {
+                        max_checked_rms = R_check_rms[ts][ijk];
+                        worst_ijk = ijk;
+                        worst_spin = spin;
+                    }
+                    if (R_check_rms[ts][ijk] >= r_tol) {
+                        ++reactivated;
+                        force_unscreened[ts][ijk] = true;
+                        const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
+                        const std::array<int, 3> occ = {i, j, k};
+                        for (int axis = 0; axis < 3; ++axis) {
+                            const int s = static_cast<int>(spins[axis]);
+                            const int noccupied = spins[axis] == SpinCase::Alpha ? naocc : nbocc;
+                            for (int l = 0; l < noccupied; ++l) {
+                                if (l == occ[axis]) continue;
+                                if (std::fabs((*F_lmo_spin[s])(l, occ[axis])) < F_cut) continue;
+                                auto occ_l = occ;
+                                occ_l[axis] = l;
+                                const int lmn = domain_index(i_j_k_to_ijk_spin_[ts],
+                                                             triplet_key(occ_l[0], occ_l[1], occ_l[2], naocc));
+                                if (lmn != -1) force_unscreened[ts][lmn] = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if (reactivated > 0) {
+                residual_converged = false;
+                outfile->Printf(
+                    "    Unscreened residual check: active=%d skipped=%d reactivated=%d max_R=%.3e (%s triplet %d) -> resuming\n",
+                    active_count, skipped_count, reactivated, max_checked_rms, triple_spin_label(worst_spin),
+                    worst_ijk);
+            } else {
+                outfile->Printf(
+                    "    Unscreened residual check passed: active=%d skipped=%d reactivated=0 max_R=%.3e (%s triplet %d)\n",
+                    active_count, skipped_count, max_checked_rms, triple_spin_label(worst_spin), worst_ijk);
+            }
+        }
 
         if (!(energy_converged && residual_converged) && iteration >= max_iterations) {
             throw PSIEXCEPTION("Maximum RO-DLPNO-(T) iterations exceeded");
@@ -1539,7 +1746,7 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
         Fkj_ = Tensor<double, 2>();
     }
 
-    psio_->open(PSIF_DLPNO_TRIPLES, PSIO_OPEN_NEW);
+    ScopedPsioFile triples_psio(psio_, PSIF_DLPNO_TRIPLES, PSIO_OPEN_NEW, false);
     ro_print_header();
 
     const double t_cut_tno_pre = options_.get_double("T_CUT_TNO_PRE");
@@ -1715,7 +1922,7 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
         if (correct_tno) outfile->Printf("    TNO truncation error (Lambda):%16.12f\n", de_tno_lambda_);
         outfile->Printf("  @Total RO-DLPNO-%s(T)_L Energy: %16.12f\n", method.c_str(), total);
     }
-    psio_->close(PSIF_DLPNO_TRIPLES, 0);
+    triples_psio.close(false);
     timer_off("RO-DLPNO-CCSD(T)");
     return scalar_variable("CURRENT ENERGY");
 }
@@ -5098,13 +5305,18 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
     }
     diis.finalize();
 
-    std::array<std::vector<double>, 2> R_ia_rms = {std::vector<double>(naocc, 1.0), std::vector<double>(naocc, 1.0)};
-    std::array<std::vector<double>, 3> R_iajb_rms = {std::vector<double>(n_lmo_pairs, 1.0),
-                                                     std::vector<double>(n_lmo_pairs, 1.0),
-                                                     std::vector<double>(n_lmo_pairs, 1.0)};
+    // Adaptive damping history persisted across macroiterations for each spin orbital/pair/triplet.
+    // Initialized to +inf so iteration 1 takes an undamped step; subsequent updates damp a block
+    // only when its RMS residual increases relative to its previous update.
+    constexpr double kInfRms = std::numeric_limits<double>::infinity();
+    std::array<std::vector<double>, 2> R_ia_rms = {std::vector<double>(naocc, kInfRms),
+                                                   std::vector<double>(naocc, kInfRms)};
+    std::array<std::vector<double>, 3> R_iajb_rms = {std::vector<double>(n_lmo_pairs, kInfRms),
+                                                     std::vector<double>(n_lmo_pairs, kInfRms),
+                                                     std::vector<double>(n_lmo_pairs, kInfRms)};
     std::array<std::vector<double>, 4> R_iajbkc_rms = {
-        std::vector<double>(n_lmo_triplets, 1.0), std::vector<double>(n_lmo_triplets, 1.0),
-        std::vector<double>(n_lmo_triplets, 1.0), std::vector<double>(n_lmo_triplets, 1.0)};
+        std::vector<double>(n_lmo_triplets, kInfRms), std::vector<double>(n_lmo_triplets, kInfRms),
+        std::vector<double>(n_lmo_triplets, kInfRms), std::vector<double>(n_lmo_triplets, kInfRms)};
 
     while (!(e_converged && r_converged)) {
         const auto time_start = std::chrono::steady_clock::now();
