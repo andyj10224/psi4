@@ -177,6 +177,7 @@ void enforce_qno_t4(Tensor<double, 4>& T, QuadrupleSpinCase qs, int nqno, int ns
 }
 
 /// Direct 4-index overlap projection via 4 cyclic left-shift DGEMMs on thread-local scratch:
+/// 4-index QNO/XPNO overlap projection via Einsums cg::einsum:
 ///   transpose_X == false: out(i,j,k,l) = beta * out + alpha * sum_{a,b,c,d} X(i,a) X(j,b) X(k,c) X(l,d) A(a,b,c,d)
 ///   transpose_X == true:  out(i,j,k,l) = beta * out + alpha * sum_{a,b,c,d} X(a,i) X(b,j) X(c,k) X(d,l) A(a,b,c,d)
 void ro_project_4d_into(const Tensor<double, 4>& A, const Tensor<double, 2>& X,
@@ -185,38 +186,22 @@ void ro_project_4d_into(const Tensor<double, 4>& A, const Tensor<double, 2>& X,
     const size_t n_old = static_cast<size_t>(dim_old);
     const size_t n_new = static_cast<size_t>(dim_new);
     if (n_old == 0 || n_new == 0) {
-        if (beta == 0.0 && n_new > 0) std::fill_n(out.data(), n_new * n_new * n_new * n_new, 0.0);
+        if (beta == 0.0 && n_new > 0) out.zero();
         return;
     }
-    thread_local std::vector<double> buf1;
-    thread_local std::vector<double> buf2;
-    thread_local std::vector<double> buf3;
-    const size_t need1 = n_new * n_old * n_old * n_old;
-    const size_t need2 = n_new * n_new * n_old * n_old;
-    const size_t need3 = n_new * n_new * n_new * n_old;
-    if (buf1.size() < need1) buf1.resize(need1);
-    if (buf2.size() < need2) buf2.resize(need2);
-    if (buf3.size() < need3) buf3.resize(need3);
-
-    const TensorView<double, 2> A_2d(const_cast<double*>(A.data()), Dim<2>{n_old * n_old * n_old, n_old});
-    TensorView<double, 2> t1_write(buf1.data(), Dim<2>{n_new, n_old * n_old * n_old});
-    const TensorView<double, 2> t1_read(buf1.data(), Dim<2>{n_new * n_old * n_old, n_old});
-    TensorView<double, 2> t2_write(buf2.data(), Dim<2>{n_new, n_new * n_old * n_old});
-    const TensorView<double, 2> t2_read(buf2.data(), Dim<2>{n_new * n_new * n_old, n_old});
-    TensorView<double, 2> t3_write(buf3.data(), Dim<2>{n_new, n_new * n_new * n_old});
-    const TensorView<double, 2> t3_read(buf3.data(), Dim<2>{n_new * n_new * n_new, n_old});
-    TensorView<double, 2> out_2d(out.data(), Dim<2>{n_new, n_new * n_new * n_new});
-
+    Tensor<double, 4> t1("ro_q4_proj_1", n_new, n_old, n_old, n_old);
+    Tensor<double, 4> t2("ro_q4_proj_2", n_new, n_new, n_old, n_old);
+    Tensor<double, 4> t3("ro_q4_proj_3", n_new, n_new, n_new, n_old);
     if (!transpose_X) {
-        linear_algebra::gemm<false, true>(1.0, X, A_2d, 0.0, &t1_write);
-        linear_algebra::gemm<false, true>(1.0, X, t1_read, 0.0, &t2_write);
-        linear_algebra::gemm<false, true>(1.0, X, t2_read, 0.0, &t3_write);
-        linear_algebra::gemm<false, true>(alpha, X, t3_read, beta, &out_2d);
+        cg::einsum("dIJK <- dL ; IJKL", 0.0, &t1, 1.0, X, A);
+        cg::einsum("cdIJ <- cK ; dIJK", 0.0, &t2, 1.0, X, t1);
+        cg::einsum("bcdI <- bJ ; cdIJ", 0.0, &t3, 1.0, X, t2);
+        cg::einsum("abcd <- aI ; bcdI", beta, &out, alpha, X, t3);
     } else {
-        linear_algebra::gemm<true, true>(1.0, X, A_2d, 0.0, &t1_write);
-        linear_algebra::gemm<true, true>(1.0, X, t1_read, 0.0, &t2_write);
-        linear_algebra::gemm<true, true>(1.0, X, t2_read, 0.0, &t3_write);
-        linear_algebra::gemm<true, true>(alpha, X, t3_read, beta, &out_2d);
+        cg::einsum("dIJK <- Ld ; IJKL", 0.0, &t1, 1.0, X, A);
+        cg::einsum("cdIJ <- Kc ; dIJK", 0.0, &t2, 1.0, X, t1);
+        cg::einsum("bcdI <- Jb ; cdIJ", 0.0, &t3, 1.0, X, t2);
+        cg::einsum("abcd <- Ia ; bcdI", beta, &out, alpha, X, t3);
     }
 }
 
@@ -236,18 +221,13 @@ Tensor<double, 4> ro_project_4d(const Tensor<double, 4>& A, const Tensor<double,
 ///   A(G) = scale * (1 - P_bc + P_bc P_cd + P_ab P_bc - P_ab P_bc P_cd + P_ac P_bd) Z.
 void antisymmetrize_t4_same(Tensor<double, 4>& G, double scale = 1.0) {
     const size_t n = static_cast<size_t>(G.dim(0));
-    const size_t n4 = n * n * n * n;
-    thread_local std::vector<double> buf_y;
-    thread_local std::vector<double> buf_z;
-    if (buf_y.size() < n4) buf_y.resize(n4);
-    if (buf_z.size() < n4) buf_z.resize(n4);
-    TensorView<double, 4> Y(buf_y.data(), Dim<4>{n, n, n, n});
-    TensorView<double, 4> Z(buf_z.data(), Dim<4>{n, n, n, n});
+    Tensor<double, 4> Y("RO asym_Y", n, n, n, n);
+    Tensor<double, 4> Z("RO asym_Z", n, n, n, n);
 
-    std::memcpy(Y.data(), G.data(), n4 * sizeof(double));
+    cg::permute("abcd <- abcd", 0.0, &Y,  1.0, G);
     cg::permute("abcd <- bacd", 1.0, &Y, -1.0, G);
 
-    std::memcpy(Z.data(), Y.data(), n4 * sizeof(double));
+    cg::permute("abcd <- abcd", 0.0, &Z,  1.0, Y);
     cg::permute("abcd <- abdc", 1.0, &Z, -1.0, Y);
 
     cg::permute("abcd <- abcd", 0.0, &G,  scale, Z);
@@ -261,12 +241,9 @@ void antisymmetrize_t4_same(Tensor<double, 4>& G, double scale = 1.0) {
 /// Factored exact S3 virtual antisymmetrizer A_{abc} with d fixed (Template 2: AAAB / BBBA).
 void antisymmetrize_t4_31(Tensor<double, 4>& G, double scale = 1.0) {
     const size_t n = static_cast<size_t>(G.dim(0));
-    const size_t n4 = n * n * n * n;
-    thread_local std::vector<double> buf_y;
-    if (buf_y.size() < n4) buf_y.resize(n4);
-    TensorView<double, 4> Y(buf_y.data(), Dim<4>{n, n, n, n});
+    Tensor<double, 4> Y("RO asym_Y", n, n, n, n);
 
-    std::memcpy(Y.data(), G.data(), n4 * sizeof(double));
+    cg::permute("abcd <- abcd", 0.0, &Y,  1.0, G);
     cg::permute("abcd <- bacd", 1.0, &Y, -1.0, G);
 
     cg::permute("abcd <- abcd", 0.0, &G,  scale, Y);
@@ -277,12 +254,9 @@ void antisymmetrize_t4_31(Tensor<double, 4>& G, double scale = 1.0) {
 /// Factored exact S2 x S2 virtual antisymmetrizer A_{ab} A_{cd} (Template 3: AABB).
 void antisymmetrize_t4_22(Tensor<double, 4>& G, double scale = 1.0) {
     const size_t n = static_cast<size_t>(G.dim(0));
-    const size_t n4 = n * n * n * n;
-    thread_local std::vector<double> buf_y;
-    if (buf_y.size() < n4) buf_y.resize(n4);
-    TensorView<double, 4> Y(buf_y.data(), Dim<4>{n, n, n, n});
+    Tensor<double, 4> Y("RO asym_Y", n, n, n, n);
 
-    std::memcpy(Y.data(), G.data(), n4 * sizeof(double));
+    cg::permute("abcd <- abcd", 0.0, &Y,  1.0, G);
     cg::permute("abcd <- bacd", 1.0, &Y, -1.0, G);
 
     cg::permute("abcd <- abcd", 0.0, &G,  scale, Y);
@@ -783,8 +757,8 @@ void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs)
 
     // Spin-averaged PAO Fock matrix for canonicalizing the shared external QNOs (matching RO_DLPNOCCSD_T).
     Tensor<double, 2> F_pao_avg(F_pao_a_);
-    linear_algebra::axpy(1.0, F_pao_b_, &F_pao_avg);
-    linear_algebra::scale(0.5, &F_pao_avg);
+    cg::axpy(1.0, F_pao_b_, &F_pao_avg);
+    cg::scale(0.5, &F_pao_avg);
 
     std::vector<double> occ_qno(n_domains, 0.0);
     std::vector<double> trace_qno(n_domains, 0.0);
@@ -825,7 +799,7 @@ void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs)
             const auto S_mid = tensor_gemm<true, false>(X_pno_[pq], S_pq_pao_list[p]);
             const auto S_pq = tensor_gemm<false, false>(S_mid, X_pao_ext);
             const auto SD = tensor_gemm<true, false>(S_pq, D_ij_list[pq]);
-            linear_algebra::gemm<false, false>(1.0 / 6.0, SD, S_pq, 1.0, &D_ijkl);
+            cg::gemm<false, false>(1.0 / 6.0, SD, S_pq, 1.0, &D_ijkl);
         }
 
         Tensor<double, 1> qno_occ;
@@ -1021,11 +995,11 @@ static double dot_upper_k_iajb(const std::array<Tensor<double, 2>, 10>& K_iajb, 
     const int p_hi = std::max(posA, posB);
     const int pair_idx = p_lo * 4 - (p_lo * (p_lo + 1)) / 2 + p_hi;
     const Tensor<double, 2>& K = K_iajb[pair_idx];
-    if (posA <= posB) return linear_algebra::dot(M, K);
+    if (posA <= posB) return cg::dot(M, K);
     const int nqno = static_cast<int>(M.dim(0));
     Tensor<double, 2> Mt("Mt", nqno, nqno);
     cg::permute("ab <- ba", &Mt, M);
-    return linear_algebra::dot(Mt, K);
+    return cg::dot(Mt, K);
 }
 
 // Helper: fetch T2_qno[s1][s2](posA, posB) from stored AA(0), AB(1), BB(2), using BA(a,b) = AB(b,a)^T.
@@ -1114,7 +1088,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
         }
     }
 
-    // Lazy cache of PAO->QNO/TNO overlaps S_qno_tno[t_idx] and projected T3 slices within q_dom.
+    // Lazy cache of PAO->QNO/TNO overlaps S_qno_tno[t_idx] and canonical projected T3 cubes within q_dom.
     std::unordered_map<int, Tensor<double, 2>> S_tno_cache;
     auto get_S_tno = [&](int t_idx) -> const Tensor<double, 2>& {
         auto it = S_tno_cache.find(t_idx);
@@ -1124,6 +1098,16 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
             subtensor_rows_and_cols(S_pao_, paos_dom, lmotriplet_to_paos_ro_[t_idx]),
             X_tno_ro_[t_idx]);
         return S_tno_cache.emplace(t_idx, std::move(S)).first->second;
+    };
+
+    const auto& t3_source = lambda_requested_ ? L_iajbkc_q_spin_ : T_iajbkc_spin_;
+    std::array<std::unordered_map<int, Tensor<double, 3>>, 4> T_tno_canon_cache;
+    auto get_canon_t3 = [&](TripleSpinCase spin, int t_idx) -> const Tensor<double, 3>& {
+        const int ts = static_cast<int>(spin);
+        auto it = T_tno_canon_cache[ts].find(t_idx);
+        if (it != T_tno_canon_cache[ts].end()) return it->second;
+        auto proj = DLPNOCCSD::matmul_3d_einsums(t3_source[ts][t_idx], get_S_tno(t_idx), n_tno_ro_[t_idx], nqno);
+        return T_tno_canon_cache[ts].emplace(t_idx, std::move(proj)).first->second;
     };
 
     auto project_t3_single = [&](TripleSpinCase spin, int p, int q, int r) -> Tensor<double, 3> {
@@ -1141,7 +1125,16 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
         }
         const int t_idx = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(p, q, r, naocc));
         if (t_idx == -1) return out;
-        return transform_ro_t3_neighbor(spin, t_idx, get_S_tno(t_idx), nqno, p, q, r, lambda_requested_);
+        const auto& canon = get_canon_t3(spin, t_idx);
+        const char* order = (spin == TripleSpinCase::AAA || spin == TripleSpinCase::BBB)
+                                ? DLPNOCCSDT::triples_perm_order(p, q, r)
+                                : ((p > q) ? "bac" : "abc");
+        if (order[0] == 'a' && order[1] == 'b' && order[2] == 'c') {
+            std::memcpy(out.data(), canon.data(), static_cast<size_t>(nqno) * nqno * nqno * sizeof(double));
+        } else {
+            cg::permute(cg::PermuteFormatString(std::string("abc <- ") + order), 0.0, &out, 1.0, canon);
+        }
+        return out;
     };
 
     // Cached 4D T3 banks for (nlmo, nqno, nqno, nqno) slices:
@@ -1229,9 +1222,9 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
                 // E_Q6o: -(1/6) sum_6 sgn * [(p3 d | p2 m) - (p2 d | p3 m)] T3_sss(p0,p1,m, a,b,c) T4(a,b,c,d)
                 // Note T3_sss(p0,p1,m) == T3_sss(m,p0,p1) (even cyclic shift)!
                 cg::einsum("dm <- mabc ; abcd", &q6o_out, get_t3_bank(spin_sss, 0, p0, p1), T4);
-                linear_algebra::axpby(1.0, intermediates.K_iajm[p3 * 4 + p2], 0.0, &kdiff_out);
-                linear_algebra::axpy(-1.0, intermediates.K_iajm[p2 * 4 + p3], &kdiff_out);
-                e_q6o -= (sgn / 6.0) * linear_algebra::dot(q6o_out, kdiff_out);
+                cg::axpby(1.0, intermediates.K_iajm[p3 * 4 + p2], 0.0, &kdiff_out);
+                cg::axpy(-1.0, intermediates.K_iajm[p2 * 4 + p3], &kdiff_out);
+                e_q6o -= (sgn / 6.0) * cg::dot(q6o_out, kdiff_out);
             }
             Tensor<double, 3> q6v_out("q6v_red", nqno, nqno, nqno);
             Tensor<double, 3> fov_out("fov_red", nqno, nqno, nqno);
@@ -1242,10 +1235,10 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
                 const auto& t3_cube = get_t3_cube(spin_sss, p1, p2, p3);
                 // E_Q6v: -(1/2) sum_4 sgn_end * (p0 c | d e) T3_sss(p1,p2,p3, a,b,e) T4(a,b,c,d)
                 cg::einsum("cde <- abe ; abcd", &q6v_out, t3_cube, T4);
-                e_q6v -= (0.5 * sgn_end) * linear_algebra::dot(q6v_out, intermediates.K_iabe[p0]);
+                e_q6v -= (0.5 * sgn_end) * cg::dot(q6v_out, intermediates.K_iabe[p0]);
                 // E_Fov: +(1/6) sum_4 sgn_end * T3_sss(p1,p2,p3, a,b,c) F_ov[s](p0, d) T4(a,b,c,d)
                 cg::einsum("abc <- abcd ; d", &fov_out, T4, F_ov_dom[s](p0, All));
-                e_fov += (sgn_end / 6.0) * linear_algebra::dot(t3_cube, fov_out);
+                e_fov += (sgn_end / 6.0) * cg::dot(t3_cube, fov_out);
             }
         } else if (qs == QuadrupleSpinCase::AAAB || qs == QuadrupleSpinCase::BBBA) {
             // === TEMPLATE 2: 3+1 mixed-spin AAAB (s=0,sb=1) / BBBA (s=1,sb=0), unique i < j < k; l ===
@@ -1279,32 +1272,32 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
                 // E_Q6v parts (2, 3) & E_Fov part (2)
                 const auto& t3_p12l = get_t3_cube(spin_ssb, p1, p2, pl);
                 cg::einsum("bce <- aed ; abcd", &q6v_out, t3_p12l, T4);
-                e_q6v -= sgn * linear_algebra::dot(q6v_out, intermediates.K_iabe[p0]);
+                e_q6v -= sgn * cg::dot(q6v_out, intermediates.K_iabe[p0]);
                 cg::einsum("cde <- abe ; abcd", &q6v_out, t3_p12l, T4);
-                e_q6v += (0.5 * sgn) * linear_algebra::dot(q6v_out, intermediates.K_iabe[p0]);
+                e_q6v += (0.5 * sgn) * cg::dot(q6v_out, intermediates.K_iabe[p0]);
                 cg::einsum("abd <- abcd ; c", &fov_out, T4, F_ov_dom[s](p0, All));
-                e_fov += (0.5 * sgn) * linear_algebra::dot(t3_p12l, fov_out);
+                e_fov += (0.5 * sgn) * cg::dot(t3_p12l, fov_out);
 
                 // E_Q6o parts (1, 2, 3):
                 //   (1) -(1/6)*sgn * (l d | p0 m) T3_sss(p1, p2, m, a,b,c) T4
                 cg::einsum("dm <- mabc ; abcd", &q6o_out, get_t3_bank(spin_sss, 0, p1, p2), T4);
-                e_q6o -= (sgn / 6.0) * linear_algebra::dot(q6o_out, intermediates.K_iajm[pl * 4 + p0]);
+                e_q6o -= (sgn / 6.0) * cg::dot(q6o_out, intermediates.K_iajm[pl * 4 + p0]);
                 //   (2) -(1/2)*sgn * [(p2 c | p1 m) - (p1 c | p2 m)] T3_ssb(p0, m, l, a,b,d) T4
                 //       Note T3_ssb(p0, m, l) = -T3_ssb(m, p0, l), hence +0.5*sgn with mode-0 bank!
                 cg::einsum("cm <- mabd ; abcd", &q6o_out, get_t3_bank(spin_ssb, 0, p0, pl), T4);
-                linear_algebra::axpby(1.0, intermediates.K_iajm[p2 * 4 + p1], 0.0, &kdiff_out);
-                linear_algebra::axpy(-1.0, intermediates.K_iajm[p1 * 4 + p2], &kdiff_out);
-                e_q6o += (0.5 * sgn) * linear_algebra::dot(q6o_out, kdiff_out);
+                cg::axpby(1.0, intermediates.K_iajm[p2 * 4 + p1], 0.0, &kdiff_out);
+                cg::axpy(-1.0, intermediates.K_iajm[p1 * 4 + p2], &kdiff_out);
+                e_q6o += (0.5 * sgn) * cg::dot(q6o_out, kdiff_out);
                 //   (3) -(1/2)*sgn * (p0 c | l m) T3_ssb(p1, p2, m, a,b,d) T4
                 cg::einsum("cm <- mabd ; abcd", &q6o_out, get_t3_bank(spin_ssb, 1, p1, p2), T4);
-                e_q6o -= (0.5 * sgn) * linear_algebra::dot(q6o_out, intermediates.K_iajm[p0 * 4 + pl]);
+                e_q6o -= (0.5 * sgn) * cg::dot(q6o_out, intermediates.K_iajm[p0 * 4 + pl]);
             }
             // E_Q6v part (1) & E_Fov part (1): single (i < j < k) term
             const auto& T3_ijk = get_t3_cube(spin_sss, pos[0], pos[1], pos[2]);
             cg::einsum("dce <- abe ; abcd", &q6v_out, T3_ijk, T4);
-            e_q6v += 0.5 * linear_algebra::dot(q6v_out, intermediates.K_iabe[pl]);
+            e_q6v += 0.5 * cg::dot(q6v_out, intermediates.K_iabe[pl]);
             cg::einsum("abc <- abcd ; d", &fov_out, T4, F_ov_dom[sb](pl, All));
-            e_fov += (1.0 / 6.0) * linear_algebra::dot(T3_ijk, fov_out);
+            e_fov += (1.0 / 6.0) * cg::dot(T3_ijk, fov_out);
         } else {
             // === TEMPLATE 3: 2+2 mixed-spin AABB (unique i < j alpha, k < l beta) ===
             const int pi = pos[0], pj = pos[1], pk = pos[2], pl = pos[3];
@@ -1329,41 +1322,41 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
             for (const auto& [p, q, sp] : ab_pairs) {
                 const auto& t3_klp = get_t3_cube(TripleSpinCase::BBA, pk, pl, p);
                 cg::einsum("abe <- cde ; abcd", &q6v_out, t3_klp, T4);
-                e_q6v -= (0.5 * sp) * linear_algebra::dot(q6v_out, intermediates.K_iabe[q]);
+                e_q6v -= (0.5 * sp) * cg::dot(q6v_out, intermediates.K_iabe[q]);
                 cg::einsum("ade <- ceb ; abcd", &q6v_out, t3_klp, T4);
-                e_q6v -= sp * linear_algebra::dot(q6v_out, intermediates.K_iabe[q]);
+                e_q6v -= sp * cg::dot(q6v_out, intermediates.K_iabe[q]);
                 cg::einsum("cda <- abcd ; b", &fov_out, T4, F_ov_dom[0](q, All));
-                e_fov += (0.5 * sp) * linear_algebra::dot(t3_klp, fov_out);
+                e_fov += (0.5 * sp) * cg::dot(t3_klp, fov_out);
                 for (const auto& [r, s_, sr] : cd_pairs) {
                     cg::einsum("ac <- abcd ; bd", &q5_out, T4, fetch_spin_t2_qno(intermediates.T2_qno, 0, 1, q, s_));
                     e_q5 += (sp * sr) * dot_upper_k_iajb(intermediates.K_iajb, q5_out, p, r);
                     // T3_bba(r, m, p) = -T3_bba(m, r, p) -> +0.5*sp*sr with mode-0 bank!
                     cg::einsum("bm <- mcda ; abcd", &q6o_out, get_t3_bank(TripleSpinCase::BBA, 0, r, p), T4);
-                    e_q6o += (0.5 * sp * sr) * linear_algebra::dot(q6o_out, intermediates.K_iajm[q * 4 + s_]);
+                    e_q6o += (0.5 * sp * sr) * cg::dot(q6o_out, intermediates.K_iajm[q * 4 + s_]);
                     // T3_aab(p, m, r) = -T3_aab(m, p, r) -> +0.5*sp*sr with mode-0 bank!
                     cg::einsum("dm <- mabc ; abcd", &q6o_out, get_t3_bank(TripleSpinCase::AAB, 0, p, r), T4);
-                    e_q6o += (0.5 * sp * sr) * linear_algebra::dot(q6o_out, intermediates.K_iajm[s_ * 4 + q]);
+                    e_q6o += (0.5 * sp * sr) * cg::dot(q6o_out, intermediates.K_iajm[s_ * 4 + q]);
                 }
             }
             for (const auto& [r, s_, sr] : cd_pairs) {
                 const auto& t3_ijr = get_t3_cube(TripleSpinCase::AAB, pi, pj, r);
                 cg::einsum("cde <- abe ; abcd", &q6v_out, t3_ijr, T4);
-                e_q6v -= (0.5 * sr) * linear_algebra::dot(q6v_out, intermediates.K_iabe[s_]);
+                e_q6v -= (0.5 * sr) * cg::dot(q6v_out, intermediates.K_iabe[s_]);
                 cg::einsum("cbe <- aed ; abcd", &q6v_out, t3_ijr, T4);
-                e_q6v -= sr * linear_algebra::dot(q6v_out, intermediates.K_iabe[s_]);
+                e_q6v -= sr * cg::dot(q6v_out, intermediates.K_iabe[s_]);
                 cg::einsum("abc <- abcd ; d", &fov_out, T4, F_ov_dom[1](s_, All));
-                e_fov += (0.5 * sr) * linear_algebra::dot(t3_ijr, fov_out);
+                e_fov += (0.5 * sr) * cg::dot(t3_ijr, fov_out);
             }
             // E_Q6o same-spin alpha & beta channels:
             cg::einsum("bm <- mcda ; abcd", &q6o_out, get_t3_bank(TripleSpinCase::BBA, 1, pk, pl), T4);
-            linear_algebra::axpby(1.0, intermediates.K_iajm[pj * 4 + pi], 0.0, &kdiff_out);
-            linear_algebra::axpy(-1.0, intermediates.K_iajm[pi * 4 + pj], &kdiff_out);
-            e_q6o -= 0.5 * linear_algebra::dot(q6o_out, kdiff_out);
+            cg::axpby(1.0, intermediates.K_iajm[pj * 4 + pi], 0.0, &kdiff_out);
+            cg::axpy(-1.0, intermediates.K_iajm[pi * 4 + pj], &kdiff_out);
+            e_q6o -= 0.5 * cg::dot(q6o_out, kdiff_out);
 
             cg::einsum("dm <- mabc ; abcd", &q6o_out, get_t3_bank(TripleSpinCase::AAB, 1, pi, pj), T4);
-            linear_algebra::axpby(1.0, intermediates.K_iajm[pl * 4 + pk], 0.0, &kdiff_out);
-            linear_algebra::axpy(-1.0, intermediates.K_iajm[pk * 4 + pl], &kdiff_out);
-            e_q6o -= 0.5 * linear_algebra::dot(q6o_out, kdiff_out);
+            cg::axpby(1.0, intermediates.K_iajm[pl * 4 + pk], 0.0, &kdiff_out);
+            cg::axpy(-1.0, intermediates.K_iajm[pk * 4 + pl], &kdiff_out);
+            e_q6o -= 0.5 * cg::dot(q6o_out, kdiff_out);
         }
 
         const double e_sq = e_q5 + e_q6v + e_q6o + e_fov;
@@ -1553,7 +1546,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
                 }
             }
             auto q_ov_slice = q_ov_raw(q_idx, All, All);
-            linear_algebra::gemm<false, false>(1.0, q_ov_tmp, X_qno_ro_[q_dom], 0.0, &q_ov_slice);
+            cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_ro_[q_dom], 0.0, &q_ov_slice);
 
             q_vv_tmp.zero();
             for (int u_idx = 0; u_idx < npao; ++u_idx) {
@@ -1564,8 +1557,8 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
                 }
             }
             auto q_vv_slice = q_vv_raw(q_idx, All, All);
-            linear_algebra::gemm<false, false>(1.0, q_vv_tmp, X_qno_ro_[q_dom], 0.0, &q_vv_half);
-            linear_algebra::gemm<true, false>(1.0, X_qno_ro_[q_dom], q_vv_half, 0.0, &q_vv_slice);
+            cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_ro_[q_dom], 0.0, &q_vv_half);
+            cg::gemm<true, false>(1.0, X_qno_ro_[q_dom], q_vv_half, 0.0, &q_vv_slice);
         }
 
         const auto metric_mode = parse_metric_solve_mode(options_.get_str("DLPNO_METRIC_SOLVE"));
@@ -1575,7 +1568,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
         std::array<Tensor<double, 2>, 4> q_io_v, q_iv_v;
         Tensor<double, 3> q_ov_v, q_vv_v;
         if (metric_mode == MetricSolveMode::Spectral) {
-            const auto metric_inv_sqrt = linear_algebra::pow(J_PQ, -0.5, 1.0e-14);
+            const auto metric_inv_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
             for (int p = 0; p < 4; ++p) {
                 q_io_v[p] = Tensor<double, 2>("q_io", naux, nlmo);
                 q_iv_v[p] = Tensor<double, 2>("q_iv", naux, nqno);
@@ -1584,22 +1577,22 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
             q_vv_v = Tensor<double, 3>("q_vv", naux, nqno, nqno);
             Tensor<double, 2> q_iv_qno("q_iv_qno", naux, nqno);
             for (int p = 0; p < 4; ++p) {
-                linear_algebra::gemm<false, false>(1.0, metric_inv_sqrt, q_io_raw[p], 0.0, &q_io_v[p]);
-                linear_algebra::gemm<false, false>(1.0, q_iv_pao[p], X_qno_ro_[q_dom], 0.0, &q_iv_qno);
-                linear_algebra::gemm<false, false>(1.0, metric_inv_sqrt, q_iv_qno, 0.0, &q_iv_v[p]);
+                cg::gemm<false, false>(1.0, metric_inv_sqrt, q_io_raw[p], 0.0, &q_io_v[p]);
+                cg::gemm<false, false>(1.0, q_iv_pao[p], X_qno_ro_[q_dom], 0.0, &q_iv_qno);
+                cg::gemm<false, false>(1.0, metric_inv_sqrt, q_iv_qno, 0.0, &q_iv_v[p]);
             }
             {
                 const TensorView<double, 2> qov_in(const_cast<double*>(q_ov_raw.data()),
                                                    Dim<2>{static_cast<size_t>(naux), static_cast<size_t>(nlmo) * nqno});
                 TensorView<double, 2> qov_out(q_ov_v.data(),
                                               Dim<2>{static_cast<size_t>(naux), static_cast<size_t>(nlmo) * nqno});
-                linear_algebra::gemm<false, false>(1.0, metric_inv_sqrt, qov_in, 0.0, &qov_out);
+                cg::gemm<false, false>(1.0, metric_inv_sqrt, qov_in, 0.0, &qov_out);
 
                 const TensorView<double, 2> qvv_in(const_cast<double*>(q_vv_raw.data()),
                                                    Dim<2>{static_cast<size_t>(naux), static_cast<size_t>(nqno) * nqno});
                 TensorView<double, 2> qvv_out(q_vv_v.data(),
                                               Dim<2>{static_cast<size_t>(naux), static_cast<size_t>(nqno) * nqno});
-                linear_algebra::gemm<false, false>(1.0, metric_inv_sqrt, qvv_in, 0.0, &qvv_out);
+                cg::gemm<false, false>(1.0, metric_inv_sqrt, qvv_in, 0.0, &qvv_out);
             }
         } else {
             const auto fac = LocalMetricFactor::build(J_PQ, metric_mode);
@@ -1773,7 +1766,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
             return theta_cache.emplace(key, std::move(th)).first->second;
         };
 
-        // Lazy T3 projection cache within q_dom (reused across all spin quadruplets sharing q_dom)
+        // Lazy canonical T3 projection cache within q_dom (reused across all spin quadruplets sharing q_dom)
         std::unordered_map<int, Tensor<double, 2>> S_tno_cache;
         auto get_S_tno = [&](int t_idx) -> const Tensor<double, 2>& {
             auto it = S_tno_cache.find(t_idx);
@@ -1783,6 +1776,15 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
                 subtensor_rows_and_cols(S_pao_, paos_dom, lmotriplet_to_paos_ro_[t_idx]),
                 X_tno_ro_[t_idx]);
             return S_tno_cache.emplace(t_idx, std::move(S)).first->second;
+        };
+
+        std::array<std::unordered_map<int, Tensor<double, 3>>, 4> T_tno_canon_cache;
+        auto get_canon_t3 = [&](TripleSpinCase spin, int t_idx) -> const Tensor<double, 3>& {
+            const int ts = static_cast<int>(spin);
+            auto it = T_tno_canon_cache[ts].find(t_idx);
+            if (it != T_tno_canon_cache[ts].end()) return it->second;
+            auto proj = DLPNOCCSD::matmul_3d_einsums(T_iajbkc_spin_[ts][t_idx], get_S_tno(t_idx), n_tno_ro_[t_idx], nqno);
+            return T_tno_canon_cache[ts].emplace(t_idx, std::move(proj)).first->second;
         };
 
         auto project_t3_single = [&](TripleSpinCase spin, int p, int q, int r) -> Tensor<double, 3> {
@@ -1800,7 +1802,16 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
             }
             const int t_idx = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(p, q, r, naocc));
             if (t_idx == -1) return out;
-            return transform_ro_t3_neighbor(spin, t_idx, get_S_tno(t_idx), nqno, p, q, r);
+            const auto& canon = get_canon_t3(spin, t_idx);
+            const char* order = (spin == TripleSpinCase::AAA || spin == TripleSpinCase::BBB)
+                                    ? DLPNOCCSDT::triples_perm_order(p, q, r)
+                                    : ((p > q) ? "bac" : "abc");
+            if (order[0] == 'a' && order[1] == 'b' && order[2] == 'c') {
+                std::memcpy(out.data(), canon.data(), static_cast<size_t>(nqno) * nqno * nqno * sizeof(double));
+            } else {
+                cg::permute(cg::PermuteFormatString(std::string("abc <- ") + order), 0.0, &out, 1.0, canon);
+            }
+            return out;
         };
 
         std::unordered_map<int, Tensor<double, 3>> T3_cube_cache;
@@ -1893,8 +1904,8 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
                     const double sgn = parts6_sgn[p];
 
                     // Term 2: -(1/6) sgn * [(p0 a | p1 m) - (p1 a | p0 m)] T3_sss(m, p2, p3, b,c,d)
-                    linear_algebra::axpby(1.0, energy_ints.K_iajm[p0 * 4 + p1], 0.0, &K_diff);
-                    linear_algebra::axpy(-1.0, energy_ints.K_iajm[p1 * 4 + p0], &K_diff);
+                    cg::axpby(1.0, energy_ints.K_iajm[p0 * 4 + p1], 0.0, &K_diff);
+                    cg::axpy(-1.0, energy_ints.K_iajm[p1 * 4 + p0], &K_diff);
                     cg::einsum("abcd <- am ; mbcd", 1.0, &G, -sgn / 6.0,
                                K_diff, get_t3_bank(spin_sss, 0, p2, p3));
 
@@ -1960,8 +1971,8 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
                     cg::einsum("abcd <- ade ; bce", 1.0, &G, 0.5 * sgn, energy_ints.K_iabe[p0], T3_p12l);
 
                     // Term 2 (2a, 2b, 2c)
-                    linear_algebra::axpby(1.0, energy_ints.K_iajm[p1 * 4 + p2], 0.0, &K_diff);
-                    linear_algebra::axpy(-1.0, energy_ints.K_iajm[p2 * 4 + p1], &K_diff);
+                    cg::axpby(1.0, energy_ints.K_iajm[p1 * 4 + p2], 0.0, &K_diff);
+                    cg::axpy(-1.0, energy_ints.K_iajm[p2 * 4 + p1], &K_diff);
                     cg::einsum("abcd <- am ; mbcd", 1.0, &G, -0.5 * sgn, K_diff, get_t3_bank(spin_ssb, 0, p0, pl));
                     cg::einsum("abcd <- am ; mbcd", 1.0, &G, -0.5 * sgn,
                                energy_ints.K_iajm[p0 * 4 + pl], get_t3_bank(spin_ssb, 1, p1, p2));
@@ -2034,12 +2045,12 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
                 }
 
                 // Term 2 (2a, 2b, 2c, 2d)
-                linear_algebra::axpby(1.0, energy_ints.K_iajm[pi * 4 + pj], 0.0, &K_diff);
-                linear_algebra::axpy(-1.0, energy_ints.K_iajm[pj * 4 + pi], &K_diff);
+                cg::axpby(1.0, energy_ints.K_iajm[pi * 4 + pj], 0.0, &K_diff);
+                cg::axpy(-1.0, energy_ints.K_iajm[pj * 4 + pi], &K_diff);
                 cg::einsum("abcd <- am ; mcdb", 1.0, &G, -0.5, K_diff, get_t3_bank(TripleSpinCase::BBA, 1, pk, pl));
 
-                linear_algebra::axpby(1.0, energy_ints.K_iajm[pk * 4 + pl], 0.0, &K_diff);
-                linear_algebra::axpy(-1.0, energy_ints.K_iajm[pl * 4 + pk], &K_diff);
+                cg::axpby(1.0, energy_ints.K_iajm[pk * 4 + pl], 0.0, &K_diff);
+                cg::axpy(-1.0, energy_ints.K_iajm[pl * 4 + pk], &K_diff);
                 cg::einsum("abcd <- cm ; mabd", 1.0, &G, -0.5, K_diff, get_t3_bank(TripleSpinCase::AAB, 1, pi, pj));
 
                 for (const auto& [p, q, sp] : ab_pairs) {
@@ -2157,19 +2168,15 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
             if (min_sum > 1.0e-12) {
                 q0_upd_tpl.run(G, e_vir[0], e_vir[1], e_vir[2], e_vir[3], T4);
             } else {
-                const double* g_ptr = G.data();
-                double* t_ptr = T4.data();
-                const size_t n1 = static_cast<size_t>(nqno), n2 = n1 * n1, n3 = n2 * n1;
                 for (int a = 0; a < nqno; ++a) {
                     const double da = f_occ_sum - F_qno_spin_[spins[0]][q_dom](a, a);
                     for (int b = 0; b < nqno; ++b) {
                         const double dab = da - F_qno_spin_[spins[1]][q_dom](b, b);
                         for (int c = 0; c < nqno; ++c) {
                             const double dabc = dab - F_qno_spin_[spins[2]][q_dom](c, c);
-                            const size_t base = a * n3 + b * n2 + c * n1;
                             for (int d = 0; d < nqno; ++d) {
                                 const double denom = dabc - F_qno_spin_[spins[3]][q_dom](d, d);
-                                t_ptr[base + d] = (std::fabs(denom) > 1.0e-14) ? (g_ptr[base + d] / denom) : 0.0;
+                                T4(a, b, c, d) = (std::fabs(denom) > 1.0e-14) ? (G(a, b, c, d) / denom) : 0.0;
                             }
                         }
                     }
@@ -2400,7 +2407,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                         ftpl.graph.bind_add("R_io", R_sq);
                         ftpl.graph.bind_commit();
                         ftpl.graph.execute();
-                        linear_algebra::axpy(-f_occ_sum, T_sq, &R_sq);
+                        cg::axpy(-f_occ_sum, T_sq, &R_sq);
                     }
 
                     // Off-diagonal occupied Fock action: - sum_{p, m != i_p} F_{m, i_p}^{s_p} sgn * S^4 T_{nb}
@@ -2430,7 +2437,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
 
                             if (nb_dom == q_dom) {
                                 // Neighbor shares the EXACT same QNO domain (e.g. different spin orientation)
-                                linear_algebra::axpy(-coeff, T_nb, &R_sq);
+                                cg::axpy(-coeff, T_nb, &R_sq);
                             } else {
                                 auto it = S_nb_cache.find(nb_dom);
                                 if (it == S_nb_cache.end()) {
@@ -2442,7 +2449,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                                 const auto& S_nb = it->second;
                                 Tensor<double, 4> T_nb_proj("RO T_nb_proj", nqno, nqno, nqno, nqno);
                                 proj4_tpl.run(T_nb, S_nb, T_nb_proj);
-                                linear_algebra::axpy(-coeff, T_nb_proj, &R_sq);
+                                cg::axpy(-coeff, T_nb_proj, &R_sq);
                             }
                         }
                     }
@@ -2471,20 +2478,16 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                     if (min_sum > 1.0e-12) {
                         r_norm2 = upd_tpl.run(R_sq, e_vir[0], e_vir[1], e_vir[2], e_vir[3], T_sq);
                     } else {
-                        r_norm2 = linear_algebra::dot(R_sq, R_sq);
-                        double* t_ptr = T_sq.data();
-                        const double* r_ptr = R_sq.data();
-                        const size_t n1 = static_cast<size_t>(nqno), n2 = n1 * n1, n3 = n2 * n1;
+                        r_norm2 = cg::dot(R_sq, R_sq);
                         for (int a = 0; a < nqno; ++a) {
                             const double da = F_qno_spin_[spins[0]][q_dom](a, a) - f_occ_sum;
                             for (int b = 0; b < nqno; ++b) {
                                 const double dab = da + F_qno_spin_[spins[1]][q_dom](b, b);
                                 for (int c = 0; c < nqno; ++c) {
                                     const double dabc = dab + F_qno_spin_[spins[2]][q_dom](c, c);
-                                    const size_t base = a * n3 + b * n2 + c * n1;
                                     for (int d = 0; d < nqno; ++d) {
                                         const double denom = dabc + F_qno_spin_[spins[3]][q_dom](d, d);
-                                        if (std::fabs(denom) > 1.0e-14) t_ptr[base + d] -= r_ptr[base + d] / denom;
+                                        if (std::fabs(denom) > 1.0e-14) T_sq(a, b, c, d) -= R_sq(a, b, c, d) / denom;
                                     }
                                 }
                             }
@@ -2881,15 +2884,15 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
     for (int q_dom = 0; q_dom < n_domains; ++q_dom) {
         double norm_sq = 0.0;
         for (const int sq : domain_to_spin_quads_[q_dom]) {
-            norm_sq += linear_algebra::dot(T_sq_ro_[sq], T_sq_ro_[sq]);
+            norm_sq += cg::dot(T_sq_ro_[sq], T_sq_ro_[sq]);
         }
         dom_weight[q_dom] = (norm_sq > 0.0) ? std::sqrt(norm_sq) : 0.0;
     }
 
     // Build shared spin-averaged Fock matrix in PAO space for canonicalizing external XPNOs
     Tensor<double, 2> F_pao_avg(F_pao_a_);
-    linear_algebra::axpy(1.0, F_pao_b_, &F_pao_avg);
-    linear_algebra::scale(0.5, &F_pao_avg);
+    cg::axpy(1.0, F_pao_b_, &F_pao_avg);
+    cg::scale(0.5, &F_pao_avg);
 
     lmopair_to_paos_ext_ro_.assign(n_lmo_pairs, {});
     X_xpno_ro_.clear();
@@ -2981,7 +2984,7 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
                 ::memcpy(&D_p_ext(r, 0), &D_ij_list[pid](r, 0), static_cast<size_t>(npno_p_ext) * sizeof(double));
             }
             auto contrib = tensor_project(S_pq, D_p_ext);
-            linear_algebra::axpy(weight / (6.0 * total_w), contrib, &D_ext);
+            cg::axpy(weight / (6.0 * total_w), contrib, &D_ext);
         }
 
         Tensor<double, 1> xpno_occ;
@@ -3202,6 +3205,29 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
         outfile->Printf("  Warning: estimated RO-CCSDTQ peak still exceeds 90%% of available memory.\n");
         break;
     }
+
+    // Keep RO-CCSDTQ DIIS vectors in core when total resident + DIIS history fits comfortably within 85% of memory.
+    const size_t diis_max_vecs = static_cast<size_t>(std::max(1, options_.get_int("DIIS_MAX_VECS")));
+    size_t diis_vec_words = 0;
+    const int naocc = nalpha_ - nfrzc();
+    for (int i = 0; i < naocc; ++i) diis_vec_words += 2 * static_cast<size_t>(n_pno_[i_j_to_ij_[i][i]]);
+    for (size_t ij = 0; ij < n_pairs; ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        if (i_j_to_ij_strong_[i][j] == -1) continue;
+        const size_t np = static_cast<size_t>(n_pno_[ij]);
+        diis_vec_words += 3 * np * np;
+    }
+    for (size_t ijk = 0; ijk < ijk_to_i_j_k_ro_.size(); ++ijk) {
+        const size_t nt = static_cast<size_t>(n_tno_ro_[ijk]);
+        size_t n_act = 0;
+        for (int ts = 0; ts < 4; ++ts) n_act += active_ijk_spin_[ts][ijk] ? 1 : 0;
+        diis_vec_words += n_act * nt * nt * nt;
+    }
+    if (extrapolate_t4_ro_) diis_vec_words += t4_r4_memory / 2;
+    const size_t final_resident = base_resident + (disk_qno_integrals_ro_ ? 0 : large_qno_ints);
+    in_core_diis_ro_ =
+        !toggle_memory_ ||
+        ((final_resident + 2 * (1 + diis_max_vecs) * diis_vec_words) * sizeof(double) <= 0.85 * memory_);
 }
 
 void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
@@ -3273,7 +3299,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
                 }
             }
             auto q_ov_slice = q_ov_raw(q_loc, All, All);
-            linear_algebra::gemm<false, false>(1.0, q_ov_tmp, X_qno_ro_[q_dom], 0.0, &q_ov_slice);
+            cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_ro_[q_dom], 0.0, &q_ov_slice);
 
             q_vv_tmp.zero();
             for (int u_loc = 0; u_loc < npao; ++u_loc) {
@@ -3284,8 +3310,8 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
                 }
             }
             auto q_vv_slice = q_vv_raw(q_loc, All, All);
-            linear_algebra::gemm<false, false>(1.0, q_vv_tmp, X_qno_ro_[q_dom], 0.0, &q_vv_half);
-            linear_algebra::gemm<true, false>(1.0, X_qno_ro_[q_dom], q_vv_half, 0.0, &q_vv_slice);
+            cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_ro_[q_dom], 0.0, &q_vv_half);
+            cg::gemm<true, false>(1.0, X_qno_ro_[q_dom], q_vv_half, 0.0, &q_vv_slice);
         }
 
         const auto metric_mode = parse_metric_solve_mode(options_.get_str("DLPNO_METRIC_SOLVE"));
@@ -3294,7 +3320,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
         const auto J_PQ = subtensor_rows_and_cols(full_metric_, ribfs_dom, ribfs_dom);
         Tensor<double, 3> q_ov_t, q_vv_t;
         if (metric_mode == MetricSolveMode::Spectral) {
-            const auto metric_inv_sqrt = linear_algebra::pow(J_PQ, -0.5, 1.0e-14);
+            const auto metric_inv_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
             for (int a = 0; a < 4; ++a) {
                 q_io_qno_ro_[q_dom][a] = Tensor<double, 2>("RO (Q | m i)", naux, nlmo);
                 q_iv_qno_ro_[q_dom][a] = Tensor<double, 2>("RO (Q | i a)", naux, nqno);
@@ -3304,22 +3330,22 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
 
             Tensor<double, 2> q_iv_qno("q_iv_qno", naux, nqno);
             for (int a = 0; a < 4; ++a) {
-                linear_algebra::gemm<false, false>(1.0, metric_inv_sqrt, q_io_raw[a], 0.0, &q_io_qno_ro_[q_dom][a]);
-                linear_algebra::gemm<false, false>(1.0, q_iv_pao[a], X_qno_ro_[q_dom], 0.0, &q_iv_qno);
-                linear_algebra::gemm<false, false>(1.0, metric_inv_sqrt, q_iv_qno, 0.0, &q_iv_qno_ro_[q_dom][a]);
+                cg::gemm<false, false>(1.0, metric_inv_sqrt, q_io_raw[a], 0.0, &q_io_qno_ro_[q_dom][a]);
+                cg::gemm<false, false>(1.0, q_iv_pao[a], X_qno_ro_[q_dom], 0.0, &q_iv_qno);
+                cg::gemm<false, false>(1.0, metric_inv_sqrt, q_iv_qno, 0.0, &q_iv_qno_ro_[q_dom][a]);
             }
             {
                 const TensorView<double, 2> qov_in(const_cast<double*>(q_ov_raw.data()),
                                                    Dim<2>{static_cast<size_t>(naux), static_cast<size_t>(nlmo) * nqno});
                 TensorView<double, 2> qov_out(q_ov_t.data(),
                                               Dim<2>{static_cast<size_t>(naux), static_cast<size_t>(nlmo) * nqno});
-                linear_algebra::gemm<false, false>(1.0, metric_inv_sqrt, qov_in, 0.0, &qov_out);
+                cg::gemm<false, false>(1.0, metric_inv_sqrt, qov_in, 0.0, &qov_out);
 
                 const TensorView<double, 2> qvv_in(const_cast<double*>(q_vv_raw.data()),
                                                    Dim<2>{static_cast<size_t>(naux), static_cast<size_t>(nqno) * nqno});
                 TensorView<double, 2> qvv_out(q_vv_t.data(),
                                               Dim<2>{static_cast<size_t>(naux), static_cast<size_t>(nqno) * nqno});
-                linear_algebra::gemm<false, false>(1.0, metric_inv_sqrt, qvv_in, 0.0, &qvv_out);
+                cg::gemm<false, false>(1.0, metric_inv_sqrt, qvv_in, 0.0, &qvv_out);
             }
         } else {
             const auto fac = LocalMetricFactor::build(J_PQ, metric_mode);
@@ -3671,7 +3697,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_doubles_residual(
         for (int a = 0; a < 4; ++a) {
             for (int b = 0; b < 4; ++b) {
                 K_ovov[a * 4 + b] = Tensor<double, 2>("K_ovov", nqno, nqno);
-                linear_algebra::gemm<true, false>(1.0, q_iv_qno_ro_[q_dom][a], q_iv_qno_ro_[q_dom][b],
+                cg::gemm<true, false>(1.0, q_iv_qno_ro_[q_dom][a], q_iv_qno_ro_[q_dom][b],
                                                   0.0, &K_ovov[a * 4 + b]);
             }
         }
@@ -3691,26 +3717,36 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_doubles_residual(
             }
         }
 
+        // Build ONE local half-transform S_qno_ext over the union of active pair PAOs (strictly local O(1))
+        std::vector<int> pair_ext_paos;
+        for (const auto& entry : scatter_entries) {
+            const auto& p = lmopair_to_paos_[entry.uv];
+            pair_ext_paos.insert(pair_ext_paos.end(), p.begin(), p.end());
+        }
+        std::sort(pair_ext_paos.begin(), pair_ext_paos.end());
+        pair_ext_paos.erase(std::unique(pair_ext_paos.begin(), pair_ext_paos.end()), pair_ext_paos.end());
+        auto S_qno_ext = tensor_gemm<true, false>(
+            X_qno_ro_[q_dom], subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_ro_[q_dom], pair_ext_paos),
+            "S_qno_ext");
+
         std::unordered_map<int, Tensor<double, 2>> S_pno_cache;
         for (const auto& entry : scatter_entries) {
             auto it = S_pno_cache.find(entry.uv);
             if (it == S_pno_cache.end()) {
-                auto S = tensor_overlap(
-                    X_qno_ro_[q_dom],
-                    subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_ro_[q_dom], lmopair_to_paos_[entry.uv]),
-                    X_pno_[entry.uv]);
+                const auto cols = index_list(pair_ext_paos, lmopair_to_paos_[entry.uv]);
+                auto S = tensor_gemm<false, false>(subtensor_cols(S_qno_ext, cols), X_pno_[entry.uv], "S_qno_pno");
                 it = S_pno_cache.emplace(entry.uv, std::move(S)).first;
             }
             auto R_uv_pno = tensor_project(it->second, entry.R_uv_qno, true, "R_uv_pno");
 
             if (entry.su == entry.sv) {
                 const int ds = (entry.su == 0) ? 0 : 2;  // AA or BB
-                linear_algebra::axpy(1.0, R_uv_pno, &R_iajb_buffer[ds][thread][entry.uv]);
+                cg::axpy(1.0, R_uv_pno, &R_iajb_buffer[ds][thread][entry.uv]);
                 if (entry.vu != -1) {
                     cg::permute("ba <- ab", 1.0, &R_iajb_buffer[ds][thread][entry.vu], 1.0, R_uv_pno);
                 }
             } else if (entry.su == 0 && entry.sv == 1) {
-                linear_algebra::axpy(1.0, R_uv_pno, &R_iajb_buffer[1][thread][entry.uv]);
+                cg::axpy(1.0, R_uv_pno, &R_iajb_buffer[1][thread][entry.uv]);
             } else {  // su == 1, sv == 0
                 if (entry.vu != -1) {
                     cg::permute("ba <- ab", 1.0, &R_iajb_buffer[1][thread][entry.vu], 1.0, R_uv_pno);
@@ -3728,7 +3764,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_doubles_residual(
         if (i_j_to_ij_strong_[i][j] == -1) continue;
         for (int ds = 0; ds < 3; ++ds) {
             for (int thread = 0; thread < nthread_ro_; ++thread) {
-                linear_algebra::axpy(1.0, R_iajb_buffer[ds][thread][ij], &R_iajb[ds][ij]);
+                cg::axpy(1.0, R_iajb_buffer[ds][thread][ij], &R_iajb[ds][ij]);
             }
         }
     }
@@ -3759,6 +3795,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
 #pragma omp parallel
     {
     RoQuadT4ToTriplesIntGraph df_int_tpl;
+    DlpnoQuadProj4Graph proj4_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_triplets; ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
@@ -3845,62 +3882,53 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
         }
 
         // Build K_ooov[s1][s2][idx](m, n, e) = (m i_idx | n e)_t1^{s1, s2}
-        // and K_vvov[s1][s2](m, f, a, e) = (a e | m f)_t1^{s1, s2}
+        // and K_vvov[s1][s2](m, f, a, e) = (a e | m f)_t1^{s1, s2} via Einsums cg::einsum.
         std::array<std::array<std::array<Tensor<double, 3>, 3>, 2>, 2> K_ooov;
         std::array<std::array<Tensor<double, 4>, 2>, 2> K_vvov;
-        const size_t naux_sz = static_cast<size_t>(naux);
-        const size_t ov_sz = static_cast<size_t>(nlmo) * ntno;
-        const size_t vv_sz = static_cast<size_t>(ntno) * ntno;
         for (int s1 = 0; s1 < 2; ++s1) {
-            const TensorView<double, 2> qvv_s1(const_cast<double*>(q_vv_t1[s1].data()), Dim<2>{naux_sz, vv_sz});
             for (int s2 = 0; s2 < 2; ++s2) {
-                const TensorView<double, 2> qov_s2(const_cast<double*>(q_ov_s[s2].data()), Dim<2>{naux_sz, ov_sz});
                 for (int idx = 0; idx < 3; ++idx) {
                     K_ooov[s1][s2][idx] = Tensor<double, 3>("RO K_ooov", nlmo, nlmo, ntno);
-                    TensorView<double, 2> ko_2d(K_ooov[s1][s2][idx].data(), Dim<2>{static_cast<size_t>(nlmo), ov_sz});
-                    linear_algebra::gemm<true, false>(1.0, q_io_t1[s1][idx], qov_s2, 0.0, &ko_2d);
+                    cg::einsum("mne <- Qm ; Qne", 0.0, &K_ooov[s1][s2][idx], 1.0, q_io_t1[s1][idx], q_ov_s[s2]);
                 }
                 K_vvov[s1][s2] = Tensor<double, 4>("RO K_vvov", nlmo, ntno, ntno, ntno);
-                TensorView<double, 2> kv_2d(K_vvov[s1][s2].data(), Dim<2>{ov_sz, vv_sz});
-                linear_algebra::gemm<true, false>(1.0, qov_s2, qvv_s1, 0.0, &kv_2d);
+                cg::einsum("mfae <- Qmf ; Qae", 0.0, &K_vvov[s1][s2], 1.0, q_ov_s[s2], q_vv_t1[s1]);
             }
         }
 
+        // Cache per-triplet TNO <- QNO overlap matrices and projected 4D amplitudes (strictly O(1) per triplet)
+        // so each neighbor spin-quadruplet sq is projected at most once across F_me, K_vvov, and K_ooov terms.
         std::unordered_map<int, Tensor<double, 2>> S_tno_qno_cache;
-        auto get_S_tno_qno_view = [&](int q_dom) -> const Tensor<double, 2>& {
-            auto it = S_tno_qno_cache.find(q_dom);
-            if (it != S_tno_qno_cache.end()) return it->second;
-            auto S = tensor_overlap(
-                X_tno_ro_[ijk],
-                subtensor_rows_and_cols(S_pao_, paos_ijk, lmoquadruplet_to_paos_ro_[q_dom]),
-                X_qno_ro_[q_dom]);
-            return S_tno_qno_cache.emplace(q_dom, std::move(S)).first->second;
-        };
-
-        // Deduplicated T4 QNO -> TNO projection cache shared across all 4 spin cases of triplet ijk
-        std::unordered_map<int, Tensor<double, 4>> proj_t4_cache;
+        std::unordered_map<int, Tensor<double, 4>> T_qno_proj_cache;
         auto get_proj_t4 = [&](int sq) -> const Tensor<double, 4>& {
-            auto it = proj_t4_cache.find(sq);
-            if (it != proj_t4_cache.end()) return it->second;
+            auto it = T_qno_proj_cache.find(sq);
+            if (it != T_qno_proj_cache.end()) return it->second;
             const int q_dom = spin_quadruplets_[sq].domain;
-            return proj_t4_cache.emplace(
-                sq, ro_project_4d(T_sq_ro_[sq], get_S_tno_qno_view(q_dom), n_qno_ro_[q_dom], ntno)).first->second;
+            auto it_s = S_tno_qno_cache.find(q_dom);
+            if (it_s == S_tno_qno_cache.end()) {
+                auto S = tensor_overlap(
+                    X_tno_ro_[ijk], subtensor_rows_and_cols(S_pao_, paos_ijk, lmoquadruplet_to_paos_ro_[q_dom]),
+                    X_qno_ro_[q_dom], "S_tno_qno");
+                it_s = S_tno_qno_cache.emplace(q_dom, std::move(S)).first;
+            }
+            Tensor<double, 4> T_proj("RO T_q_tno", ntno, ntno, ntno, ntno);
+            proj4_tpl.run(T_sq_ro_[sq], it_s->second, T_proj);
+            return T_qno_proj_cache.emplace(sq, std::move(T_proj)).first->second;
         };
 
-        Tensor<double, 3> tmp3("tmp3", ntno, ntno, ntno);
+        Tensor<double, 3> tmp3("RO R3_t4_tmp", ntno, ntno, ntno);
 
-        // (1) Same-spin R3: AAA (s = 0) and BBB (s = 1)
+        // (1) Same-spin R3 terms: AAA (s = 0) and BBB (s = 1) (spin-integrated analogues of Eqs. (94)--(96))
         for (int s = 0; s < 2; ++s) {
             const TripleSpinCase spin_sss = (s == 0) ? TripleSpinCase::AAA : TripleSpinCase::BBB;
             const int ts = static_cast<int>(spin_sss);
             if (!active_ijk_spin_[ts][ijk]) continue;
 
+            auto& R_dst = R_iajbkc[ts][ijk];
             const int sb = 1 - s;
             const QuadrupleSpinCase qs_same = (s == 0) ? QuadrupleSpinCase::AAAA : QuadrupleSpinCase::BBBB;
             const QuadrupleSpinCase qs_mix = (s == 0) ? QuadrupleSpinCase::AAAB : QuadrupleSpinCase::BBBA;
             const int no_s = nocc_spin[s], no_sb = nocc_spin[sb];
-
-            Tensor<double, 3>& R_dst = R_iajbkc[ts][ijk];
 
             for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
                 const int m = lmos_ijk[m_loc];
@@ -3908,6 +3936,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
                     const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_same, i, j, k, m, naocc);
                     if (sq != -1) {
                         const auto& T4 = get_proj_t4(sq);
+                        // F_me (Eq. (94)) and (ae|mf) (Eq. (95)) same-spin contributions
                         cg::einsum("abc <- e ; abce", 1.0, &R_dst, sgn, F_me[s](m_loc, All), T4);
                         cg::einsum("abc <- fae ; efbc", &tmp3, K_vvov[s][s](m_loc, All, All, All), T4);
                         add_perm_a_bc(R_dst, tmp3, sgn);
@@ -3917,6 +3946,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
                     const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_mix, i, j, k, m, naocc);
                     if (sq != -1) {
                         const auto& T4 = get_proj_t4(sq);
+                        // F_me (Eq. (94)) and (ae|mf) (Eq. (95)) mixed-spin contributions
                         cg::einsum("abc <- e ; abce", 1.0, &R_dst, sgn, F_me[sb](m_loc, All), T4);
                         cg::einsum("abc <- fae ; ebcf", &tmp3, K_vvov[s][sb](m_loc, All, All, All), T4);
                         add_perm_a_bc(R_dst, tmp3, sgn);
@@ -3924,6 +3954,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
                 }
             }
 
+            // (me|ni) contribution (Eq. (96)): P(i/jk) over the 3 same-spin holes
             constexpr std::array<std::array<int, 3>, 3> cyc3 = {
                 std::array<int, 3>{0, 1, 2}, std::array<int, 3>{1, 0, 2}, std::array<int, 3>{2, 1, 0}};
             constexpr std::array<double, 3> cyc3_sgn = {+1.0, -1.0, -1.0};
@@ -3955,21 +3986,18 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
                     }
                 }
             }
-            antisymmetrize_ro_t3(R_iajbkc[ts][ijk], spin_sss);
-            triples_spin_enforcer(R_iajbkc[ts][ijk], spin_sss, i, j, k);
         }
 
-        // (2) Mixed-spin R3: AAB (s = 0) and BBA (s = 1)
+        // (2) Mixed-spin R3 terms: AAB (s = 0) and BBA (s = 1) (spin-integrated analogues of Eqs. (94)--(96))
         for (int s = 0; s < 2; ++s) {
             const TripleSpinCase spin_ssb = (s == 0) ? TripleSpinCase::AAB : TripleSpinCase::BBA;
             const int ts = static_cast<int>(spin_ssb);
             if (!active_ijk_spin_[ts][ijk]) continue;
 
+            auto& R_dst = R_iajbkc[ts][ijk];
             const int sb = 1 - s;
             const QuadrupleSpinCase qs_31 = (s == 0) ? QuadrupleSpinCase::AAAB : QuadrupleSpinCase::BBBA;
             const int no_s = nocc_spin[s], no_sb = nocc_spin[sb];
-
-            Tensor<double, 3>& R_dst = R_iajbkc[ts][ijk];
 
             for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
                 const int m = lmos_ijk[m_loc];
@@ -3989,14 +4017,17 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
                         : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, k, m, i, j, naocc);
                     if (sq != -1) {
                         const auto& T4 = get_proj_t4(sq);
-                        const char* spec_f = (s == 0) ? "abc <- e ; abce" : "abc <- e ; ceab";
-                        const char* spec_v1 = (s == 0) ? "abc <- fae ; ebfc" : "abc <- fae ; fceb";
-                        const char* spec_v2 = (s == 0) ? "abc <- fce ; abef" : "abc <- fce ; efab";
-                        cg::einsum(cg::EinsumFormatString(spec_f), 1.0, &R_dst, sgn, F_me[sb](m_loc, All), T4);
-                        cg::einsum(cg::EinsumFormatString(spec_v1), &tmp3, K_vvov[s][sb](m_loc, All, All, All), T4);
-                        add_perm_ab(R_dst, tmp3, -sgn);
-                        cg::einsum(cg::EinsumFormatString(spec_v2), 1.0, &R_dst, sgn,
-                                   K_vvov[sb][sb](m_loc, All, All, All), T4);
+                        if (s == 0) {
+                            cg::einsum("abc <- e ; abce", 1.0, &R_dst, sgn, F_me[sb](m_loc, All), T4);
+                            cg::einsum("abc <- fae ; ebfc", &tmp3, K_vvov[s][sb](m_loc, All, All, All), T4);
+                            add_perm_ab(R_dst, tmp3, -sgn);
+                            cg::einsum("abc <- fce ; abef", 1.0, &R_dst, sgn, K_vvov[sb][sb](m_loc, All, All, All), T4);
+                        } else {
+                            cg::einsum("abc <- e ; ceab", 1.0, &R_dst, sgn, F_me[sb](m_loc, All), T4);
+                            cg::einsum("abc <- fae ; fceb", &tmp3, K_vvov[s][sb](m_loc, All, All, All), T4);
+                            add_perm_ab(R_dst, tmp3, -sgn);
+                            cg::einsum("abc <- fce ; efab", 1.0, &R_dst, sgn, K_vvov[sb][sb](m_loc, All, All, All), T4);
+                        }
                     }
                 }
             }
@@ -4028,8 +4059,9 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
                                 ? lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, m, p_other, n, k, naocc)
                                 : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, n, k, m, p_other, naocc);
                             if (sq != -1) {
-                                const char* spec = (s == 0) ? "abc <- e ; abec" : "abc <- e ; ecab";
-                                cg::einsum(cg::EinsumFormatString(spec), 1.0, &R_dst, -p_sgn * sgn,
+                                cg::einsum(s == 0 ? cg::EinsumFormatString("abc <- e ; abec")
+                                                  : cg::EinsumFormatString("abc <- e ; ecab"),
+                                           1.0, &R_dst, -p_sgn * sgn,
                                            K_ooov[s][sb][idx_free](m_loc, n_loc, All), get_proj_t4(sq));
                             }
                         }
@@ -4048,8 +4080,9 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
                             ? lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, i, j, m, n, naocc)
                             : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, m, n, i, j, naocc);
                         if (sq != -1) {
-                            const char* spec = (s == 0) ? "abc <- e ; abec" : "abc <- e ; ecab";
-                            cg::einsum(cg::EinsumFormatString(spec), 1.0, &R_dst, sgn,
+                            cg::einsum(s == 0 ? cg::EinsumFormatString("abc <- e ; abec")
+                                              : cg::EinsumFormatString("abc <- e ; ecab"),
+                                       1.0, &R_dst, sgn,
                                        K_ooov[sb][sb][2](m_loc, n_loc, All), get_proj_t4(sq));
                         }
                     }
@@ -4062,8 +4095,15 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(std::array<std::vector<Tensor
                     }
                 }
             }
-            antisymmetrize_ro_t3(R_iajbkc[ts][ijk], spin_ssb);
-            triples_spin_enforcer(R_iajbkc[ts][ijk], spin_ssb, i, j, k);
+        }
+
+        constexpr std::array<TripleSpinCase, 4> kAllTriSpins = {
+            TripleSpinCase::AAA, TripleSpinCase::AAB, TripleSpinCase::BBA, TripleSpinCase::BBB};
+        for (const TripleSpinCase spin : kAllTriSpins) {
+            const int ts = static_cast<int>(spin);
+            if (!active_ijk_spin_[ts][ijk]) continue;
+            antisymmetrize_ro_t3(R_iajbkc[ts][ijk], spin);
+            triples_spin_enforcer(R_iajbkc[ts][ijk], spin, i, j, k);
         }
 
         if (disk_ints_ro_) {
@@ -4199,9 +4239,69 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
         }
     };
 
+    // Reusable per-thread symbolic ComputeGraph for RO-DLPNO-CCSDTQ Step 3 T1-dressed 4-index DF integrals
+    // (same_spin == true avoids aliasing q_ov_s[s] / q_io_t1[s] across two distinct graph slots).
+    struct RoQuadFourIdxGraph {
+        bool same_spin_ = false;
+        cg::Graph graph;
+        Tensor<double, 3> q_ov1{"q_ov1", 1, 1, 1};
+        Tensor<double, 3> q_ov2{"q_ov2", 1, 1, 1};
+        Tensor<double, 3> q_vv2{"q_vv2", 1, 1, 1};
+        std::array<Tensor<double, 2>, 4> q_io1, q_io2, q_iv2;
+        Tensor<double, 4> g_ovov{"g_ovov", 1, 1, 1, 1};
+        Tensor<double, 4> g_ovvv{"g_ovvv", 1, 1, 1, 1};
+        std::array<Tensor<double, 3>, 4> g_ooov, g_ovoo, g_ovvo, g_oovv;
+
+        explicit RoQuadFourIdxGraph(bool same_spin)
+            : same_spin_(same_spin), graph(same_spin ? "ro_ccsdtq_4idx_same_tpl" : "ro_ccsdtq_4idx_os_tpl") {
+            for (int pa = 0; pa < 4; ++pa) {
+                const std::string p = std::to_string(pa);
+                q_io1[pa] = Tensor<double, 2>("q_io1_" + p, 1, 1);
+                q_io2[pa] = Tensor<double, 2>("q_io2_" + p, 1, 1);
+                q_iv2[pa] = Tensor<double, 2>("q_iv2_" + p, 1, 1);
+                g_ooov[pa] = Tensor<double, 3>("g_ooov_" + p, 1, 1, 1);
+                g_ovoo[pa] = Tensor<double, 3>("g_ovoo_" + p, 1, 1, 1);
+                g_ovvo[pa] = Tensor<double, 3>("g_ovvo_" + p, 1, 1, 1);
+                g_oovv[pa] = Tensor<double, 3>("g_oovv_" + p, 1, 1, 1);
+            }
+            auto& q_ov_rhs = same_spin_ ? q_ov1 : q_ov2;
+            {
+                cg::CaptureGuard const guard(graph);
+                cg::einsum("menf <- Qme ; Qnf", 0.0, &g_ovov, 1.0, q_ov1, q_ov_rhs);
+                cg::einsum("mfae <- Qmf ; Qae", 0.0, &g_ovvv, 1.0, q_ov1, q_vv2);
+                for (int pa = 0; pa < 4; ++pa) {
+                    auto& q_io_rhs = same_spin_ ? q_io1[pa] : q_io2[pa];
+                    cg::einsum("mne <- Qm ; Qne", 0.0, &g_ooov[pa], 1.0, q_io1[pa], q_ov_rhs);
+                    cg::einsum("men <- Qme ; Qn", 0.0, &g_ovoo[pa], 1.0, q_ov1, q_io_rhs);
+                    cg::einsum("mea <- Qme ; Qa", 0.0, &g_ovvo[pa], 1.0, q_ov1, q_iv2[pa]);
+                    cg::einsum("mae <- Qm ; Qae", 0.0, &g_oovv[pa], 1.0, q_io1[pa], q_vv2);
+                }
+            }
+            graph.annotate_dims(q_ov1, {"naux", "nlmo", "nqno"});
+            if (!same_spin_) graph.annotate_dims(q_ov2, {"naux", "nlmo", "nqno"});
+            graph.annotate_dims(q_vv2, {"naux", "nqno", "nqno"});
+            graph.annotate_dims(g_ovov, {"nlmo", "nqno", "nlmo", "nqno"});
+            graph.annotate_dims(g_ovvv, {"nlmo", "nqno", "nqno", "nqno"});
+            for (int pa = 0; pa < 4; ++pa) {
+                graph.annotate_dims(q_io1[pa], {"naux", "nlmo"});
+                if (!same_spin_) graph.annotate_dims(q_io2[pa], {"naux", "nlmo"});
+                graph.annotate_dims(q_iv2[pa], {"naux", "nqno"});
+                graph.annotate_dims(g_ooov[pa], {"nlmo", "nlmo", "nqno"});
+                graph.annotate_dims(g_ovoo[pa], {"nlmo", "nqno", "nlmo"});
+                graph.annotate_dims(g_ovvo[pa], {"nlmo", "nqno", "nqno"});
+                graph.annotate_dims(g_oovv[pa], {"nlmo", "nqno", "nqno"});
+            }
+            graph.apply<cg::passes::PermuteFusion>();
+            graph.apply<cg::passes::Materialization>();
+            graph.apply<cg::passes::FreeInsertion>();
+        }
+    };
+
 #pragma omp parallel
     {
         RoQuadT1DressGraph t1_dress_tpl;
+        RoQuadFourIdxGraph four_idx_same_tpl(true);
+        RoQuadFourIdxGraph four_idx_os_tpl(false);
 #pragma omp for schedule(dynamic, 1)
     for (int dom_sorted = 0; dom_sorted < n_domains; ++dom_sorted) {
         const int q_dom = sorted_quadruplets_ro_[dom_sorted];
@@ -4378,35 +4478,52 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
         std::array<std::array<std::array<Tensor<double, 3>, 4>, 2>, 2> T_mi_spin, T_im_spin;
         std::array<std::array<Tensor<double, 4>, 2>, 2> T_mn_spin;
 
+        const size_t vv_bytes = static_cast<size_t>(nqno) * nqno * sizeof(double);
+        // Project T_mn once per unique (m, n): use antisymmetry for same-spin AA/BB (m < n) and
+        // transpose T_mn[0][1] -> T_mn[1][0], then extract T_ij, T_mi, T_im directly from T_mn.
+        for (int s = 0; s < 2; ++s) {
+            T_mn_spin[s][s] = Tensor<double, 4>("RO T_mn", nlmo, nlmo, nqno, nqno);
+            T_mn_spin[s][s].zero();
+            for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
+                for (int n_loc = m_loc + 1; n_loc < nlmo; ++n_loc) {
+                    auto M = project_t2_block(s, s, lmos_dom[m_loc], lmos_dom[n_loc]);
+                    ::memcpy(&T_mn_spin[s][s](m_loc, n_loc, 0, 0), M.data(), vv_bytes);
+                    double* dst_nm = &T_mn_spin[s][s](n_loc, m_loc, 0, 0);
+                    const double* src_mn = M.data();
+                    for (size_t idx = 0; idx < static_cast<size_t>(nqno) * nqno; ++idx) dst_nm[idx] = -src_mn[idx];
+                }
+            }
+        }
+        T_mn_spin[0][1] = Tensor<double, 4>("RO T_mn", nlmo, nlmo, nqno, nqno);
+        T_mn_spin[1][0] = Tensor<double, 4>("RO T_mn", nlmo, nlmo, nqno, nqno);
+        for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
+            for (int n_loc = 0; n_loc < nlmo; ++n_loc) {
+                auto M = project_t2_block(0, 1, lmos_dom[m_loc], lmos_dom[n_loc]);
+                ::memcpy(&T_mn_spin[0][1](m_loc, n_loc, 0, 0), M.data(), vv_bytes);
+                auto dst_ba = T_mn_spin[1][0](n_loc, m_loc, All, All);
+                cg::permute("ba <- ab", 0.0, &dst_ba, 1.0, M);
+            }
+        }
         for (int s1 = 0; s1 < 2; ++s1) {
             for (int s2 = 0; s2 < 2; ++s2) {
                 for (int a = 0; a < 4; ++a) {
+                    const int pa = dom_lmo_pos[a];
                     for (int b = 0; b < 4; ++b) {
-                        T_ij_spin[s1][s2][a * 4 + b] = project_t2_block(s1, s2, dom_occ[a], dom_occ[b]);
+                        T_ij_spin[s1][s2][a * 4 + b] = Tensor<double, 2>("RO T2_qno", nqno, nqno);
+                        ::memcpy(T_ij_spin[s1][s2][a * 4 + b].data(),
+                                 &T_mn_spin[s1][s2](pa, dom_lmo_pos[b], 0, 0), vv_bytes);
                     }
                     T_mi_spin[s1][s2][a] = Tensor<double, 3>("RO T_mi", nlmo, nqno, nqno);
                     T_im_spin[s1][s2][a] = Tensor<double, 3>("RO T_im", nlmo, nqno, nqno);
                     for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
-                        auto M1 = project_t2_block(s1, s2, lmos_dom[m_loc], dom_occ[a]);
-                        auto M2 = project_t2_block(s1, s2, dom_occ[a], lmos_dom[m_loc]);
-                        ::memcpy(&T_mi_spin[s1][s2][a](m_loc, 0, 0), M1.data(),
-                                 static_cast<size_t>(nqno) * nqno * sizeof(double));
-                        ::memcpy(&T_im_spin[s1][s2][a](m_loc, 0, 0), M2.data(),
-                                 static_cast<size_t>(nqno) * nqno * sizeof(double));
-                    }
-                }
-                T_mn_spin[s1][s2] = Tensor<double, 4>("RO T_mn", nlmo, nlmo, nqno, nqno);
-                for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
-                    for (int n_loc = 0; n_loc < nlmo; ++n_loc) {
-                        auto M = project_t2_block(s1, s2, lmos_dom[m_loc], lmos_dom[n_loc]);
-                        ::memcpy(&T_mn_spin[s1][s2](m_loc, n_loc, 0, 0), M.data(),
-                                 static_cast<size_t>(nqno) * nqno * sizeof(double));
+                        ::memcpy(&T_mi_spin[s1][s2][a](m_loc, 0, 0), &T_mn_spin[s1][s2](m_loc, pa, 0, 0), vv_bytes);
+                        ::memcpy(&T_im_spin[s1][s2][a](m_loc, 0, 0), &T_mn_spin[s1][s2](pa, m_loc, 0, 0), vv_bytes);
                     }
                 }
             }
         }
 
-        // Cached QNO <- TNO overlaps and T3 cube projections (for AAA, AAB, BBA, BBB)
+        // Cached QNO <- TNO overlaps and canonical 3D T3 projections (reused across all permutations of each triplet)
         std::unordered_map<int, Tensor<double, 2>> S_tno_cache;
         auto get_S_tno = [&](int ijk) -> const Tensor<double, 2>& {
             auto it = S_tno_cache.find(ijk);
@@ -4420,13 +4537,12 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
             return it->second;
         };
 
-        auto project_t3_cube = [&](TripleSpinCase spin, int o1, int o2, int o3) -> Tensor<double, 3> {
-            Tensor<double, 3> out("RO T3_qno", nqno, nqno, nqno);
-            out.zero();
+        std::array<std::unordered_map<int, Tensor<double, 3>>, 4> T_tno_canon_cache;
+        auto get_canon_t3 = [&](TripleSpinCase spin, int ijk) -> const Tensor<double, 3>& {
             const int ts = static_cast<int>(spin);
-            const int ijk = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(o1, o2, o3, naocc));
-            if (ijk == -1 || !active_ijk_spin_[ts][ijk]) return out;
-            out = transform_ro_t3_neighbor(spin, ijk, get_S_tno(ijk), nqno, o1, o2, o3);
+            auto it = T_tno_canon_cache[ts].find(ijk);
+            if (it != T_tno_canon_cache[ts].end()) return it->second;
+            auto proj = DLPNOCCSD::matmul_3d_einsums(T_iajbkc_spin_[ts][ijk], get_S_tno(ijk), n_tno_ro_[ijk], nqno);
             if (nsomo > 0) {
                 const auto sp = get_spin_triple(spin);
                 for (int a = 0; a < nqno; ++a) {
@@ -4434,12 +4550,30 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                     for (int b = 0; b < nqno; ++b) {
                         const bool zab = za || (sp[1] == SpinCase::Alpha && b >= nqno_ext);
                         if (zab) {
-                            std::memset(&out(a, b, 0), 0, nqno * sizeof(double));
+                            std::memset(&proj(a, b, 0), 0, nqno * sizeof(double));
                         } else if (sp[2] == SpinCase::Alpha) {
-                            std::memset(&out(a, b, nqno_ext), 0, nsomo * sizeof(double));
+                            std::memset(&proj(a, b, nqno_ext), 0, nsomo * sizeof(double));
                         }
                     }
                 }
+            }
+            return T_tno_canon_cache[ts].emplace(ijk, std::move(proj)).first->second;
+        };
+
+        auto project_t3_cube = [&](TripleSpinCase spin, int o1, int o2, int o3) -> Tensor<double, 3> {
+            Tensor<double, 3> out("RO T3_qno", nqno, nqno, nqno);
+            out.zero();
+            const int ts = static_cast<int>(spin);
+            const int ijk = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(o1, o2, o3, naocc));
+            if (ijk == -1 || !active_ijk_spin_[ts][ijk]) return out;
+            const auto& canon = get_canon_t3(spin, ijk);
+            const char* order = (spin == TripleSpinCase::AAA || spin == TripleSpinCase::BBB)
+                                    ? DLPNOCCSDT::triples_perm_order(o1, o2, o3)
+                                    : ((o1 > o2) ? "bac" : "abc");
+            if (order[0] == 'a' && order[1] == 'b' && order[2] == 'c') {
+                std::memcpy(out.data(), canon.data(), static_cast<size_t>(nqno) * nqno * nqno * sizeof(double));
+            } else {
+                cg::permute(cg::PermuteFormatString(std::string("abc <- ") + order), 0.0, &out, 1.0, canon);
             }
             return out;
         };
@@ -4540,44 +4674,43 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
         std::array<std::array<Tensor<double, 3>, 4>, 2> A_ss, A_os;
         std::array<std::array<Tensor<double, 2>, 16>, 2> B_ss, B_os;
 
-        const size_t naux_sz = static_cast<size_t>(naux);
-        const size_t nlmo_sz = static_cast<size_t>(nlmo);
         const size_t nqno_sz = static_cast<size_t>(nqno);
-        const size_t ov_sz = nlmo_sz * nqno_sz;
+        const size_t ov_sz = static_cast<size_t>(nlmo) * nqno_sz;
         const size_t vv_sz = nqno_sz * nqno_sz;
-        const size_t oo_sz = nlmo_sz * nlmo_sz;
+        const size_t oo_sz = static_cast<size_t>(nlmo) * static_cast<size_t>(nlmo);
 
-        // Step 3: Canonical T1-dressed 4-index integrals (direct BLAS DGEMM for 4-index DF contractions)
+        // Step 3: Canonical T1-dressed 4-index integrals via symbolic ComputeGraphs (mirroring QuadResidualPrepGraph)
         for (int s1 = 0; s1 < 2; ++s1) {
-            const TensorView<double, 2> qov_s1(const_cast<double*>(q_ov_s[s1].data()), Dim<2>{naux_sz, ov_sz});
             for (int s2 = 0; s2 < 2; ++s2) {
-                const TensorView<double, 2> qov_s2(const_cast<double*>(q_ov_s[s2].data()), Dim<2>{naux_sz, ov_sz});
-                const TensorView<double, 2> qvv_s2(const_cast<double*>(q_vv_t1[s2].data()), Dim<2>{naux_sz, vv_sz});
-
                 g_ovov[s1][s2] = Tensor<double, 4>("RO g_ovov", nlmo, nqno, nlmo, nqno);
-                {
-                    TensorView<double, 2> g_2d(g_ovov[s1][s2].data(), Dim<2>{ov_sz, ov_sz});
-                    linear_algebra::gemm<true, false>(1.0, qov_s1, qov_s2, 0.0, &g_2d);
-                }
                 g_ovvv[s1][s2] = Tensor<double, 4>("RO g_ovvv", nlmo, nqno, nqno, nqno);
-                {
-                    TensorView<double, 2> g_2d(g_ovvv[s1][s2].data(), Dim<2>{ov_sz, vv_sz});
-                    linear_algebra::gemm<true, false>(1.0, qov_s1, qvv_s2, 0.0, &g_2d);
-                }
                 for (int pa = 0; pa < 4; ++pa) {
                     g_ooov[s1][s2][pa] = Tensor<double, 3>("RO g_ooov", nlmo, nlmo, nqno);
                     g_ovoo[s1][s2][pa] = Tensor<double, 3>("RO g_ovoo", nlmo, nqno, nlmo);
                     g_ovvo[s1][s2][pa] = Tensor<double, 3>("RO g_ovvo", nlmo, nqno, nqno);
                     g_oovv[s1][s2][pa] = Tensor<double, 3>("RO g_oovv", nlmo, nqno, nqno);
-                    TensorView<double, 2> gooov_2d(g_ooov[s1][s2][pa].data(), Dim<2>{nlmo_sz, ov_sz});
-                    TensorView<double, 2> govoo_2d(g_ovoo[s1][s2][pa].data(), Dim<2>{ov_sz, nlmo_sz});
-                    TensorView<double, 2> govvo_2d(g_ovvo[s1][s2][pa].data(), Dim<2>{ov_sz, nqno_sz});
-                    TensorView<double, 2> goovv_2d(g_oovv[s1][s2][pa].data(), Dim<2>{nlmo_sz, vv_sz});
-                    linear_algebra::gemm<true, false>(1.0, q_io_t1[s1][pa], qov_s2, 0.0, &gooov_2d);
-                    linear_algebra::gemm<true, false>(1.0, qov_s1, q_io_t1[s2][pa], 0.0, &govoo_2d);
-                    linear_algebra::gemm<true, false>(1.0, qov_s1, q_iv_t1[s2][pa], 0.0, &govvo_2d);
-                    linear_algebra::gemm<true, false>(1.0, q_io_t1[s1][pa], qvv_s2, 0.0, &goovv_2d);
                 }
+                const bool same = (s1 == s2);
+                auto& tpl = same ? four_idx_same_tpl : four_idx_os_tpl;
+                tpl.graph.clear_bindings();
+                tpl.graph.bind_begin();
+                tpl.graph.bind_add("q_ov1", q_ov_s[s1]);
+                if (!same) tpl.graph.bind_add("q_ov2", q_ov_s[s2]);
+                tpl.graph.bind_add("q_vv2", q_vv_t1[s2]);
+                tpl.graph.bind_add("g_ovov", g_ovov[s1][s2]);
+                tpl.graph.bind_add("g_ovvv", g_ovvv[s1][s2]);
+                for (int pa = 0; pa < 4; ++pa) {
+                    const std::string p = std::to_string(pa);
+                    tpl.graph.bind_add("q_io1_" + p, q_io_t1[s1][pa]);
+                    if (!same) tpl.graph.bind_add("q_io2_" + p, q_io_t1[s2][pa]);
+                    tpl.graph.bind_add("q_iv2_" + p, q_iv_t1[s2][pa]);
+                    tpl.graph.bind_add("g_ooov_" + p, g_ooov[s1][s2][pa]);
+                    tpl.graph.bind_add("g_ovoo_" + p, g_ovoo[s1][s2][pa]);
+                    tpl.graph.bind_add("g_ovvo_" + p, g_ovvo[s1][s2][pa]);
+                    tpl.graph.bind_add("g_oovv_" + p, g_oovv[s1][s2][pa]);
+                }
+                tpl.graph.bind_commit();
+                tpl.graph.execute();
             }
             g_ovov_asym[s1] = Tensor<double, 4>("RO g_ovov_asym", nlmo, nqno, nlmo, nqno);
             std::memcpy(g_ovov_asym[s1].data(), g_ovov[s1][s1].data(), ov_sz * ov_sz * sizeof(double));
@@ -4601,10 +4734,6 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
         }
 
         // Step 4: Spin-integrated intermediates F_ae_t, F_mi_t, E, F, G, H, A, B
-        thread_local std::vector<double> h_vv_buf;
-        thread_local std::vector<double> g_mnef_buf;
-        if (h_vv_buf.size() < vv_sz * vv_sz) h_vv_buf.resize(vv_sz * vv_sz);
-        if (g_mnef_buf.size() < oo_sz * vv_sz) g_mnef_buf.resize(oo_sz * vv_sz);
         Tensor<double, 3> tmp_A("RO tmp_A", nqno, nqno, nqno);
 
         for (int s = 0; s < 2; ++s) {
@@ -4629,7 +4758,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
             for (int pa = 0; pa < 4; ++pa) {
                 E_ss[s][pa] = Tensor<double, 3>("RO E_ss", nlmo, nqno, nqno);
                 cg::permute("mae <- mea", 0.0, &E_ss[s][pa],  1.0, g_ovvo[s][s][pa]);
-                linear_algebra::axpy(-1.0, g_oovv[s][s][pa], &E_ss[s][pa]);
+                cg::axpy(-1.0, g_oovv[s][s][pa], &E_ss[s][pa]);
                 cg::einsum("mae <- menf ; naf", 1.0, &E_ss[s][pa], 1.0, g_ovov_asym[s], T_im_spin[s][s][pa]);
                 cg::einsum("mae <- menf ; naf", 1.0, &E_ss[s][pa], 1.0, g_ovov[s][sb], T_im_spin[s][sb][pa]);
 
@@ -4647,46 +4776,27 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                 for (int pb = 0; pb < 4; ++pb) {
                     G_ss[s][pa * 4 + pb] = Tensor<double, 2>("RO G_ss", nlmo, nlmo);
                     auto& Gs = G_ss[s][pa * 4 + pb];
-                    linear_algebra::gemm<true, false>( 1.0, q_io_t1[s][pa], q_io_t1[s][pb], 0.0, &Gs);
-                    linear_algebra::gemm<true, false>(-1.0, q_io_t1[s][pb], q_io_t1[s][pa], 1.0, &Gs);
+                    cg::gemm<true, false>( 1.0, q_io_t1[s][pa], q_io_t1[s][pb], 0.0, &Gs);
+                    cg::gemm<true, false>(-1.0, q_io_t1[s][pb], q_io_t1[s][pa], 1.0, &Gs);
                     cg::einsum("mn <- menf ; ef", 1.0, &Gs, 1.0, g_ovov[s][s], T_ij_spin[s][s][pa * 4 + pb]);
 
                     G_os[s][pa * 4 + pb] = Tensor<double, 2>("RO G_os", nlmo, nlmo);
                     auto& Go = G_os[s][pa * 4 + pb];
-                    linear_algebra::gemm<true, false>(1.0, q_io_t1[s][pa], q_io_t1[sb][pb], 0.0, &Go);
+                    cg::gemm<true, false>(1.0, q_io_t1[s][pa], q_io_t1[sb][pb], 0.0, &Go);
                     cg::einsum("mn <- menf ; ef", 1.0, &Go, 1.0, g_ovov[s][sb], T_ij_spin[s][sb][pa * 4 + pb]);
                 }
             }
 
             // H_ss[s](a,b,e,f) and H_os[s](a,b,e,f) (analogue of Eq. (44)):
-            // Form (ae|bf) = q_vv^T * q_vv and T_mn^T * g_mnef via contiguous BLAS DGEMM to avoid packed_gemm.
             H_ss[s] = Tensor<double, 4>("RO H_ss", nqno, nqno, nqno, nqno);
             H_os[s] = Tensor<double, 4>("RO H_os", nqno, nqno, nqno, nqno);
-            {
-                const TensorView<double, 2> qvv_s(const_cast<double*>(q_vv_t1[s].data()), Dim<2>{naux_sz, vv_sz});
-                const TensorView<double, 2> qvv_sb(const_cast<double*>(q_vv_t1[sb].data()), Dim<2>{naux_sz, vv_sz});
-                TensorView<double, 2> aebf_2d(h_vv_buf.data(), Dim<2>{vv_sz, vv_sz});
-                TensorView<double, 4> aebf_4d(h_vv_buf.data(), Dim<4>{nqno_sz, nqno_sz, nqno_sz, nqno_sz});
-                TensorView<double, 4> g_mnef_4d(g_mnef_buf.data(), Dim<4>{nlmo_sz, nlmo_sz, nqno_sz, nqno_sz});
-                const TensorView<double, 2> g_mnef_2d(g_mnef_buf.data(), Dim<2>{oo_sz, vv_sz});
-
-                // H_ss[s]: (ae|bf) - (af|be) + sum_{mn} g(m,e,n,f) T_mn(m,n,a,b)
-                linear_algebra::gemm<true, false>(1.0, qvv_s, qvv_s, 0.0, &aebf_2d);
-                cg::permute("abef <- aebf", 0.0, &H_ss[s],  1.0, aebf_4d);
-                cg::permute("abef <- afbe", 1.0, &H_ss[s], -1.0, aebf_4d);
-                cg::permute("mnef <- menf", 0.0, &g_mnef_4d, 1.0, g_ovov[s][s]);
-                const TensorView<double, 2> tmn_ss(const_cast<double*>(T_mn_spin[s][s].data()), Dim<2>{oo_sz, vv_sz});
-                TensorView<double, 2> hss_2d(H_ss[s].data(), Dim<2>{vv_sz, vv_sz});
-                linear_algebra::gemm<true, false>(1.0, tmn_ss, g_mnef_2d, 1.0, &hss_2d);
-
-                // H_os[s]: (ae|bf)^{s,sb} + sum_{mn} g^{s,sb}(m,e,n,f) T_mn^{s,sb}(m,n,a,b)
-                linear_algebra::gemm<true, false>(1.0, qvv_s, qvv_sb, 0.0, &aebf_2d);
-                cg::permute("abef <- aebf", 0.0, &H_os[s], 1.0, aebf_4d);
-                cg::permute("mnef <- menf", 0.0, &g_mnef_4d, 1.0, g_ovov[s][sb]);
-                const TensorView<double, 2> tmn_os(const_cast<double*>(T_mn_spin[s][sb].data()), Dim<2>{oo_sz, vv_sz});
-                TensorView<double, 2> hos_2d(H_os[s].data(), Dim<2>{vv_sz, vv_sz});
-                linear_algebra::gemm<true, false>(1.0, tmn_os, g_mnef_2d, 1.0, &hos_2d);
-            }
+            // H_ss[s]: (ae|bf) - (af|be) + sum_{mn} g(m,e,n,f) T_mn(m,n,a,b)
+            cg::einsum("abef <- Qae ; Qbf", 0.0, &H_ss[s],  1.0, q_vv_t1[s], q_vv_t1[s]);
+            cg::einsum("abef <- Qaf ; Qbe", 1.0, &H_ss[s], -1.0, q_vv_t1[s], q_vv_t1[s]);
+            cg::einsum("abef <- mnab ; menf", 1.0, &H_ss[s], 1.0, T_mn_spin[s][s], g_ovov[s][s]);
+            // H_os[s]: (ae|bf)^{s,sb} + sum_{mn} g^{s,sb}(m,e,n,f) T_mn^{s,sb}(m,n,a,b)
+            cg::einsum("abef <- Qae ; Qbf", 0.0, &H_os[s],  1.0, q_vv_t1[s], q_vv_t1[sb]);
+            cg::einsum("abef <- mnab ; menf", 1.0, &H_os[s], 1.0, T_mn_spin[s][sb], g_ovov[s][sb]);
 
             // A_ss[s][pa](a,b,e) and A_os[s][pa](a,b,e) (analogue of Eq. (37))
             for (int pa = 0; pa < 4; ++pa) {
@@ -4697,7 +4807,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                 cg::einsum("abe <- mne ; mnab", 1.0, &A_ss[s][pa], 1.0, g_ooov[s][s][pa], T_mn_spin[s][s]);
                 cg::einsum("abe <- amef ; mfb", 0.0, &tmp_A,  1.0, g_amef_ss[s], T_im_spin[s][s][pa]);
                 cg::einsum("abe <- mfae ; mbf", 1.0, &tmp_A, -1.0, g_ovvv[sb][s], T_im_spin[s][sb][pa]);
-                linear_algebra::axpy(1.0, tmp_A, &A_ss[s][pa]);
+                cg::axpy(1.0, tmp_A, &A_ss[s][pa]);
                 cg::permute("abe <- bae", 1.0, &A_ss[s][pa], -1.0, tmp_A);
                 cg::einsum("abe <- menf ; mnabf", 1.0, &A_ss[s][pa], -1.0, g_ovov[s][s], get_t3_mn_last(spin_sss, pa));
                 cg::einsum("abe <- menf ; mnabf", 1.0, &A_ss[s][pa],  1.0, g_ovov[s][sb], get_t3_mn_mid(spin_ssb, pa));
@@ -4719,9 +4829,9 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                 for (int pb = 0; pb < 4; ++pb) {
                     B_ss[s][pa * 4 + pb] = Tensor<double, 2>("RO B_ss", nqno, nlmo);
                     auto& Bs = B_ss[s][pa * 4 + pb];
-                    linear_algebra::gemm<true, false>( 1.0, q_iv_t1[s][pa], q_io_t1[s][pb], 0.0, &Bs);
-                    linear_algebra::gemm<true, false>(-1.0, q_iv_t1[s][pb], q_io_t1[s][pa], 1.0, &Bs);
-                    linear_algebra::gemm<false, true>(1.0, T_ij_spin[s][s][pa * 4 + pb], F_me[s], 1.0, &Bs);
+                    cg::gemm<true, false>( 1.0, q_iv_t1[s][pa], q_io_t1[s][pb], 0.0, &Bs);
+                    cg::gemm<true, false>(-1.0, q_iv_t1[s][pb], q_io_t1[s][pa], 1.0, &Bs);
+                    cg::gemm<false, true>(1.0, T_ij_spin[s][s][pa * 4 + pb], F_me[s], 1.0, &Bs);
                     cg::einsum("am <- mfae ; ef", 1.0, &Bs, 1.0, g_ovvv[s][s], T_ij_spin[s][s][pa * 4 + pb]);
                     // + P(pa, pb) [ g_mnie_ss[s][pa](m,n,e) T_mi[s][s][pb](n,a,e) - g_ooov[s][sb][pa](m,n,e) T_im[s][sb][pb](n,a,e) ]
                     cg::einsum("am <- mne ; nae", 1.0, &Bs,  1.0, g_mnie_ss[s][pa], T_mi_spin[s][s][pb]);
@@ -4733,8 +4843,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
 
                     B_os[s][pa * 4 + pb] = Tensor<double, 2>("RO B_os", nqno, nlmo);
                     auto& Bo = B_os[s][pa * 4 + pb];
-                    linear_algebra::gemm<true, false>(1.0, q_iv_t1[s][pa], q_io_t1[sb][pb], 0.0, &Bo);
-                    linear_algebra::gemm<false, true>(1.0, T_ij_spin[s][sb][pa * 4 + pb], F_me[sb], 1.0, &Bo);
+                    cg::gemm<true, false>(1.0, q_iv_t1[s][pa], q_io_t1[sb][pb], 0.0, &Bo);
+                    cg::gemm<false, true>(1.0, T_ij_spin[s][sb][pa * 4 + pb], F_me[sb], 1.0, &Bo);
                     cg::einsum("am <- mfae ; ef", 1.0, &Bo, 1.0, g_ovvv[sb][s], T_ij_spin[s][sb][pa * 4 + pb]);
                     cg::einsum("am <- men ; nae", 1.0, &Bo, -1.0, g_ovoo[sb][s][pa], T_mi_spin[s][sb][pb]);
                     cg::einsum("am <- mne ; nae", 1.0, &Bo,  1.0, g_mnie_ss[sb][pb], T_im_spin[s][sb][pa]);
@@ -4890,7 +5000,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
             for (int c = 0; c < 3; ++c) {
                 const int ck = cyc[c][0], ci = cyc[c][1], cj = cyc[c][2];
                 cg::einsum("mab <- mae ; eb", &tmp, E_ss[s][ck], T_ij_spin[s][s][ci * 4 + cj]);
-                linear_algebra::axpy(-csgn[c], tmp, &L);
+                cg::axpy(-csgn[c], tmp, &L);
                 cg::permute("mab <- mba", 1.0, &L, csgn[c], tmp);
                 cg::einsum("mab <- mn ; nab", 1.0, &L, -0.5 * csgn[c], G_ss[s][ci * 4 + cj], T_mi_spin[s][s][ck]);
             }
@@ -4928,7 +5038,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
             for (int c = 0; c < 2; ++c) {
                 const int ci = p2[c][0], cj = p2[c][1];
                 cg::einsum("mab <- mae ; be", &tmp, E_os[sb][ci], T_ij_spin[s][sb][cj * 4 + pk]);
-                linear_algebra::axpy(psgn[c], tmp, &L);
+                cg::axpy(psgn[c], tmp, &L);
                 cg::permute("mab <- mba", 1.0, &L, -psgn[c], tmp);
                 cg::einsum("mab <- mn ; nab", 1.0, &L, 0.5 * psgn[c], G_os[sb][pk * 4 + cj], T_mi_spin[s][s][ci]);
             }
@@ -5013,7 +5123,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
             Tensor<double, 4> tmp("tM_os", nqno, nqno, nqno, nqno);
             cg::einsum("eabc <- abef ; fc", 0.0, &M,   0.5, H_ss[s], T_ij_spin[s][sb][pj * 4 + pk]);
             cg::einsum("eabc <- bcef ; af", 0.0, &tmp, -0.5, H_os[s], T_ij_spin[s][sb][pj * 4 + pk]);
-            linear_algebra::axpy(1.0, tmp, &M);
+            cg::axpy(1.0, tmp, &M);
             cg::permute("eabc <- ebac", 1.0, &M, -1.0, tmp);
             const int oj = dom_occ[pj], ok = dom_occ[pk];
             const int jk = i_j_to_ij_[oj][ok];
@@ -5097,7 +5207,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
             const auto& pos = meta.dom_pos;
             const Tensor<double, 4>& T4 = T_sq_ro_[sq];
 
-            Tensor<double, 4> R("RO R_sq", nqno, nqno, nqno, nqno);
+            Tensor<double, 4>& R = R_sq[sq];
             R.zero();
 
             if (qs == QuadrupleSpinCase::AAAA || qs == QuadrupleSpinCase::BBBB) {
@@ -5146,7 +5256,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 const double f_c = sgn * F_mi_t[s][pp](m_loc);
-                                linear_algebra::axpy(-f_c, T_nb, &R);
+                                cg::axpy(-f_c, T_nb, &R);
 
                                 cg::einsum("abcd <- ae ; ebcd", &tmp4, E_ss[s][pp](m_loc, All, All), T_nb);
                                 add_P_v_a_bcd(R, tmp4, sgn);
@@ -5268,7 +5378,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 const double f_c = sgn * F_mi_t[s][pp](m_loc);
-                                linear_algebra::axpy(-f_c, T_nb, &R);
+                                cg::axpy(-f_c, T_nb, &R);
 
                                 cg::einsum("abcd <- ae ; ebcd", &tmp4, E_ss[s][pp](m_loc, All, All), T_nb);
                                 add_P_v_a_bc(R, tmp4, sgn);
@@ -5297,7 +5407,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                         if (nb_sq != -1) {
                             const auto& T_nb = get_nb_t4(nb_sq);
                             const double f_c = sgn * F_mi_t[sb][pl0](m_loc);
-                            linear_algebra::axpy(-f_c, T_nb, &R);
+                            cg::axpy(-f_c, T_nb, &R);
 
                             cg::einsum("abcd <- de ; abce", 1.0, &R, sgn, E_ss[sb][pl0](m_loc, All, All), T_nb);
 
@@ -5438,7 +5548,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 const double f_c = sgn * F_mi_t[0][pp](m_loc);
-                                linear_algebra::axpy(-f_c, T_nb, &R);
+                                cg::axpy(-f_c, T_nb, &R);
 
                                 cg::einsum("abcd <- ae ; ebcd", &tmp4, E_ss[0][pp](m_loc, All, All), T_nb);
                                 add_P_v_ab(R, tmp4, sgn);
@@ -5473,7 +5583,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 const double f_c = sgn * F_mi_t[1][pp](m_loc);
-                                linear_algebra::axpy(-f_c, T_nb, &R);
+                                cg::axpy(-f_c, T_nb, &R);
 
                                 cg::einsum("abcd <- ce ; abed", &tmp4, E_ss[1][pp](m_loc, All, All), T_nb);
                                 add_P_v_cd(R, tmp4, sgn);
@@ -5494,11 +5604,17 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                     }
                 }
 
-                // 5. H
+                // 5. H (pre-permute T4 -> T_efbd for contiguous O(nqno^6) cg::einsum)
                 cg::einsum("abcd <- abef ; efcd", 1.0, &R, 0.5, H_ss[0], T4);
                 cg::einsum("abcd <- cdef ; abef", 1.0, &R, 0.5, H_ss[1], T4);
-                cg::einsum("abcd <- acef ; ebfd", &tmp4, H_os[0], T4);
-                add_P_v_ab_cd(R, tmp4, 1.0);
+                {
+                    Tensor<double, 4> T_efbd("RO T_efbd", nqno, nqno, nqno, nqno);
+                    Tensor<double, 4> tmp_acbd("RO tmp_acbd", nqno, nqno, nqno, nqno);
+                    cg::permute("efbd <- ebfd", 0.0, &T_efbd, 1.0, T4);
+                    cg::einsum("acbd <- acef ; efbd", 0.0, &tmp_acbd, 1.0, H_os[0], T_efbd);
+                    cg::permute("abcd <- acbd", 0.0, &tmp4, 1.0, tmp_acbd);
+                    add_P_v_ab_cd(R, tmp4, 1.0);
+                }
 
                 // 6. A
                 for (int ca = 0; ca < 2; ++ca) {
@@ -5629,8 +5745,6 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
                     }
                 }
             }
-
-            R_sq[sq] = std::move(R);
         }
 
         if (disk_qno_integrals_ro_) {
@@ -5686,13 +5800,13 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
             const int nqno_target = n_qno_ro_[target_dom];
             R_xpno.zero();
             for (const auto& [nb_sq, coeff] : task.terms) {
-                linear_algebra::axpy(coeff, T_xpno_local.at(nb_sq), &R_xpno);
+                cg::axpy(coeff, T_xpno_local.at(nb_sq), &R_xpno);
             }
             Tensor<double, 4> R_qno("RO R_qno_xpno", nqno_target, nqno_target, nqno_target, nqno_target);
             xpno_back_tpl.run(R_xpno, S_xpno_qno_cache.at(target_dom), R_qno);
             {
                 std::lock_guard<std::mutex> lock(r4_locks[static_cast<size_t>(target_sq) & 255]);
-                linear_algebra::axpy(1.0, R_qno, &R_sq[target_sq]);
+                cg::axpy(1.0, R_qno, &R_sq[target_sq]);
             }
         }
     }
@@ -5815,8 +5929,35 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
     double r_curr1 = 1.0, r_curr2 = 1.0, r_curr3 = 1.0, r_curr4 = 1.0;
     bool e_converged = false, r_converged = false;
 
-    DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "RO-LCCSDTQ DIIS",
-                     DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::OnDisk);
+    std::unique_ptr<DIISManager> disk_diis;
+    std::unique_ptr<DlpnoDiisGraph> cg_diis;
+    if (in_core_diis_ro_) {
+        cg_diis = std::make_unique<DlpnoDiisGraph>(options_.get_int("DIIS_MAX_VECS"), "dlpno_ro_lccsdtq_diis");
+        for (int s = 0; s < 2; ++s) {
+            for (int i = 0; i < naocc; ++i) cg_diis->add_pair(T_ia_spin_[s][i], R_ia_spin[s][i]);
+        }
+        for (int ds = 0; ds < 3; ++ds) {
+            for (int ij = 0; ij < n_pairs; ++ij) {
+                const auto [i, j] = ij_to_i_j_[ij];
+                if (i_j_to_ij_strong_[i][j] == -1) continue;
+                cg_diis->add_pair(T_iajb_spin_[ds][ij], R_iajb_spin[ds][ij]);
+            }
+        }
+        for (int ts = 0; ts < 4; ++ts) {
+            for (int ijk = 0; ijk < n_triplets; ++ijk) {
+                if (!active_ijk_spin_[ts][ijk]) continue;
+                cg_diis->add_pair(T_iajbkc_spin_[ts][ijk], R_iajbkc_spin[ts][ijk]);
+            }
+        }
+        if (extrapolate_t4_ro_) {
+            for (int sq = 0; sq < n_sq; ++sq) cg_diis->add_pair(T_sq_ro_[sq], R_sq[sq]);
+        }
+        cg_diis->finalize();
+    } else {
+        disk_diis = std::make_unique<DIISManager>(
+            options_.get_int("DIIS_MAX_VECS"), "RO-LCCSDTQ DIIS",
+            DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::OnDisk);
+    }
 
     std::array<std::vector<double>, 2> R_ia_rms = {std::vector<double>(naocc, 0.0), std::vector<double>(naocc, 0.0)};
     std::array<std::vector<double>, 3> R_iajb_rms = {
@@ -5915,7 +6056,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                     const int nqno_ext = nqno - nsomo;
 
                     const double nqno_sq = static_cast<double>(nqno) * nqno;
-                    const double rms = std::sqrt(linear_algebra::dot(R_sq[sq], R_sq[sq])) / nqno_sq;
+                    const double rms = std::sqrt(cg::dot(R_sq[sq], R_sq[sq])) / nqno_sq;
                     const double alpha = (std::fabs(rms) > std::fabs(R_sq_rms[sq])) ? quadruples_damping_ratio_ro_ : 0.0;
                     const double inv_scale = 1.0 / (1.0 - alpha);
                     const double f_occ_sum = (*F_lmo_spin[spins[0]])(occ[0], occ[0]) +
@@ -5942,20 +6083,16 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                     if (min_sum > 1.0e-12) {
                         q4_upd_tpl.run(R_sq[sq], e_vir[0], e_vir[1], e_vir[2], e_vir[3], T_sq_ro_[sq]);
                     } else {
-                        double* t_ptr = T_sq_ro_[sq].data();
-                        const double* r_ptr = R_sq[sq].data();
-                        const size_t n1 = static_cast<size_t>(nqno), n2 = n1 * n1, n3 = n2 * n1;
                         for (int a = 0; a < nqno; ++a) {
                             const double da = F_qno_spin_[spins[0]][q_dom](a, a) - f_occ_sum;
                             for (int b = 0; b < nqno; ++b) {
                                 const double dab = da + F_qno_spin_[spins[1]][q_dom](b, b);
                                 for (int c = 0; c < nqno; ++c) {
                                     const double dabc = dab + F_qno_spin_[spins[2]][q_dom](c, c);
-                                    const size_t base = a * n3 + b * n2 + c * n1;
                                     for (int d = 0; d < nqno; ++d) {
                                         const double denom = dabc + F_qno_spin_[spins[3]][q_dom](d, d);
                                         if (std::fabs(denom) > 1.0e-14) {
-                                            t_ptr[base + d] -= (1.0 - alpha) * r_ptr[base + d] / denom;
+                                            T_sq_ro_[sq](a, b, c, d) -= (1.0 - alpha) * R_sq[sq](a, b, c, d) / denom;
                                         }
                                     }
                                 }
@@ -6138,63 +6275,69 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
 
         // Chunked DIIS over T1, strong-pair small-space T2, active T3, and optional T4.
         // Large-space T2 is lifted after DIIS solely for the completed energy.
-        std::vector<std::pair<const double*, size_t>> T_read_blocks, R_read_blocks;
-        std::vector<std::pair<double*, size_t>> T_write_blocks;
-        for (int s = 0; s < 2; ++s) {
-            for (int i = 0; i < naocc; ++i) {
-                T_read_blocks.emplace_back(T_ia_spin_[s][i].data(), T_ia_spin_[s][i].size());
-                T_write_blocks.emplace_back(T_ia_spin_[s][i].data(), T_ia_spin_[s][i].size());
-                R_read_blocks.emplace_back(R_ia_spin[s][i].data(), R_ia_spin[s][i].size());
+        // Pulay DIIS: in-core ComputeGraph DIIS directly on T1--T4 when memory permits,
+        // chunked OnDisk DIIS fallback otherwise.
+        if (cg_diis) {
+            cg_diis->step();
+        } else {
+            std::vector<std::pair<const double*, size_t>> T_read_blocks, R_read_blocks;
+            std::vector<std::pair<double*, size_t>> T_write_blocks;
+            for (int s = 0; s < 2; ++s) {
+                for (int i = 0; i < naocc; ++i) {
+                    T_read_blocks.emplace_back(T_ia_spin_[s][i].data(), T_ia_spin_[s][i].size());
+                    T_write_blocks.emplace_back(T_ia_spin_[s][i].data(), T_ia_spin_[s][i].size());
+                    R_read_blocks.emplace_back(R_ia_spin[s][i].data(), R_ia_spin[s][i].size());
+                }
             }
-        }
-        for (int ds = 0; ds < 3; ++ds) {
-            for (int ij = 0; ij < n_pairs; ++ij) {
-                const auto [i, j] = ij_to_i_j_[ij];
-                if (i_j_to_ij_strong_[i][j] == -1) continue;
-                T_read_blocks.emplace_back(T_iajb_spin_[ds][ij].data(), T_iajb_spin_[ds][ij].size());
-                T_write_blocks.emplace_back(T_iajb_spin_[ds][ij].data(), T_iajb_spin_[ds][ij].size());
-                R_read_blocks.emplace_back(R_iajb_spin[ds][ij].data(), R_iajb_spin[ds][ij].size());
+            for (int ds = 0; ds < 3; ++ds) {
+                for (int ij = 0; ij < n_pairs; ++ij) {
+                    const auto [i, j] = ij_to_i_j_[ij];
+                    if (i_j_to_ij_strong_[i][j] == -1) continue;
+                    T_read_blocks.emplace_back(T_iajb_spin_[ds][ij].data(), T_iajb_spin_[ds][ij].size());
+                    T_write_blocks.emplace_back(T_iajb_spin_[ds][ij].data(), T_iajb_spin_[ds][ij].size());
+                    R_read_blocks.emplace_back(R_iajb_spin[ds][ij].data(), R_iajb_spin[ds][ij].size());
+                }
             }
-        }
-        for (int ts = 0; ts < 4; ++ts) {
-            for (int ijk = 0; ijk < n_triplets; ++ijk) {
-                if (!active_ijk_spin_[ts][ijk]) continue;
-                auto& T3 = T_iajbkc_spin_[ts][ijk];
-                const auto& R3 = R_iajbkc_spin[ts][ijk];
-                T_read_blocks.emplace_back(T3.data(), T3.size());
-                T_write_blocks.emplace_back(T3.data(), T3.size());
-                R_read_blocks.emplace_back(R3.data(), R3.size());
+            for (int ts = 0; ts < 4; ++ts) {
+                for (int ijk = 0; ijk < n_triplets; ++ijk) {
+                    if (!active_ijk_spin_[ts][ijk]) continue;
+                    auto& T3 = T_iajbkc_spin_[ts][ijk];
+                    const auto& R3 = R_iajbkc_spin[ts][ijk];
+                    T_read_blocks.emplace_back(T3.data(), T3.size());
+                    T_write_blocks.emplace_back(T3.data(), T3.size());
+                    R_read_blocks.emplace_back(R3.data(), R3.size());
+                }
             }
+
+            auto T_lower_chunks = flatten_diis_blocks(T_read_blocks, "RO-LCCSDTQ T123 DIIS");
+            auto R_lower_chunks = flatten_diis_blocks(R_read_blocks, "RO-LCCSDTQ R123 DIIS");
+            std::vector<SharedVector> T4_chunks, R4_chunks;
+            if (extrapolate_t4_ro_) {
+                T4_chunks = flatten_tensors_diis_chunked(T_sq_ro_, "RO-LCCSDTQ T4 DIIS");
+                R4_chunks = flatten_tensors_diis_chunked(R_sq, "RO-LCCSDTQ R4 DIIS");
+            }
+
+            std::vector<SharedVector> T_diis_items, R_diis_items;
+            T_diis_items.reserve(T_lower_chunks.size() + T4_chunks.size());
+            T_diis_items.insert(T_diis_items.end(), T_lower_chunks.begin(), T_lower_chunks.end());
+            T_diis_items.insert(T_diis_items.end(), T4_chunks.begin(), T4_chunks.end());
+            R_diis_items.reserve(R_lower_chunks.size() + R4_chunks.size());
+            R_diis_items.insert(R_diis_items.end(), R_lower_chunks.begin(), R_lower_chunks.end());
+            R_diis_items.insert(R_diis_items.end(), R4_chunks.begin(), R4_chunks.end());
+
+            if (iteration == 1) {
+                disk_diis->set_error_vector_size_from_list(R_diis_items);
+                disk_diis->set_vector_size_from_list(T_diis_items);
+            }
+            disk_diis->add_entry_from_lists(R_diis_items, T_diis_items);
+            R_diis_items.clear();
+            R4_chunks.clear();
+            R_lower_chunks.clear();
+            disk_diis->extrapolate_from_list(T_diis_items);
+
+            copy_diis_blocks(T_lower_chunks, T_write_blocks);
+            if (extrapolate_t4_ro_) copy_tensors_diis_chunked(T4_chunks, T_sq_ro_);
         }
-
-        auto T_lower_chunks = flatten_diis_blocks(T_read_blocks, "RO-LCCSDTQ T123 DIIS");
-        auto R_lower_chunks = flatten_diis_blocks(R_read_blocks, "RO-LCCSDTQ R123 DIIS");
-        std::vector<SharedVector> T4_chunks, R4_chunks;
-        if (extrapolate_t4_ro_) {
-            T4_chunks = flatten_tensors_diis_chunked(T_sq_ro_, "RO-LCCSDTQ T4 DIIS");
-            R4_chunks = flatten_tensors_diis_chunked(R_sq, "RO-LCCSDTQ R4 DIIS");
-        }
-
-        std::vector<SharedVector> T_diis_items, R_diis_items;
-        T_diis_items.reserve(T_lower_chunks.size() + T4_chunks.size());
-        T_diis_items.insert(T_diis_items.end(), T_lower_chunks.begin(), T_lower_chunks.end());
-        T_diis_items.insert(T_diis_items.end(), T4_chunks.begin(), T4_chunks.end());
-        R_diis_items.reserve(R_lower_chunks.size() + R4_chunks.size());
-        R_diis_items.insert(R_diis_items.end(), R_lower_chunks.begin(), R_lower_chunks.end());
-        R_diis_items.insert(R_diis_items.end(), R4_chunks.begin(), R4_chunks.end());
-
-        if (iteration == 1) {
-            diis.set_error_vector_size_from_list(R_diis_items);
-            diis.set_vector_size_from_list(T_diis_items);
-        }
-        diis.add_entry_from_lists(R_diis_items, T_diis_items);
-        R_diis_items.clear();
-        R4_chunks.clear();
-        R_lower_chunks.clear();
-        diis.extrapolate_from_list(T_diis_items);
-
-        copy_diis_blocks(T_lower_chunks, T_write_blocks);
-        if (extrapolate_t4_ro_) copy_tensors_diis_chunked(T4_chunks, T_sq_ro_);
 
         // Re-impose spin masks, fermionic antisymmetry, and fixed weak-pair amplitudes after DIIS
         for (const SpinCase sigma : kSpins) spin_enforcer(T_ia_spin_[static_cast<int>(sigma)], sigma);

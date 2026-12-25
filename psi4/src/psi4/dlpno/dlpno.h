@@ -1087,10 +1087,11 @@ struct DlpnoQuadProj4Graph {
         graph.annotate_dims(S, {"n_new", "n_old"});
         graph.annotate_dims(T_out, {"n_new", "n_new", "n_new", "n_new"});
         graph.apply<cg::passes::Materialization>();
+        graph.apply<cg::passes::FreeInsertion>();
     }
 
-    void run(const einsums::Tensor<double, 4>& A, const einsums::Tensor<double, 2>& S_ovlp,
-             einsums::Tensor<double, 4>& out) {
+    template <typename OutTensor>
+    void run(const einsums::Tensor<double, 4>& A, const einsums::Tensor<double, 2>& S_ovlp, OutTensor& out) {
         graph.clear_bindings();
         graph.bind("T_in", const_cast<einsums::Tensor<double, 4>&>(A),
                    "S", const_cast<einsums::Tensor<double, 2>&>(S_ovlp),
@@ -1109,9 +1110,9 @@ struct DlpnoQuadProj4TransGraph {
 
     DlpnoQuadProj4TransGraph() {
         namespace cg = einsums::compute_graph;
-        auto& t1 = graph.scratch<double, 4>("q4_projt_t1", 1, 1, 1, 1);
-        auto& t2 = graph.scratch<double, 4>("q4_projt_t2", 1, 1, 1, 1);
-        auto& t3 = graph.scratch<double, 4>("q4_projt_t3", 1, 1, 1, 1);
+        auto& t1 = graph.scratch<double, 4>("q4_proj_t1", 1, 1, 1, 1);
+        auto& t2 = graph.scratch<double, 4>("q4_proj_t2", 1, 1, 1, 1);
+        auto& t3 = graph.scratch<double, 4>("q4_proj_t3", 1, 1, 1, 1);
         {
             cg::CaptureGuard const guard(graph);
             cg::einsum("dIJK <- Ld ; IJKL", 0.0, &t1, 1.0, S, T_in);
@@ -1123,10 +1124,11 @@ struct DlpnoQuadProj4TransGraph {
         graph.annotate_dims(S, {"n_old", "n_new"});
         graph.annotate_dims(T_out, {"n_new", "n_new", "n_new", "n_new"});
         graph.apply<cg::passes::Materialization>();
+        graph.apply<cg::passes::FreeInsertion>();
     }
 
-    void run(const einsums::Tensor<double, 4>& A, const einsums::Tensor<double, 2>& S_ovlp,
-             einsums::Tensor<double, 4>& out) {
+    template <typename OutTensor>
+    void run(const einsums::Tensor<double, 4>& A, const einsums::Tensor<double, 2>& S_ovlp, OutTensor& out) {
         graph.clear_bindings();
         graph.bind("T_in", const_cast<einsums::Tensor<double, 4>&>(A),
                    "S", const_cast<einsums::Tensor<double, 2>&>(S_ovlp),
@@ -1216,6 +1218,64 @@ struct DlpnoRoQuadUpdateGraph {
         graph.bind("R_in", R_ijkl, "e0", ea, "e1", eb, "e2", ec, "e3", ed, "T_io", T_ijkl);
         graph.execute();
         return r_norm2;
+    }
+};
+
+/// Reusable Einsums ComputeGraph Pulay DIIS driver backed by cg::DiisAccelerator<double>
+/// and a captured cg::Graph containing cg::diis_step.
+/// Eliminates flattening/copying into Psi4 Vectors for all in-core DLPNO iterative solves.
+/// All registered amplitude/residual tensors must keep stable storage across iterations.
+struct DlpnoDiisGraph {
+    std::string name_;
+    int max_vecs_ = 0;
+    bool finalized_ = false;
+    std::shared_ptr<einsums::compute_graph::DiisAccelerator<double>> acc_;
+    std::unique_ptr<einsums::compute_graph::Graph> graph_;
+    std::vector<einsums::RuntimeTensorView<double>> amp_views_;
+    std::vector<einsums::RuntimeTensorView<double>> err_views_;
+
+    DlpnoDiisGraph(int max_vecs, std::string name)
+        : name_(std::move(name)), max_vecs_(max_vecs) {}
+
+    DlpnoDiisGraph(const DlpnoDiisGraph&) = delete;
+    DlpnoDiisGraph& operator=(const DlpnoDiisGraph&) = delete;
+
+    bool enabled() const { return max_vecs_ >= 2; }
+
+    template <size_t Rank>
+    void add_pair(einsums::Tensor<double, Rank>& amp, const einsums::Tensor<double, Rank>& err) {
+        if (amp.size() == 0) return;
+        amp_views_.emplace_back(amp);
+        err_views_.emplace_back(err);
+    }
+
+    void finalize() {
+        if (finalized_) return;
+        finalized_ = true;
+        if (!enabled() || amp_views_.empty()) return;
+        namespace cg = einsums::compute_graph;
+        acc_ = std::make_shared<cg::DiisAccelerator<double>>(max_vecs_);
+        for (size_t i = 0; i < amp_views_.size(); ++i) {
+            cg::diis_add_pair(acc_.get(), &amp_views_[i], &err_views_[i]);
+        }
+        graph_ = std::make_unique<cg::Graph>(name_);
+        {
+            cg::CaptureGuard const guard(*graph_);
+            cg::diis_step(acc_);
+        }
+    }
+
+    void step() {
+        if (!finalized_) finalize();
+        if (graph_) graph_->execute();
+    }
+
+    void reset() {
+        if (acc_) acc_->reset();
+    }
+
+    size_t subspace_size() const {
+        return acc_ ? acc_->history_size() : 0;
     }
 };
 
@@ -1492,7 +1552,7 @@ inline einsums::Tensor<double, 2> tensor_gemm(const MatA& A, const MatB& B, cons
         C.zero();
         return C;
     }
-    einsums::linear_algebra::gemm<TransA, TransB>(1.0, A, B, 0.0, &C);
+    einsums::compute_graph::gemm<TransA, TransB>(1.0, A, B, 0.0, &C);
     return C;
 }
 
@@ -1511,12 +1571,12 @@ inline einsums::Tensor<double, 2> tensor_overlap(const MatL& X_left, const MatM&
     }
     if (nl * m2 <= m1 * nr) {
         einsums::Tensor<double, 2> tmp("S_tmp", nl, m2);
-        einsums::linear_algebra::gemm<true, false>(1.0, X_left, S_mid, 0.0, &tmp);
-        einsums::linear_algebra::gemm<false, false>(1.0, tmp, X_right, 0.0, &out);
+        einsums::compute_graph::gemm<true, false>(1.0, X_left, S_mid, 0.0, &tmp);
+        einsums::compute_graph::gemm<false, false>(1.0, tmp, X_right, 0.0, &out);
     } else {
         einsums::Tensor<double, 2> tmp("S_tmp", m1, nr);
-        einsums::linear_algebra::gemm<false, false>(1.0, S_mid, X_right, 0.0, &tmp);
-        einsums::linear_algebra::gemm<true, false>(1.0, X_left, tmp, 0.0, &out);
+        einsums::compute_graph::gemm<false, false>(1.0, S_mid, X_right, 0.0, &tmp);
+        einsums::compute_graph::gemm<true, false>(1.0, X_left, tmp, 0.0, &out);
     }
     return out;
 }
@@ -1534,11 +1594,11 @@ inline einsums::Tensor<double, 2> tensor_project(const MatS& S, const MatA& A, b
     }
     einsums::Tensor<double, 2> tmp("proj_tmp", n_out, n_in);
     if (transpose_S) {
-        einsums::linear_algebra::gemm<true, false>(1.0, S, A, 0.0, &tmp);
-        einsums::linear_algebra::gemm<false, false>(1.0, tmp, S, 0.0, &out);
+        einsums::compute_graph::gemm<true, false>(1.0, S, A, 0.0, &tmp);
+        einsums::compute_graph::gemm<false, false>(1.0, tmp, S, 0.0, &out);
     } else {
-        einsums::linear_algebra::gemm<false, false>(1.0, S, A, 0.0, &tmp);
-        einsums::linear_algebra::gemm<false, true>(1.0, tmp, S, 0.0, &out);
+        einsums::compute_graph::gemm<false, false>(1.0, S, A, 0.0, &tmp);
+        einsums::compute_graph::gemm<false, true>(1.0, tmp, S, 0.0, &out);
     }
     return out;
 }
@@ -1561,26 +1621,26 @@ inline einsums::Tensor<double, 2> tensor_project(const MatL& L, const MatM& M, c
     if (n_left * m2 <= m1 * n_right) {
         einsums::Tensor<double, 2> tmp("proj_tmp", n_left, m2);
         if (trans_L) {
-            einsums::linear_algebra::gemm<true, false>(1.0, L, M, 0.0, &tmp);
+            einsums::compute_graph::gemm<true, false>(1.0, L, M, 0.0, &tmp);
         } else {
-            einsums::linear_algebra::gemm<false, false>(1.0, L, M, 0.0, &tmp);
+            einsums::compute_graph::gemm<false, false>(1.0, L, M, 0.0, &tmp);
         }
         if (trans_R) {
-            einsums::linear_algebra::gemm<false, true>(1.0, tmp, R, 0.0, &out);
+            einsums::compute_graph::gemm<false, true>(1.0, tmp, R, 0.0, &out);
         } else {
-            einsums::linear_algebra::gemm<false, false>(1.0, tmp, R, 0.0, &out);
+            einsums::compute_graph::gemm<false, false>(1.0, tmp, R, 0.0, &out);
         }
     } else {
         einsums::Tensor<double, 2> tmp("proj_tmp", m1, n_right);
         if (trans_R) {
-            einsums::linear_algebra::gemm<false, true>(1.0, M, R, 0.0, &tmp);
+            einsums::compute_graph::gemm<false, true>(1.0, M, R, 0.0, &tmp);
         } else {
-            einsums::linear_algebra::gemm<false, false>(1.0, M, R, 0.0, &tmp);
+            einsums::compute_graph::gemm<false, false>(1.0, M, R, 0.0, &tmp);
         }
         if (trans_L) {
-            einsums::linear_algebra::gemm<true, false>(1.0, L, tmp, 0.0, &out);
+            einsums::compute_graph::gemm<true, false>(1.0, L, tmp, 0.0, &out);
         } else {
-            einsums::linear_algebra::gemm<false, false>(1.0, L, tmp, 0.0, &out);
+            einsums::compute_graph::gemm<false, false>(1.0, L, tmp, 0.0, &out);
         }
     }
     return out;
@@ -1603,7 +1663,7 @@ inline einsums::Tensor<double, 2> tensor_syev_ascending(const einsums::Tensor<do
     einsums::Tensor<double, 2> evecs(A);
     evals = einsums::Tensor<double, 1>("evals", n);
     if (n == 0) return evecs;
-    einsums::linear_algebra::syev(&evecs, &evals);
+    einsums::compute_graph::syev(&evecs, &evals);
     return evecs;
 }
 
@@ -1672,7 +1732,7 @@ inline void check_parallel_errors(const std::vector<std::string>& errors) {
     }
     int info = 0;
     try {
-        info = einsums::linear_algebra::gesv(&A_col, &B_col);
+        info = einsums::compute_graph::gesv(&A_col, &B_col);
     } catch (const std::invalid_argument& e) {
         if (error_msg) {
             *error_msg = "gesv invalid argument for A (" + std::to_string(na0) + "x" +
@@ -1733,7 +1793,7 @@ struct LocalMetricFactor {
         LocalMetricFactor out;
         const size_t n = J.dim(0);
         if (mode == MetricSolveMode::Spectral || n == 0) {
-            out.factor = einsums::linear_algebra::pow(J, -0.5, cond_tol);
+            out.factor = einsums::compute_graph::pow(J, -0.5, cond_tol);
             return out;
         }
 
@@ -1741,7 +1801,7 @@ struct LocalMetricFactor {
         for (size_t i = 0; i < n; ++i) {
             const double d = J(i, i);
             if (!std::isfinite(d) || d <= 0.0) {
-                out.factor = einsums::linear_algebra::pow(J, -0.5, cond_tol);
+                out.factor = einsums::compute_graph::pow(J, -0.5, cond_tol);
                 out.fell_back = true;
                 return out;
             }
@@ -1790,7 +1850,7 @@ struct LocalMetricFactor {
             }
         }
         if (!ok) {
-            out.factor = einsums::linear_algebra::pow(J, -0.5, cond_tol);
+            out.factor = einsums::compute_graph::pow(J, -0.5, cond_tol);
             out.fell_back = true;
             return out;
         }
@@ -1813,7 +1873,7 @@ struct LocalMetricFactor {
         if (naux == 0 || ncols == 0) return;
         if (!use_cholesky) {
             einsums::Tensor<double, 2> tmp(B.name(), naux, ncols);
-            einsums::linear_algebra::gemm<false, false>(1.0, factor, B, 0.0, &tmp);
+            einsums::compute_graph::gemm<false, false>(1.0, factor, B, 0.0, &tmp);
             B = std::move(tmp);
             return;
         }
@@ -1838,7 +1898,7 @@ struct LocalMetricFactor {
             einsums::Tensor<double, 3> tmp(B.name(), naux, B.dim(1), B.dim(2));
             einsums::TensorView<double, 2> src_2d(B.data(), einsums::Dim<2>{naux, ncols});
             einsums::TensorView<double, 2> dst_2d(tmp.data(), einsums::Dim<2>{naux, ncols});
-            einsums::linear_algebra::gemm<false, false>(1.0, factor, src_2d, 0.0, &dst_2d);
+            einsums::compute_graph::gemm<false, false>(1.0, factor, src_2d, 0.0, &dst_2d);
             B = std::move(tmp);
             return;
         }
@@ -1882,7 +1942,7 @@ struct LocalMetricFactor {
         if (!use_cholesky) {
             einsums::Tensor<double, 2> out(name, naux, ncols);
             if (naux > 0 && ncols > 0) {
-                einsums::linear_algebra::gemm<false, false>(1.0, factor, B, 0.0, &out);
+                einsums::compute_graph::gemm<false, false>(1.0, factor, B, 0.0, &out);
             }
             return out;
         }
@@ -1987,19 +2047,19 @@ inline size_t compress_df_blocks_naf(std::vector<einsums::Tensor<double, 1>*>& b
     for (auto* v : blocks_1d) {
         if (v && v->dim(0) == naux) {
             einsums::TensorView<double, 2> v2(v->data(), einsums::Dim<2>{naux, 1});
-            einsums::linear_algebra::gemm<false, true>(1.0, v2, v2, 1.0, &G);
+            einsums::compute_graph::gemm<false, true>(1.0, v2, v2, 1.0, &G);
         }
     }
     for (auto* b : blocks_2d) {
         if (b && b->dim(0) == naux && b->dim(1) > 0) {
-            einsums::linear_algebra::gemm<false, true>(1.0, *b, *b, 1.0, &G);
+            einsums::compute_graph::gemm<false, true>(1.0, *b, *b, 1.0, &G);
         }
     }
     for (auto* b : blocks_3d) {
         if (b && b->dim(0) == naux && b->dim(1) > 0 && b->dim(2) > 0) {
             const size_t ncols = b->dim(1) * b->dim(2);
             einsums::TensorView<double, 2> b2(b->data(), einsums::Dim<2>{naux, ncols});
-            einsums::linear_algebra::gemm<false, true>(1.0, b2, b2, 1.0, &G);
+            einsums::compute_graph::gemm<false, true>(1.0, b2, b2, 1.0, &G);
         }
     }
 
@@ -2039,7 +2099,7 @@ inline size_t compress_df_blocks_naf(std::vector<einsums::Tensor<double, 1>*>& b
     for (auto* b : blocks_2d) {
         if (b && b->dim(0) == naux && b->dim(1) > 0) {
             einsums::Tensor<double, 2> out(b->name(), r, b->dim(1));
-            einsums::linear_algebra::gemm<true, false>(1.0, U_r, *b, 0.0, &out);
+            einsums::compute_graph::gemm<true, false>(1.0, U_r, *b, 0.0, &out);
             *b = std::move(out);
         }
     }
@@ -2049,7 +2109,7 @@ inline size_t compress_df_blocks_naf(std::vector<einsums::Tensor<double, 1>*>& b
             einsums::Tensor<double, 3> out(b->name(), r, d1, d2);
             einsums::TensorView<double, 2> src_2d(b->data(), einsums::Dim<2>{naux, d1 * d2});
             einsums::TensorView<double, 2> dst_2d(out.data(), einsums::Dim<2>{r, d1 * d2});
-            einsums::linear_algebra::gemm<true, false>(1.0, U_r, src_2d, 0.0, &dst_2d);
+            einsums::compute_graph::gemm<true, false>(1.0, U_r, src_2d, 0.0, &dst_2d);
             *b = std::move(out);
         }
     }
@@ -3622,6 +3682,7 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     // Einsums 2.0 .etn binary store for lock-free parallel disk-backed RO QNO DF integrals.
     EtnTensorStore qno_ints_etn_ro_;
     bool extrapolate_t4_ro_ = true;
+    bool in_core_diis_ro_ = false;
     int xpno_threads_ro_ = 1;
     double quadruples_damping_ratio_ro_ = 0.0;
     double e_lccsdtq_ro_ = 0.0;
@@ -3755,8 +3816,12 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     /// Non-HF left-moment contribution <T3|F_ov T4> to (Q)/(Q0).
     double compute_quadruplet_fock_energy(int ijkl, const einsums::Tensor<double, 4>& T4);
     /// Evaluate the [Q] and (Q) energy contractions (canonical Eqs. (25)-(26), Algorithms 3-4).
-    double compute_quadruplet_energy(int ijkl, const einsums::Tensor<double, 4>& T4,
-                                     const QuadrupletEnergyIntermediates& intermediates);
+    /// When preprojected_T_mkl is provided (from compute_gamma_ijkl in (Q0)), reuses the already
+    /// QNO-projected triplets T_{mkl} -> T_{klm} without rebuilding S_ijkl_ext or re-projecting.
+    double compute_quadruplet_energy(
+        int ijkl, const einsums::Tensor<double, 4>& T4,
+        const QuadrupletEnergyIntermediates& intermediates,
+        const std::array<einsums::Tensor<double, 4>, 10>* preprojected_T_mkl = nullptr);
     /// Estimate iterative-(Q) resident and thread-workspace peaks and select disk backing.
     void estimate_memory();
     /// Iterate the non-semicanonical T4 equations (canonical Eqs. (23)-(24), DLPNO Algorithm 5).
@@ -3812,8 +3877,10 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     bool disk_qno_integrals_ = false;
     /// Einsums 2.0 .etn binary store for lock-free parallel disk-backed QNO DF integrals.
     EtnTensorStore qno_ints_etn_;
-    /// Include T4 amplitudes and residuals in the on-disk DIIS vectors.
+    /// Include T4 amplitudes and residuals in the DIIS vectors.
     bool extrapolate_t4_ = true;
+    /// Keep CCSDTQ DIIS history in core when memory permits, falling back to OnDisk otherwise.
+    bool in_core_diis_ = false;
     /// Maximum OpenMP threads for the kl-batched XPNO hole-hole ladder pass (sized to fit memory).
     int xpno_threads_ = 1;
     /// Fraction of the preceding T4 amplitude retained when damping is activated.
@@ -3834,6 +3901,10 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     /// (JCP 142, 064108, 2015; DOI: 10.1063/1.4907278), removing the redundant
     /// components of the nonorthogonal spin-adapted quadruples representation.
     einsums::Tensor<double, 4> quadruples_spin_desummation(const einsums::Tensor<double, 4> &X);
+    /// Fused single-pass S4 spin projection P_spin = desummation(summation(X)) = I - P_{[4]} - P_{[3,1]}
+    /// (Matthews & Stanton Eq. (28) composed with Jiang et al. Eqs. (30)-(31)), operating in-place
+    /// on each sorted virtual-index orbit a <= b <= c <= d without intermediate 4D copies.
+    void quadruples_spin_project_inplace(einsums::Tensor<double, 4>& X);
 
     /// Create extended pair natural orbitals (XPNOs) via T4 1-RDM HOSVD for the T_mnkl contractions.
     void xpno_transform(double xpno_tolerance);

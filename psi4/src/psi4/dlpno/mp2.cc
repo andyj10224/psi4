@@ -121,11 +121,19 @@ void DLPNOMP2::lmp2_iterations() {
     outfile->Printf("                     Corr. Energy    Delta E     Max R\n");
 
     std::vector<Tensor<double, 2>> R_iajb(n_lmo_pairs);
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        R_iajb[ij] = Tensor<double, 2>("Residual", n_pno_[ij], n_pno_[ij]);
+        R_iajb[ij].zero();
+    }
 
     int iteration = 0, max_iteration = options_.get_int("DLPNO_MAXITER");
     double e_curr = 0.0, e_prev = 0.0, r_curr = 0.0;
     bool e_converged = false, r_converged = false;
-    DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "LMP2 DIIS", DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::InCore);
+    DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), "dlpno_lmp2_diis");
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        diis.add_pair(T_iajb_[ij], R_iajb[ij]);
+    }
+    diis.finalize();
 
     while (!(e_converged && r_converged)) {
         // RMS of residual per LMO pair, for assessing convergence
@@ -136,7 +144,6 @@ void DLPNOMP2::lmp2_iterations() {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
 
-            R_iajb[ij] = Tensor<double, 2>("Residual", n_pno_[ij], n_pno_[ij]);
             R_iajb[ij].zero();
 
             for (int a = 0; a < n_pno_[ij]; ++a) {
@@ -154,12 +161,12 @@ void DLPNOMP2::lmp2_iterations() {
                 if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT) {
                     const auto& S_ij_kj = S_pno_ij_kj_[ij][k];
                     const auto proj = tensor_project(S_ij_kj, T_iajb_[kj], false);
-                    linear_algebra::axpy(-F_lmo_(i, k), proj, &R_iajb[ij]);
+                    cg::axpy(-F_lmo_(i, k), proj, &R_iajb[ij]);
                 }
                 if (ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT) {
                     const auto& S_ij_ik = S_pno_ij_ik_[ij][k];
                     const auto proj = tensor_project(S_ij_ik, T_iajb_[ik], false);
-                    linear_algebra::axpy(-F_lmo_(k, j), proj, &R_iajb[ij]);
+                    cg::axpy(-F_lmo_(k, j), proj, &R_iajb[ij]);
                 }
             }
 
@@ -191,19 +198,8 @@ void DLPNOMP2::lmp2_iterations() {
             }
         }
 
-        // DIIS extrapolation
-        auto T_iajb_flat = flatten_tensors_diis<2>(T_iajb_);
-        auto R_iajb_flat = flatten_tensors_diis<2>(R_iajb);
-
-        if (iteration == 0) {
-            diis.set_error_vector_size(R_iajb_flat.get());
-            diis.set_vector_size(T_iajb_flat.get());
-        }
-
-        diis.add_entry(R_iajb_flat.get(), T_iajb_flat.get());
-        diis.extrapolate(T_iajb_flat.get());
-
-        copy_tensors_diis<2>(T_iajb_flat, T_iajb_);
+        // ComputeGraph Pulay DIIS extrapolation directly in-place on T_iajb_
+        diis.step();
 
 #pragma omp parallel for schedule(static, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -224,7 +220,7 @@ void DLPNOMP2::lmp2_iterations() {
 
     e_lmp2_os_ = 0.0;
     for (size_t ij = 0; ij < T_iajb_.size(); ++ij) {
-        e_lmp2_os_ += linear_algebra::dot(K_iajb_[ij], T_iajb_[ij]);
+        e_lmp2_os_ += cg::dot(K_iajb_[ij], T_iajb_[ij]);
     }
     e_lmp2_ss_ = e_curr - e_lmp2_os_;
 
@@ -233,8 +229,8 @@ void DLPNOMP2::lmp2_iterations() {
 double DLPNOMP2::compute_iteration_energy(const std::vector<Tensor<double, 2>>& R_iajb) {
     double e_mp2 = 0.0;
     for (size_t ij = 0; ij < Tt_iajb_.size(); ++ij) {
-        e_mp2 += linear_algebra::dot(K_iajb_[ij], Tt_iajb_[ij]);
-        e_mp2 += linear_algebra::dot(R_iajb[ij], Tt_iajb_[ij]);
+        e_mp2 += cg::dot(K_iajb_[ij], Tt_iajb_[ij]);
+        e_mp2 += cg::dot(R_iajb[ij], Tt_iajb_[ij]);
     }
     return e_mp2;
 }

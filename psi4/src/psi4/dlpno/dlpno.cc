@@ -2411,14 +2411,14 @@ void DLPNO::pno_transform() {
         einsums::compute_graph::permute("ab <- ba", 1.0, &Tt_pao_ij, -1.0, T_pao_ij);
 
         // mp2 energy of this LMO pair before transformation to PNOs
-        const double e_ij_initial = einsums::linear_algebra::dot(K_pao_ij, Tt_pao_ij);
-        const double e_ij_os_initial = einsums::linear_algebra::dot(K_pao_ij, T_pao_ij);
+        const double e_ij_initial = einsums::compute_graph::dot(K_pao_ij, Tt_pao_ij);
+        const double e_ij_os_initial = einsums::compute_graph::dot(K_pao_ij, T_pao_ij);
         const double e_ij_ss_initial = e_ij_initial - e_ij_os_initial;
 
         // Construct pair density from amplitudes
         auto D_ij = tensor_gemm<false, true>(Tt_pao_ij, T_pao_ij, "D_ij");
         const auto D_ij_t = tensor_gemm<true, false>(Tt_pao_ij, T_pao_ij);
-        einsums::linear_algebra::axpy(1.0, D_ij_t, &D_ij);
+        einsums::compute_graph::axpy(1.0, D_ij_t, &D_ij);
 
         // Diagonalization of pair density gives PNOs (in basis of the LMO's virtual domain) and PNO occ numbers
         einsums::Tensor<double, 1> pno_occ;
@@ -2447,8 +2447,8 @@ void DLPNO::pno_transform() {
         auto Tt_pno_ij = tensor_project(X_pno_ij, Tt_pao_ij, true, "Tt_pno_ij");
 
         // mp2 energy of this LMO pair after transformation to PNOs and truncation
-        const double e_ij_trunc = einsums::linear_algebra::dot(K_pno_ij, Tt_pno_ij);
-        const double e_ij_os_trunc = einsums::linear_algebra::dot(K_pno_ij, T_pno_ij);
+        const double e_ij_trunc = einsums::compute_graph::dot(K_pno_ij, Tt_pno_ij);
+        const double e_ij_os_trunc = einsums::compute_graph::dot(K_pno_ij, T_pno_ij);
         const double e_ij_ss_trunc = e_ij_trunc - e_ij_os_trunc;
 
         // truncation error

@@ -253,7 +253,7 @@ const char* DLPNOCCSDT_Q::quadruples_perm_order(int i, int j, int k, int l) {
 
 namespace {
 
-// Direct 4-index overlap projection via 4 cyclic left-shift DGEMMs on thread-local scratch:
+// 4-index QNO/XPNO overlap projection via Einsums cg::einsum:
 //   transpose_X == false: out[a,b,c,d] = beta * out + alpha * sum_{I,J,K,L} X[a,I] X[b,J] X[c,K] X[d,L] A[I,J,K,L]
 //   transpose_X == true:  out[a,b,c,d] = beta * out + alpha * sum_{I,J,K,L} X[I,a] X[J,b] X[K,c] X[L,d] A[I,J,K,L]
 void project_4d_into(const Tensor<double, 4>& A, const Tensor<double, 2>& X,
@@ -262,38 +262,22 @@ void project_4d_into(const Tensor<double, 4>& A, const Tensor<double, 2>& X,
     const size_t n_old = static_cast<size_t>(dim_old);
     const size_t n_new = static_cast<size_t>(dim_new);
     if (n_old == 0 || n_new == 0) {
-        if (beta == 0.0 && n_new > 0) std::fill_n(out.data(), n_new * n_new * n_new * n_new, 0.0);
+        if (beta == 0.0 && n_new > 0) out.zero();
         return;
     }
-    thread_local std::vector<double> buf1;
-    thread_local std::vector<double> buf2;
-    thread_local std::vector<double> buf3;
-    const size_t need1 = n_new * n_old * n_old * n_old;
-    const size_t need2 = n_new * n_new * n_old * n_old;
-    const size_t need3 = n_new * n_new * n_new * n_old;
-    if (buf1.size() < need1) buf1.resize(need1);
-    if (buf2.size() < need2) buf2.resize(need2);
-    if (buf3.size() < need3) buf3.resize(need3);
-
-    const TensorView<double, 2> A_2d(const_cast<double*>(A.data()), Dim<2>{n_old * n_old * n_old, n_old});
-    TensorView<double, 2> t1_write(buf1.data(), Dim<2>{n_new, n_old * n_old * n_old});
-    const TensorView<double, 2> t1_read(buf1.data(), Dim<2>{n_new * n_old * n_old, n_old});
-    TensorView<double, 2> t2_write(buf2.data(), Dim<2>{n_new, n_new * n_old * n_old});
-    const TensorView<double, 2> t2_read(buf2.data(), Dim<2>{n_new * n_new * n_old, n_old});
-    TensorView<double, 2> t3_write(buf3.data(), Dim<2>{n_new, n_new * n_new * n_old});
-    const TensorView<double, 2> t3_read(buf3.data(), Dim<2>{n_new * n_new * n_new, n_old});
-    TensorView<double, 2> out_2d(out.data(), Dim<2>{n_new, n_new * n_new * n_new});
-
+    Tensor<double, 4> t1("q4_proj_1", n_new, n_old, n_old, n_old);
+    Tensor<double, 4> t2("q4_proj_2", n_new, n_new, n_old, n_old);
+    Tensor<double, 4> t3("q4_proj_3", n_new, n_new, n_new, n_old);
     if (!transpose_X) {
-        linear_algebra::gemm<false, true>(1.0, X, A_2d, 0.0, &t1_write);
-        linear_algebra::gemm<false, true>(1.0, X, t1_read, 0.0, &t2_write);
-        linear_algebra::gemm<false, true>(1.0, X, t2_read, 0.0, &t3_write);
-        linear_algebra::gemm<false, true>(alpha, X, t3_read, beta, &out_2d);
+        cg::einsum("dIJK <- dL ; IJKL", 0.0, &t1, 1.0, X, A);
+        cg::einsum("cdIJ <- cK ; dIJK", 0.0, &t2, 1.0, X, t1);
+        cg::einsum("bcdI <- bJ ; cdIJ", 0.0, &t3, 1.0, X, t2);
+        cg::einsum("abcd <- aI ; bcdI", beta, &out, alpha, X, t3);
     } else {
-        linear_algebra::gemm<true, true>(1.0, X, A_2d, 0.0, &t1_write);
-        linear_algebra::gemm<true, true>(1.0, X, t1_read, 0.0, &t2_write);
-        linear_algebra::gemm<true, true>(1.0, X, t2_read, 0.0, &t3_write);
-        linear_algebra::gemm<true, true>(alpha, X, t3_read, beta, &out_2d);
+        cg::einsum("dIJK <- Ld ; IJKL", 0.0, &t1, 1.0, X, A);
+        cg::einsum("cdIJ <- Kc ; dIJK", 0.0, &t2, 1.0, X, t1);
+        cg::einsum("bcdI <- Jb ; cdIJ", 0.0, &t3, 1.0, X, t2);
+        cg::einsum("abcd <- Ia ; bcdI", beta, &out, alpha, X, t3);
     }
 }
 
@@ -308,28 +292,43 @@ void project_4d_permuted_into(const Tensor<double, 4>& A, const Tensor<double, 2
                         TensorView<double, 4>(out.data(), Dim<4>{n_new, n_new, n_new, n_new}), transpose_X);
         return;
     }
-    thread_local std::vector<double> buf4;
-    const size_t need4 = n_new * n_new * n_new * n_new;
-    if (buf4.size() < need4) buf4.resize(need4);
-    TensorView<double, 4> proj_view(buf4.data(), Dim<4>{n_new, n_new, n_new, n_new});
-    project_4d_into(A, X, dim_old, dim_new, 1.0, 0.0, proj_view, transpose_X);
-    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + perm_src), beta, &out, alpha, proj_view);
+    Tensor<double, 4> proj("T_proj_4d", n_new, n_new, n_new, n_new);
+    project_4d_into(A, X, dim_old, dim_new, 1.0, 0.0,
+                    TensorView<double, 4>(proj.data(), Dim<4>{n_new, n_new, n_new, n_new}), transpose_X);
+    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + perm_src), beta, &out, alpha, proj);
 }
 
-// Reusable per-thread symbolic ComputeGraph for DLPNO-CCSDTQ canonical 4-index integrals and
-// dressed F~/E/F/G/H intermediates (canonical Eqs. (39)-(44), local SI Eqs. (S3)-(S8)).
+// Closed-shell quadruples spin adaptation alpha_ijkl (Jiang et al. 2026, Eq. (30)):
+//   alpha(a,b,c,d) = 2 T(a,b,c,d) - T(b,a,c,d) - T(c,b,a,d) - T(d,b,c,a).
+template <typename TensorLike>
+void form_alpha_ijkl_into(const TensorLike& T_ijkl, Tensor<double, 4>& alpha_ijkl) {
+    cg::permute("abcd <- abcd", 0.0, &alpha_ijkl,  2.0, T_ijkl);
+    cg::permute("abcd <- bacd", 1.0, &alpha_ijkl, -1.0, T_ijkl);
+    cg::permute("abcd <- cbad", 1.0, &alpha_ijkl, -1.0, T_ijkl);
+    cg::permute("abcd <- dbca", 1.0, &alpha_ijkl, -1.0, T_ijkl);
+}
+
+// Reusable per-thread symbolic ComputeGraph for DLPNO-CCSDTQ DF T1-dressing, dressed Fock build,
+// canonical 4-index integrals, and dressed F~/E/F/G/H intermediates
+// (Jiang et al., JCTC 22, 2825--2845 (2026), canonical Eqs. (39)-(44), local SI Eqs. (S3)-(S8)).
 struct QuadResidualPrepGraph {
     cg::Graph graph{"ccsdtq_prep_tpl"};
     Tensor<double, 3> q_ov{"q_ov", 1, 1, 1};
-    Tensor<double, 3> q_vv_t1{"q_vv_t1", 1, 1, 1};
+    Tensor<double, 3> q_vv_raw{"q_vv_raw", 1, 1, 1};
+    Tensor<double, 2> T_m{"T_m", 1, 1};
     Tensor<double, 4> T_mn{"T_mn", 1, 1, 1, 1};
-    std::array<Tensor<double, 2>, 4> q_io_t1;
-    std::array<Tensor<double, 2>, 4> q_iv_t1;
+    std::array<Tensor<double, 1>, 4> T_i;
+    std::array<Tensor<double, 2>, 4> q_io_raw;
+    std::array<Tensor<double, 2>, 4> q_iv_raw;
     std::array<Tensor<double, 3>, 4> T_mi;
     std::array<Tensor<double, 3>, 4> U_mi;
     std::array<Tensor<double, 2>, 16> T_ij;
 
-    // Outputs
+    // Outputs (in-out for F_me, F_ae_tilde, F_mi_tilde initialized to bare Fock values)
+    std::array<Tensor<double, 2>, 4> q_io_t1;
+    std::array<Tensor<double, 2>, 4> q_iv_t1;
+    Tensor<double, 3> q_vv_t1{"q_vv_t1", 1, 1, 1};
+    Tensor<double, 2> F_me{"F_me", 1, 1};
     std::array<Tensor<double, 3>, 4> g_menj;
     std::array<Tensor<double, 3>, 4> L_menj;
     std::array<Tensor<double, 3>, 4> g_meai;
@@ -348,6 +347,9 @@ struct QuadResidualPrepGraph {
     QuadResidualPrepGraph() {
         for (int p = 0; p < 4; ++p) {
             const std::string s = std::to_string(p);
+            T_i[p] = Tensor<double, 1>("T_i_" + s, 1);
+            q_io_raw[p] = Tensor<double, 2>("q_io_raw_" + s, 1, 1);
+            q_iv_raw[p] = Tensor<double, 2>("q_iv_raw_" + s, 1, 1);
             q_io_t1[p] = Tensor<double, 2>("q_io_t1_" + s, 1, 1);
             q_iv_t1[p] = Tensor<double, 2>("q_iv_t1_" + s, 1, 1);
             T_mi[p] = Tensor<double, 3>("T_mi_" + s, 1, 1, 1);
@@ -366,10 +368,45 @@ struct QuadResidualPrepGraph {
             G_ijmn[p] = Tensor<double, 2>("G_ijmn_" + s, 1, 1);
         }
 
+        auto& gamma_Q = graph.scratch<double, 1>("gamma_Q", 1);
+        auto& F_me_K_temp = graph.scratch<double, 3>("F_me_K_temp", 1, 1, 1);
+        auto& F_mi_K_temp = graph.scratch<double, 2>("F_mi_K_temp", 1, 1);
+        auto& F_ae_K_temp = graph.scratch<double, 3>("F_ae_K_temp", 1, 1, 1);
         auto& H_tmp = graph.scratch<double, 4>("H_tmp", 1, 1, 1, 1);
         auto& g_mnef = graph.scratch<double, 4>("g_mnef", 1, 1, 1, 1);
         {
             cg::CaptureGuard const guard(graph);
+
+            // DF T1-dressing: fold -(q_io + q_ov * T_i) * T_m = -q_io_t1 * T_m (eliminates duplicate q_ov * T_i).
+            for (int i_idx = 0; i_idx < 4; ++i_idx) {
+                cg::axpby(1.0, q_io_raw[i_idx], 0.0, &q_io_t1[i_idx]);
+                cg::einsum("Qm <- Qma ; a", 1.0, &q_io_t1[i_idx], 1.0, q_ov, T_i[i_idx]);
+                cg::axpby(1.0, q_iv_raw[i_idx], 0.0, &q_iv_t1[i_idx]);
+                cg::einsum("Qa <- Qab ; b", 1.0, &q_iv_t1[i_idx], 1.0, q_vv_raw, T_i[i_idx]);
+                cg::einsum("Qa <- Qm ; ma", 1.0, &q_iv_t1[i_idx], -1.0, q_io_t1[i_idx], T_m);
+            }
+            cg::axpby(1.0, q_vv_raw, 0.0, &q_vv_t1);
+            cg::einsum("Qab <- Qma ; mb", 1.0, &q_vv_t1, -1.0, q_ov, T_m);
+
+            // T1-dressed Fock intermediates F_me, F_mi, F_ae.
+            cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_m);
+            cg::einsum("me <- Qme ; Q", 1.0, &F_me, 2.0, q_ov, gamma_Q);
+            cg::einsum("Qmn <- Qmf ; nf", 0.0, &F_me_K_temp, 1.0, q_ov, T_m);
+            cg::einsum("me <- Qmn ; Qne", 1.0, &F_me, -1.0, F_me_K_temp, q_ov);
+
+            for (int i_idx = 0; i_idx < 4; ++i_idx) {
+                cg::einsum("m <- Qm ; Q", 1.0, &F_mi_tilde[i_idx], 2.0, q_io_raw[i_idx], gamma_Q);
+                cg::einsum("Qf <- Qm ; mf", 0.0, &F_mi_K_temp, 1.0, q_io_raw[i_idx], T_m);
+                cg::einsum("m <- Qmf ; Qf", 1.0, &F_mi_tilde[i_idx], -1.0, q_ov, F_mi_K_temp);
+                cg::einsum("m <- me ; e", 1.0, &F_mi_tilde[i_idx], 1.0, F_me, T_i[i_idx]);
+            }
+
+            cg::einsum("ae <- Qae ; Q", 1.0, &F_ae_tilde, 2.0, q_vv_raw, gamma_Q);
+            cg::einsum("Qan <- Qaf ; nf", 0.0, &F_ae_K_temp, 1.0, q_vv_raw, T_m);
+            cg::einsum("ae <- Qan ; Qne", 1.0, &F_ae_tilde, -1.0, F_ae_K_temp, q_ov);
+            cg::einsum("ae <- ma ; me", 1.0, &F_ae_tilde, -1.0, T_m, F_me);
+
+            // Four-index dressed integrals
             for (int idx = 0; idx < 4; ++idx) {
                 cg::einsum("men <- Qme ; Qn", 0.0, &g_menj[idx], 1.0, q_ov, q_io_t1[idx]);
                 cg::axpby(2.0, g_menj[idx], 0.0, &L_menj[idx]);
@@ -417,7 +454,10 @@ struct QuadResidualPrepGraph {
         }
 
         graph.annotate_dims(q_ov, {"naux", "nlmo", "nqno"});
+        graph.annotate_dims(q_vv_raw, {"naux", "nqno", "nqno"});
         graph.annotate_dims(q_vv_t1, {"naux", "nqno", "nqno"});
+        graph.annotate_dims(T_m, {"nlmo", "nqno"});
+        graph.annotate_dims(F_me, {"nlmo", "nqno"});
         graph.annotate_dims(T_mn, {"nlmo", "nlmo", "nqno", "nqno"});
         graph.annotate_dims(g_menf, {"nlmo", "nqno", "nlmo", "nqno"});
         graph.annotate_dims(L_menf, {"nlmo", "nqno", "nlmo", "nqno"});
@@ -426,6 +466,9 @@ struct QuadResidualPrepGraph {
         graph.annotate_dims(F_ae_tilde, {"nqno", "nqno"});
         graph.annotate_dims(H_efab, {"nqno", "nqno", "nqno", "nqno"});
         for (int p = 0; p < 4; ++p) {
+            graph.annotate_dims(T_i[p], {"nqno"});
+            graph.annotate_dims(q_io_raw[p], {"naux", "nlmo"});
+            graph.annotate_dims(q_iv_raw[p], {"naux", "nqno"});
             graph.annotate_dims(q_io_t1[p], {"naux", "nlmo"});
             graph.annotate_dims(q_iv_t1[p], {"naux", "nqno"});
             graph.annotate_dims(T_mi[p], {"nlmo", "nqno", "nqno"});
@@ -495,7 +538,7 @@ struct QuadGammaGraph {
     Tensor<double, 4> gamma_ijkl{"gamma_ijkl", 1, 1, 1, 1};
     Tensor<double, 4> T_ijkl{"T_ijkl", 1, 1, 1, 1};
 
-    QuadGammaGraph(int mask,
+    QuadGammaGraph(int mask, bool prewhitened,
                    const std::array<std::tuple<int, int, int, int>, 24>& quad_perms,
                    const std::array<const char*, 24>& quad_perm_labels) {
         const auto rep = rep_ijkl_for_mask(mask);
@@ -531,14 +574,26 @@ struct QuadGammaGraph {
             }
         };
 
-        auto& q_iv_qno = graph.scratch<double, 2>("q_iv_qno", 1, 1);
         std::array<Tensor<double, 2>*, 4> q_io_list, q_iv_list;
-        for (int p = 0; p < 4; ++p) {
-            q_io_list[p] = &graph.scratch<double, 2>("q_io_" + std::to_string(p), 1, 1);
-            q_iv_list[p] = &graph.scratch<double, 2>("q_iv_" + std::to_string(p), 1, 1);
+        Tensor<double, 3>* q_ov_ptr = &q_ov_raw;
+        Tensor<double, 3>* q_vv_ptr = &q_vv_raw;
+        Tensor<double, 2>* q_iv_qno_ptr = nullptr;
+        if (!prewhitened) {
+            q_iv_qno_ptr = &graph.scratch<double, 2>("q_iv_qno", 1, 1);
+            q_ov_ptr = &graph.scratch<double, 3>("q_ov", 1, 1, 1);
+            q_vv_ptr = &graph.scratch<double, 3>("q_vv", 1, 1, 1);
+            for (int p = 0; p < 4; ++p) {
+                q_io_list[p] = &graph.scratch<double, 2>("q_io_" + std::to_string(p), 1, 1);
+                q_iv_list[p] = &graph.scratch<double, 2>("q_iv_" + std::to_string(p), 1, 1);
+            }
+        } else {
+            for (int p = 0; p < 4; ++p) {
+                q_io_list[p] = &q_io_raw[p];
+                q_iv_list[p] = &graph.scratch<double, 2>("q_iv_" + std::to_string(p), 1, 1);
+            }
         }
-        auto& q_ov_ein = graph.scratch<double, 3>("q_ov", 1, 1, 1);
-        auto& q_vv_ein = graph.scratch<double, 3>("q_vv", 1, 1, 1);
+        auto& q_ov_ein = *q_ov_ptr;
+        auto& q_vv_ein = *q_vv_ptr;
         auto& gamma_perm = graph.scratch<double, 4>("gamma_perm", 1, 1, 1, 1);
         std::array<Tensor<double, 2>*, 10> K_minj_list;
         for (int i_idx = 0; i_idx < n_occ; ++i_idx) {
@@ -562,14 +617,22 @@ struct QuadGammaGraph {
         {
             cg::CaptureGuard const guard(graph);
 
-            // Metric^{-1/2} multiplication (Eqs. 47-50)
-            for (int p = 0; p < 4; ++p) {
-                cg::einsum("Pm <- PQ ; Qm", 0.0, q_io_list[p], 1.0, metric_inv_sqrt, q_io_raw[p]);
-                cg::einsum("Qa <- Qu ; ua", 0.0, &q_iv_qno, 1.0, q_iv_pao[p], X_qno);
-                cg::einsum("Pa <- PQ ; Qa", 0.0, q_iv_list[p], 1.0, metric_inv_sqrt, q_iv_qno);
+            // Metric^{-1/2} multiplication (Eqs. 47-50). Under Cholesky or NAF pre-whitening,
+            // q_io_raw, q_iv_pao, q_ov_raw, and q_vv_raw are already whitened in-place so all
+            // ten naux x naux identity GEMMs are skipped.
+            if (!prewhitened) {
+                for (int p = 0; p < 4; ++p) {
+                    cg::einsum("Pm <- PQ ; Qm", 0.0, q_io_list[p], 1.0, metric_inv_sqrt, q_io_raw[p]);
+                    cg::einsum("Qa <- Qu ; ua", 0.0, q_iv_qno_ptr, 1.0, q_iv_pao[p], X_qno);
+                    cg::einsum("Pa <- PQ ; Qa", 0.0, q_iv_list[p], 1.0, metric_inv_sqrt, *q_iv_qno_ptr);
+                }
+                cg::einsum("Pma <- PQ ; Qma", 0.0, &q_ov_ein, 1.0, metric_inv_sqrt, q_ov_raw);
+                cg::einsum("Pab <- PQ ; Qab", 0.0, &q_vv_ein, 1.0, metric_inv_sqrt, q_vv_raw);
+            } else {
+                for (int p = 0; p < 4; ++p) {
+                    cg::einsum("Pa <- Pu ; ua", 0.0, q_iv_list[p], 1.0, q_iv_pao[p], X_qno);
+                }
             }
-            cg::einsum("Pma <- PQ ; Qma", 0.0, &q_ov_ein, 1.0, metric_inv_sqrt, q_ov_raw);
-            cg::einsum("Pab <- PQ ; Qab", 0.0, &q_vv_ein, 1.0, metric_inv_sqrt, q_vv_raw);
 
             // Algorithm 1 intermediates for canonical Eq. (19) and Eqs. (25)-(26)
             for (int idx = 0; idx < n_occ; ++idx) {
@@ -1278,8 +1341,8 @@ void DLPNOCCSDT_Q::qno_transform(double t_cut_qno, bool use_tuple_cutoffs) {
         const auto& Tt_v = Tt_iajb_[ij];
         const auto& T_v = T_iajb_[ij];
         Tensor<double, 2> D_ij("D_ij", np, np);
-        linear_algebra::gemm<false, true>(factor, Tt_v, T_v, 0.0, &D_ij);
-        linear_algebra::gemm<true, false>(factor, Tt_v, T_v, 1.0, &D_ij);
+        cg::gemm<false, true>(factor, Tt_v, T_v, 0.0, &D_ij);
+        cg::gemm<true, false>(factor, Tt_v, T_v, 1.0, &D_ij);
         D_ij_list[ij] = std::move(D_ij);
     }
     prime_tensor_liveness_tokens(D_ij_list);
@@ -1332,7 +1395,7 @@ void DLPNOCCSDT_Q::qno_transform(double t_cut_qno, bool use_tuple_cutoffs) {
             const int pq = pair_ids[p];
             auto S_pq = tensor_gemm<true, false>(X_pno_[pq], S_rows_list[p], "S_pq");
             auto tmp = tensor_gemm<true, false>(S_pq, D_ij_list[pq], "SD_pq");
-            linear_algebra::gemm<false, false>(1.0 / 6.0, tmp, S_pq, p == 0 ? 0.0 : 1.0, &D_ijkl);
+            cg::gemm<false, false>(1.0 / 6.0, tmp, S_pq, p == 0 ? 0.0 : 1.0, &D_ijkl);
         }
 
         // Diagonalization of quadruplet density gives QNOs (in basis of LMO's virtual domain)
@@ -1656,6 +1719,11 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
     constexpr int n_occupied_positions = 4;
     std::atomic<int> quads_done{0};
 
+    const auto metric_mode = parse_metric_solve_mode(options_.get_str("DLPNO_METRIC_SOLVE"));
+    const bool use_naf = options_.get_bool("DLPNO_NAF");
+    const double t_cut_naf = options_.get_double("T_CUT_NAF");
+    const bool prewhitened_metric = (metric_mode != MetricSolveMode::Spectral) || use_naf;
+
 #pragma omp parallel reduction(+ : E_Q0)
     {
         std::array<std::unique_ptr<QuadGammaGraph>, 8> gamma_cache;
@@ -1676,7 +1744,8 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
 
             // Lazily capture and optimize the symbolic QuadGammaGraph template for this mask once per thread.
             if (!gamma_cache[mask]) {
-                gamma_cache[mask] = std::make_unique<QuadGammaGraph>(mask, quadruple_permutations_, quadruple_perm_labels_);
+                gamma_cache[mask] = std::make_unique<QuadGammaGraph>(
+                    mask, prewhitened_metric, quadruple_permutations_, quadruple_perm_labels_);
             }
             auto& gamma_tpl = *gamma_cache[mask];
 
@@ -1721,7 +1790,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                     }
                 }
                 auto q_ov_slice = q_ov_raw(q_ijkl, All, All);
-                linear_algebra::gemm<false, false>(1.0, q_ov_tmp, X_qno_[ijkl], 0.0, &q_ov_slice);
+                cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_[ijkl], 0.0, &q_ov_slice);
 
                 q_vv_tmp.zero();
                 for (int u_ijkl = 0; u_ijkl < npao; ++u_ijkl) {
@@ -1733,17 +1802,14 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                     }
                 }
                 auto q_vv_slice = q_vv_raw(q_ijkl, All, All);
-                linear_algebra::gemm<false, false>(1.0, q_vv_tmp, X_qno_[ijkl], 0.0, &q_vv_half);
-                linear_algebra::gemm<true, false>(1.0, X_qno_[ijkl], q_vv_half, 0.0, &q_vv_slice);
+                cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_[ijkl], 0.0, &q_vv_half);
+                cg::gemm<true, false>(1.0, X_qno_[ijkl], q_vv_half, 0.0, &q_vv_slice);
             }
 
-            const auto metric_mode = parse_metric_solve_mode(options_.get_str("DLPNO_METRIC_SOLVE"));
-            const bool use_naf = options_.get_bool("DLPNO_NAF");
-            const double t_cut_naf = options_.get_double("T_CUT_NAF");
             const auto J_PQ = subtensor_rows_and_cols(full_metric_, lmoquadruplet_to_ribfs_[ijkl], lmoquadruplet_to_ribfs_[ijkl]);
             Tensor<double, 2> metric_inverse_sqrt;
-            if (metric_mode == MetricSolveMode::Spectral && !use_naf) {
-                metric_inverse_sqrt = linear_algebra::pow(J_PQ, -0.5, 1.0e-14);
+            if (!prewhitened_metric) {
+                metric_inverse_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
             } else {
                 const auto fac = LocalMetricFactor::build(J_PQ, metric_mode);
                 for (int p = 0; p < 4; ++p) {
@@ -1752,17 +1818,13 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                 }
                 fac.whiten_3d_inplace(q_ov_raw);
                 fac.whiten_3d_inplace(q_vv_raw);
-                size_t eff_naux = static_cast<size_t>(naux);
                 if (use_naf) {
                     std::vector<Tensor<double, 1>*> b1;
                     std::vector<Tensor<double, 2>*> b2 = {&q_io_raw[0], &q_io_raw[1], &q_io_raw[2], &q_io_raw[3],
                                                           &q_iv_pao[0], &q_iv_pao[1], &q_iv_pao[2], &q_iv_pao[3]};
                     std::vector<Tensor<double, 3>*> b3 = {&q_ov_raw, &q_vv_raw};
-                    eff_naux = compress_df_blocks_naf(b1, b2, b3, t_cut_naf);
+                    (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf);
                 }
-                metric_inverse_sqrt = Tensor<double, 2>("I_naux", eff_naux, eff_naux);
-                metric_inverse_sqrt.zero();
-                for (size_t q = 0; q < eff_naux; ++q) metric_inverse_sqrt(q, q) = 1.0;
             }
 
             // Build the local extended PAO domain of all pairs/triplets projected into ijkl so
@@ -1800,6 +1862,11 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
             std::array<Tensor<double, 3>, 16> T_jkl_list;
             std::array<Tensor<double, 3>, 4> T_mkac_list;
 
+            // Cache canonical pair T2 and triplet T3 projections into QNO(ijkl) to avoid
+            // redundant projections when pairs or triplets repeat across slots.
+            std::unordered_map<int, Tensor<double, 2>> T_pair_proj_cache;
+            std::unordered_map<int, Tensor<double, 3>> T_tno_proj_cache;
+
             // Project T_ijab and U_iajb (Algorithm 1)
             for (int i_idx = 0; i_idx < n_occupied_positions; ++i_idx) {
                 const int occ_i = ijkl_list[i_idx];
@@ -1811,9 +1878,13 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                     // The ordered-pair dual is Lambda2/2 in place of U = 2T - T^t.
                     const auto& U_ij = lambda_requested_ ? lambda_iajb_[ij] : Tt_iajb_[ij];
                     energy_intermediates.U_iajb[ij_idx] = tensor_project(S_ijkl_ij, U_ij, false, "U_iajb");
-                    if (lambda_requested_) linear_algebra::scale(0.5, &energy_intermediates.U_iajb[ij_idx]);
+                    if (lambda_requested_) cg::scale(0.5, &energy_intermediates.U_iajb[ij_idx]);
                     if (gamma_tpl.active_slots.count("T_ijab_" + std::to_string(ij_idx))) {
-                        T_ijab_list[ij_idx] = tensor_project(S_ijkl_ij, T_iajb_[ij], false, "T_ijab");
+                        auto it_p = T_pair_proj_cache.find(ij);
+                        if (it_p == T_pair_proj_cache.end()) {
+                            it_p = T_pair_proj_cache.emplace(ij, tensor_project(S_ijkl_ij, T_iajb_[ij], false, "T_ijab")).first;
+                        }
+                        T_ijab_list[ij_idx] = it_p->second;
                     }
                 }
             }
@@ -1831,10 +1902,20 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                         const int m = lmos_ijkl[m_ijkl];
                         const int mkl = domain_index(i_j_k_to_ijk_, triplet_key(m, occ_k, occ_l, naocc));
                         if (mkl != -1) {
-                            auto S_ijkl_mkl = qno_overlap_with(lmotriplet_to_paos_[mkl], X_tno_[mkl]);
-                            auto T_mkl = matmul_3d_permuted(T_iajbkc_[mkl], S_ijkl_mkl, n_tno_[mkl], nqno, m, occ_k, occ_l);
+                            auto it_t = T_tno_proj_cache.find(mkl);
+                            if (it_t == T_tno_proj_cache.end()) {
+                                auto S_ijkl_mkl = qno_overlap_with(lmotriplet_to_paos_[mkl], X_tno_[mkl]);
+                                it_t = T_tno_proj_cache.emplace(
+                                    mkl, matmul_3d_einsums(T_iajbkc_[mkl], S_ijkl_mkl, n_tno_[mkl], nqno)).first;
+                            }
                             auto slice = T_mkl_list[kl_pos](m_ijkl, All, All, All);
-                            cg::axpby(1.0, T_mkl, 0.0, &slice);
+                            const char* perm_src = triples_perm_order(m, occ_k, occ_l);
+                            if (perm_src[0] == 'a' && perm_src[1] == 'b' && perm_src[2] == 'c') {
+                                cg::axpby(1.0, it_t->second, 0.0, &slice);
+                            } else {
+                                cg::permute(cg::PermuteFormatString(std::string("abc <- ") + perm_src),
+                                            0.0, &slice, 1.0, it_t->second);
+                            }
                         }
                     }
                 }
@@ -1843,10 +1924,13 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                 for (int m_ijkl = 0; m_ijkl < nlmo; ++m_ijkl) {
                     const int m = lmos_ijkl[m_ijkl];
                     const int mi = i_j_to_ij_[m][occ_k];
-                    auto S_ijkl_mi = qno_overlap_with(lmopair_to_paos_[mi], X_pno_[mi]);
-                    auto T_mi = tensor_project(S_ijkl_mi, T_iajb_[mi], false, "T_mi");
+                    auto it_p = T_pair_proj_cache.find(mi);
+                    if (it_p == T_pair_proj_cache.end()) {
+                        auto S_ijkl_mi = qno_overlap_with(lmopair_to_paos_[mi], X_pno_[mi]);
+                        it_p = T_pair_proj_cache.emplace(mi, tensor_project(S_ijkl_mi, T_iajb_[mi], false, "T_mi")).first;
+                    }
                     auto slice = T_mkac_list[i_idx](m_ijkl, All, All);
-                    cg::axpby(1.0, T_mi, 0.0, &slice);
+                    cg::axpby(1.0, it_p->second, 0.0, &slice);
                 }
             }
 
@@ -1889,7 +1973,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
             auto bind_if = [&](const std::string& name, auto& tensor) {
                 if (gamma_tpl.active_slots.count(name)) gamma_tpl.graph.bind_add(name, tensor);
             };
-            bind_if("metric_inv_sqrt", metric_inverse_sqrt);
+            if (!prewhitened_metric) bind_if("metric_inv_sqrt", metric_inverse_sqrt);
             bind_if("X_qno", X_qno_[ijkl]);
             bind_if("q_ov_raw", q_ov_raw);
             bind_if("q_vv_raw", q_vv_raw);
@@ -1918,15 +2002,20 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
             gamma_tpl.graph.execute();
 
             // Release Gamma-only inputs before energy evaluation to minimize peak memory.
-            for (auto& t : T_mkl_list) t = Tensor<double, 4>("released", 0, 0, 0, 0);
+            // Retain T_mkl_list when !lambda_requested_ so compute_quadruplet_energy reuses it
+            // directly without rebuilding S_ijkl_ext or re-projecting triplets.
             for (auto& t : T_mkac_list) t = Tensor<double, 3>("released", 0, 0, 0);
             for (auto& t : T_jkl_list) t = Tensor<double, 3>("released", 0, 0, 0);
             for (auto& t : T_ijab_list) t = Tensor<double, 2>("released", 0, 0);
             q_ov_raw = Tensor<double, 3>("released", 0, 0, 0);
             q_vv_raw = Tensor<double, 3>("released", 0, 0, 0);
+            T_pair_proj_cache.clear();
+            T_tno_proj_cache.clear();
 
             // Step 3: Evaluate quadruplet energy (Algorithms 3-4) via per-thread QuadEnergyGraph.
-            const double e_q = compute_quadruplet_energy(ijkl, T_ijkl, energy_intermediates);
+            const double e_q = compute_quadruplet_energy(
+                ijkl, T_ijkl, energy_intermediates, lambda_requested_ ? nullptr : &T_mkl_list);
+            for (auto& t : T_mkl_list) t = Tensor<double, 4>("released", 0, 0, 0, 0);
 
             e_ijkl_[ijkl] = e_q;
             E_Q0 += e_q;
@@ -2013,14 +2102,15 @@ double DLPNOCCSDT_Q::compute_quadruplet_fock_energy(int ijkl, const Tensor<doubl
         const char* trace_order = quadruples_perm_order(triple[0], triple[1], triple[2], occupied[omitted]);
         cg::einsum(cg::EinsumFormatString(std::string("abc <- ") + trace_order + " ; d"), &reduced, spin_trace, f);
         const double multiplicity = (triple[0] == triple[1] || triple[1] == triple[2]) ? 0.5 : 1.0;
-        energy += multiplicity * linear_algebra::dot(T3, reduced);
+        energy += multiplicity * cg::dot(T3, reduced);
     }
     return energy;
 }
 
 double DLPNOCCSDT_Q::compute_quadruplet_energy(
     int ijkl, const Tensor<double, 4>& T4,
-    const QuadrupletEnergyIntermediates& intermediates) {
+    const QuadrupletEnergyIntermediates& intermediates,
+    const std::array<Tensor<double, 4>, 10>* preprojected_T_mkl) {
 
     const int naocc = i_j_to_ij_.size();
     const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
@@ -2044,25 +2134,37 @@ double DLPNOCCSDT_Q::compute_quadruplet_energy(
         pair_permutation_schedule[pair_position(i_idx, j_idx)].push_back(perm_idx);
     }
 
-    // Build the local extended PAO domain of all active (pair_i, pair_j, m) triplets so
-    // S_ijkl_ext = X_qno_[ijkl]^T * S_pao(paos_ijkl, ext_domain) remains strictly O(1) per quadruplet.
-    std::vector<int> quadruplet_ext_domain;
+    // Reuse pre-projected T_{mkl} from compute_gamma_ijkl via cyclic axis permute (m,k,l) -> (k,l,m)
+    // whenever available; only build S_ijkl_ext and project missing pairs (iterative (Q) / (Q)_L).
+    bool need_fresh_projection = false;
     for (int scheduled_pair = 0; scheduled_pair < 10; ++scheduled_pair) {
         if (pair_permutation_schedule[scheduled_pair].empty()) continue;
-        const auto& first_perm = quadruple_permutations_[pair_permutation_schedule[scheduled_pair].front()];
-        const int pair_i = ijkl_list[std::min(std::get<0>(first_perm), std::get<1>(first_perm))];
-        const int pair_j = ijkl_list[std::max(std::get<0>(first_perm), std::get<1>(first_perm))];
-        for (const int m : lmos_ijkl) {
-            const int ijm = domain_index(i_j_k_to_ijk_, triplet_key(pair_i, pair_j, m, naocc));
-            if (ijm != -1) {
-                quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmotriplet_to_paos_[ijm]);
-            }
+        if (!preprojected_T_mkl || (*preprojected_T_mkl)[scheduled_pair].size() == 0) {
+            need_fresh_projection = true;
+            break;
         }
     }
+
+    std::vector<int> quadruplet_ext_domain;
     Tensor<double, 2> S_ijkl_ext;
-    if (!quadruplet_ext_domain.empty()) {
-        S_ijkl_ext = tensor_gemm<true, false>(
-            X_qno_[ijkl], subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], quadruplet_ext_domain), "S_ijkl_ext");
+    if (need_fresh_projection) {
+        for (int scheduled_pair = 0; scheduled_pair < 10; ++scheduled_pair) {
+            if (pair_permutation_schedule[scheduled_pair].empty()) continue;
+            if (preprojected_T_mkl && (*preprojected_T_mkl)[scheduled_pair].size() > 0) continue;
+            const auto& first_perm = quadruple_permutations_[pair_permutation_schedule[scheduled_pair].front()];
+            const int pair_i = ijkl_list[std::min(std::get<0>(first_perm), std::get<1>(first_perm))];
+            const int pair_j = ijkl_list[std::max(std::get<0>(first_perm), std::get<1>(first_perm))];
+            for (const int m : lmos_ijkl) {
+                const int ijm = domain_index(i_j_k_to_ijk_, triplet_key(pair_i, pair_j, m, naocc));
+                if (ijm != -1) {
+                    quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmotriplet_to_paos_[ijm]);
+                }
+            }
+        }
+        if (!quadruplet_ext_domain.empty()) {
+            S_ijkl_ext = tensor_gemm<true, false>(
+                X_qno_[ijkl], subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], quadruplet_ext_domain), "S_ijkl_ext");
+        }
     }
     auto qno_overlap_with = [&](const std::vector<int>& other_paos, const Tensor<double, 2>& X_other) {
         if (other_paos.size() == quadruplet_ext_domain.size()) {
@@ -2072,24 +2174,41 @@ double DLPNOCCSDT_Q::compute_quadruplet_energy(
         return tensor_gemm<false, false>(subtensor_cols(S_ijkl_ext, cols), X_other, "S_qno_other");
     };
 
-    // Project T_ijm (or L_ijm for (Q)_L) once per active unordered pair.
+    // Project T_ijm (or L_ijm for (Q)_L) once per active unordered pair, deduplicating shared
+    // canonical triplet domains across pairs via T_tno_proj_cache.
     std::array<Tensor<double, 4>, 10> T_ijm_pairs;
+    std::unordered_map<int, Tensor<double, 3>> T_tno_proj_cache;
     const auto& L3 = lambda_requested_ ? L_iajbkc_q_ : T_iajbkc_;
     for (int scheduled_pair = 0; scheduled_pair < 10; ++scheduled_pair) {
         if (pair_permutation_schedule[scheduled_pair].empty()) continue;
+        T_ijm_pairs[scheduled_pair] = Tensor<double, 4>("T_ijm", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+        if (preprojected_T_mkl && (*preprojected_T_mkl)[scheduled_pair].size() > 0) {
+            // T_mkl(m, c, a, b) has occupied order (m, pair_i, pair_j); cyclic shift gives (pair_i, pair_j, m).
+            cg::permute("mabc <- mcab", 0.0, &T_ijm_pairs[scheduled_pair], 1.0, (*preprojected_T_mkl)[scheduled_pair]);
+            continue;
+        }
         const auto& first_perm = quadruple_permutations_[pair_permutation_schedule[scheduled_pair].front()];
         const int pair_i = ijkl_list[std::min(std::get<0>(first_perm), std::get<1>(first_perm))];
         const int pair_j = ijkl_list[std::max(std::get<0>(first_perm), std::get<1>(first_perm))];
-        T_ijm_pairs[scheduled_pair] = Tensor<double, 4>("T_ijm", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
         T_ijm_pairs[scheduled_pair].zero();
         for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
             const int m = lmos_ijkl[m_ijkl];
             const int ijm = domain_index(i_j_k_to_ijk_, triplet_key(pair_i, pair_j, m, naocc));
             if (ijm == -1) continue;
-            auto S_ijkl_ijm = qno_overlap_with(lmotriplet_to_paos_[ijm], X_tno_[ijm]);
-            auto T_ijm = matmul_3d_permuted(L3[ijm], S_ijkl_ijm, n_tno_[ijm], nqno_ijkl, pair_i, pair_j, m);
+            auto it_t = T_tno_proj_cache.find(ijm);
+            if (it_t == T_tno_proj_cache.end()) {
+                auto S_ijkl_ijm = qno_overlap_with(lmotriplet_to_paos_[ijm], X_tno_[ijm]);
+                it_t = T_tno_proj_cache.emplace(
+                    ijm, matmul_3d_einsums(L3[ijm], S_ijkl_ijm, n_tno_[ijm], nqno_ijkl)).first;
+            }
             auto slice = T_ijm_pairs[scheduled_pair](m_ijkl, All, All, All);
-            cg::axpby(1.0, T_ijm, 0.0, &slice);
+            const char* perm_src = triples_perm_order(pair_i, pair_j, m);
+            if (perm_src[0] == 'a' && perm_src[1] == 'b' && perm_src[2] == 'c') {
+                cg::axpby(1.0, it_t->second, 0.0, &slice);
+            } else {
+                cg::permute(cg::PermuteFormatString(std::string("abc <- ") + perm_src),
+                            0.0, &slice, 1.0, it_t->second);
+            }
         }
     }
 
@@ -2459,13 +2578,13 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
                 auto& L = lambda_iajb_[ij];
                 if (Tt_iajb_[ij].size() == 0) continue;
                 L = Tt_iajb_[ij];
-                linear_algebra::scale(2.0, &L);
+                cg::scale(2.0, &L);
                 if (i_j_to_ij_strong_[i][j] < 0) continue;
                 if (lambda_iajb_large_[ij].size() == 0) continue;
                 auto delta = lambda_iajb_large_[ij];
-                linear_algebra::axpy(-2.0, Tt_iajb_large_[ij], &delta);
+                cg::axpy(-2.0, Tt_iajb_large_[ij], &delta);
                 auto lifted = tensor_project(U_ij_[ij], delta, false, "schur_l2_lift");
-                linear_algebra::axpy(1.0, lifted, &L);
+                cg::axpy(1.0, lifted, &L);
             }
         }
     }
@@ -2677,7 +2796,7 @@ void DLPNOCCSDT_Q::print_results() {
     double t1_diagnostic = 0.0;
 #pragma omp parallel for reduction(+ : t1_diagnostic)
     for (int i = 0; i < naocc; ++i) {
-        t1_diagnostic += linear_algebra::dot(T_ia_[i], T_ia_[i]);
+        t1_diagnostic += cg::dot(T_ia_[i], T_ia_[i]);
     }
     t1_diagnostic = std::sqrt(t1_diagnostic / (2.0 * naocc));
     outfile->Printf("\n  T1 Diagnostic: %8.8f \n", t1_diagnostic);
@@ -2998,6 +3117,8 @@ void DLPNOCCSDTQ::estimate_memory() {
     size_t in_core_disk_eligible_df_memory = disk_qno_integrals_ ? 0 : disk_eligible_df_memory;
     xpno_threads_ = static_cast<int>(nthreads);
     size_t required_memory;
+    size_t final_iteration_resident = 0;
+    size_t final_iteration_vector_words = 0;
     while (true) {
         const size_t iteration_vector_words = lower_rank_diis_words + triples_words +
             (extrapolate_t4_ ? quadruples_amplitude_memory : 0);
@@ -3086,6 +3207,8 @@ void DLPNOCCSDTQ::estimate_memory() {
         print_memory_line("Estimated DLPNO-CCSDTQ peak", iteration_peak);
         outfile->Printf("    %-52s : %8.3f [GB]\n\n", "Total memory given", memory_ * BYTES_TO_GB);
         required_memory = std::max({xpno_peak, integral_peak, iteration_peak});
+        final_iteration_resident = iteration_resident;
+        final_iteration_vector_words = iteration_vector_words;
         if (!toggle_memory_ || required_memory * sizeof(double) <= 0.9 * memory_) break;
         if (!disk_qno_integrals_) {
             outfile->Printf("  Total required memory is more than 90%% of available memory.\n");
@@ -3118,10 +3241,20 @@ void DLPNOCCSDTQ::estimate_memory() {
         throw PSIEXCEPTION("Too little memory given for the DLPNO-CCSDTQ algorithm.");
     }
 
+    const size_t diis_max_vecs = static_cast<size_t>(std::max(1, options_.get_int("DIIS_MAX_VECS")));
+    const size_t in_core_diis_peak =
+        final_iteration_resident + 2 * (1 + diis_max_vecs) * final_iteration_vector_words;
+    in_core_diis_ = (in_core_diis_peak * sizeof(double) <= 0.85 * memory_);
+
     if (disk_qno_integrals_) {
         outfile->Printf("    Writing the largest QNO-basis DF integrals to disk.\n");
     } else {
         outfile->Printf("    Keeping all QNO-basis DF integrals in core.\n");
+    }
+    if (in_core_diis_) {
+        outfile->Printf("    Keeping CCSDTQ DIIS history in core.\n");
+    } else {
+        outfile->Printf("    Writing CCSDTQ DIIS history to disk.\n");
     }
     outfile->Printf("    XPNO hole-hole ladder runs in kl-batched mode (%d threads).\n", xpno_threads_);
     outfile->Printf("    T4 amplitudes are %sincluded in DIIS extrapolation.\n\n",
@@ -3153,7 +3286,7 @@ void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
     std::vector<double> quad_weight(n_lmo_quads, 1.0);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int q = 0; q < n_lmo_quads; ++q) {
-        const double norm_sq = linear_algebra::dot(T_iajbkcld_[q], T_iajbkcld_[q]);
+        const double norm_sq = cg::dot(T_iajbkcld_[q], T_iajbkcld_[q]);
         quad_weight[q] = (norm_sq > 0.0) ? std::sqrt(norm_sq) : 0.0;
     }
 
@@ -3237,7 +3370,7 @@ void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
                 subtensor_rows_and_cols(S_pao_, lmopair_to_paos_ext_[kl], lmopair_to_paos_[pid]),
                 X_pno_[pid]);
             auto D_pq = tensor_project(S_pq, D_ij_list[pid]);
-            linear_algebra::axpy(weight / (6.0 * total_w), D_pq, &D_kl_sum);
+            cg::axpy(weight / (6.0 * total_w), D_pq, &D_kl_sum);
         }
 
         Tensor<double, 1> occ_kl;
@@ -3405,7 +3538,7 @@ void DLPNOCCSDTQ::compute_integrals() {
                 }
             }
             auto q_ov_slice = q_ov_raw(q_ijkl, All, All);
-            linear_algebra::gemm<false, false>(1.0, q_ov_tmp, X_qno_[ijkl], 0.0, &q_ov_slice);
+            cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_[ijkl], 0.0, &q_ov_slice);
 
             q_vv_tmp.zero();
             for (int u_ijkl = 0; u_ijkl < npao_ijkl; ++u_ijkl) {
@@ -3417,8 +3550,8 @@ void DLPNOCCSDTQ::compute_integrals() {
                 }
             }
             auto q_vv_slice = q_vv_raw(q_ijkl, All, All);
-            linear_algebra::gemm<false, false>(1.0, q_vv_tmp, X_qno_[ijkl], 0.0, &q_vv_half);
-            linear_algebra::gemm<true, false>(1.0, X_qno_[ijkl], q_vv_half, 0.0, &q_vv_slice);
+            cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_[ijkl], 0.0, &q_vv_half);
+            cg::gemm<true, false>(1.0, X_qno_[ijkl], q_vv_half, 0.0, &q_vv_slice);
         } // end q_ijkl
 
         // Multiply by (P|Q)^{-1/2} (or opt-in Cholesky L^{-1}) + optional NAF compression.
@@ -3427,7 +3560,7 @@ void DLPNOCCSDTQ::compute_integrals() {
         const double t_cut_naf = options_.get_double("T_CUT_NAF");
         const auto J_PQ = subtensor_rows_and_cols(full_metric_, lmoquadruplet_to_ribfs_[ijkl], lmoquadruplet_to_ribfs_[ijkl]);
         if (metric_mode == MetricSolveMode::Spectral) {
-            const auto metric_inverse_sqrt = linear_algebra::pow(J_PQ, -0.5, 1.0e-14);
+            const auto metric_inverse_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
             for (int p = 0; p < 4; ++p) {
                 q_io_list_[ijkl][p] = tensor_gemm<false, false>(metric_inverse_sqrt, q_io_raw[p], "(Q_ijkl | m o)");
                 auto q_iv_qno = tensor_gemm<false, false>(q_iv_pao[p], X_qno_[ijkl], "q_iv_qno");
@@ -3440,12 +3573,12 @@ void DLPNOCCSDTQ::compute_integrals() {
                     q_ov_raw.data(), Dim<2>{static_cast<size_t>(naux_ijkl), static_cast<size_t>(nlmo_ijkl) * nqno_ijkl});
                 TensorView<double, 2> q_ov_2d(
                     q_ov_ijkl_[ijkl].data(), Dim<2>{static_cast<size_t>(naux_ijkl), static_cast<size_t>(nlmo_ijkl) * nqno_ijkl});
-                linear_algebra::gemm<false, false>(1.0, metric_inverse_sqrt, q_ov_raw_2d, 0.0, &q_ov_2d);
+                cg::gemm<false, false>(1.0, metric_inverse_sqrt, q_ov_raw_2d, 0.0, &q_ov_2d);
                 const TensorView<double, 2> q_vv_raw_2d(
                     q_vv_raw.data(), Dim<2>{static_cast<size_t>(naux_ijkl), static_cast<size_t>(nqno_ijkl) * nqno_ijkl});
                 TensorView<double, 2> q_vv_2d(
                     q_vv_ijkl_[ijkl].data(), Dim<2>{static_cast<size_t>(naux_ijkl), static_cast<size_t>(nqno_ijkl) * nqno_ijkl});
-                linear_algebra::gemm<false, false>(1.0, metric_inverse_sqrt, q_vv_raw_2d, 0.0, &q_vv_2d);
+                cg::gemm<false, false>(1.0, metric_inverse_sqrt, q_vv_raw_2d, 0.0, &q_vv_2d);
             }
         } else {
             const auto fac = LocalMetricFactor::build(J_PQ, metric_mode);
@@ -3558,6 +3691,14 @@ Tensor<double, 4> DLPNOCCSDTQ::quadruples_spin_desummation(const Tensor<double, 
     return desummed;
 }
 
+void DLPNOCCSDTQ::quadruples_spin_project_inplace(Tensor<double, 4>& X) {
+    // Project X onto the spin-adapted quadruples subspace via Matthews & Stanton
+    // JCP 142, 064108 (2015), Eq. (28) and Jiang et al. (2026), Eqs. (30)-(31),
+    // copying back in-place so DIIS-bound tensor storage remains invariant.
+    const auto X_proj = quadruples_spin_desummation(quadruples_spin_summation(X));
+    cg::axpby(1.0, X_proj, 0.0, &X);
+}
+
 void DLPNOCCSDTQ::add_t4_to_doubles_residual(std::vector<Tensor<double, 2>>& R_iajb,
                                              std::vector<Tensor<double, 2>>& Rn_iajb,
                                              std::vector<std::vector<Tensor<double, 2>>>& R_iajb_buffer) {
@@ -3577,12 +3718,31 @@ void DLPNOCCSDTQ::add_t4_to_doubles_residual(std::vector<Tensor<double, 2>>& R_i
         } // end ij
     } // end thread
 
+    // Exact 12-term expansion of beta(alpha(T))(a,b,c,d) (Jiang et al. 2026, Eqs. (30)-(31)):
+    // contracting directly along unordered axis pairs of unpermuted T_iajbkcld_[ijkl] avoids
+    // all per-orbit 4D transposes and 4D alpha/beta temporary allocations.
+    struct BetaTerm {
+        double weight;
+        const char* perm;
+    };
+    constexpr std::array<BetaTerm, 12> kBetaTerms = {{
+        { 4.0, "abcd"}, {-2.0, "bacd"}, {-2.0, "cbad"}, {-2.0, "dbca"},
+        {-2.0, "acbd"}, { 1.0, "cabd"}, { 1.0, "bcad"}, { 1.0, "dcba"},
+        {-2.0, "adcb"}, { 1.0, "dacb"}, { 1.0, "cdab"}, { 1.0, "bdca"}
+    }};
+    constexpr std::array<std::array<int, 4>, 4> kAxisPairId = {{
+        {-1, 0, 1, 2}, {0, -1, 3, 4}, {1, 3, -1, 5}, {2, 4, 5, -1}
+    }};
+    constexpr std::array<const char*, 6> kPairContractSpecs = {
+        "cd <- abcd ; ab", "bd <- abcd ; ac", "bc <- abcd ; ad",
+        "ad <- abcd ; bc", "ac <- abcd ; bd", "ab <- abcd ; cd"};
+
     // Loop over unique quadruplets
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
-        int ijkl = sorted_quadruplets_[ijkl_sorted];
+        const int ijkl = sorted_quadruplets_[ijkl_sorted];
         const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
-        std::vector<int> ijkl_list = {i, j, k, l};
+        const std::array<int, 4> ijkl_list = {i, j, k, l};
 
         // number of quadruplet natural orbitals in quadruplet domain
         const int nqno_ijkl = n_qno_[ijkl];
@@ -3592,45 +3752,110 @@ void DLPNOCCSDTQ::add_t4_to_doubles_residual(std::vector<Tensor<double, 2>>& R_i
         thread = omp_get_thread_num();
 #endif
 
+        // Build ONE local extended PAO half-transform S_ijkl_ext covering the <= 6 pairs (k, l)
+        // of this quadruplet (strictly O(1) per quadruplet, preserving linear scaling).
+        std::vector<int> ext_paos = lmoquadruplet_to_paos_[ijkl];
+        for (int p = 0; p < 4; ++p) {
+            for (int q = p + 1; q < 4; ++q) {
+                const int pq = i_j_to_ij_[ijkl_list[p]][ijkl_list[q]];
+                ext_paos = merge_lists(ext_paos, lmopair_to_paos_[pq]);
+            }
+        }
+        auto S_ijkl_ext = tensor_gemm<true, false>(
+            X_qno_[ijkl], subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], ext_paos), "S_ijkl_ext");
+
         std::unordered_set<size_t> computed_perms;
+        Tensor<double, 2> K_iajb_T("K_iajb_T", nqno_ijkl, nqno_ijkl);
+        Tensor<double, 2> R_qno("R_qno", nqno_ijkl, nqno_ijkl);
+        Tensor<double, 2> R_qno_tr("R_qno_tr", nqno_ijkl, nqno_ijkl);
+        std::array<Tensor<double, 2>, 6> M_dir, M_tr;
+        for (int pid = 0; pid < 6; ++pid) {
+            M_dir[pid] = Tensor<double, 2>("M_dir", nqno_ijkl, nqno_ijkl);
+            M_tr[pid] = Tensor<double, 2>("M_tr", nqno_ijkl, nqno_ijkl);
+        }
 
         // Loop over all possible quadruplet permutations
         for (const auto& [i_idx, j_idx, k_idx, l_idx] : quadruple_permutations_) {
-            int i = ijkl_list[i_idx], j = ijkl_list[j_idx], k = ijkl_list[k_idx], l = ijkl_list[l_idx];
-            const size_t ijkl_idx = quadruplet_key(i, j, k, l, naocc);
-            int kl = i_j_to_ij_[k][l];
+            const int oi = ijkl_list[i_idx], oj = ijkl_list[j_idx], ok = ijkl_list[k_idx], ol = ijkl_list[l_idx];
+            const size_t ijkl_idx = quadruplet_key(oi, oj, ok, ol, naocc);
+            const int kl = i_j_to_ij_[ok][ol];
 
             if (!computed_perms.count(ijkl_idx)) {
                 std::unordered_set<size_t> orbit_keys = {
-                    quadruplet_key(i, j, k, l, naocc),
-                    quadruplet_key(j, i, k, l, naocc),
-                    quadruplet_key(i, j, l, k, naocc),
-                    quadruplet_key(j, i, l, k, naocc)};
+                    quadruplet_key(oi, oj, ok, ol, naocc),
+                    quadruplet_key(oj, oi, ok, ol, naocc),
+                    quadruplet_key(oi, oj, ol, ok, naocc),
+                    quadruplet_key(oj, oi, ol, ok, naocc)};
                 for (const size_t orbit_key : orbit_keys) {
                     computed_perms.emplace(orbit_key);
                 }
 
                 // T4 contribution to R_kl^{cd}: canonical Eq. (33), local
                 // main-text Eq. (93), and SI Eq. (S16).
-                auto S_ijkl_kl = tensor_overlap(
-                    X_qno_[ijkl],
-                    subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], lmopair_to_paos_[kl]),
-                    X_pno_[kl]);
-                const char* t4_src = quadruples_perm_order(i, j, k, l);
-                const bool need_perm = (t4_src != quadruple_perm_labels_[0]);
-                Tensor<double, 4> T_perm;
-                if (need_perm) {
-                    T_perm = Tensor<double, 4>("T_ijkl_perm", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
-                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + t4_src), &T_perm, T_iajbkcld_[ijkl]);
-                }
-                const auto& T_cur = need_perm ? T_perm : T_iajbkcld_[ijkl];
-                auto beta = form_beta_ijkl(form_alpha_ijkl(T_cur));
+                const auto& kl_paos = lmopair_to_paos_[kl];
+                Tensor<double, 2> S_ijkl_kl =
+                    (kl_paos.size() == ext_paos.size())
+                        ? tensor_gemm<false, false>(S_ijkl_ext, X_pno_[kl], "S_ijkl_kl")
+                        : tensor_gemm<false, false>(subtensor_cols(S_ijkl_ext, index_list(ext_paos, kl_paos)),
+                                                    X_pno_[kl], "S_ijkl_kl");
+
+                const char* t4_src = quadruples_perm_order(oi, oj, ok, ol);
+                const std::array<int, 4> ord = {t4_src[0] - 'a', t4_src[1] - 'a', t4_src[2] - 'a', t4_src[3] - 'a'};
                 auto K_iajb = tensor_gemm<true, false>(q_iv_list_[ijkl][i_idx], q_iv_list_[ijkl][j_idx], "K_iajb");
-                Tensor<double, 2> R_qno("R_qno", nqno_ijkl, nqno_ijkl);
-                cg::einsum("cd <- abcd ; ab", 0.0, &R_qno,
-                           0.25 * static_cast<double>(orbit_keys.size()), beta, K_iajb);
+                cg::permute("ba <- ab", 0.0, &K_iajb_T, 1.0, K_iajb);
+
+                const double scale = 0.25 * static_cast<double>(orbit_keys.size());
+                std::array<bool, 6> has_dir{}, has_tr{};
+                for (const auto& bt : kBetaTerms) {
+                    char ts[4];
+                    for (int r = 0; r < 4; ++r) ts[r] = bt.perm[ord[r]];
+                    int pa = 0, pb = 0, pc = 0, pd = 0;
+                    for (int r = 0; r < 4; ++r) {
+                        if (ts[r] == 'a') pa = r;
+                        else if (ts[r] == 'b') pb = r;
+                        else if (ts[r] == 'c') pc = r;
+                        else pd = r;
+                    }
+                    const int pid = kAxisPairId[pa][pb];
+                    const auto& K_use = (pa < pb) ? K_iajb : K_iajb_T;
+                    const double w = scale * bt.weight;
+                    if (pc < pd) {
+                        if (!has_dir[pid]) {
+                            cg::axpby(w, K_use, 0.0, &M_dir[pid]);
+                            has_dir[pid] = true;
+                        } else {
+                            cg::axpy(w, K_use, &M_dir[pid]);
+                        }
+                    } else {
+                        if (!has_tr[pid]) {
+                            cg::axpby(w, K_use, 0.0, &M_tr[pid]);
+                            has_tr[pid] = true;
+                        } else {
+                            cg::axpy(w, K_use, &M_tr[pid]);
+                        }
+                    }
+                }
+
+                R_qno.zero();
+                R_qno_tr.zero();
+                bool any_tr = false;
+                for (int pid = 0; pid < 6; ++pid) {
+                    if (has_dir[pid]) {
+                        cg::einsum(cg::EinsumFormatString(kPairContractSpecs[pid]),
+                                   1.0, &R_qno, 1.0, T_iajbkcld_[ijkl], M_dir[pid]);
+                    }
+                    if (has_tr[pid]) {
+                        cg::einsum(cg::EinsumFormatString(kPairContractSpecs[pid]),
+                                   1.0, &R_qno_tr, 1.0, T_iajbkcld_[ijkl], M_tr[pid]);
+                        any_tr = true;
+                    }
+                }
+                if (any_tr) {
+                    cg::permute("cd <- dc", 1.0, &R_qno, 1.0, R_qno_tr);
+                }
+
                 auto R_proj = tensor_project(S_ijkl_kl, R_qno, true, "R_proj");
-                linear_algebra::axpy(1.0, R_proj, &R_iajb_buffer[thread][kl]);
+                cg::axpy(1.0, R_proj, &R_iajb_buffer[thread][kl]);
             }
         }
     }
@@ -3640,7 +3865,7 @@ void DLPNOCCSDTQ::add_t4_to_doubles_residual(std::vector<Tensor<double, 2>>& R_i
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         int ji = ij_to_ji_[ij];
         for (int thread = 0; thread < nthread_; ++thread) {
-            linear_algebra::axpy(1.0, R_iajb_buffer[thread][ij], &R_iajb[ij]);
+            cg::axpy(1.0, R_iajb_buffer[thread][ij], &R_iajb[ij]);
             cg::permute("ab <- ba", 1.0, &R_iajb[ij], 1.0, R_iajb_buffer[thread][ji]);
         } // end thread
     } // end ij
@@ -3656,17 +3881,77 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
     prime_tensor_liveness_tokens(T_iajbkcld_);
     prime_tensor_liveness_tokens(Qma_ij_);
 
+    // Reusable per-thread symbolic ComputeGraph for F_me (Eq. (94), SI Eq. (S17)) and
+    // (ae|mf) (Eq. (95), SI Eq. (S18)) contributions from T_mijk to R_iajbkc.
+    struct QuadT4ToR3FockAndOvVvGraph : DlpnoSymbolicGraph {
+        Tensor<double, 4> T_mijk{"T_mijk", 1, 1, 1, 1};
+        Tensor<double, 1> F_me{"F_me", 1};
+        Tensor<double, 3> K_m{"K_m", 1, 1, 1};
+        Tensor<double, 3> R_ijk{"R_ijk", 1, 1, 1};
+
+        QuadT4ToR3FockAndOvVvGraph() : DlpnoSymbolicGraph("ccsdtq_t4_to_r3_fock_ovvv_tpl") {
+            auto& alpha_mijk = graph.scratch<double, 4>("alpha_mijk", 1, 1, 1, 1);
+            {
+                cg::CaptureGuard const guard(graph);
+                // alpha_mijk(e,a,b,c) = 2 T(e,a,b,c) - T(a,e,b,c) - T(b,a,e,c) - T(c,a,b,e) (Eq. (30))
+                cg::permute("abcd <- abcd", 0.0, &alpha_mijk,  2.0, T_mijk);
+                cg::permute("abcd <- bacd", 1.0, &alpha_mijk, -1.0, T_mijk);
+                cg::permute("abcd <- cbad", 1.0, &alpha_mijk, -1.0, T_mijk);
+                cg::permute("abcd <- dbca", 1.0, &alpha_mijk, -1.0, T_mijk);
+                // Eq. (94) / SI Eq. (S17): R_ijk(a,b,c) += sum_e F_me(e) alpha_mijk(e,a,b,c)
+                cg::einsum("abc <- e ; eabc", 1.0, &R_ijk, 1.0, F_me, alpha_mijk);
+                // Eq. (95) / SI Eq. (S18): R_ijk(a,b,c) += P(a/bc) sum_{f,e} (ae|mf) alpha_mijk(f,e,b,c)
+                cg::einsum("abc <- fea ; febc", 1.0, &R_ijk, 1.0, K_m, alpha_mijk);
+                cg::einsum("abc <- feb ; faec", 1.0, &R_ijk, 1.0, K_m, alpha_mijk);
+                cg::einsum("abc <- fec ; fabe", 1.0, &R_ijk, 1.0, K_m, alpha_mijk);
+            }
+            graph.annotate_dims(T_mijk, {"ntno", "ntno", "ntno", "ntno"});
+            graph.annotate_dims(F_me, {"ntno"});
+            graph.annotate_dims(K_m, {"ntno", "ntno", "ntno"});
+            graph.annotate_dims(R_ijk, {"ntno", "ntno", "ntno"});
+            finalize_symbolic(true);
+        }
+    };
+
+    // Reusable per-thread symbolic ComputeGraph for (me|ni) contribution (Eq. (96), SI Eq. (S19)).
+    struct QuadT4ToR3HoleIntGraph : DlpnoSymbolicGraph {
+        Tensor<double, 4> T_mnjk{"T_mnjk", 1, 1, 1, 1};
+        Tensor<double, 1> K_meni{"K_meni", 1};
+        Tensor<double, 3> R_term{"R_term", 1, 1, 1};
+
+        QuadT4ToR3HoleIntGraph() : DlpnoSymbolicGraph("ccsdtq_t4_to_r3_ooov_tpl") {
+            auto& alpha_mnjk = graph.scratch<double, 4>("alpha_mnjk", 1, 1, 1, 1);
+            {
+                cg::CaptureGuard const guard(graph);
+                // alpha_mnjk(e,a,b,c) = 2 T(e,a,b,c) - T(a,e,b,c) - T(b,a,e,c) - T(c,a,b,e) (Eq. (30))
+                cg::permute("abcd <- abcd", 0.0, &alpha_mnjk,  2.0, T_mnjk);
+                cg::permute("abcd <- bacd", 1.0, &alpha_mnjk, -1.0, T_mnjk);
+                cg::permute("abcd <- cbad", 1.0, &alpha_mnjk, -1.0, T_mnjk);
+                cg::permute("abcd <- dbca", 1.0, &alpha_mnjk, -1.0, T_mnjk);
+                // Eq. (96) / SI Eq. (S19): R_term(a,b,c) = -sum_e (me|ni) alpha_mnjk(e,a,b,c)
+                cg::einsum("abc <- e ; eabc", 0.0, &R_term, -1.0, K_meni, alpha_mnjk);
+            }
+            graph.annotate_dims(T_mnjk, {"ntno", "ntno", "ntno", "ntno"});
+            graph.annotate_dims(K_meni, {"ntno"});
+            graph.annotate_dims(R_term, {"ntno", "ntno", "ntno"});
+            finalize_symbolic(true);
+        }
+    };
+
 #pragma omp parallel
     {
     QuadT4ToTriplesIntGraph df_int_tpl;
+    DlpnoQuadProj4Graph proj4_tpl;
+    QuadT4ToR3FockAndOvVvGraph fock_ovvv_tpl;
+    QuadT4ToR3HoleIntGraph ooov_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
-        int ijk = sorted_triplets_[ijk_sorted];
+        const int ijk = sorted_triplets_[ijk_sorted];
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
 
         const int ntno_ijk = n_tno_[ijk];
-        const int naux_ijk = static_cast<int>(q_io_[ijk].dim(0));
-        const int nlmo_ijk = lmotriplet_to_lmos_[ijk].size();
+        const int nlmo_ijk = static_cast<int>(lmotriplet_to_lmos_[ijk].size());
+        const auto& lmos_ijk = lmotriplet_to_lmos_[ijk];
 
         // Read integrals when disk-backed storage is enabled.
         if (disk_ints_) {
@@ -3680,8 +3965,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
         std::array<Tensor<double, 1>, 3> T_o_list;
         std::array<Tensor<double, 2>, 3> q_io_t1_list;
         for (int idx = 0; idx < 3; ++idx) {
-            auto o_ijk = std::find(lmotriplet_to_lmos_[ijk].begin(), lmotriplet_to_lmos_[ijk].end(), ijk_idx[idx]) -
-                         lmotriplet_to_lmos_[ijk].begin();
+            const auto o_ijk = std::find(lmos_ijk.begin(), lmos_ijk.end(), ijk_idx[idx]) - lmos_ijk.begin();
             T_o_list[idx] = Tensor<double, 1>("T_o", ntno_ijk);
             ::memcpy(T_o_list[idx].data(), &(T_n_ijk_[ijk])(o_ijk, 0), ntno_ijk * sizeof(double));
             q_io_t1_list[idx] = *q_io_src[idx];
@@ -3689,7 +3973,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
 
         Tensor<double, 3> q_vv_t1 = q_vv_[ijk];
         Tensor<double, 2> F_ld = tensor_gemm<false, false>(
-            subtensor_rows_and_cols(F_lmo_pao_, lmotriplet_to_lmos_[ijk], lmotriplet_to_paos_[ijk]),
+            subtensor_rows_and_cols(F_lmo_pao_, lmos_ijk, lmotriplet_to_paos_[ijk]),
             X_tno_[ijk], "F_ld");
         std::array<Tensor<double, 3>, 3> K_menj_list;
         for (int idx = 0; idx < 3; ++idx) {
@@ -3704,76 +3988,104 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
                                  "K_menj0", K_menj_list[0], "K_menj1", K_menj_list[1], "K_menj2", K_menj_list[2],
                                  "K_ledb", K_ledb);
 
-        // Accumulate all three short permutations directly into R_iajbkc[ijk].
-        // Cache canonical T_q_tno projections per unique quadruplet domain q so
-        // overlapping (m, n, perm_idx) lookups never repeat matmul_4d.
+        // Build ONE local extended PAO domain covering all active mijk and mnjk quadruplets
+        // so S_ijk_ext = X_tno_[ijk]^T * S_pao(paos_ijk, ext_paos) stays strictly O(1) per triplet.
         const std::array<std::tuple<int, int, int>, 3> short_perms_idx = {
             std::make_tuple(0, 1, 2), std::make_tuple(1, 0, 2), std::make_tuple(2, 1, 0)};
         constexpr std::array<const char*, 3> short_target_labels = {"abc", "bac", "cba"};
-        TensorView<double, 3> R_ijk_view(R_iajbkc[ijk].data(), Dim<3>{ntno_ijk, ntno_ijk, ntno_ijk});
 
-        std::unordered_map<int, Tensor<double, 4>> T_q_tno_cache;
-        auto get_t4_in_tno = [&](int q_idx) -> const Tensor<double, 4>& {
-            auto it = T_q_tno_cache.find(q_idx);
-            if (it == T_q_tno_cache.end()) {
-                auto S_ijk_q = tensor_overlap(
-                    X_tno_[ijk],
-                    subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_[ijk], lmoquadruplet_to_paos_[q_idx]),
-                    X_qno_[q_idx]);
-                it = T_q_tno_cache.emplace(
-                    q_idx, matmul_4d(T_iajbkcld_[q_idx], S_ijk_q, n_qno_[q_idx], ntno_ijk)).first;
-            }
-            return it->second;
+        struct HoleIntContrib {
+            int m_ijk;
+            int n_ijk;
+            int perm_idx;
         };
+        std::unordered_set<int> active_quads;
+        std::unordered_map<int, std::vector<int>> q_to_mijk_list;
+        std::unordered_map<int, std::vector<HoleIntContrib>> q_to_mnjk_list;
 
-        Tensor<double, 4> T_perm_buf("T_perm_buf", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
         for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
-            const int m = lmotriplet_to_lmos_[ijk][m_ijk];
+            const int m = lmos_ijk[m_ijk];
             const int mijk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, i, j, k, naocc));
-
             if (mijk != -1) {
-                const Tensor<double, 4>& T_mijk_tno = get_t4_in_tno(mijk);
-                TensorView<double, 1> F_me = F_ld(m_ijk, All);
-                TensorView<double, 3> K_edb = K_ledb(m_ijk, All, All, All);
-
-                for (int perm_idx = 0; perm_idx < 3; ++perm_idx) {
-                    const auto& [i_idx, j_idx, k_idx] = short_perms_idx[perm_idx];
-                    const char* r_lbl = short_target_labels[perm_idx];
-                    const char* ord = quadruples_perm_order(m, ijk_idx[i_idx], ijk_idx[j_idx], ijk_idx[k_idx]);
-                    const Tensor<double, 4>* T_ptr = &T_mijk_tno;
-                    if (ord != quadruple_perm_labels_[0]) {
-                        cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord), &T_perm_buf, T_mijk_tno);
-                        T_ptr = &T_perm_buf;
-                    }
-                    auto alpha_mijk = form_alpha_ijkl(*T_ptr);
-                    // F_me (Eq. (94), SI Eq. (S17)) and (ae|mf) (Eq. (95), SI Eq. (S18)).
-                    cg::einsum(cg::EinsumFormatString(std::string(r_lbl) + " <- eabc ; e"),
-                               1.0, &R_ijk_view, 1.0 / 3.0, alpha_mijk, F_me);
-                    cg::einsum(cg::EinsumFormatString(std::string(r_lbl) + " <- fea ; febc"),
-                               1.0, &R_ijk_view, 1.0, K_edb, alpha_mijk);
-                }
+                active_quads.insert(mijk);
+                q_to_mijk_list[mijk].push_back(m_ijk);
             }
-
             for (int perm_idx = 0; perm_idx < 3; ++perm_idx) {
                 const auto& [i_idx, j_idx, k_idx] = short_perms_idx[perm_idx];
                 const int p_j = ijk_idx[j_idx];
                 const int p_k = ijk_idx[k_idx];
-                const char* r_lbl = short_target_labels[perm_idx];
                 for (int n_ijk = 0; n_ijk < nlmo_ijk; ++n_ijk) {
-                    const int n = lmotriplet_to_lmos_[ijk][n_ijk];
+                    const int n = lmos_ijk[n_ijk];
                     const int mnjk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, p_j, p_k, naocc));
                     if (mnjk == -1) continue;
-                    const Tensor<double, 4>& T_base = get_t4_in_tno(mnjk);
-                    const char* ord = quadruples_perm_order(m, n, p_j, p_k);
-                    const Tensor<double, 4>* T_ptr = &T_base;
-                    if (ord != quadruple_perm_labels_[0]) {
-                        cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord), &T_perm_buf, T_base);
-                        T_ptr = &T_perm_buf;
+                    active_quads.insert(mnjk);
+                    q_to_mnjk_list[mnjk].push_back({m_ijk, n_ijk, perm_idx});
+                }
+            }
+        }
+
+        if (!active_quads.empty()) {
+            std::vector<int> ext_paos = lmotriplet_to_paos_[ijk];
+            for (const int q_idx : active_quads) {
+                ext_paos = merge_lists(ext_paos, lmoquadruplet_to_paos_[q_idx]);
+            }
+            auto S_ijk_ext = tensor_gemm<true, false>(
+                X_tno_[ijk], subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_[ijk], ext_paos), "S_ijk_ext");
+
+            // Project each unique active quadruplet q_idx once into the triplet TNO basis.
+            Tensor<double, 4> T_q_tno("T_q_tno", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
+            Tensor<double, 4> T_perm_tno("T_perm_tno", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
+            Tensor<double, 3> R_ooov_term("R_ooov_term", ntno_ijk, ntno_ijk, ntno_ijk);
+
+            for (const int q_idx : active_quads) {
+                const auto& q_paos = lmoquadruplet_to_paos_[q_idx];
+                Tensor<double, 2> S_ijk_q =
+                    (q_paos.size() == ext_paos.size())
+                        ? tensor_gemm<false, false>(S_ijk_ext, X_qno_[q_idx], "S_ijk_q")
+                        : tensor_gemm<false, false>(subtensor_cols(S_ijk_ext, index_list(ext_paos, q_paos)),
+                                                    X_qno_[q_idx], "S_ijk_q");
+                proj4_tpl.run(T_iajbkcld_[q_idx], S_ijk_q, T_q_tno);
+
+                // Step 1: F_me (Eq. (94), SI Eq. (S17)) and (ae|mf) (Eq. (95), SI Eq. (S18)) when q_idx == mijk.
+                auto it_m = q_to_mijk_list.find(q_idx);
+                if (it_m != q_to_mijk_list.end()) {
+                    for (const int m_ijk : it_m->second) {
+                        const int m = lmos_ijk[m_ijk];
+                        const char* ord = quadruples_perm_order(m, i, j, k);
+                        Tensor<double, 4>* T_mijk_ptr = &T_q_tno;
+                        if (ord != quadruple_perm_labels_[0]) {
+                            cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord), &T_perm_tno, T_q_tno);
+                            T_mijk_ptr = &T_perm_tno;
+                        }
+                        auto F_me = F_ld(m_ijk, All);
+                        auto K_m = K_ledb(m_ijk, All, All, All);
+                        fock_ovvv_tpl.execute_bound("T_mijk", *T_mijk_ptr, "F_me", F_me,
+                                                    "K_m", K_m, "R_ijk", R_iajbkc[ijk]);
                     }
-                    auto alpha_mnjk = form_alpha_ijkl(*T_ptr);
-                    // (me|ni) contribution: canonical Eq. (35), local Eq. (96), SI Eq. (S19).
-                    cg::einsum(cg::EinsumFormatString(std::string(r_lbl) + " <- eabc ; e"),
-                               1.0, &R_ijk_view, -1.0, alpha_mnjk, K_menj_list[i_idx](m_ijk, n_ijk, All));
+                }
+
+                // Step 2: (me|ni) contribution (canonical Eq. (35), local Eq. (96), SI Eq. (S19)) when q_idx == mnjk.
+                auto it_mn = q_to_mnjk_list.find(q_idx);
+                if (it_mn != q_to_mnjk_list.end()) {
+                    for (const auto& entry : it_mn->second) {
+                        const auto& [i_idx, j_idx, k_idx] = short_perms_idx[entry.perm_idx];
+                        const int m = lmos_ijk[entry.m_ijk];
+                        const int n = lmos_ijk[entry.n_ijk];
+                        const char* ord = quadruples_perm_order(m, n, ijk_idx[j_idx], ijk_idx[k_idx]);
+                        Tensor<double, 4>* T_mnjk_ptr = &T_q_tno;
+                        if (ord != quadruple_perm_labels_[0]) {
+                            cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord), &T_perm_tno, T_q_tno);
+                            T_mnjk_ptr = &T_perm_tno;
+                        }
+                        auto K_meni = K_menj_list[i_idx](entry.m_ijk, entry.n_ijk, All);
+                        ooov_tpl.execute_bound("T_mnjk", *T_mnjk_ptr, "K_meni", K_meni, "R_term", R_ooov_term);
+                        if (entry.perm_idx == 0) {
+                            cg::axpy(1.0, R_ooov_term, &R_iajbkc[ijk]);
+                        } else {
+                            cg::permute(cg::PermuteFormatString(std::string("abc <- ") + short_target_labels[entry.perm_idx]),
+                                        1.0, &R_iajbkc[ijk], 1.0, R_ooov_term);
+                        }
+                    }
                 }
             }
         }
@@ -3797,11 +4109,13 @@ DLPNOCCSDTQ::compute_delta_L_M() {
     std::vector<Tensor<double, 4>> delta_L_ijk_abm_list(n_lmo_pairs);
     std::vector<Tensor<double, 4>> delta_M_ejk_abc_list(n_lmo_pairs);
 
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+#pragma omp parallel
+    {
+    DlpnoQuadProj4Graph proj4_tpl;
+#pragma omp for schedule(dynamic, 1)
+    for (int ij = 0; ij < static_cast<int>(n_lmo_pairs); ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
-        const int naux_ij = static_cast<int>(naux_pno(ij));
+        const int nlmo_ij = static_cast<int>(lmopair_to_lmos_[ij].size());
         const int npno_ij = n_pno_[ij];
 
         delta_L_ijk_abm_list[ij] = Tensor<double, 4>(
@@ -3811,6 +4125,44 @@ DLPNOCCSDTQ::compute_delta_L_M() {
             "delta_M_ejk_abc", npno_ij, npno_ij, npno_ij, npno_ij);
         delta_M_ejk_abc_list[ij].zero();
 
+        // Build ONE local extended PAO half-transform S_ij_ext covering all active nijx
+        // quadruplets of pair ij (O(1) per pair, preserving linear scaling).
+        std::vector<int> ext_paos = lmopair_to_paos_[ij];
+        std::unordered_set<int> seen_quads;
+        for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
+            const int n = lmopair_to_lmos_[ij][n_ij];
+            for (int x_ij = 0; x_ij < nlmo_ij; ++x_ij) {
+                const int x = lmopair_to_lmos_[ij][x_ij];
+                const int nijx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(n, i, j, x, naocc));
+                if (nijx != -1 && seen_quads.insert(nijx).second) {
+                    ext_paos = merge_lists(ext_paos, lmoquadruplet_to_paos_[nijx]);
+                }
+            }
+        }
+        if (seen_quads.empty()) continue;
+
+        auto S_ij_ext = tensor_gemm<true, false>(
+            X_pno_[ij], subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], ext_paos), "S_ij_ext");
+
+        // Cache canonical T_nijx projected into PNO(ij) per unique quadruplet domain nijx
+        // (since (n, x) and (x, n) hit the exact same canonical quadruplet domain!).
+        std::unordered_map<int, Tensor<double, 4>> T_pno_cache;
+        auto get_t4_in_pno = [&](int nijx) -> const Tensor<double, 4>& {
+            auto it = T_pno_cache.find(nijx);
+            if (it == T_pno_cache.end()) {
+                const auto& q_paos = lmoquadruplet_to_paos_[nijx];
+                Tensor<double, 2> S_ij_q =
+                    (q_paos.size() == ext_paos.size())
+                        ? tensor_gemm<false, false>(S_ij_ext, X_qno_[nijx], "S_ij_q")
+                        : tensor_gemm<false, false>(subtensor_cols(S_ij_ext, index_list(ext_paos, q_paos)),
+                                                    X_qno_[nijx], "S_ij_q");
+                Tensor<double, 4> T_proj("T_nijx_pno", npno_ij, npno_ij, npno_ij, npno_ij);
+                proj4_tpl.run(T_iajbkcld_[nijx], S_ij_q, T_proj);
+                it = T_pno_cache.emplace(nijx, std::move(T_proj)).first;
+            }
+            return it->second;
+        };
+
         // Pack B_Q^{me} as Q x (m,e), the right operand of every streamed
         // integral GEMM.  For fixed n, B_all^T B_n produces all
         // g_m^{ef}=(me|nf) slices in nlmo*npno^2 storage; both delta L and
@@ -3819,25 +4171,24 @@ DLPNOCCSDTQ::compute_delta_L_M() {
         const auto& q_qme = QIA_PNO(ij, q_qme_buf);
 
         Tensor<double, 4> T_nijx_buf("T_nijx_buf", npno_ij, npno_ij, npno_ij, npno_ij);
+        Tensor<double, 4> alpha_nijx("alpha_nijx", npno_ij, npno_ij, npno_ij, npno_ij);
+        Tensor<double, 4> alpha_efab("alpha_efab", npno_ij, npno_ij, npno_ij, npno_ij);
+        Tensor<double, 4> delta_M_ebca("delta_M_ebca", npno_ij, npno_ij, npno_ij, npno_ij);
+        delta_M_ebca.zero();
+
         for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
             const int n = lmopair_to_lmos_[ij][n_ij];
 
-            // Pre-collect active x_ij and overlap matrices so g_mef is built once per n_ij.
             struct ActiveX {
                 int x_ij;
                 int nijx;
                 const char* ord;
             };
             std::vector<ActiveX> active_xs;
-            std::vector<Tensor<double, 2>> S_mats;
             for (int x_ij = 0; x_ij < nlmo_ij; ++x_ij) {
                 const int x = lmopair_to_lmos_[ij][x_ij];
                 const int nijx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(n, i, j, x, naocc));
                 if (nijx == -1) continue;
-                S_mats.push_back(tensor_overlap(
-                    X_pno_[ij],
-                    subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmoquadruplet_to_paos_[nijx]),
-                    X_qno_[nijx]));
                 active_xs.push_back({x_ij, nijx, quadruples_perm_order(n, i, j, x)});
             }
             if (active_xs.empty()) continue;
@@ -3849,42 +4200,40 @@ DLPNOCCSDTQ::compute_delta_L_M() {
             // Fused single pass over x_ij = 0..nlmo_ij-1: quadruplet (n, i, j, x) is the exact
             // same quadruplet as (n, x, i, j) with virtual permutation alpha_{nxij}(f,e,a,b) = alpha_{nijx}(f,a,b,e),
             // cutting 4-index projections, alpha_ijkl, and S_pao_ projections in half!
-            for (size_t idx = 0; idx < active_xs.size(); ++idx) {
-                const auto& ax = active_xs[idx];
-                project_4d_permuted_into(T_iajbkcld_[ax.nijx], S_mats[idx], n_qno_[ax.nijx], npno_ij,
-                                         ax.ord, 1.0, 0.0, T_nijx_buf);
-                auto alpha_nijx = form_alpha_ijkl(T_nijx_buf);
+            for (const auto& ax : active_xs) {
+                const Tensor<double, 4>& T_base = get_t4_in_pno(ax.nijx);
+                const Tensor<double, 4>* T_ptr = &T_base;
+                if (ax.ord != quadruple_perm_labels_[0]) {
+                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ax.ord),
+                                0.0, &T_nijx_buf, 1.0, T_base);
+                    T_ptr = &T_nijx_buf;
+                }
+                form_alpha_ijkl_into(*T_ptr, alpha_nijx);
 
-                // delta L_ijx^{abm} += 0.5 (me|nf) alpha_nijx^{fabe}.
-                auto dL_view = delta_L_ijk_abm_list[ij](ax.x_ij, All, All, All);
-                cg::einsum("mab <- mef ; fabe", 1.0, &dL_view, 0.5, g_mef, alpha_nijx);
+                // delta L_ijx^{abm} += 0.5 (me|nf) alpha_nijx^{fabe} (contiguous GEMM layout via alpha_efab).
+                cg::permute("efab <- fabe", 0.0, &alpha_efab, 1.0, alpha_nijx);
+                auto dL_x = delta_L_ijk_abm_list[ij](ax.x_ij, All, All, All);
+                cg::einsum("mab <- mef ; efab", 1.0, &dL_x, 0.5, g_mef, alpha_efab);
 
-                // delta M_eij^{abc} += -0.5 (xe|nf) alpha_nxij^{fabc} = -0.5 (xe|nf) alpha_nijx^{fbca}.
-                auto g_ef_view = g_mef(ax.x_ij, All, All);
-                cg::einsum("eabc <- ef ; fbca", 1.0, &delta_M_ejk_abc_list[ij], -0.5, g_ef_view, alpha_nijx);
+                // delta M_eij^{abc} += -0.5 (xe|nf) alpha_nijx^{fbca} (accumulate in ebca, permute ONCE after loop).
+                cg::einsum("ebca <- ef ; fbca", 1.0, &delta_M_ebca, -0.5, g_mef(ax.x_ij, All, All), alpha_nijx);
             }
         }
+        cg::permute("eabc <- ebca", 0.0, &delta_M_ejk_abc_list[ij], 1.0, delta_M_ebca);
     }
+    } // end omp parallel
 
     return {std::move(delta_L_ijk_abm_list),
             std::move(delta_M_ejk_abc_list)};
 }
 
-// Z_mij^{abc} = 2 T_mij^{abc} - T_mij^{bac} - T_mij^{cba}.
-static Tensor<double, 4> form_Z_mij(const TensorView<double, 4>& T_mij) {
-    const int nlmo_ijkl = T_mij.dim(0), nqno_ijkl = T_mij.dim(1);
-    Tensor<double, 4> Z_mij("Z_mij", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+// Z_mij^{abc} = 2 T_mij^{abc} - T_mij^{bac} - T_mij^{cba} (Jiang et al. 2026, Eq. (47), SI Eq. (S11)).
+static Tensor<double, 4> form_Z_mij(const Tensor<double, 4>& T_mij) {
+    Tensor<double, 4> Z_mij("Z_mij", T_mij.dim(0), T_mij.dim(1), T_mij.dim(2), T_mij.dim(3));
     cg::permute("mabc <- mabc", 0.0, &Z_mij,  2.0, T_mij);
     cg::permute("mabc <- mbac", 1.0, &Z_mij, -1.0, T_mij);
     cg::permute("mabc <- mcba", 1.0, &Z_mij, -1.0, T_mij);
     return Z_mij;
-}
-
-// Substitute axis labels ('a','b','c','d') in a 4-char permutation string with dst[0..3].
-static std::string remap_perm4(const char* ord, const char* dst) {
-    std::string out(4, ' ');
-    for (int p = 0; p < 4; ++p) out[p] = dst[ord[p] - 'a'];
-    return out;
 }
 
 void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_iajbkcld) {
@@ -3925,20 +4274,87 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
     std::vector<std::vector<XpnoLadderTask>> xpno_tasks(n_lmo_pairs);
     std::vector<std::mutex> xpno_task_locks(n_lmo_pairs);
 
+    // Reusable per-thread symbolic ComputeGraph for J_iej^{mab} (Jiang 2026 Eq. (46), SI Eq. (S10)).
+    struct QuadJBuildGraph {
+        cg::Graph graph{"ccsdtq_J_iejmab_tpl"};
+        Tensor<double, 4> g_mfae{"g_mfae", 1, 1, 1, 1};
+        Tensor<double, 2> T_ij{"T_ij", 1, 1};
+        Tensor<double, 3> g_menj{"g_menj", 1, 1, 1};
+        Tensor<double, 3> T_mi{"T_mi", 1, 1, 1};
+        Tensor<double, 4> g_mfne{"g_mfne", 1, 1, 1, 1};
+        Tensor<double, 4> T_nfab{"T_nfab", 1, 1, 1, 1};
+        Tensor<double, 4> J_iejmab{"J_iejmab", 1, 1, 1, 1};
+
+        QuadJBuildGraph() {
+            {
+                cg::CaptureGuard const guard(graph);
+                // First term of SI Eq. (S10): (mf|ae) T_ij^{fb}.
+                cg::einsum("meab <- mfea ; fb", 0.0, &J_iejmab,  1.0, g_mfae, T_ij);
+                // Second term of SI Eq. (S10): -(mi|ne) T_nj^{ab}.
+                cg::einsum("meab <- nem ; nab", 1.0, &J_iejmab, -1.0, g_menj, T_mi);
+                // Final term of SI Eq. (S10): -1/2 (mf|ne) T_nij^{afb}.
+                cg::einsum("meab <- menf ; nfab", 1.0, &J_iejmab, -0.5, g_mfne, T_nfab);
+            }
+            graph.annotate_dims(g_mfae, {"nlmo", "nqno", "nqno", "nqno"});
+            graph.annotate_dims(T_ij, {"nqno", "nqno"});
+            graph.annotate_dims(g_menj, {"nlmo", "nqno", "nlmo"});
+            graph.annotate_dims(T_mi, {"nlmo", "nqno", "nqno"});
+            graph.annotate_dims(g_mfne, {"nlmo", "nqno", "nlmo", "nqno"});
+            graph.annotate_dims(T_nfab, {"nlmo", "nqno", "nqno", "nqno"});
+            graph.annotate_dims(J_iejmab, {"nlmo", "nqno", "nqno", "nqno"});
+            graph.apply<cg::passes::ScaleAbsorption>();
+            graph.apply<cg::passes::PermuteFusion>();
+            graph.apply<cg::passes::Materialization>();
+            graph.apply<cg::passes::FreeInsertion>();
+        }
+    };
+
+    // Reusable per-thread symbolic ComputeGraph for K_ijk^{amn} (Jiang 2026 Eq. (47), SI Eq. (S11)).
+    struct QuadKIntermediateGraph {
+        cg::Graph graph{"ccsdtq_K_ijkamn_tpl"};
+        Tensor<double, 2> T_ij{"T_ij", 1, 1};
+        Tensor<double, 3> g_menj{"g_menj", 1, 1, 1};
+        Tensor<double, 4> g_menf{"g_menf", 1, 1, 1, 1};
+        Tensor<double, 3> T_ijk{"T_ijk", 1, 1, 1};
+        Tensor<double, 3> K_raw{"K_raw", 1, 1, 1};
+
+        QuadKIntermediateGraph() {
+            {
+                cg::CaptureGuard const guard(graph);
+                // First term of SI Eq. (S11): (me|nk) T_ij^{ae}.
+                cg::einsum("amn <- ae ; men", 0.0, &K_raw, 1.0, T_ij, g_menj);
+                // Second term of SI Eq. (S11): 1/2 T_ijk^{aef} (me|nf).
+                cg::einsum("amn <- menf ; aef", 1.0, &K_raw, 0.5, g_menf, T_ijk);
+            }
+            graph.annotate_dims(T_ij, {"nqno", "nqno"});
+            graph.annotate_dims(g_menj, {"nlmo", "nqno", "nlmo"});
+            graph.annotate_dims(g_menf, {"nlmo", "nqno", "nlmo", "nqno"});
+            graph.annotate_dims(T_ijk, {"nqno", "nqno", "nqno"});
+            graph.annotate_dims(K_raw, {"nqno", "nlmo", "nlmo"});
+            graph.apply<cg::passes::PermuteFusion>();
+            graph.apply<cg::passes::Materialization>();
+            graph.apply<cg::passes::FreeInsertion>();
+        }
+    };
+
 // Loop over unique quadruplets
 #pragma omp parallel
     {
         QuadResidualPrepGraph prep_tpl;
+        QuadJBuildGraph j_build_tpl;
+        QuadKIntermediateGraph k_build_tpl;
+        DlpnoQuadProj4Graph proj4_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
-        int ijkl = sorted_quadruplets_[ijkl_sorted];
+        const int ijkl = sorted_quadruplets_[ijkl_sorted];
         const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
         const std::array<int, 4> ijkl_list = {i, j, k, l};
         constexpr int FOUR = 4;
 
-        const int nlmo_ijkl = lmoquadruplet_to_lmos_[ijkl].size();
+        const int nlmo_ijkl = static_cast<int>(lmoquadruplet_to_lmos_[ijkl].size());
         const int naux_ijkl = static_cast<int>(q_io_list_[ijkl][0].dim(0));
         const int nqno_ijkl = n_qno_[ijkl];
+        const auto& lmos_ijkl = lmoquadruplet_to_lmos_[ijkl];
 
         // Bookkeeping for permutations of ijk (ijkl choose ijk)
         std::unordered_map<size_t, size_t> ijk_to_ijkl_perm_idx;
@@ -3948,9 +4364,57 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
             ijk_to_ijkl_perm_idx[ijk_idx] = perm_idx;
         }
 
-        // Complementary occupied triples: omitting i, j, k, or l, respectively.
-        std::array<std::tuple<int, int, int>, 4> complementary_triplets = {std::make_tuple(j, k, l),
-            std::make_tuple(i, k, l), std::make_tuple(j, i, l), std::make_tuple(j, k, i)};
+        // Complementary occupied triples (position indices and orbital indices): omitting i, j, k, l.
+        constexpr std::array<std::array<int, 3>, 4> comp_pos = {{
+            {1, 2, 3}, {0, 2, 3}, {1, 0, 3}, {1, 2, 0}
+        }};
+        const std::array<std::tuple<int, int, int>, 4> complementary_triplets = {
+            std::make_tuple(j, k, l), std::make_tuple(i, k, l),
+            std::make_tuple(j, i, l), std::make_tuple(j, k, i)};
+
+        std::array<int, 4> occupied_domain_positions;
+        for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
+            occupied_domain_positions[i_idx] = static_cast<int>(
+                std::find(lmos_ijkl.begin(), lmos_ijkl.end(), ijkl_list[i_idx]) - lmos_ijkl.begin());
+        }
+
+        // Build ONE local extended PAO half-transform S_ijkl_ext covering all pair, triplet,
+        // and complementary quadruplet domains projected into ijkl (strictly O(1) per quadruplet).
+        std::vector<int> ext_paos = lmoquadruplet_to_paos_[ijkl];
+        std::unordered_set<int> seen_pairs, seen_triplets, seen_quads;
+        seen_quads.insert(ijkl);
+        for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
+            const int m = lmos_ijkl[m_ijkl];
+            for (int n_ijkl = m_ijkl; n_ijkl < nlmo_ijkl; ++n_ijkl) {
+                const int n = lmos_ijkl[n_ijkl];
+                const int mn = i_j_to_ij_[m][n];
+                if (mn != -1 && seen_pairs.insert(mn).second) {
+                    ext_paos = merge_lists(ext_paos, lmopair_to_paos_[mn]);
+                }
+                for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
+                    const int mni = domain_index(i_j_k_to_ijk_, triplet_key(m, n, ijkl_list[i_idx], naocc));
+                    if (mni != -1 && seen_triplets.insert(mni).second) {
+                        ext_paos = merge_lists(ext_paos, lmotriplet_to_paos_[mni]);
+                    }
+                }
+            }
+            for (int idx = 0; idx < FOUR; ++idx) {
+                const auto& [c0, c1, c2] = complementary_triplets[idx];
+                const int nijk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, c0, c1, c2, naocc));
+                if (nijk != -1 && seen_quads.insert(nijk).second) {
+                    ext_paos = merge_lists(ext_paos, lmoquadruplet_to_paos_[nijk]);
+                }
+            }
+        }
+        auto S_ijkl_ext = tensor_gemm<true, false>(
+            X_qno_[ijkl], subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], ext_paos), "S_ijkl_ext");
+        auto qno_overlap_with = [&](const std::vector<int>& other_paos, const Tensor<double, 2>& X_other) {
+            if (other_paos.size() == ext_paos.size()) {
+                return tensor_gemm<false, false>(S_ijkl_ext, X_other, "S_qno_other");
+            }
+            const auto cols = index_list(ext_paos, other_paos);
+            return tensor_gemm<false, false>(subtensor_cols(S_ijkl_ext, cols), X_other, "S_qno_other");
+        };
 
         // Read in expensive integrals
         load_qia_qno(ijkl);
@@ -3958,185 +4422,172 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         load_qab_qno(ijkl);
         const Tensor<double, 3>& q_vv = q_vv_ijkl_[ijkl];
 
-        // Pre-populate bare values before T1-dressing + Fock build
+        // Pre-populate bare values before unified DF T1-dressing + Fock + prep graph.
         std::array<Tensor<double, 1>, 4> T_i_list;
         std::array<Tensor<double, 2>, 4> q_io_t1_list;
         std::array<Tensor<double, 2>, 4> q_iv_t1_list;
-        std::array<Tensor<double, 1>, 4> F_mi_list;
+        std::array<Tensor<double, 1>, 4> F_mi_tilde_list;
         for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-            int o = ijkl_list[i_idx];
-            int o_ijkl = std::find(lmoquadruplet_to_lmos_[ijkl].begin(), lmoquadruplet_to_lmos_[ijkl].end(), o) -
-                         lmoquadruplet_to_lmos_[ijkl].begin();
+            const int o = ijkl_list[i_idx];
+            const int o_ijkl = occupied_domain_positions[i_idx];
             T_i_list[i_idx] = Tensor<double, 1>("T_i", nqno_ijkl);
             ::memcpy(T_i_list[i_idx].data(), &(T_m_ijkl_[ijkl])(o_ijkl, 0), nqno_ijkl * sizeof(double));
-            q_io_t1_list[i_idx] = q_io_list_[ijkl][i_idx];
-            q_iv_t1_list[i_idx] = q_iv_list_[ijkl][i_idx];
+            q_io_t1_list[i_idx] = Tensor<double, 2>("q_io_t1", naux_ijkl, nlmo_ijkl);
+            q_iv_t1_list[i_idx] = Tensor<double, 2>("q_iv_t1", naux_ijkl, nqno_ijkl);
 
-            F_mi_list[i_idx] = Tensor<double, 1>("F_mi", nlmo_ijkl);
+            F_mi_tilde_list[i_idx] = Tensor<double, 1>("F_mi_tilde", nlmo_ijkl);
             for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                F_mi_list[i_idx](m_ijkl) = F_lmo_(lmoquadruplet_to_lmos_[ijkl][m_ijkl], o);
+                F_mi_tilde_list[i_idx](m_ijkl) = F_lmo_(lmos_ijkl[m_ijkl], o);
             }
         }
 
-        Tensor<double, 3> q_vv_t1 = q_vv;
+        Tensor<double, 3> q_vv_t1("q_vv_t1", naux_ijkl, nqno_ijkl, nqno_ijkl);
         Tensor<double, 2> F_me = tensor_gemm<false, false>(
-            subtensor_rows_and_cols(F_lmo_pao_, lmoquadruplet_to_lmos_[ijkl], lmoquadruplet_to_paos_[ijkl]),
+            subtensor_rows_and_cols(F_lmo_pao_, lmos_ijkl, lmoquadruplet_to_paos_[ijkl]),
             X_qno_[ijkl], "F_me");
-        Tensor<double, 2> F_ae("F_ae", nqno_ijkl, nqno_ijkl);
-        F_ae.zero();
+        Tensor<double, 2> F_ae_tilde("F_ae_tilde", nqno_ijkl, nqno_ijkl);
+        F_ae_tilde.zero();
         for (int a_ijkl = 0; a_ijkl < nqno_ijkl; ++a_ijkl) {
-            F_ae(a_ijkl, a_ijkl) = e_qno_[ijkl](a_ijkl);
+            F_ae_tilde(a_ijkl, a_ijkl) = e_qno_[ijkl](a_ijkl);
         }
 
-        // DF T1-dressing and dressed Fock build (no q_vo or temp2 permutes).
-        {
-            Tensor<double, 2> q_iv_t1_temp("q_iv_t1_temp", naux_ijkl, nlmo_ijkl);
-            for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-                cg::einsum("Qm <- Qma ; a", 1.0, &q_io_t1_list[i_idx], 1.0, q_ov, T_i_list[i_idx]);
-                linear_algebra::gemm<false, false>(-1.0, q_io_list_[ijkl][i_idx], T_m_ijkl_[ijkl], 1.0, &q_iv_t1_list[i_idx]);
-                cg::einsum("Qa <- Qab ; b", 1.0, &q_iv_t1_list[i_idx], 1.0, q_vv, T_i_list[i_idx]);
-                cg::einsum("Qm <- Qmb ; b", &q_iv_t1_temp, q_ov, T_i_list[i_idx]);
-                linear_algebra::gemm<false, false>(-1.0, q_iv_t1_temp, T_m_ijkl_[ijkl], 1.0, &q_iv_t1_list[i_idx]);
+        // Project T_mn once for m <= n (mirroring transpose for m > n), then extract T_ij, T_mi,
+        // and U_mi = 2 T_mi - T_mi^T directly from T_mn without redundant pair projections.
+        const size_t nq2_bytes = static_cast<size_t>(nqno_ijkl) * nqno_ijkl * sizeof(double);
+        const size_t nq3_bytes = nq2_bytes * static_cast<size_t>(nqno_ijkl);
+        std::unordered_map<int, Tensor<double, 2>> S_pair_mats;
+        Tensor<double, 4> T_mn("T_mn", nlmo_ijkl, nlmo_ijkl, nqno_ijkl, nqno_ijkl);
+        T_mn.zero();
+        for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
+            const int m = lmos_ijkl[m_ijkl];
+            for (int n_ijkl = m_ijkl; n_ijkl < nlmo_ijkl; ++n_ijkl) {
+                const int n = lmos_ijkl[n_ijkl];
+                const int mn = i_j_to_ij_[m][n];
+                if (mn == -1) continue;
+                auto S_ijkl_mn = qno_overlap_with(lmopair_to_paos_[mn], X_pno_[mn]);
+                auto T_mn_ijkl = tensor_project(S_ijkl_mn, T_iajb_[mn]);
+                ::memcpy(&T_mn(m_ijkl, n_ijkl, 0, 0), T_mn_ijkl.data(), nq2_bytes);
+                if (m_ijkl != n_ijkl) {
+                    auto T_nm_view = T_mn(n_ijkl, m_ijkl, All, All);
+                    cg::permute("ba <- ab", 0.0, &T_nm_view, 1.0, T_mn_ijkl);
+                }
+                // Retain pair overlaps for the (i,j) pairs of ijkl used later by L_ijkabm / M_ejkabc.
+                if (m == i || m == j || m == k || m == l || n == i || n == j || n == k || n == l) {
+                    S_pair_mats.emplace(mn, std::move(S_ijkl_mn));
+                }
             }
-            cg::einsum("Qab <- Qma ; mb", 1.0, &q_vv_t1, -1.0, q_ov, T_m_ijkl_[ijkl]);
-
-            Tensor<double, 1> gamma_Q("gamma_Q", naux_ijkl);
-            cg::einsum("Q <- Qme ; me", &gamma_Q, q_ov, T_m_ijkl_[ijkl]);
-
-            // F_me
-            cg::einsum("me <- Qme ; Q", 1.0, &F_me, 2.0, q_ov, gamma_Q);
-            Tensor<double, 3> F_me_K_temp("F_me_K_temp", naux_ijkl, nlmo_ijkl, nlmo_ijkl);
-            cg::einsum("Qmn <- Qmf ; nf", &F_me_K_temp, q_ov, T_m_ijkl_[ijkl]);
-            cg::einsum("me <- Qmn ; Qne", 1.0, &F_me, -1.0, F_me_K_temp, q_ov);
-
-            // F_mi
-            Tensor<double, 2> F_mi_K_temp("F_mi_K_temp", naux_ijkl, nqno_ijkl);
-            for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-                cg::einsum("m <- Qm ; Q", 1.0, &F_mi_list[i_idx], 2.0, q_io_list_[ijkl][i_idx], gamma_Q);
-                linear_algebra::gemm<false, false>(1.0, q_io_list_[ijkl][i_idx], T_m_ijkl_[ijkl], 0.0, &F_mi_K_temp);
-                cg::einsum("m <- Qmf ; Qf", 1.0, &F_mi_list[i_idx], -1.0, q_ov, F_mi_K_temp);
-                cg::einsum("m <- me ; e", 1.0, &F_mi_list[i_idx], 1.0, F_me, T_i_list[i_idx]);
-            }
-
-            // F_ae
-            cg::einsum("ae <- Qae ; Q", 1.0, &F_ae, 2.0, q_vv, gamma_Q);
-            Tensor<double, 3> F_ae_K_temp("F_ae_K_temp", naux_ijkl, nqno_ijkl, nlmo_ijkl);
-            cg::einsum("Qan <- Qaf ; nf", &F_ae_K_temp, q_vv, T_m_ijkl_[ijkl]);
-            cg::einsum("ae <- Qan ; Qne", 1.0, &F_ae, -1.0, F_ae_K_temp, q_ov);
-            linear_algebra::gemm<true, false>(-1.0, T_m_ijkl_[ijkl], F_me, 1.0, &F_ae);
         }
 
-        // Amplitude intermediates
         std::array<Tensor<double, 2>, 16> T_ij_list;
         for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-            int i = ijkl_list[i_idx];
-            for (int j_idx = i_idx; j_idx < FOUR; ++j_idx) {
-                int j = ijkl_list[j_idx];
-                int ij = i_j_to_ij_[i][j];
-
-                auto S_ijkl_ij = tensor_overlap(
-                    X_qno_[ijkl],
-                    subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], lmopair_to_paos_[ij]),
-                    X_pno_[ij]);
-                T_ij_list[i_idx * FOUR + j_idx] = tensor_project(S_ijkl_ij, T_iajb_[ij], false, "T_ij");
-
-                if (i_idx != j_idx) {
-                    T_ij_list[j_idx * FOUR + i_idx] = Tensor<double, 2>("T_ji", nqno_ijkl, nqno_ijkl);
-                    cg::permute("ba <- ab", &T_ij_list[j_idx * FOUR + i_idx], T_ij_list[i_idx * FOUR + j_idx]);
-                }
+            const int pi = occupied_domain_positions[i_idx];
+            for (int j_idx = 0; j_idx < FOUR; ++j_idx) {
+                const int pj = occupied_domain_positions[j_idx];
+                T_ij_list[i_idx * FOUR + j_idx] = Tensor<double, 2>("T_ij", nqno_ijkl, nqno_ijkl);
+                ::memcpy(T_ij_list[i_idx * FOUR + j_idx].data(), &T_mn(pi, pj, 0, 0), nq2_bytes);
             }
         }
 
         std::array<Tensor<double, 3>, 4> T_mi_list;
         std::array<Tensor<double, 3>, 4> U_mi_list;
+        std::array<Tensor<double, 3>, 4> T_mi_T_list;
         for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-            int i = ijkl_list[i_idx];
+            const int pi = occupied_domain_positions[i_idx];
             T_mi_list[i_idx] = Tensor<double, 3>("T_mi", nlmo_ijkl, nqno_ijkl, nqno_ijkl);
             U_mi_list[i_idx] = Tensor<double, 3>("U_mi", nlmo_ijkl, nqno_ijkl, nqno_ijkl);
-
+            T_mi_T_list[i_idx] = Tensor<double, 3>("T_mi_T", nlmo_ijkl, nqno_ijkl, nqno_ijkl);
             for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                int m = lmoquadruplet_to_lmos_[ijkl][m_ijkl];
-                int mi = i_j_to_ij_[m][i];
-                auto S_ijkl_mi = tensor_overlap(
-                    X_qno_[ijkl],
-                    subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], lmopair_to_paos_[mi]),
-                    X_pno_[mi]);
-                auto T_mi = tensor_project(S_ijkl_mi, T_iajb_[mi]);
-                auto U_mi = tensor_project(S_ijkl_mi, Tt_iajb_[mi]);
-                ::memcpy(&T_mi_list[i_idx](m_ijkl, 0, 0), T_mi.data(), nqno_ijkl * nqno_ijkl * sizeof(double));
-                ::memcpy(&U_mi_list[i_idx](m_ijkl, 0, 0), U_mi.data(), nqno_ijkl * nqno_ijkl * sizeof(double));
+                ::memcpy(&T_mi_list[i_idx](m_ijkl, 0, 0), &T_mn(m_ijkl, pi, 0, 0), nq2_bytes);
             }
+            cg::axpby(2.0, T_mi_list[i_idx], 0.0, &U_mi_list[i_idx]);
+            cg::permute("mab <- mba", 1.0, &U_mi_list[i_idx], -1.0, T_mi_list[i_idx]);
+            cg::permute("mab <- mba", 0.0, &T_mi_T_list[i_idx], 1.0, T_mi_list[i_idx]);
         }
 
-        Tensor<double, 4> T_mn("T_mn", nlmo_ijkl, nlmo_ijkl, nqno_ijkl, nqno_ijkl);
-        T_mn.zero();
-        for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-            int m = lmoquadruplet_to_lmos_[ijkl][m_ijkl];
-            for (int n_ijkl = 0; n_ijkl < nlmo_ijkl; ++n_ijkl) {
-                int n = lmoquadruplet_to_lmos_[ijkl][n_ijkl];
-                int mn = i_j_to_ij_[m][n];
-                if (mn == -1) continue;
-
-                auto S_ijkl_mn = tensor_overlap(
-                    X_qno_[ijkl],
-                    subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], lmopair_to_paos_[mn]),
-                    X_pno_[mn]);
-                auto T_mn_ijkl = tensor_project(S_ijkl_mn, T_iajb_[mn]);
-                ::memcpy(&T_mn(m_ijkl, n_ijkl, 0, 0), T_mn_ijkl.data(), nqno_ijkl * nqno_ijkl * sizeof(double));
-            }
-        }
-
+        // Project each unique canonical triplet domain into QNO(ijkl) ONCE via S_ijkl_ext,
+        // then scatter permuted slices into T_mni_list (eliminates 2-6x redundant matmul_3d).
+        std::unordered_map<int, Tensor<double, 3>> T_tno_proj_cache;
         std::array<Tensor<double, 5>, 4> T_mni_list;
         for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-            int i = ijkl_list[i_idx];
+            const int oi = ijkl_list[i_idx];
             T_mni_list[i_idx] = Tensor<double, 5>("T_mni", nlmo_ijkl, nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
             T_mni_list[i_idx].zero();
 
             for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                int m = lmoquadruplet_to_lmos_[ijkl][m_ijkl];
+                const int m = lmos_ijkl[m_ijkl];
                 for (int n_ijkl = 0; n_ijkl < nlmo_ijkl; ++n_ijkl) {
-                    int n = lmoquadruplet_to_lmos_[ijkl][n_ijkl];
-                    const int mni = domain_index(i_j_k_to_ijk_, triplet_key(m, n, i, naocc));
+                    const int n = lmos_ijkl[n_ijkl];
+                    const int mni = domain_index(i_j_k_to_ijk_, triplet_key(m, n, oi, naocc));
                     if (mni == -1) continue;
 
-                    auto S_ijkl_mni = tensor_overlap(
-                        X_qno_[ijkl],
-                        subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], lmotriplet_to_paos_[mni]),
-                        X_tno_[mni]);
-                    auto T_mni = matmul_3d_permuted(T_iajbkc_[mni], S_ijkl_mni, n_tno_[mni], n_qno_[ijkl], m, n, i);
-                    ::memcpy(&T_mni_list[i_idx](m_ijkl, n_ijkl, 0, 0, 0), T_mni.data(),
-                             nqno_ijkl * nqno_ijkl * nqno_ijkl * sizeof(double));
+                    auto it_t = T_tno_proj_cache.find(mni);
+                    if (it_t == T_tno_proj_cache.end()) {
+                        auto S_ijkl_mni = qno_overlap_with(lmotriplet_to_paos_[mni], X_tno_[mni]);
+                        it_t = T_tno_proj_cache.emplace(
+                            mni, matmul_3d_einsums(T_iajbkc_[mni], S_ijkl_mni, n_tno_[mni], nqno_ijkl)).first;
+                    }
+                    auto dst_slice = T_mni_list[i_idx](m_ijkl, n_ijkl, All, All, All);
+                    const char* perm_src = triples_perm_order(m, n, oi);
+                    if (perm_src[0] == 'a' && perm_src[1] == 'b' && perm_src[2] == 'c') {
+                        ::memcpy(&T_mni_list[i_idx](m_ijkl, n_ijkl, 0, 0, 0), it_t->second.data(), nq3_bytes);
+                    } else {
+                        cg::permute(cg::PermuteFormatString(std::string("abc <- ") + perm_src),
+                                    0.0, &dst_slice, 1.0, it_t->second);
+                    }
                 }
             }
         }
+        T_tno_proj_cache.clear();
 
-        std::array<int, 4> occupied_domain_positions;
-        for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-            occupied_domain_positions[i_idx] =
-                std::find(lmoquadruplet_to_lmos_[ijkl].begin(),
-                          lmoquadruplet_to_lmos_[ijkl].end(), ijkl_list[i_idx]) -
-                lmoquadruplet_to_lmos_[ijkl].begin();
-        }
-        // Quadruples amplitude intermediates
-        // (i -> jkl), (j -> ikl), (k -> ijl), (l -> ijk)
-        std::array<Tensor<double, 5>, 4> T_nijk_complement_unsorted;
-        for (int idx = 0; idx < FOUR; ++idx) {
-            auto &[i, j, k] = complementary_triplets[idx];
-            T_nijk_complement_unsorted[idx] = Tensor<double, 5>("T_nijk_unsorted", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
-            T_nijk_complement_unsorted[idx].zero();
+        // Quadruples amplitude intermediates stored ALREADY in complementary order (m, c0, c1, c2)
+        // where (c0, c1, c2) = complementary_triplets[idx]. Only cache projected nijk when occupied
+        // indices repeat (i==j || j==k || k==l); for distinct i<j<k<l, reuse ONE single T_proj_buf
+        // to avoid holding ~30 extra 4D allocations simultaneously.
+        std::array<Tensor<double, 5>, 4> T_mijk_complement;
+        std::array<std::vector<uint8_t>, 4> T_mijk_present;
+        {
+            const bool can_collide = (i == j || j == k || k == l);
+            std::unordered_map<int, Tensor<double, 4>> T_qno_proj_cache;
+            Tensor<double, 4> T_proj_buf("T_nijk_qno", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            for (int idx = 0; idx < FOUR; ++idx) {
+                const auto& [c0, c1, c2] = complementary_triplets[idx];
+                T_mijk_complement[idx] = Tensor<double, 5>("T_mijk_comp", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+                T_mijk_complement[idx].zero();
+                T_mijk_present[idx].assign(static_cast<size_t>(nlmo_ijkl), 0);
 
-            for (int n_ijkl = 0; n_ijkl < nlmo_ijkl; ++n_ijkl) {
-                int n = lmoquadruplet_to_lmos_[ijkl][n_ijkl];
-                const int nijk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(n, i, j, k, naocc));
-                if (nijk == -1) continue;
+                for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
+                    const int m = lmos_ijkl[m_ijkl];
+                    const int nijk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, c0, c1, c2, naocc));
+                    if (nijk == -1) continue;
+                    T_mijk_present[idx][m_ijkl] = 1;
 
-                auto S_ijkl_nijk = tensor_overlap(
-                    X_qno_[ijkl],
-                    subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], lmoquadruplet_to_paos_[nijk]),
-                    X_qno_[nijk]);
-                Tensor<double, 4> T_nijk_unsorted = matmul_4d(T_iajbkcld_[nijk], S_ijkl_nijk, n_qno_[nijk], n_qno_[ijkl]);
-                ::memcpy(&T_nijk_complement_unsorted[idx](n_ijkl, 0, 0, 0, 0), T_nijk_unsorted.data(),
-                         nqno_ijkl * nqno_ijkl * nqno_ijkl * nqno_ijkl * sizeof(double));
+                    const Tensor<double, 4>* T_base_ptr = nullptr;
+                    if (nijk == ijkl) {
+                        T_base_ptr = &T_iajbkcld_[ijkl];
+                    } else if (can_collide) {
+                        auto it_q = T_qno_proj_cache.find(nijk);
+                        if (it_q == T_qno_proj_cache.end()) {
+                            auto S_ijkl_nijk = qno_overlap_with(lmoquadruplet_to_paos_[nijk], X_qno_[nijk]);
+                            Tensor<double, 4> T_proj("T_nijk_qno", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+                            proj4_tpl.run(T_iajbkcld_[nijk], S_ijkl_nijk, T_proj);
+                            it_q = T_qno_proj_cache.emplace(nijk, std::move(T_proj)).first;
+                        }
+                        T_base_ptr = &it_q->second;
+                    } else {
+                        auto S_ijkl_nijk = qno_overlap_with(lmoquadruplet_to_paos_[nijk], X_qno_[nijk]);
+                        proj4_tpl.run(T_iajbkcld_[nijk], S_ijkl_nijk, T_proj_buf);
+                        T_base_ptr = &T_proj_buf;
+                    }
+                    auto dst_slice = T_mijk_complement[idx](m_ijkl, All, All, All, All);
+                    const char* ord = quadruples_perm_order(m, c0, c1, c2);
+                    if (ord == quadruple_perm_labels_[0]) {
+                        ::memcpy(&T_mijk_complement[idx](m_ijkl, 0, 0, 0, 0), T_base_ptr->data(),
+                                 nq3_bytes * static_cast<size_t>(nqno_ijkl));
+                    } else {
+                        cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord),
+                                    0.0, &dst_slice, 1.0, *T_base_ptr);
+                    }
+                }
             }
         }
 
@@ -4156,10 +4607,8 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         Tensor<double, 4> g_mfae("(mf|ae)", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
         Tensor<double, 4> L_mfae("L_mfae",  nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
 
-        // Build four-index integrals and F~/E/F/G/H intermediates in ONE per-thread symbolic ComputeGraph
+        // Execute unified DF T1-dressing + Fock + four-index integrals + F~/E/F/G/H graph
         // (canonical Eqs. (39)-(44), local SI Eqs. (S3)-(S8)).
-        Tensor<double, 2> F_ae_tilde = F_ae;
-        std::array<Tensor<double, 1>, 4> F_mi_tilde_list = F_mi_list;
         std::array<Tensor<double, 3>, 4> E_eima_list;
         std::array<Tensor<double, 3>, 4> F_iema_list;
         std::array<Tensor<double, 2>, 16> G_ijmn_list;
@@ -4176,7 +4625,10 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
             prep_tpl.graph.clear_bindings();
             prep_tpl.graph.bind_begin();
             prep_tpl.graph.bind_add("q_ov", const_cast<Tensor<double, 3>&>(q_ov));
+            prep_tpl.graph.bind_add("q_vv_raw", const_cast<Tensor<double, 3>&>(q_vv));
             prep_tpl.graph.bind_add("q_vv_t1", q_vv_t1);
+            prep_tpl.graph.bind_add("T_m", T_m_ijkl_[ijkl]);
+            prep_tpl.graph.bind_add("F_me", F_me);
             prep_tpl.graph.bind_add("T_mn", T_mn);
             prep_tpl.graph.bind_add("g_menf", g_menf);
             prep_tpl.graph.bind_add("L_menf", L_menf);
@@ -4186,6 +4638,9 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
             prep_tpl.graph.bind_add("H_efab", H_efab);
             for (int p = 0; p < FOUR; ++p) {
                 const std::string s = std::to_string(p);
+                prep_tpl.graph.bind_add("T_i_" + s, T_i_list[p]);
+                prep_tpl.graph.bind_add("q_io_raw_" + s, q_io_list_[ijkl][p]);
+                prep_tpl.graph.bind_add("q_iv_raw_" + s, q_iv_list_[ijkl][p]);
                 prep_tpl.graph.bind_add("q_io_t1_" + s, q_io_t1_list[p]);
                 prep_tpl.graph.bind_add("q_iv_t1_" + s, q_iv_t1_list[p]);
                 prep_tpl.graph.bind_add("T_mi_" + s, T_mi_list[p]);
@@ -4207,23 +4662,37 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
             prep_tpl.graph.execute();
         }
 
-        // Pre-build read-only TensorViews into T_mni_list for B, I, J, K, L, and R4 terms.
-        std::vector<TensorView<double, 4>> T_mij_views;
-        T_mij_views.reserve(16);
+        // Pack contiguous T_mij_list[16] from T_mni_list so every downstream consumer
+        // (form_Z_mij, B_ijam, I_eijmab, J_iejmab, T_mkl_mecd) operates on contiguous memory
+        // instead of strided TensorViews (eliminating scalar stride() fallback in permute/einsum).
+        std::array<Tensor<double, 4>, 16> T_mij_list;
         for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
+            const int pi_pos = occupied_domain_positions[i_idx];
             for (int j_idx = 0; j_idx < FOUR; ++j_idx) {
-                T_mij_views.push_back(T_mni_list[j_idx](All, occupied_domain_positions[i_idx], All, All, All));
+                auto& T_mij = T_mij_list[i_idx * FOUR + j_idx];
+                T_mij = Tensor<double, 4>("T_mij", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+                for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
+                    ::memcpy(&T_mij(m_ijkl, 0, 0, 0), &T_mni_list[j_idx](m_ijkl, pi_pos, 0, 0, 0), nq3_bytes);
+                }
             }
         }
-        auto get_T_mij_view = [&](int i_idx, int j_idx) -> const TensorView<double, 4>& {
-            return T_mij_views[i_idx * FOUR + j_idx];
+        auto get_T_mij = [&](int i_idx, int j_idx) -> const Tensor<double, 4>& {
+            return T_mij_list[i_idx * FOUR + j_idx];
         };
+        std::array<Tensor<double, 4>, 16> Z_mij_cached;
+        for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
+            for (int j_idx = i_idx + 1; j_idx < FOUR; ++j_idx) {
+                Z_mij_cached[i_idx * FOUR + j_idx] = form_Z_mij(get_T_mij(i_idx, j_idx));
+            }
+        }
 
         // A_ej^{ab} (canonical Eq. (37), local SI Eq. (S1)) and B_ij^{am} (canonical Eq. (38), local SI Eq. (S2))
         std::array<Tensor<double, 3>, 4> A_ejab_list;
+        std::array<Tensor<double, 3>, 4> A_ejba_list;
         std::array<Tensor<double, 2>, 16> B_ijam_list;
         for (int j_idx = 0; j_idx < FOUR; ++j_idx) {
             A_ejab_list[j_idx] = Tensor<double, 3>("A_ejab", nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            A_ejba_list[j_idx] = Tensor<double, 3>("A_ejba", nqno_ijkl, nqno_ijkl, nqno_ijkl);
         }
         for (int idx = 0; idx < 16; ++idx) {
             B_ijam_list[idx] = Tensor<double, 2>("B_ijam", nlmo_ijkl, nqno_ijkl);
@@ -4238,17 +4707,17 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                 cg::einsum("eab <- mfea ; mfb", 1.0, &A_ejab_list[j_idx], 0.5, L_mfae, U_mi_list[j_idx]);
 
                 cg::einsum("eab <- mefa ; mbf", &A_exchange, g_mfae, T_mi_list[j_idx]);
-                linear_algebra::axpy(-0.5, A_exchange, &A_ejab_list[j_idx]);
+                cg::axpy(-0.5, A_exchange, &A_ejab_list[j_idx]);
                 cg::permute("eab <- eba", 1.0, &A_ejab_list[j_idx], -1.0, A_exchange);
 
                 cg::einsum("eab <- me ; mab", 1.0, &A_ejab_list[j_idx], -1.0, F_me, T_mi_list[j_idx]);
 
-                const int j = ijkl_list[j_idx];
+                const int oj = ijkl_list[j_idx];
                 for (int n_ijkl = 0; n_ijkl < nlmo_ijkl; ++n_ijkl) {
-                    const int n = lmoquadruplet_to_lmos_[ijkl][n_ijkl];
+                    const int n = lmos_ijkl[n_ijkl];
                     for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                        const int m = lmoquadruplet_to_lmos_[ijkl][m_ijkl];
-                        if (domain_index(i_j_k_to_ijk_, triplet_key(n, m, j, naocc)) == -1) continue;
+                        const int m = lmos_ijkl[m_ijkl];
+                        if (domain_index(i_j_k_to_ijk_, triplet_key(n, m, oj, naocc)) == -1) continue;
                         const auto T_nmj = T_mni_list[j_idx](n_ijkl, m_ijkl, All, All, All);
                         cg::permute("abc <- abc", 0.0, &Z_nmj,  2.0, T_nmj);
                         cg::permute("abc <- bac", 1.0, &Z_nmj, -1.0, T_nmj);
@@ -4257,6 +4726,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                                    g_menf(n_ijkl, All, m_ijkl, All), Z_nmj);
                     }
                 }
+                cg::permute("eba <- eab", 0.0, &A_ejba_list[j_idx], 1.0, A_ejab_list[j_idx]);
             }
 
             // B_ij^{am}: canonical Eq. (38), local SI Eq. (S2); dimensions 16 * (m, a).
@@ -4264,7 +4734,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                 for (int j_idx = 0; j_idx < FOUR; ++j_idx) {
                     auto& B_ijam = B_ijam_list[i_idx * FOUR + j_idx];
                     // First term of SI Eq. (S2): (ai|mj).
-                    linear_algebra::gemm<true, false>(1.0, q_io_t1_list[j_idx], q_iv_t1_list[i_idx], 0.0, &B_ijam);
+                    cg::gemm<true, false>(1.0, q_io_t1_list[j_idx], q_iv_t1_list[i_idx], 0.0, &B_ijam);
                     // Second term of SI Eq. (S2): (mf|ae) T_ji^{fe}.
                     cg::einsum("ma <- mfea ; fe", 1.0, &B_ijam,  1.0, g_mfae, T_ij_list[j_idx * FOUR + i_idx]);
                     // Third term of SI Eq. (S2): 1/2 [2(ne|mj) - (me|nj)] U_ni^{ea}.
@@ -4273,10 +4743,14 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                     cg::einsum("ma <- men ; nae", 1.0, &B_ijam, -0.5, g_menj_list[j_idx], T_mi_list[i_idx]);
                     cg::einsum("ma <- men ; nae", 1.0, &B_ijam, -1.0, g_menj_list[i_idx], T_mi_list[j_idx]);
                     // Sixth term of SI Eq. (S2): F_me T_ij^{ae}.
-                    linear_algebra::gemm<false, true>(1.0, F_me, T_ij_list[i_idx * FOUR + j_idx], 1.0, &B_ijam);
+                    cg::gemm<false, true>(1.0, F_me, T_ij_list[i_idx * FOUR + j_idx], 1.0, &B_ijam);
                     // Final term of SI Eq. (S2): (me|nf) Z_nij^{fae}.
-                    auto Z_nij = form_Z_mij(get_T_mij_view(i_idx, j_idx));
-                    cg::einsum("ma <- menf ; nfae", 1.0, &B_ijam, 1.0, g_menf, Z_nij);
+                    if (i_idx < j_idx) {
+                        cg::einsum("ma <- menf ; nfae", 1.0, &B_ijam, 1.0, g_menf, Z_mij_cached[i_idx * FOUR + j_idx]);
+                    } else {
+                        auto Z_nij = form_Z_mij(get_T_mij(i_idx, j_idx));
+                        cg::einsum("ma <- menf ; nfae", 1.0, &B_ijam, 1.0, g_menf, Z_nij);
+                    }
                 }
             }
         }
@@ -4303,16 +4777,32 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                     cg::permute("meab <- meba", 1.0, &I_eijmab, 1.0, I_ejimab);
 
                     // Final term of SI Eq. (S9): 1/4 [2(me|nf) - (mf|ne)] Z_nij^{fab}; includes P_ij^{ab}.
-                    auto Z_nij = form_Z_mij(get_T_mij_view(i_idx, j_idx));
-                    cg::einsum("meab <- menf ; nfab", 1.0, &I_eijmab, 0.5, L_menf, Z_nij);
+                    cg::einsum("meab <- menf ; nfab", 1.0, &I_eijmab, 0.5, L_menf, Z_mij_cached[ij_position]);
                 }
             }
         }
 
         // J_iej^{mab}: canonical Eq. (46), local SI Eq. (S10) & Eq. (S31).
+        // Pre-permute contiguous T_mkl(m, c, e, d) -> T_mkl_mecd(m, e, c, d) once per ordered (k, l)
+        // and g_mfne(m, e, n, f) = g_menf(m, f, n, e) once per quadruplet so BOTH the J_iejmab build
+        // (-0.5 g_mfne * T_nfab) AND J_iejmab * T_mkl contractions dispatch via contiguous Einsums cg::einsum.
         Tensor<double, 4> R_J_ijkl("R_J_ijkl", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
         R_J_ijkl.zero();
         {
+            Tensor<double, 4> g_mfne("g_mfne", nlmo_ijkl, nqno_ijkl, nlmo_ijkl, nqno_ijkl);
+            cg::permute("menf <- mfne", 0.0, &g_mfne, 1.0, g_menf);
+
+            std::array<Tensor<double, 4>, 16> T_mkl_mecd;
+            for (int k_idx = 0; k_idx < FOUR; ++k_idx) {
+                for (int l_idx = 0; l_idx < FOUR; ++l_idx) {
+                    if (k_idx == l_idx) continue;
+                    T_mkl_mecd[k_idx * FOUR + l_idx] =
+                        Tensor<double, 4>("T_mkl_mecd", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+                    cg::permute("mecd <- mced", 0.0, &T_mkl_mecd[k_idx * FOUR + l_idx], 1.0,
+                                get_T_mij(k_idx, l_idx));
+                }
+            }
+
             // Preserve the historical first representative for repeated
             // occupied indices, then schedule those representatives by their
             // ordered (i,j) source block.
@@ -4331,12 +4821,16 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
             for (int source_i_idx = 0; source_i_idx < FOUR; ++source_i_idx) {
                 for (int source_j_idx = 0; source_j_idx < FOUR; ++source_j_idx) {
                     if (source_i_idx == source_j_idx) continue;
-                    // First term of SI Eq. (S10): (mf|ae) T_ij^{fb}.
-                    cg::einsum("meab <- mfea ; fb", &J_iejmab, g_mfae, T_ij_list[source_i_idx * FOUR + source_j_idx]);
-                    // Second term of SI Eq. (S10): -(mi|ne) T_nj^{ab}.
-                    cg::einsum("meab <- nem ; nab", 1.0, &J_iejmab, -1.0, g_menj_list[source_i_idx], T_mi_list[source_j_idx]);
-                    // Final term of SI Eq. (S10): -1/2 (mf|ne) T_nij^{afb}.
-                    cg::einsum("meab <- mfne ; nafb", 1.0, &J_iejmab, -0.5, g_menf, get_T_mij_view(source_i_idx, source_j_idx));
+                    // Build J_iej^{mab} (SI Eq. (S10)) via reusable symbolic ComputeGraph.
+                    j_build_tpl.graph.clear_bindings();
+                    j_build_tpl.graph.bind("g_mfae", g_mfae,
+                                           "T_ij", T_ij_list[source_i_idx * FOUR + source_j_idx],
+                                           "g_menj", g_menj_list[source_i_idx],
+                                           "T_mi", T_mi_list[source_j_idx],
+                                           "g_mfne", g_mfne,
+                                           "T_nfab", T_mkl_mecd[source_i_idx * FOUR + source_j_idx],
+                                           "J_iejmab", J_iejmab);
+                    j_build_tpl.graph.execute();
 
                     for (size_t rep_idx = 0; rep_idx < quadruple_permutations_.size(); ++rep_idx) {
                         const auto& [i_idx, j_idx, k_idx, l_idx] = quadruple_permutations_[rep_idx];
@@ -4345,8 +4839,9 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                         const size_t occupied_key = quadruplet_key(
                             ijkl_list[i_idx], ijkl_list[j_idx], ijkl_list[k_idx], ijkl_list[l_idx], naocc);
                         // J_iej^{mab} contribution to canonical Eq. (50), local SI Eq. (S31).
-                        cg::einsum("abcd <- meab ; mced", &R_buf, J_iejmab, get_T_mij_view(k_idx, l_idx));
-                        cg::permute("abcd <- abcd", 0.0, &R_perm, -0.5, R_buf);
+                        cg::einsum("abcd <- meab ; mecd", 0.0, &R_buf, 1.0, J_iejmab,
+                                   T_mkl_mecd[k_idx * FOUR + l_idx]);
+                        cg::axpby(-0.5, R_buf, 0.0, &R_perm);
                         cg::permute("abcd <- cbad", 1.0, &R_perm, -1.0, R_buf);
 
                         add_quadruple_permutations(R_J_ijkl, R_perm, ijkl_list, occupied_key, 0);
@@ -4367,11 +4862,12 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
 
         // K_ijk^{amn} (Eq. (47), SI Eq. (S11)), L_ijk^{abm} (Eq. (48), SI Eqs. (S12)--(S13)),
         // and M_ejk^{abc} (Eq. (49), SI Eqs. (S14)--(S15)).
+        // Store K_ijkamn in (m, n, a) layout so SI Eq. (S32) dispatches to a single AMX BLAS DGEMM.
         std::unordered_map<int, Tensor<double, 3>> K_ijkamn_map;
         std::unordered_map<int, Tensor<double, 3>> L_ijkabm_map;
         std::array<Tensor<double, 4>, 16> M_ejkabc_list;
         for (const int perm_idx : needed_triplet_permutations) {
-            K_ijkamn_map.emplace(perm_idx, Tensor<double, 3>("K_ijkamn", nqno_ijkl, nlmo_ijkl, nlmo_ijkl));
+            K_ijkamn_map.emplace(perm_idx, Tensor<double, 3>("K_ijkmna", nlmo_ijkl, nlmo_ijkl, nqno_ijkl));
             L_ijkabm_map.emplace(perm_idx, Tensor<double, 3>("L_ijkabm", nlmo_ijkl, nqno_ijkl, nqno_ijkl));
         }
         for (int j_idx = 0; j_idx < FOUR; ++j_idx) {
@@ -4381,24 +4877,19 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
             }
         }
         {
-            std::unordered_map<int, Tensor<double, 2>> S_pair_mats;
             auto get_pair_sview = [&](int pq) -> const Tensor<double, 2>& {
                 auto it = S_pair_mats.find(pq);
                 if (it == S_pair_mats.end()) {
-                    auto S = tensor_overlap(
-                        X_qno_[ijkl],
-                        subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], lmopair_to_paos_[pq]),
-                        X_pno_[pq]);
-                    it = S_pair_mats.emplace(pq, std::move(S)).first;
+                    it = S_pair_mats.emplace(pq, qno_overlap_with(lmopair_to_paos_[pq], X_pno_[pq])).first;
                 }
                 return it->second;
             };
 
             // K_ijk^{amn}: canonical Eq. (47), local SI Eq. (S11).
             for (const int perm_idx : needed_triplet_permutations) {
-                const auto& [i, j, k, l] = quadruple_permutations_[perm_idx];
-                const int twin_perm_idx = ijk_to_ijkl_perm_idx.at(
-                    triplet_key(ijkl_list[i], ijkl_list[k], ijkl_list[j], naocc));
+                const auto& [pi_p, pj_p, pk_p, pl_p] = quadruple_permutations_[perm_idx];
+                const int twin_perm_idx = static_cast<int>(ijk_to_ijkl_perm_idx.at(
+                    triplet_key(ijkl_list[pi_p], ijkl_list[pk_p], ijkl_list[pj_p], naocc)));
                 if (perm_idx > twin_perm_idx) continue;
                 const int nperm = perm_idx == twin_perm_idx ? 1 : 2;
                 std::array<Tensor<double, 3>, 2> K_raw;
@@ -4406,18 +4897,22 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                     const int source = order ? twin_perm_idx : perm_idx;
                     const auto& [i_idx, j_idx, k_idx, l_idx] = quadruple_permutations_[source];
                     K_raw[order] = Tensor<double, 3>("K_raw", nqno_ijkl, nlmo_ijkl, nlmo_ijkl);
-                    // First term of SI Eq. (S11): (me|nk) T_ij^{ae}.
-                    cg::einsum("amn <- ae ; men", &K_raw[order], T_ij_list[i_idx * FOUR + j_idx], g_menj_list[k_idx]);
-                    // Second term of SI Eq. (S11): 1/2 T_ijk^{aef} (me|nf).
+                    // K_ijk^{amn} (SI Eq. (S11)) via reusable symbolic ComputeGraph.
                     auto T_ijk_view = T_mni_list[k_idx](occupied_domain_positions[i_idx],
                                                         occupied_domain_positions[j_idx], All, All, All);
-                    cg::einsum("amn <- menf ; aef", 1.0, &K_raw[order], 0.5, g_menf, T_ijk_view);
+                    k_build_tpl.graph.clear_bindings();
+                    k_build_tpl.graph.bind("T_ij", T_ij_list[i_idx * FOUR + j_idx],
+                                           "g_menj", g_menj_list[k_idx],
+                                           "g_menf", g_menf,
+                                           "T_ijk", T_ijk_view,
+                                           "K_raw", K_raw[order]);
+                    k_build_tpl.graph.execute();
                 }
                 for (int order = 0; order < nperm; ++order) {
                     const int target = order ? twin_perm_idx : perm_idx;
                     auto& K_out = K_ijkamn_map.at(target);
-                    K_out = K_raw[order];
-                    cg::permute("amn <- anm", 1.0, &K_out, 1.0, K_raw[nperm - 1 - order]);
+                    cg::permute("mna <- amn", 0.0, &K_out, 1.0, K_raw[order]);
+                    cg::permute("mna <- anm", 1.0, &K_out, 1.0, K_raw[nperm - 1 - order]);
                 }
             }
 
@@ -4426,12 +4921,13 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
             std::array<Tensor<double, 3>, 4> EF_mea_list;
             for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
                 EF_mea_list[i_idx] = E_eima_list[i_idx];
-                linear_algebra::axpy(1.0, F_iema_list[i_idx], &EF_mea_list[i_idx]);
+                cg::axpy(1.0, F_iema_list[i_idx], &EF_mea_list[i_idx]);
             }
+            Tensor<double, 3> T_ijk_feb("T_ijk_feb", nqno_ijkl, nqno_ijkl, nqno_ijkl);
             for (const int perm_idx : needed_triplet_permutations) {
-                const auto& [i, j, k, l] = quadruple_permutations_[perm_idx];
-                const int twin_perm_idx = ijk_to_ijkl_perm_idx.at(
-                    triplet_key(ijkl_list[j], ijkl_list[i], ijkl_list[k], naocc));
+                const auto& [pi_p, pj_p, pk_p, pl_p] = quadruple_permutations_[perm_idx];
+                const int twin_perm_idx = static_cast<int>(ijk_to_ijkl_perm_idx.at(
+                    triplet_key(ijkl_list[pj_p], ijkl_list[pi_p], ijkl_list[pk_p], naocc)));
                 if (perm_idx > twin_perm_idx) continue;
                 const int nperm = perm_idx == twin_perm_idx ? 1 : 2;
                 std::array<Tensor<double, 3>, 2> L_raw;
@@ -4441,8 +4937,9 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                     L_raw[order] = Tensor<double, 3>("L_raw", nlmo_ijkl, nqno_ijkl, nqno_ijkl);
                     auto T_ijk_view = T_mni_list[k_idx](occupied_domain_positions[i_idx],
                                                         occupied_domain_positions[j_idx], All, All, All);
-                    // First term of SI Eq. (S12): (mf|ae) T_ijk^{ebf}.
-                    cg::einsum("mab <- mfea ; ebf", &L_raw[order], g_mfae, T_ijk_view);
+                    // First term of SI Eq. (S12): (mf|ae) T_ijk^{ebf} via contiguous BLAS DGEMM.
+                    cg::permute("feb <- ebf", 0.0, &T_ijk_feb, 1.0, T_ijk_view);
+                    cg::einsum("mab <- mfea ; feb", &L_raw[order], g_mfae, T_ijk_feb);
                     // Second term of SI Eq. (S12): 1/2 (E_ei^{ma} + F_ie^{ma}) T_jk^{be}.
                     cg::einsum("mab <- mea ; be", 1.0, &L_raw[order],  0.5, EF_mea_list[i_idx], T_ij_list[j_idx * FOUR + k_idx]);
                     // Third term of SI Eq. (S12): F_ke^{ma} T_ij^{eb}.
@@ -4462,7 +4959,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                         Tensor<double, 3> dL_g("delta_L_gathered", nlmo_ijkl, npno_ij, npno_ij);
                         dL_g.zero();
                         for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                            const int m = lmoquadruplet_to_lmos_[ijkl][m_ijkl];
+                            const int m = lmos_ijkl[m_ijkl];
                             const int m_ij = lmopair_to_lmos_dense_[ij][m];
                             if (m_ij == -1) continue;
                             has_any = true;
@@ -4484,8 +4981,10 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
             }
 
             // M_ejk^{abc}: canonical Eq. (49), local SI Eqs. (S14)--(S15).
-            const Dim<4> qno4_dim{static_cast<size_t>(nqno_ijkl), static_cast<size_t>(nqno_ijkl),
-                                  static_cast<size_t>(nqno_ijkl), static_cast<size_t>(nqno_ijkl)};
+            // Pre-permute H_efab -> H_eabf ONCE so all 12 M_raw builds use contiguous Einsums cg::einsum.
+            Tensor<double, 4> H_eabf("H_eabf", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            cg::permute("eabf <- efab", 0.0, &H_eabf, 1.0, H_efab);
+            Tensor<double, 4> dM_proj("dM_proj", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
             for (int j_idx = 0; j_idx < FOUR; ++j_idx) {
                 for (int k_idx = j_idx + 1; k_idx < FOUR; ++k_idx) {
                     const int jk_canon = i_j_to_ij_[ijkl_list[j_idx]][ijkl_list[k_idx]];
@@ -4493,14 +4992,14 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                     std::array<Tensor<double, 4>, 2> M_raw;
                     for (int order = 0; order < 2; ++order) {
                         const int p = order ? k_idx : j_idx, q = order ? j_idx : k_idx;
-                        const int j = ijkl_list[p], k = ijkl_list[q];
-                        const int jk = i_j_to_ij_[j][k];
+                        const int oj = ijkl_list[p], ok = ijkl_list[q];
+                        const int jk = i_j_to_ij_[oj][ok];
                         M_raw[order] = Tensor<double, 4>("M_raw", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
                         // First term of SI Eq. (S14): 1/2 H_ef^{ab} T_jk^{fc}.
-                        cg::einsum("eabc <- efab ; fc", 0.0, &M_raw[order], 0.5, H_efab, T_ij_list[p * FOUR + q]);
+                        cg::einsum("eabc <- eabf ; fc", 0.0, &M_raw[order], 0.5, H_eabf, T_ij_list[p * FOUR + q]);
                         // Pair-domain delta M term, SI Eq. (S15) and main-text Eqs. (101)--(102).
-                        project_4d_into(delta_M_ejk_abc_list[jk], S_view, n_pno_[jk], nqno_ijkl, 1.0, 1.0,
-                                        TensorView<double, 4>(M_raw[order].data(), qno4_dim));
+                        proj4_tpl.run(delta_M_ejk_abc_list[jk], S_view, dM_proj);
+                        cg::axpy(1.0, dM_proj, &M_raw[order]);
                     }
                     auto& M_out = M_ejkabc_list[j_idx * FOUR + k_idx];
                     M_out = std::move(M_raw[0]);
@@ -4514,33 +5013,34 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         R_ijkl.zero();
 
         // Terms with (i, jkl)-type symmetry: SI Eqs. (S22)--(S26).
+        // 1) Tilde-F_ae (SI Eq. S23): contract F_ae_tilde along each axis 0..3 via Einsums cg::einsum.
+        // 2) Tilde-F_mi (SI Eq. S24) & E_eima (SI Eq. S25): form alpha_mijk in a single pass
+        //    (4x fewer O(nqno^5) FLOPs than contracting all 4 axes separately).
         constexpr std::array<const char*, 4> single_flush_specs = {
             "abcd <- abcd", "abcd <- bacd", "abcd <- cbad", "abcd <- dbca"};
         {
+            cg::einsum("abcd <- ae ; ebcd", 1.0, &R_ijkl, 1.0, F_ae_tilde, T_iajbkcld_[ijkl]);
+            cg::einsum("abcd <- be ; aecd", 1.0, &R_ijkl, 1.0, F_ae_tilde, T_iajbkcld_[ijkl]);
+            cg::einsum("abcd <- ce ; abed", 1.0, &R_ijkl, 1.0, F_ae_tilde, T_iajbkcld_[ijkl]);
+            cg::einsum("abcd <- de ; abce", 1.0, &R_ijkl, 1.0, F_ae_tilde, T_iajbkcld_[ijkl]);
+
             Tensor<double, 4> R_buf("R_single", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
-            Tensor<double, 4> T_mijk("T_mijk", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            Tensor<double, 4> alpha_mijk("alpha_mijk", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
             for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-                const int i = ijkl_list[i_idx];
-                const auto& [j, k, l] = complementary_triplets[i_idx];
-
-                // Tilde-F_ae directly from T_iajbkcld_[ijkl]
-                const std::string t_ebcd = remap_perm4(quadruples_perm_order(i, j, k, l), "ebcd");
-                cg::einsum(cg::EinsumFormatString("abcd <- ae ; " + t_ebcd),
-                           &R_buf, F_ae_tilde, T_iajbkcld_[ijkl]);
-
-                // Tilde-F_mi and E_eima over complementary T_mijk slices
+                R_buf.zero();
                 for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                    const int m = lmoquadruplet_to_lmos_[ijkl][m_ijkl];
-                    const char* ord = quadruples_perm_order(m, j, k, l);
-                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord),
-                                0.0, &T_mijk, 1.0, T_nijk_complement_unsorted[i_idx](m_ijkl, All, All, All, All));
-                    linear_algebra::axpy(-F_mi_tilde_list[i_idx](m_ijkl), T_mijk, &R_buf);
-
-                    auto alpha_mijk = form_alpha_ijkl(T_mijk);
+                    if (!T_mijk_present[i_idx][m_ijkl]) continue;
+                    const auto T_mijk_view = T_mijk_complement[i_idx](m_ijkl, All, All, All, All);
+                    cg::axpy(-F_mi_tilde_list[i_idx](m_ijkl), T_mijk_view, &R_buf);
+                    form_alpha_ijkl_into(T_mijk_view, alpha_mijk);
                     cg::einsum("abcd <- ea ; ebcd", 1.0, &R_buf, 0.5, E_eima_list[i_idx](m_ijkl, All, All), alpha_mijk);
                 }
 
-                cg::permute(cg::PermuteFormatString(single_flush_specs[i_idx]), 1.0, &R_ijkl, 1.0, R_buf);
+                if (i_idx == 0) {
+                    cg::axpy(1.0, R_buf, &R_ijkl);
+                } else {
+                    cg::permute(cg::PermuteFormatString(single_flush_specs[i_idx]), 1.0, &R_ijkl, 1.0, R_buf);
+                }
             }
         }
 
@@ -4559,23 +5059,23 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         for (int ij_idx = 0; ij_idx < 6; ++ij_idx) {
             const auto& [i_idx, j_idx] = ijkl_pair_idx[ij_idx];
             const auto& [k_idx, l_idx] = ijkl_pair_idx_complement[ij_idx];
-            const int k = ijkl_list[k_idx], l = ijkl_list[l_idx];
-            const int kl = i_j_to_ij_[k][l];
+            const int ok = ijkl_list[k_idx], ol = ijkl_list[l_idx];
+            const int kl = i_j_to_ij_[ok][ol];
 
             // G_ij^{mn}: SI Eq. (S28), XPNO projection Eqs. (83)--(85), deferred to kl-batched pass.
-            const int kl_key = (k > l) ? ij_to_ji_[kl] : kl;
+            const int kl_key = (ok > ol) ? ij_to_ji_[kl] : kl;
             std::vector<XpnoLadderTerm> g_terms;
             for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                const int m = lmoquadruplet_to_lmos_[ijkl][m_ijkl];
+                const int m = lmos_ijkl[m_ijkl];
                 for (int n_ijkl = 0; n_ijkl < nlmo_ijkl; ++n_ijkl) {
-                    const int n = lmoquadruplet_to_lmos_[ijkl][n_ijkl];
+                    const int n = lmos_ijkl[n_ijkl];
                     const int mn = i_j_to_ij_[m][n];
-                    const int mnkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, k, l, naocc));
+                    const int mnkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, ok, ol, naocc));
                     if (mn == -1 || mnkl == -1) continue;
                     const double g_val = (G_ijmn_list[i_idx * FOUR + j_idx])(m_ijkl, n_ijkl);
                     if (std::fabs(g_val) < 1.0e-18) continue;
                     const int mn_key = (m > n) ? ij_to_ji_[mn] : mn;
-                    const uint8_t perm_code = static_cast<uint8_t>((m > n ? 1 : 0) | (k > l ? 2 : 0));
+                    const uint8_t perm_code = static_cast<uint8_t>((m > n ? 1 : 0) | (ok > ol ? 2 : 0));
                     g_terms.push_back({mn_key, mnkl, perm_code, g_val});
                 }
             }
@@ -4586,92 +5086,119 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         }
 
         {
-            std::unordered_map<int, Tensor<double, 2>> S_tno_mats;
-            auto get_tno_sview = [&](int t_dom) -> const Tensor<double, 2>& {
-                auto it = S_tno_mats.find(t_dom);
-                if (it == S_tno_mats.end()) {
-                    auto S = tensor_overlap(
-                        X_qno_[ijkl],
-                        subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], lmotriplet_to_paos_[t_dom]),
-                        X_tno_[t_dom]);
-                    it = S_tno_mats.emplace(t_dom, std::move(S)).first;
-                }
-                return it->second;
-            };
-
             Tensor<double, 4> R_buf("R_pair", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            Tensor<double, 4> R_buf_bacd("R_pair_bacd", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            Tensor<double, 4> W_tmp("W_pair_tmp", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            Tensor<double, 4> W_a("F_ie_Wa", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            Tensor<double, 4> U_b("F_ie_Ub", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+
             for (int ij_idx = 0; ij_idx < 6; ++ij_idx) {
                 const auto& [i_idx, j_idx] = ijkl_pair_idx[ij_idx];
                 const auto& [k_idx, l_idx] = ijkl_pair_idx_complement[ij_idx];
-                const int i = ijkl_list[i_idx], j = ijkl_list[j_idx], k = ijkl_list[k_idx], l = ijkl_list[l_idx];
+                const int oi = ijkl_list[i_idx], oj = ijkl_list[j_idx], ok = ijkl_list[k_idx], ol = ijkl_list[l_idx];
 
-                // H_ef^{ab}: SI Eq. (S29) directly from T_iajbkcld_[ijkl] (beta = 0.0 initializes R_buf).
-                const std::string t_efcd = remap_perm4(quadruples_perm_order(i, j, k, l), "efcd");
-                cg::einsum(cg::EinsumFormatString("abcd <- efab ; " + t_efcd), 0.0, &R_buf, 1.0, H_efab, T_iajbkcld_[ijkl]);
+                // H_ef^{ab}: SI Eq. (S29) via contiguous Einsums cg::einsum.
+                const char* t4_src = quadruples_perm_order(oi, oj, ok, ol);
+                if (t4_src == quadruple_perm_labels_[0]) {
+                    cg::einsum("abcd <- efab ; efcd", 0.0, &R_buf, 1.0, H_efab, T_iajbkcld_[ijkl]);
+                } else {
+                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + t4_src),
+                                0.0, &W_tmp, 1.0, T_iajbkcld_[ijkl]);
+                    cg::einsum("abcd <- efab ; efcd", 0.0, &R_buf, 1.0, H_efab, W_tmp);
+                }
 
                 // A_ej^{ab} contribution to canonical Eq. (50), local SI Eq. (S20).
-                const int ikl_dom = domain_index(i_j_k_to_ijk_, triplet_key(i, k, l, naocc));
-                if (ikl_dom != -1) {
-                    // (j, i, k, l) contribution
-                    auto T_ikl = matmul_3d_permuted(T_iajbkc_[ikl_dom], get_tno_sview(ikl_dom),
-                                                    n_tno_[ikl_dom], nqno_ijkl, i, k, l);
+                // Read T_ikl and T_jkl directly from T_mni_list (already QNO-projected).
+                if (domain_index(i_j_k_to_ijk_, triplet_key(oi, ok, ol, naocc)) != -1) {
+                    auto T_ikl = T_mni_list[l_idx](occupied_domain_positions[i_idx],
+                                                   occupied_domain_positions[k_idx], All, All, All);
                     cg::einsum("abcd <- eab ; ecd", 1.0, &R_buf, 1.0, A_ejab_list[j_idx], T_ikl);
                 }
-                const int jkl_dom = domain_index(i_j_k_to_ijk_, triplet_key(j, k, l, naocc));
-                if (jkl_dom != -1) {
-                    // (i, j, k, l) contribution
-                    auto T_jkl = matmul_3d_permuted(T_iajbkc_[jkl_dom], get_tno_sview(jkl_dom),
-                                                    n_tno_[jkl_dom], nqno_ijkl, j, k, l);
-                    cg::einsum("abcd <- eba ; ecd", 1.0, &R_buf, 1.0, A_ejab_list[i_idx], T_jkl);
+                if (domain_index(i_j_k_to_ijk_, triplet_key(oj, ok, ol, naocc)) != -1) {
+                    auto T_jkl = T_mni_list[l_idx](occupied_domain_positions[j_idx],
+                                                   occupied_domain_positions[k_idx], All, All, All);
+                    cg::einsum("abcd <- eab ; ecd", 1.0, &R_buf, 1.0, A_ejba_list[i_idx], T_jkl);
                 }
 
                 // B_ij^{am} contribution to canonical Eq. (50), local SI Eq. (S21).
-                const auto& T_mkl_view = get_T_mij_view(k_idx, l_idx);
-                cg::einsum("abcd <- ma ; mbcd", 1.0, &R_buf, -1.0, B_ijam_list[i_idx * FOUR + j_idx], T_mkl_view);
-                cg::einsum("abcd <- mb ; macd", 1.0, &R_buf, -1.0, B_ijam_list[j_idx * FOUR + i_idx], T_mkl_view);
+                // Accumulate the bacd-oriented term into shared R_buf_bacd.
+                const auto& T_mkl = get_T_mij(k_idx, l_idx);
+                cg::einsum("abcd <- ma ; mbcd", 1.0, &R_buf, -1.0, B_ijam_list[i_idx * FOUR + j_idx], T_mkl);
+                cg::einsum("abcd <- ma ; mbcd", 0.0, &R_buf_bacd, -1.0, B_ijam_list[j_idx * FOUR + i_idx], T_mkl);
 
-                // F_ie^{ma}: SI Eq. (S27) directly from complementary slices without T_imkl/T_jmkl/buffer_b copies.
-                for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                    const int m = lmoquadruplet_to_lmos_[ijkl][m_ijkl];
-                    const auto T_mikl = T_nijk_complement_unsorted[j_idx](m_ijkl, All, All, All, All);
-                    const auto T_mjkl = T_nijk_complement_unsorted[i_idx](m_ijkl, All, All, All, All);
-                    const auto F_iema_slice = F_iema_list[i_idx](m_ijkl, All, All);
-                    const auto F_jemb_slice = F_iema_list[j_idx](m_ijkl, All, All);
+                // F_ie^{ma}: SI Eq. (S27). Compute each distinct F_ie * T_mijk contraction ONCE into
+                // W_a and U_b via Einsums cg::einsum (2x fewer FLOPs), then combine into R_buf
+                // (-0.5 W_a - 1.0 U_b) and shared R_buf_bacd (-1.0 W_a - 0.5 U_b).
+                {
+                    constexpr std::array<const char*, 4> kFieSpecs = {
+                        "", "xayz <- ea ; xeyz", "xyaz <- ea ; xyez", "xyza <- ea ; xyze"};
+                    auto eval_f_ie_block = [&](int src_idx, int target_pos_idx, Tensor<double, 4>& out_abcd) {
+                        int j_pos = 1, k_pos = 2, l_pos = 3;
+                        for (int p = 0; p < 3; ++p) {
+                            if (comp_pos[src_idx][p] == target_pos_idx) j_pos = p + 1;
+                            else if (comp_pos[src_idx][p] == k_idx) k_pos = p + 1;
+                            else l_pos = p + 1;
+                        }
+                        std::string out_lbl(4, ' ');
+                        out_lbl[0] = 'b';
+                        out_lbl[j_pos] = 'a';
+                        out_lbl[k_pos] = 'c';
+                        out_lbl[l_pos] = 'd';
+                        W_tmp.zero();
+                        const auto spec = cg::EinsumFormatString(kFieSpecs[j_pos]);
+                        for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
+                            if (!T_mijk_present[src_idx][m_ijkl]) continue;
+                            cg::einsum(spec, 1.0, &W_tmp, 1.0,
+                                       F_iema_list[src_idx](m_ijkl, All, All),
+                                       T_mijk_complement[src_idx](m_ijkl, All, All, All, All));
+                        }
+                        cg::permute(cg::PermuteFormatString("abcd <- " + out_lbl), 0.0, &out_abcd, 1.0, W_tmp);
+                    };
+                    eval_f_ie_block(i_idx, j_idx, W_a);
+                    eval_f_ie_block(j_idx, i_idx, U_b);
 
-                    const std::string jmkl_ebcd = remap_perm4(quadruples_perm_order(j, m, k, l), "ebcd");
-                    const std::string imkl_eacd = remap_perm4(quadruples_perm_order(i, m, k, l), "eacd");
-                    cg::einsum(cg::EinsumFormatString("abcd <- ea ; " + jmkl_ebcd), 1.0, &R_buf, -0.5, F_iema_slice, T_mjkl);
-                    cg::einsum(cg::EinsumFormatString("bacd <- ea ; " + jmkl_ebcd), 1.0, &R_buf, -1.0, F_iema_slice, T_mjkl);
-                    cg::einsum(cg::EinsumFormatString("abcd <- eb ; " + imkl_eacd), 1.0, &R_buf, -0.5, F_jemb_slice, T_mikl);
-                    cg::einsum(cg::EinsumFormatString("bacd <- eb ; " + imkl_eacd), 1.0, &R_buf, -1.0, F_jemb_slice, T_mikl);
+                    cg::axpy(-0.5, W_a, &R_buf);
+                    cg::axpy(-1.0, U_b, &R_buf);
+                    cg::axpy(-1.0, W_a, &R_buf_bacd);
+                    cg::axpy(-0.5, U_b, &R_buf_bacd);
                 }
 
                 // I_eij^{mab} contribution to canonical Eq. (50), local SI Eq. (S30).
-                auto Z_mkl = form_Z_mij(T_mkl_view);
-                cg::einsum("abcd <- meab ; mecd", 1.0, &R_buf, 0.5, I_eijmab_list[i_idx * FOUR + j_idx], Z_mkl);
+                cg::einsum("abcd <- meab ; mecd", 1.0, &R_buf, 0.5,
+                           I_eijmab_list[i_idx * FOUR + j_idx], Z_mij_cached[k_idx * FOUR + l_idx]);
 
-                // K_ijk^{amn}: SI Eq. (S32).
-                const int lij_perm_idx = static_cast<int>(ijk_to_ijkl_perm_idx.at(triplet_key(l, i, j, naocc)));
-                const int kij_perm_idx = static_cast<int>(ijk_to_ijkl_perm_idx.at(triplet_key(k, i, j, naocc)));
-                cg::einsum("abcd <- mnabc ; dmn", 1.0, &R_buf, 1.0, T_mni_list[k_idx], K_ijkamn_map.at(lij_perm_idx));
-                cg::einsum("abcd <- mnabd ; cmn", 1.0, &R_buf, 1.0, T_mni_list[l_idx], K_ijkamn_map.at(kij_perm_idx));
+                // K_ijk^{amn}: SI Eq. (S32) via contiguous Einsums cg::einsum.
+                const int lij_perm_idx = static_cast<int>(ijk_to_ijkl_perm_idx.at(triplet_key(ol, oi, oj, naocc)));
+                const int kij_perm_idx = static_cast<int>(ijk_to_ijkl_perm_idx.at(triplet_key(ok, oi, oj, naocc)));
+                cg::einsum("abcd <- mnabc ; mnd", 1.0, &R_buf, 1.0, T_mni_list[k_idx], K_ijkamn_map.at(lij_perm_idx));
+                cg::einsum("abcd <- mnabc ; mnd", 0.0, &W_tmp, 1.0, T_mni_list[l_idx], K_ijkamn_map.at(kij_perm_idx));
+                cg::permute("abcd <- abdc", 1.0, &R_buf, 1.0, W_tmp);
 
-                // L_ijk^{abm}: SI Eq. (S33).
-                const int ijk_perm_idx = static_cast<int>(ijk_to_ijkl_perm_idx.at(triplet_key(i, j, k, naocc)));
-                const int ijl_perm_idx = static_cast<int>(ijk_to_ijkl_perm_idx.at(triplet_key(i, j, l, naocc)));
+                // L_ijk^{abm}: SI Eq. (S33). Both terms use contiguous Einsums cg::einsum via pre-transposed T_mi_T.
+                const int ijk_perm_idx = static_cast<int>(ijk_to_ijkl_perm_idx.at(triplet_key(oi, oj, ok, naocc)));
+                const int ijl_perm_idx = static_cast<int>(ijk_to_ijkl_perm_idx.at(triplet_key(oi, oj, ol, naocc)));
                 cg::einsum("abcd <- mab ; mcd", 1.0, &R_buf, -1.0, L_ijkabm_map.at(ijk_perm_idx), T_mi_list[l_idx]);
-                cg::einsum("abcd <- mab ; mdc", 1.0, &R_buf, -1.0, L_ijkabm_map.at(ijl_perm_idx), T_mi_list[k_idx]);
+                cg::einsum("abcd <- mab ; mcd", 1.0, &R_buf, -1.0, L_ijkabm_map.at(ijl_perm_idx), T_mi_T_list[k_idx]);
 
-                // M_ejk^{abc}: SI Eq. (S34).
-                cg::einsum("abcd <- ea ; ebcd", 1.0, &R_buf, 1.0, T_ij_list[j_idx * FOUR + i_idx], M_ejkabc_list[k_idx * FOUR + l_idx]);
-                cg::einsum("abcd <- eb ; eacd", 1.0, &R_buf, 1.0, T_ij_list[i_idx * FOUR + j_idx], M_ejkabc_list[k_idx * FOUR + l_idx]);
+                // M_ejk^{abc}: SI Eq. (S34) via contiguous Einsums cg::einsum, sharing R_buf_bacd.
+                cg::einsum("abcd <- ea ; ebcd", 1.0, &R_buf, 1.0,
+                           T_ij_list[j_idx * FOUR + i_idx], M_ejkabc_list[k_idx * FOUR + l_idx]);
+                cg::einsum("abcd <- ea ; ebcd", 1.0, &R_buf_bacd, 1.0,
+                           T_ij_list[i_idx * FOUR + j_idx], M_ejkabc_list[k_idx * FOUR + l_idx]);
 
-                cg::permute(cg::PermuteFormatString(pair_flush_specs[ij_idx]), 1.0, &R_ijkl, 1.0, R_buf);
+                // Flush combined bacd contributions (B_ji, F_ie, M_kl) once into R_buf.
+                cg::permute("abcd <- bacd", 1.0, &R_buf, 1.0, R_buf_bacd);
+
+                if (ij_idx == 0) {
+                    cg::axpy(1.0, R_buf, &R_ijkl);
+                } else {
+                    cg::permute(cg::PermuteFormatString(pair_flush_specs[ij_idx]), 1.0, &R_ijkl, 1.0, R_buf);
+                }
             }
 
             // The J contribution was produced pair-by-pair before the K/L/M banks;
             // add it in the historical final position to preserve accumulation order.
-            linear_algebra::axpy(1.0, R_J_ijkl, &R_ijkl);
+            cg::axpy(1.0, R_J_ijkl, &R_ijkl);
         }
 
         if (disk_qno_integrals_) {
@@ -4679,7 +5206,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
             q_vv_ijkl_[ijkl] = Tensor<double, 3>(q_vv_ijkl_[ijkl].name(), 0, 0, 0);
         }
 
-        R_iajbkcld[ijkl] = R_ijkl;
+        cg::axpby(1.0, R_ijkl, 0.0, &R_iajbkcld[ijkl]);
 
     } // end ijkl
     } // end omp parallel
@@ -4849,7 +5376,26 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
     bool e_converged = false, r_converged = false;
     const int n_microiterations = options_.get_int("DLPNO_QUADS_MICROITERATIONS");
     
-    DIISManager diis = DIISManager(options_.get_int("DIIS_MAX_VECS"), "LCCSDTQ DIIS", DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::OnDisk);
+    std::unique_ptr<DIISManager> disk_diis;
+    std::unique_ptr<DlpnoDiisGraph> cg_diis;
+    if (in_core_diis_) {
+        cg_diis = std::make_unique<DlpnoDiisGraph>(options_.get_int("DIIS_MAX_VECS"), "dlpno_lccsdtq_diis");
+        for (int i = 0; i < naocc; ++i) cg_diis->add_pair(T_ia_[i], R_ia[i]);
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto& [i, j] = ij_to_i_j_[ij];
+            if (schur_ && i_j_to_ij_weak_[i][j] != -1) continue;
+            cg_diis->add_pair(T_iajb_[ij], R_iajb[ij]);
+        }
+        for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) cg_diis->add_pair(T_iajbkc_[ijk], R_iajbkc[ijk]);
+        if (extrapolate_t4_) {
+            for (int ijkl = 0; ijkl < n_lmo_quadruplets; ++ijkl) cg_diis->add_pair(T_iajbkcld_[ijkl], R_iajbkcld[ijkl]);
+        }
+        cg_diis->finalize();
+    } else {
+        disk_diis = std::make_unique<DIISManager>(
+            options_.get_int("DIIS_MAX_VECS"), "LCCSDTQ DIIS", DIISManager::RemovalPolicy::LargestError,
+            DIISManager::StoragePolicy::OnDisk);
+    }
 
     while (!(e_converged && r_converged)) {
         // RMS of residual per LMO orbital, for assessing convergence
@@ -4912,21 +5458,24 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
             t1_ints();
             t1_fock();
 
-            // spin adapt and then de-adapt triples amplitudes
+            // spin adapt and then de-adapt triples amplitudes (in-place to keep DIIS buffer addresses stable)
         #pragma omp parallel for schedule(dynamic, 1)
             for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
                 int ijk = sorted_triplets_[ijk_sorted];
 
-                T_iajbkc_[ijk] = triples_spin_desummation(triples_spin_summation(T_iajbkc_[ijk]));
+                auto T_proj = triples_spin_desummation(triples_spin_summation(T_iajbkc_[ijk]));
+                cg::axpby(1.0, T_proj, 0.0, &T_iajbkc_[ijk]);
                 U_iajbkc_[ijk] = triples_spin_summation(T_iajbkc_[ijk]);
             }
 
-            // spin-adapt and then de-adapt quadruples amplitudes
+            // spin-adapt and then de-adapt quadruples amplitudes in-place via fused S4 orbit projector
+            // (T4 is only updated on miter == 0 and DIIS, so miter > 0 leaves T4 invariant)
+            if (miter == 0) {
         #pragma omp parallel for schedule(dynamic, 1)
-            for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
-                int ijkl = sorted_quadruplets_[ijkl_sorted];
-
-                T_iajbkcld_[ijkl] = quadruples_spin_desummation(quadruples_spin_summation(T_iajbkcld_[ijkl]));
+                for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
+                    const int ijkl = sorted_quadruplets_[ijkl_sorted];
+                    quadruples_spin_project_inplace(T_iajbkcld_[ijkl]);
+                }
             }
 
             // compute quadruples amplitude
@@ -4936,9 +5485,8 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
 
             #pragma omp parallel for schedule(dynamic, 1)
                 for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
-                    int ijkl = sorted_quadruplets_[ijkl_sorted];
-
-                    R_iajbkcld[ijkl] = quadruples_spin_desummation(quadruples_spin_summation(R_iajbkcld[ijkl]));
+                    const int ijkl = sorted_quadruplets_[ijkl_sorted];
+                    quadruples_spin_project_inplace(R_iajbkcld[ijkl]);
                 }
 
                 // Update quadruples amplitude via per-thread symbolic DlpnoQuadUpdateGraph (DenominatorFusion).
@@ -4953,7 +5501,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                         const int nqno = n_qno_[ijkl];
 
                         const double nqno_sq = static_cast<double>(nqno) * nqno;
-                        const double residual_rms = std::sqrt(linear_algebra::dot(R_iajbkcld[ijkl], R_iajbkcld[ijkl])) / nqno_sq;
+                        const double residual_rms = std::sqrt(cg::dot(R_iajbkcld[ijkl], R_iajbkcld[ijkl])) / nqno_sq;
                         const double alpha = (fabs(residual_rms) > fabs(R_iajbkcld_rms[ijkl]))
                                                  ? quadruples_damping_ratio_
                                                  : 0.0;
@@ -4981,11 +5529,12 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                 // form_T_mnk();
                 add_t4_to_triples_residual(R_iajbkc);
 
-                // spin adapt and then de-adapt triples residual
+                // spin adapt and then de-adapt triples residual (in-place to keep DIIS buffer addresses stable)
         #pragma omp parallel for schedule(dynamic, 1)
                 for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
                     int ijk = sorted_triplets_[ijk_sorted];
-                    R_iajbkc[ijk] = triples_spin_desummation(triples_spin_summation(R_iajbkc[ijk]));
+                    auto R_proj = triples_spin_desummation(triples_spin_summation(R_iajbkc[ijk]));
+                    cg::axpby(1.0, R_proj, 0.0, &R_iajbkc[ijk]);
                 }
 
                 // Update triples amplitude via per-thread symbolic DlpnoTripletUpdateGraph (DenominatorFusion).
@@ -5074,64 +5623,69 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
 
         // DIIS Extrapolation (strictly in the small CC PNO space; large-space T2 is lifted after DIIS
         // solely for the completed energy).
-        std::vector<std::pair<const double*, size_t>> T_lower_in, R_lower_in;
-        std::vector<std::pair<double*, size_t>> T_lower_out;
-        T_lower_in.reserve(T_ia_.size() + T_iajb_.size());
-        R_lower_in.reserve(R_ia.size() + R_iajb.size());
-        T_lower_out.reserve(T_ia_.size() + T_iajb_.size());
-        for (int i = 0; i < naocc; ++i) {
-            T_lower_in.emplace_back(T_ia_[i].data(), T_ia_[i].size());
-            R_lower_in.emplace_back(R_ia[i].data(), R_ia[i].size());
-            T_lower_out.emplace_back(T_ia_[i].data(), T_ia_[i].size());
+        // Pulay DIIS: in-core ComputeGraph DIIS directly on T1--T4 when memory permits,
+        // chunked OnDisk DIIS fallback otherwise.
+        if (cg_diis) {
+            cg_diis->step();
+            if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
+        } else {
+            std::vector<std::pair<const double*, size_t>> T_lower_in, R_lower_in;
+            std::vector<std::pair<double*, size_t>> T_lower_out;
+            T_lower_in.reserve(T_ia_.size() + T_iajb_.size());
+            R_lower_in.reserve(R_ia.size() + R_iajb.size());
+            T_lower_out.reserve(T_ia_.size() + T_iajb_.size());
+            for (int i = 0; i < naocc; ++i) {
+                T_lower_in.emplace_back(T_ia_[i].data(), T_ia_[i].size());
+                R_lower_in.emplace_back(R_ia[i].data(), R_ia[i].size());
+                T_lower_out.emplace_back(T_ia_[i].data(), T_ia_[i].size());
+            }
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                const auto& [i, j] = ij_to_i_j_[ij];
+                if (schur_ && i_j_to_ij_weak_[i][j] != -1) continue;
+                T_lower_in.emplace_back(T_iajb_[ij].data(), T_iajb_[ij].size());
+                R_lower_in.emplace_back(R_iajb[ij].data(), R_iajb[ij].size());
+                T_lower_out.emplace_back(T_iajb_[ij].data(), T_iajb_[ij].size());
+            }
+
+            auto T_lower_chunks = flatten_diis_blocks(T_lower_in, "LCCSDTQ T12 DIIS");
+            auto R_lower_chunks = flatten_diis_blocks(R_lower_in, "LCCSDTQ R12 DIIS");
+            auto T3_chunks = flatten_tensors_diis_chunked(T_iajbkc_, "LCCSDTQ T3 DIIS");
+            auto R3_chunks = flatten_tensors_diis_chunked(R_iajbkc, "LCCSDTQ R3 DIIS");
+            std::vector<SharedVector> T4_chunks;
+            std::vector<SharedVector> R4_chunks;
+            if (extrapolate_t4_) {
+                T4_chunks = flatten_tensors_diis_chunked(T_iajbkcld_, "LCCSDTQ T4 DIIS");
+                R4_chunks = flatten_tensors_diis_chunked(R_iajbkcld, "LCCSDTQ R4 DIIS");
+            }
+
+            std::vector<SharedVector> T_diis_items;
+            T_diis_items.reserve(T_lower_chunks.size() + T3_chunks.size() + T4_chunks.size());
+            T_diis_items.insert(T_diis_items.end(), T_lower_chunks.begin(), T_lower_chunks.end());
+            T_diis_items.insert(T_diis_items.end(), T3_chunks.begin(), T3_chunks.end());
+            T_diis_items.insert(T_diis_items.end(), T4_chunks.begin(), T4_chunks.end());
+            std::vector<SharedVector> R_diis_items;
+            R_diis_items.reserve(R_lower_chunks.size() + R3_chunks.size() + R4_chunks.size());
+            R_diis_items.insert(R_diis_items.end(), R_lower_chunks.begin(), R_lower_chunks.end());
+            R_diis_items.insert(R_diis_items.end(), R3_chunks.begin(), R3_chunks.end());
+            R_diis_items.insert(R_diis_items.end(), R4_chunks.begin(), R4_chunks.end());
+
+            if (iteration == 1) {
+                disk_diis->set_error_vector_size_from_list(R_diis_items);
+                disk_diis->set_vector_size_from_list(T_diis_items);
+            }
+
+            disk_diis->add_entry_from_lists(R_diis_items, T_diis_items);
+            R_diis_items.clear();
+            R4_chunks.clear();
+            R3_chunks.clear();
+            R_lower_chunks.clear();
+            disk_diis->extrapolate_from_list(T_diis_items);
+
+            copy_diis_blocks(T_lower_chunks, T_lower_out);
+            if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
+            copy_tensors_diis_chunked(T3_chunks, T_iajbkc_);
+            if (extrapolate_t4_) copy_tensors_diis_chunked(T4_chunks, T_iajbkcld_);
         }
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            const auto& [i, j] = ij_to_i_j_[ij];
-            if (schur_ && i_j_to_ij_weak_[i][j] != -1) continue;
-            T_lower_in.emplace_back(T_iajb_[ij].data(), T_iajb_[ij].size());
-            R_lower_in.emplace_back(R_iajb[ij].data(), R_iajb[ij].size());
-            T_lower_out.emplace_back(T_iajb_[ij].data(), T_iajb_[ij].size());
-        }
-
-        auto T_lower_chunks = flatten_diis_blocks(T_lower_in, "LCCSDTQ T12 DIIS");
-        auto R_lower_chunks = flatten_diis_blocks(R_lower_in, "LCCSDTQ R12 DIIS");
-        auto T3_chunks = flatten_tensors_diis_chunked(T_iajbkc_, "LCCSDTQ T3 DIIS");
-        auto R3_chunks = flatten_tensors_diis_chunked(R_iajbkc, "LCCSDTQ R3 DIIS");
-        std::vector<SharedVector> T4_chunks;
-        std::vector<SharedVector> R4_chunks;
-        if (extrapolate_t4_) {
-            T4_chunks = flatten_tensors_diis_chunked(T_iajbkcld_, "LCCSDTQ T4 DIIS");
-            R4_chunks = flatten_tensors_diis_chunked(R_iajbkcld, "LCCSDTQ R4 DIIS");
-        }
-
-        std::vector<SharedVector> T_diis_items;
-        T_diis_items.reserve(T_lower_chunks.size() + T3_chunks.size() + T4_chunks.size());
-        T_diis_items.insert(T_diis_items.end(), T_lower_chunks.begin(), T_lower_chunks.end());
-        T_diis_items.insert(T_diis_items.end(), T3_chunks.begin(), T3_chunks.end());
-        T_diis_items.insert(T_diis_items.end(), T4_chunks.begin(), T4_chunks.end());
-        std::vector<SharedVector> R_diis_items;
-        R_diis_items.reserve(R_lower_chunks.size() + R3_chunks.size() + R4_chunks.size());
-        R_diis_items.insert(R_diis_items.end(), R_lower_chunks.begin(), R_lower_chunks.end());
-        R_diis_items.insert(R_diis_items.end(), R3_chunks.begin(), R3_chunks.end());
-        R_diis_items.insert(R_diis_items.end(), R4_chunks.begin(), R4_chunks.end());
-
-        if (iteration == 1) {
-            diis.set_error_vector_size_from_list(R_diis_items);
-            diis.set_vector_size_from_list(T_diis_items);
-        }
-
-        diis.add_entry_from_lists(R_diis_items, T_diis_items);
-        // PyDIIS has copied this iteration's residual chunks to disk. Release
-        // them before it loads stored residual pairs for the B-matrix products.
-        R_diis_items.clear();
-        R4_chunks.clear();
-        R3_chunks.clear();
-        R_lower_chunks.clear();
-        diis.extrapolate_from_list(T_diis_items);
-
-        copy_diis_blocks(T_lower_chunks, T_lower_out);
-        if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
-        copy_tensors_diis_chunked(T3_chunks, T_iajbkc_);
-        if (extrapolate_t4_) copy_tensors_diis_chunked(T4_chunks, T_iajbkcld_);
 
         // evaluate energy and convergence
         e_prev = e_curr;
@@ -5159,7 +5713,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
             cg::einsum("b <- bp ; p", &tjb_temp, S_pno_ij_nn_[ij_idx][j], T_ia_[j]);
             cg::einsum("ab <- a ; b", 1.0, &tau, 1.0, tia_temp, tjb_temp);
 
-            double e_ij = linear_algebra::dot(tau, L_iajb_[ij]);
+            double e_ij = cg::dot(tau, L_iajb_[ij]);
             
             e_curr += e_ij;
             if (i_j_to_ij_strong_[i][j] == -1) e_weak += e_ij;
@@ -5283,7 +5837,7 @@ void DLPNOCCSDTQ::print_results() {
     double t1_diagnostic = 0.0;
 #pragma omp parallel for reduction(+ : t1_diagnostic)
     for (int i = 0; i < naocc; ++i) {
-        t1_diagnostic += linear_algebra::dot(T_ia_[i], T_ia_[i]);
+        t1_diagnostic += cg::dot(T_ia_[i], T_ia_[i]);
     }
     t1_diagnostic = std::sqrt(t1_diagnostic / (2.0 * naocc));
     outfile->Printf("\n  T1 Diagnostic: %8.8f \n", t1_diagnostic);

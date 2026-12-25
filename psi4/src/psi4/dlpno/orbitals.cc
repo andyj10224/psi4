@@ -231,8 +231,8 @@ void DLPNO::write_orbitals() const {
 
     DLPNOOrbitalWriter writer(basisset_, molecule_, reference_wavefunction_->S());
     einsums::Tensor<double, 2> F_average(F_reference_a_);
-    einsums::linear_algebra::axpy(1.0, F_reference_b_, &F_average);
-    einsums::linear_algebra::scale(0.5, &F_average);
+    einsums::compute_graph::axpy(1.0, F_reference_b_, &F_average);
+    einsums::compute_graph::scale(0.5, &F_average);
     std::vector<double> occupied(C_lmo_.dim(1), 1.0);
     for (int i = 0; i < nbeta_ - nfrzc(); ++i) occupied[i] = 2.0;
     writer.write("LMO", "lmo", C_lmo_, dlpno_orbital_energies(C_lmo_, F_average), occupied);
@@ -306,8 +306,8 @@ void DLPNOCCSD_T::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
 void RO_DLPNOCCSD_T::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
     DLPNO::write_natural_orbitals(writer);
     einsums::Tensor<double, 2> F_average(F_pao_a_);
-    einsums::linear_algebra::axpy(1.0, F_pao_b_, &F_average);
-    einsums::linear_algebra::scale(0.5, &F_average);
+    einsums::compute_graph::axpy(1.0, F_pao_b_, &F_average);
+    einsums::compute_graph::scale(0.5, &F_average);
     for (size_t ijk = 0; ijk < ijk_to_i_j_k_ro_.size(); ++ijk) {
         // Keep oriented RO tuples: permutations need not represent the same
         // retained spin cases. Each file holds the common spatial TNO basis.
@@ -327,8 +327,8 @@ void RO_DLPNOCCSDT_Q::write_natural_orbitals(DLPNOOrbitalWriter& writer) const {
     RO_DLPNOCCSD_T::write_natural_orbitals(writer);
     // All five spin cases share the same SOMO-augmented spatial QNOs.
     einsums::Tensor<double, 2> F_average(F_pao_a_);
-    einsums::linear_algebra::axpy(1.0, F_pao_b_, &F_average);
-    einsums::linear_algebra::scale(0.5, &F_average);
+    einsums::compute_graph::axpy(1.0, F_pao_b_, &F_average);
+    einsums::compute_graph::scale(0.5, &F_average);
     for (size_t ijkl = 0; ijkl < ijkl_to_i_j_k_l_ro_.size(); ++ijkl) {
         const auto& [i, j, k, l] = ijkl_to_i_j_k_l_ro_[ijkl];
         const auto& X = X_qno_ro_.at(ijkl);

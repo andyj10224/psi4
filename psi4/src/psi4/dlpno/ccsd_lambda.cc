@@ -190,7 +190,7 @@ void DLPNOCCSD::form_goo() {
             const auto T_mk_to_mn = tensor_project(S_PNO(mn, mk), T_iajb_[mk], false);
 
             // \rho^{OO}_{nk} += \lambda_{mn}^{e_{mn} f_{mn}} T_mk_to_mn(e_{mn} f_{mn})
-            rho_nk += linear_algebra::dot(lambda_iajb_[mn], T_mk_to_mn);
+            rho_nk += cg::dot(lambda_iajb_[mn], T_mk_to_mn);
         } // end m
         rho_oo_(n, k) = rho_nk;
     } // end nk
@@ -274,7 +274,7 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
                 const auto S_ij_kl = S_PNO(ij, kl, S_ij, pair_ext_domain);
                 const auto U_K_kl = tensor_gemm<false, true>(Tt_iajb_[kl], K_iajb_[kl]);
                 const auto proj = tensor_project(S_ij_kl, U_K_kl, false);
-                linear_algebra::axpy(-1.0, proj, &F_vv_double_tilde_[ij]);
+                cg::axpy(-1.0, proj, &F_vv_double_tilde_[ij]);
             } // end l
         } // end k
     } // end ij
@@ -312,14 +312,14 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
                 auto G = tensor_gemm<false, false>(
                     tensor_gemm<false, false>(S_PNO(ij, ki), gamma[ki]),
                     S_PNO(ki, kj), "gamma_ij_n");
-                linear_algebra::axpy(1.0, J_ikac_non_proj_[ij][m], &G);
+                cg::axpy(1.0, J_ikac_non_proj_[ij][m], &G);
                 gamma_ij_n_[ij][m] = std::move(G);
 
                 auto D = tensor_gemm<false, false>(
                     tensor_gemm<false, false>(S_PNO(ij, ik), delta[ik]),
                     S_PNO(ik, jk), "delta_ij_n");
-                linear_algebra::axpy(2.0, K_iakc_non_proj_[ij][m], &D);
-                linear_algebra::axpy(-1.0, J_ikac_non_proj_[ij][m], &D);
+                cg::axpy(2.0, K_iakc_non_proj_[ij][m], &D);
+                cg::axpy(-1.0, J_ikac_non_proj_[ij][m], &D);
                 delta_ij_n_[ij][m] = std::move(D);
             }
         }
@@ -367,8 +367,8 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
             auto gamma_ij_n = tensor_gemm<false, false>(
                 tensor_gemm<false, false>(S_PNO(nj, in), gamma[in]),
                 S_PNO(in, ij), "gamma_ij_n");
-            linear_algebra::axpy(1.0, J_ikac_non_proj_[nj][i_nj], &gamma_ij_n);
-            linear_algebra::axpy(-0.5, gamma_ho, &gamma_ij_n);
+            cg::axpy(1.0, J_ikac_non_proj_[nj][i_nj], &gamma_ij_n);
+            cg::axpy(-0.5, gamma_ho, &gamma_ij_n);
             gamma_ij_n_[ij][n_ij] = std::move(gamma_ij_n);
         } // end n_ij
 
@@ -402,14 +402,14 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
             // Clone because the following spin adaptation must not mutate the
             // stored non-projected integral block.
             Tensor<double, 2> delta_ij_n(K_iakc_non_proj_[ni][j_ni]);
-            linear_algebra::scale(2.0, &delta_ij_n);
+            cg::scale(2.0, &delta_ij_n);
             /// (n j | f_{ni} b_{ij})
-            linear_algebra::axpy(-1.0, J_ikac_non_proj_[ni][j_ni], &delta_ij_n);
+            cg::axpy(-1.0, J_ikac_non_proj_[ni][j_ni], &delta_ij_n);
             const auto d_proj = tensor_gemm<false, false>(
                 tensor_gemm<false, false>(S_PNO(ni, nj), delta[nj]),
                 S_PNO(nj, ij));
-            linear_algebra::axpy(1.0, d_proj, &delta_ij_n);
-            linear_algebra::axpy(0.5, delta_ho, &delta_ij_n);
+            cg::axpy(1.0, d_proj, &delta_ij_n);
+            cg::axpy(0.5, delta_ho, &delta_ij_n);
             delta_ij_n_[ij][n_ij] = std::move(delta_ij_n);
         }
     } // end ij
@@ -579,7 +579,7 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
         {
             Tensor<double, 3> M_ki("M_ki", npno_ki, npno_ki, npno_ki);
             cg::permute("ace <- cae", 0.0, &M_ki,  2.0, K_ivvv_[ki]);
-            linear_algebra::axpy(-1.0, K_ivvv_[ki], &M_ki);
+            cg::axpy(-1.0, K_ivvv_[ki], &M_ki);
             cg::einsum("ace <- am ; mce", 0.0, &M_kace_bar_[ki], 1.0, S_ii_ki, M_ki);
         }
 
@@ -615,8 +615,8 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
         const int nlmo_mk = lmopair_to_lmos_[mk].size();
 
         M_mkic_bar_[mk] = Tensor<double, 2>(K_mibj_[mk]);
-        linear_algebra::scale(2.0, &M_mkic_bar_[mk]);
-        linear_algebra::axpy(-1.0, J_ijmb_[mk], &M_mkic_bar_[mk]);
+        cg::scale(2.0, &M_mkic_bar_[mk]);
+        cg::axpy(-1.0, J_ijmb_[mk], &M_mkic_bar_[mk]);
 
         for (int i_mk = 0; i_mk < nlmo_mk; ++i_mk) {
             const int i = lmopair_to_lmos_[mk][i_mk];
@@ -725,8 +725,8 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
         F_knia_hat_[kn].resize(nlmo_kn);
 
         Tensor<double, 2> F_knia_temp(J_ijmb_[kn]);
-        linear_algebra::scale(2.0, &F_knia_temp);
-        linear_algebra::axpy(-1.0, K_mibj_[nk], &F_knia_temp);
+        cg::scale(2.0, &F_knia_temp);
+        cg::axpy(-1.0, K_mibj_[nk], &F_knia_temp);
 
         for (int i_kn = 0; i_kn < nlmo_kn; ++i_kn) {
             const int i = lmopair_to_lmos_[kn][i_kn];
@@ -813,7 +813,7 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
         // + \widetilde{T}_m^{e_ij} K_{ij}^{e_ij b_ij}
         K_ijmb_bar_[ij] = Tensor<double, 2>(K_mibj_[ij]);
         const auto TK = tensor_gemm<false, false>(T_n_ij_[ij], K_iajb_[ij]);
-        linear_algebra::axpy(1.0, TK, &K_ijmb_bar_[ij]);
+        cg::axpy(1.0, TK, &K_ijmb_bar_[ij]);
     } // end ij
 
     print_lambda_intermediate("L-bar(ie,ab), K-bar(ij,mb)", "73, 74", "-", time_start);
@@ -861,7 +861,7 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
 
             cg::einsum("ae <- Qa ; Qe", 0.0, &M_imae,  2.0, Qov(All, i_mm, All), Qme);
             cg::einsum("ae <- Q ; Qae", 1.0, &M_imae, -1.0, Qmi(All, i_mm), Qvv);
-            linear_algebra::gemm<false, false>(1.0, S_PNO(ii, mm), M_imae, 0.0, &delta_im);
+            cg::gemm<false, false>(1.0, S_PNO(ii, mm), M_imae, 0.0, &delta_im);
 
             for (const int k : lmopair_to_lmos_[im]) {
                 const int ik = i_j_to_ij_[i][k], km = i_j_to_ij_[k][m];
@@ -888,7 +888,7 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
                 const auto L_U_proj = tensor_gemm<false, false>(
                     tensor_gemm<false, false>(S_PNO(ii, ik), L_U),
                     S_PNO(km, mm));
-                linear_algebra::axpy(1.0, L_U_proj, &delta_im);
+                cg::axpy(1.0, L_U_proj, &delta_im);
             } // end k
         } // end i_mm
     } // end m
@@ -918,7 +918,7 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_alpha_ijkl() {
                 if (kl == -1) continue;
                 const auto S_ij_kl = S_PNO(ij, kl, S_ij, pair_ext_domain);
                 const auto T_kl_to_ij = tensor_project(S_ij_kl, T_iajb_[kl], false);
-                alpha[ij](k_ij, l_ij) = linear_algebra::dot(T_kl_to_ij, lambda_iajb_[ij]);
+                alpha[ij](k_ij, l_ij) = cg::dot(T_kl_to_ij, lambda_iajb_[ij]);
             }
         }
     }
@@ -965,13 +965,13 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_brueckner_gamma(std::vector<Te
 
             Tensor<double, 2> lambda_bar("lambda_bar_ik", n_pno_[ik], n_pno_[ik]);
             cg::permute("ab <- ba", 0.0, &lambda_bar, 1.0, lambda_iajb_[ik]);
-            linear_algebra::axpy(0.5, lambda_iajb_[ik], &lambda_bar);
+            cg::axpy(0.5, lambda_iajb_[ik], &lambda_bar);
 
             const auto V_left = tensor_gemm<false, false>(tensor_gemm<false, false>(S_ij_ik, lambda_iajb_[ik]), S_ik_kj);
-            linear_algebra::axpy(1.0, tensor_gemm<false, false>(tensor_gemm<false, false>(V_left, Tt_iajb_[kj]), S_kj_ij), &V[ij]);
+            cg::axpy(1.0, tensor_gemm<false, false>(tensor_gemm<false, false>(V_left, Tt_iajb_[kj]), S_kj_ij), &V[ij]);
 
             const auto Z_left = tensor_gemm<false, false>(tensor_gemm<false, false>(S_ij_ik, lambda_bar), S_ik_kj);
-            linear_algebra::axpy(1.0, tensor_gemm<false, false>(tensor_gemm<false, false>(Z_left, T_iajb_[ij_to_ji_[kj]]), S_kj_ij), &Z[ij]);
+            cg::axpy(1.0, tensor_gemm<false, false>(tensor_gemm<false, false>(Z_left, T_iajb_[ij_to_ji_[kj]]), S_kj_ij), &Z[ij]);
         } // end k
     } // end ij
 
@@ -988,7 +988,7 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_brueckner_gamma(std::vector<Te
         rho_vv.zero();
 
         Gamma[ij] = Tensor<double, 2>(Tt_iajb_[ij]);
-        linear_algebra::scale(2.0, &Gamma[ij]);
+        cg::scale(2.0, &Gamma[ij]);
         std::vector<int> pair_ext_domain;
         const auto S_ij = half_transform_overlap(ij, pair_ext_domain);
         for (const int m : lmopair_to_lmos_[ij]) {
@@ -999,28 +999,28 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_brueckner_gamma(std::vector<Te
             const auto S_ij_mj = S_PNO(ij, mj, S_ij, pair_ext_domain);
 
             const auto W_left = tensor_gemm<false, false>(tensor_gemm<false, false>(S_ij_im, Tt_iajb_[im]), S_im_mj);
-            linear_algebra::axpy(1.0, tensor_gemm<false, false>(tensor_gemm<false, false>(W_left, V[mj]), S_mj_ij), &W);
+            cg::axpy(1.0, tensor_gemm<false, false>(tensor_gemm<false, false>(W_left, V[mj]), S_mj_ij), &W);
 
             const auto X_left = tensor_gemm<false, false>(tensor_gemm<false, false>(S_ij_im, T_iajb_[ij_to_ji_[im]]), S_im_mj);
-            linear_algebra::axpy(1.0, tensor_gemm<false, false>(tensor_gemm<false, false>(X_left, Z[mj]), S_mj_ij), &X);
+            cg::axpy(1.0, tensor_gemm<false, false>(tensor_gemm<false, false>(X_left, Z[mj]), S_mj_ij), &X);
 
-            linear_algebra::axpy(-rho_oo_(m, j), tensor_project(S_ij_im, Tt_iajb_[im], false), &Gamma[ij]);
-            linear_algebra::axpy(-rho_oo_(m, i), tensor_project(S_ij_mj, Tt_iajb_[mj], false), &Gamma[ij]);
+            cg::axpy(-rho_oo_(m, j), tensor_project(S_ij_im, Tt_iajb_[im], false), &Gamma[ij]);
+            cg::axpy(-rho_oo_(m, i), tensor_project(S_ij_mj, Tt_iajb_[mj], false), &Gamma[ij]);
             for (const int n : lmopair_to_lmos_[ij]) {
                 const int mn = i_j_to_ij_[m][n];
                 if (mn == -1) continue;
                 const auto S = S_PNO(ij, mn, S_ij, pair_ext_domain);
                 const auto lambda_mn = tensor_project(S, lambda_iajb_[mn], false);
                 const auto T_mn = tensor_project(S, T_iajb_[mn], false);
-                linear_algebra::axpy(linear_algebra::dot(lambda_mn, T_iajb_[ij]), T_mn, &Gamma[ij]);
-                linear_algebra::axpy(1.0, tensor_project(S, rho_vv_[mn], false), &rho_vv);
+                cg::axpy(cg::dot(lambda_mn, T_iajb_[ij]), T_mn, &Gamma[ij]);
+                cg::axpy(1.0, tensor_project(S, rho_vv_[mn], false), &rho_vv);
             } // end n
         } // end m
-        linear_algebra::axpy(1.0, W, &Gamma[ij]);
+        cg::axpy(1.0, W, &Gamma[ij]);
         cg::permute("ab <- ba", 1.0, &Gamma[ij], -0.5, W);
         cg::permute("ab <- ba", 1.0, &Gamma[ij], 1.0, X);
-        linear_algebra::gemm<false, false>(-1.0, Tt_iajb_[ij], rho_vv, 1.0, &Gamma[ij]);
-        linear_algebra::gemm<true, false>(-1.0, rho_vv, Tt_iajb_[ij], 1.0, &Gamma[ij]);
+        cg::gemm<false, false>(-1.0, Tt_iajb_[ij], rho_vv, 1.0, &Gamma[ij]);
+        cg::gemm<true, false>(-1.0, rho_vv, Tt_iajb_[ij], 1.0, &Gamma[ij]);
         if (i != j) {
             Gamma[ij_to_ji_[ij]] = Tensor<double, 2>("BCCD_Gamma_ji", n_pno_[ij], n_pno_[ij]);
             cg::permute("ab <- ba", 0.0, &Gamma[ij_to_ji_[ij]], 1.0, Gamma[ij]);
@@ -1039,7 +1039,7 @@ void DLPNOCCSD::add_brueckner_delta_imae() {
     lambda_iajb_.resize(n_lmo_pairs);
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         lambda_iajb_[ij] = Tensor<double, 2>(L_iajb_[ij]);
-        linear_algebra::scale(2.0, &lambda_iajb_[ij]);
+        cg::scale(2.0, &lambda_iajb_[ij]);
     }
     form_goo();
     std::vector<Tensor<double, 2>> V, Z;
@@ -1050,21 +1050,21 @@ void DLPNOCCSD::add_brueckner_delta_imae() {
         const auto& [i, m] = ij_to_i_j_[im];
         const int ii = i_j_to_ij_[i][i], mm = i_j_to_ij_[m][m];
         Tensor<double, 2> M_im(Tt_iajb_[im]);
-        linear_algebra::axpy(-0.5, Gamma[im], &M_im);
+        cg::axpy(-0.5, Gamma[im], &M_im);
         for (const int l : lmopair_to_lmos_[im]) {
             const int il = i_j_to_ij_[i][l], li = i_j_to_ij_[l][i], m_li = lmopair_to_lmos_dense_[li][m];
             Tensor<double, 2> A_lm(K_iakc_non_proj_[li][m_li]); // (d_li, e_im)
-            linear_algebra::scale(2.0, &A_lm);
-            linear_algebra::axpy(-1.0, J_ikac_non_proj_[li][m_li], &A_lm);
-            linear_algebra::axpy(-F_lmo_(l, m), S_PNO(li, im), &A_lm);
-            if (l == m) linear_algebra::axpy(1.0, Fab_[(i <= m) ? il : li], &A_lm);
+            cg::scale(2.0, &A_lm);
+            cg::axpy(-1.0, J_ikac_non_proj_[li][m_li], &A_lm);
+            cg::axpy(-F_lmo_(l, m), S_PNO(li, im), &A_lm);
+            if (l == m) cg::axpy(1.0, Fab_[(i <= m) ? il : li], &A_lm);
             const auto U_A = tensor_gemm<false, false>(
                 tensor_gemm<false, false>(S_PNO(im, il), Tt_iajb_[il]), A_lm);
-            linear_algebra::axpy(-1.0, U_A, &M_im);
+            cg::axpy(-1.0, U_A, &M_im);
         } // end l
         const auto M_proj = tensor_gemm<false, false>(
             tensor_gemm<false, false>(S_PNO(ii, im), M_im), S_PNO(im, mm));
-        linear_algebra::axpy(1.0, M_proj, &delta_imae_tilde_[im]);
+        cg::axpy(1.0, M_proj, &delta_imae_tilde_[im]);
     } // end im
     lambda_iajb_.clear();
 }
@@ -1113,19 +1113,19 @@ void DLPNOCCSD::add_brueckner_schur_L_ia(std::vector<Tensor<double, 1>>& L_ia) {
 
         // V and Z contribute like \Gamma: 2 (mi|ne) = \overline{M} + \overline{J}, and similarly for (me|fa)
         Tensor<double, 2> V_eff(V[nm]);
-        linear_algebra::axpy(1.0, Gamma[nm], &V_eff);
-        linear_algebra::scale(0.5, &V_eff);
+        cg::axpy(1.0, Gamma[nm], &V_eff);
+        cg::scale(0.5, &V_eff);
         Tensor<double, 2> Z_eff(Z[nm]);
-        linear_algebra::axpy(-0.5, Gamma[nm], &Z_eff);
+        cg::axpy(-0.5, Gamma[nm], &Z_eff);
 
         Tensor<double, 2> L_ia_mn("bccd_L_ia_mn", nlmo_mn, npno_mn);
-        linear_algebra::gemm<false, false>(-1.0, M_mkic_bar_[mn], V_eff, 0.0, &L_ia_mn);
-        linear_algebra::gemm<false, false>(1.0, J_kmic_bar_[mn], Z_eff, 1.0, &L_ia_mn);
-        linear_algebra::gemm<false, false>(-1.0, Fkc_bar_[mn_idx], rho_vv_[mn], 1.0, &L_ia_mn);
+        cg::gemm<false, false>(-1.0, M_mkic_bar_[mn], V_eff, 0.0, &L_ia_mn);
+        cg::gemm<false, false>(1.0, J_kmic_bar_[mn], Z_eff, 1.0, &L_ia_mn);
+        cg::gemm<false, false>(-1.0, Fkc_bar_[mn_idx], rho_vv_[mn], 1.0, &L_ia_mn);
         if (m > n) {
-            linear_algebra::gemm<true, false>(1.0, alpha[mn_idx], K_mibj_[nm], 1.0, &L_ia_mn);
+            cg::gemm<true, false>(1.0, alpha[mn_idx], K_mibj_[nm], 1.0, &L_ia_mn);
         } else {
-            linear_algebra::gemm<false, false>(1.0, alpha[mn_idx], K_mibj_[nm], 1.0, &L_ia_mn);
+            cg::gemm<false, false>(1.0, alpha[mn_idx], K_mibj_[nm], 1.0, &L_ia_mn);
         }
 
         {
@@ -1133,7 +1133,7 @@ void DLPNOCCSD::add_brueckner_schur_L_ia(std::vector<Tensor<double, 1>>& L_ia) {
             term_m.zero();
             cg::einsum("a <- ace ; ce", 1.0, &term_m,  1.0, M_kace_bar_[nm], V_eff);
             cg::einsum("a <- aec ; ec", 1.0, &term_m, -1.0, J_kaec_bar_[nm], Z_eff);
-            if (m == n) linear_algebra::axpy(2.0, Fkc_[mn], &term_m);
+            if (m == n) cg::axpy(2.0, Fkc_[mn], &term_m);
             add_adjoint_v(L_ia[m], term_m);
 
             const int m_nn = lmopair_to_lmos_dense_[nn][m];
@@ -1171,7 +1171,7 @@ void DLPNOCCSD::add_brueckner_schur_L_ia(std::vector<Tensor<double, 1>>& L_ia) {
             const int ii = i_j_to_ij_[i][i];
             Tensor<double, 1> term_i("bccd_term_i", n_pno_[ii]);
             cg::einsum("a <- pa ; p", 0.0, &term_i, 1.0, S_PNO(mn, ii), L_ia_mn(i_mn, All));
-            linear_algebra::axpy(-rho_oo_(m, n), F_knia_hat_[mn][i_mn], &term_i);
+            cg::axpy(-rho_oo_(m, n), F_knia_hat_[mn][i_mn], &term_i);
             add_adjoint_v(L_ia[i], term_i);
         }
     }
@@ -1228,7 +1228,7 @@ void DLPNOCCSD::compute_L_ia(std::vector<Tensor<double, 1>>& L_ia,
     for (int i = 0; i < naocc; ++i) {
         const int ii = i_j_to_ij_[i][i];
 
-        linear_algebra::axpby(2.0, Fkc_[ii], 0.0, &L_ia[i]);
+        cg::axpby(2.0, Fkc_[ii], 0.0, &L_ia[i]);
         cg::einsum("a <- ea ; e", 1.0, &L_ia[i], 1.0, F_vv_double_tilde_[ii], lambda_ia_[i]);
     } // end for
 
@@ -1279,30 +1279,30 @@ void DLPNOCCSD::compute_L_ia(std::vector<Tensor<double, 1>>& L_ia,
 
             // l_i^{a_ii} -= \widetilde{\widetilde{K}}_{e_mn i}^{mn}
             //                  \widetilde{\lambda}_{mn}^{e_mn a_mn}S_{a_mn}^{a_ii} (Toth Eq. 67b)
-            linear_algebra::gemm<true, false>(-1.0, K_eimn_dt_[mn], lambda_iajb_[mn], 0.0, &L_ia_mn);
+            cg::gemm<true, false>(-1.0, K_eimn_dt_[mn], lambda_iajb_[mn], 0.0, &L_ia_mn);
 
             Tensor<double, 2> rho_vv_eff(rho_vv_[mn]);
             if (orbital_response) {
                 const int nm = ij_to_ji_[mn], nn = i_j_to_ij_[n][n], mn_idx = (m < n) ? mn : nm;
                 // V and Z contribute like \Gamma: 2 (mi|ne) = \overline{M} + \overline{J}, and similarly for (me|fa)
                 Tensor<double, 2> V_eff(V[nm]);
-                linear_algebra::axpy(1.0, Gamma[nm], &V_eff);
-                linear_algebra::scale(0.5, &V_eff);
+                cg::axpy(1.0, Gamma[nm], &V_eff);
+                cg::scale(0.5, &V_eff);
                 Tensor<double, 2> Z_eff(Z[nm]);
-                linear_algebra::axpy(-0.5, Gamma[nm], &Z_eff);
+                cg::axpy(-0.5, Gamma[nm], &Z_eff);
 
-                linear_algebra::gemm<false, false>(-1.0, M_mkic_bar_[mn], V_eff, 1.0, &L_ia_mn); // (i, e) (e, a)
-                linear_algebra::gemm<false, false>( 1.0, J_kmic_bar_[mn], Z_eff, 1.0, &L_ia_mn);
-                linear_algebra::gemm<false, false>(-1.0, Fkc_bar_[mn_idx], rho_vv_[mn], 1.0, &L_ia_mn); // (i, e) (e, a)
+                cg::gemm<false, false>(-1.0, M_mkic_bar_[mn], V_eff, 1.0, &L_ia_mn); // (i, e) (e, a)
+                cg::gemm<false, false>( 1.0, J_kmic_bar_[mn], Z_eff, 1.0, &L_ia_mn);
+                cg::gemm<false, false>(-1.0, Fkc_bar_[mn_idx], rho_vv_[mn], 1.0, &L_ia_mn); // (i, e) (e, a)
                 if (m > n) {
-                    linear_algebra::gemm<true, false>(1.0, alpha[mn_idx], K_mibj_[nm], 1.0, &L_ia_mn); // (i, l) (l, a)
+                    cg::gemm<true, false>(1.0, alpha[mn_idx], K_mibj_[nm], 1.0, &L_ia_mn); // (i, l) (l, a)
                 } else {
-                    linear_algebra::gemm<false, false>(1.0, alpha[mn_idx], K_mibj_[nm], 1.0, &L_ia_mn);
+                    cg::gemm<false, false>(1.0, alpha[mn_idx], K_mibj_[nm], 1.0, &L_ia_mn);
                 }
 
                 cg::einsum("a <- ace ; ce", 1.0, &L_ia_buffer[thread][m],  1.0, M_kace_bar_[nm], V_eff);
                 cg::einsum("a <- aec ; ec", 1.0, &L_ia_buffer[thread][m], -1.0, J_kaec_bar_[nm], Z_eff);
-                if (m == n) linear_algebra::axpy(2.0, Fkc_[mn], &L_ia_buffer[thread][m]);
+                if (m == n) cg::axpy(2.0, Fkc_[mn], &L_ia_buffer[thread][m]);
                 const int m_nn = lmopair_to_lmos_dense_[nn][m];
                 if (m_nn != -1) {
                     const double w_mn = -rho_oo_(m, n);
@@ -1336,8 +1336,8 @@ void DLPNOCCSD::compute_L_ia(std::vector<Tensor<double, 1>>& L_ia,
             const int ii = i_j_to_ij_[i][i];
             auto& buf_v = L_ia_buffer[thread][i];
             cg::einsum("a <- pa ; p", 1.0, &buf_v, 1.0, S_PNO(mn, ii), L_ia_mn(i_mn, All));
-            linear_algebra::axpy(-rho_oo_(n, m), F_knia_hat_[mn][i_mn], &buf_v); // Needs to be (n, m) not mn
-            if (orbital_response) linear_algebra::axpy(-rho_oo_(m, n), F_knia_hat_[mn][i_mn], &buf_v);
+            cg::axpy(-rho_oo_(n, m), F_knia_hat_[mn][i_mn], &buf_v); // Needs to be (n, m) not mn
+            if (orbital_response) cg::axpy(-rho_oo_(m, n), F_knia_hat_[mn][i_mn], &buf_v);
         }
     } // end mn
     } // end omp parallel
@@ -1383,12 +1383,12 @@ void DLPNOCCSD::compute_L_ia(std::vector<Tensor<double, 1>>& L_ia,
             const auto lambda_U = tensor_gemm<false, false>(
                 tensor_gemm<false, false>(lambda_mn_nk, Tt_iajb_[nk]), S_PNO(nk, mk));
             const auto M_term = tensor_gemm<false, true>(M_mkic_bar_[mk], lambda_U);
-            linear_algebra::axpy(-0.5, M_term, &L_ia_km);
+            cg::axpy(-0.5, M_term, &L_ia_km);
 
             for (size_t i_km = 0; i_km < lmopair_to_lmos_[km].size(); ++i_km) {
                 const int i = lmopair_to_lmos_[km][i_km], i_mm = lmopair_to_lmos_dense_[mm][i];
                 auto dst_row = L_ia_mn(i_mm, All);
-                linear_algebra::axpy(1.0, L_ia_km(i_km, All), &dst_row);
+                cg::axpy(1.0, L_ia_km(i_km, All), &dst_row);
             }
         }
         for (const int i : lmopair_to_lmos_[mm]) {
@@ -1459,7 +1459,7 @@ void DLPNOCCSD::compute_L_ia(std::vector<Tensor<double, 1>>& L_ia,
     // Add L_ia_buffers to L_ia
 #pragma omp parallel for
     for (int i = 0; i < naocc; ++i) {
-        for (const auto& buffer : L_ia_buffer) linear_algebra::axpy(1.0, buffer[i], &L_ia[i]);
+        for (const auto& buffer : L_ia_buffer) cg::axpy(1.0, buffer[i], &L_ia[i]);
     } // end int i
 
     timer_off("DLPNO-CCSD Lambda : Compute L1");
@@ -1580,17 +1580,17 @@ void DLPNOCCSD::compute_L_iajb(std::vector<Tensor<double, 2>>& L_iajb, std::vect
                     // alpha_{ij}^{kl} = \lambda_{ij}^{e_ij f_ij}
                     // (S_{e_kl}^{e_ij} T_{kl}^{e_kl f_kl} S_{f_kl}^{f_ij}) (Toth Eq. 81)
                     const auto T_kl_to_ij = tensor_project(S_ij_kl, T_iajb_[kl], false);
-                    alpha_ij(k_ij, l_ij) = linear_algebra::dot(T_kl_to_ij, lambda_iajb_[ij]);
+                    alpha_ij(k_ij, l_ij) = cg::dot(T_kl_to_ij, lambda_iajb_[ij]);
 
                     // Projected Lambda-doubles/beta contraction (Toth Eq. 87;
                     // beta is the right-hand intermediate of Jiang Eq. 82).
                     const int i_kl = lmopair_to_lmos_dense_[kl][i], j_kl = lmopair_to_lmos_dense_[kl][j];
                     const auto lambda_kl_to_ij = tensor_project(S_ij_kl, lambda_iajb_[kl], false);
-                    linear_algebra::axpy(beta_[kl](i_kl, j_kl), lambda_kl_to_ij, &L_iajb[ij]);
+                    cg::axpy(beta_[kl](i_kl, j_kl), lambda_kl_to_ij, &L_iajb[ij]);
 
                     // rho^VV is defined in Eq. 54 and projected from every overlapping pair (Toth Eq. 90).
                     const auto rho_kl_to_ij = tensor_project(S_ij_kl, rho_vv_[kl], false);
-                    linear_algebra::axpy(1.0, rho_kl_to_ij, &rho_vv_ij);
+                    cg::axpy(1.0, rho_kl_to_ij, &rho_vv_ij);
                 } // end l_ij
             } // end k_ij
 
@@ -1635,8 +1635,8 @@ void DLPNOCCSD::compute_L_iajb(std::vector<Tensor<double, 2>>& L_iajb, std::vect
                 auto row = lam_m_mat(m_ij, All);
                 cg::einsum("a <- ap ; p", 0.0, &row, 1.0, S_PNO(ij, mm), lambda_ia_[m]);
             }
-            linear_algebra::gemm<true, false>(-2.0, lam_m_mat, K_ijmb_bar_[ij], 1.0, &Ln_iajb[ij]);
-            linear_algebra::gemm<true, false>( 1.0, K_ijmb_bar_[ij], lam_m_mat, 1.0, &Ln_iajb[ij]);
+            cg::gemm<true, false>(-2.0, lam_m_mat, K_ijmb_bar_[ij], 1.0, &Ln_iajb[ij]);
+            cg::gemm<true, false>( 1.0, K_ijmb_bar_[ij], lam_m_mat, 1.0, &Ln_iajb[ij]);
 
             // Lambda-singles/Fock contribution to the nonsymmetric residual in
             // Toth Eq. 75; the explicit 2-P_ab action is applied.
@@ -1654,14 +1654,14 @@ void DLPNOCCSD::compute_L_iajb(std::vector<Tensor<double, 2>>& L_iajb, std::vect
             const auto L_ij_gamma = tensor_gemm<false, false>(
                 tensor_gemm<false, false>(S_PNO(ij, jn), lambda_iajb_bar_[jn]),
                 gamma_ij_n_[ij][n_ij]);
-            linear_algebra::axpy(-1.0, L_ij_gamma, &Ln_iajb[ij]);
+            cg::axpy(-1.0, L_ij_gamma, &Ln_iajb[ij]);
 
             // Lambda-doubles/delta contribution (Toth Eqs. 89a and 89b);
             // the following additions explicitly apply its 2-P_ab spin adaptation.
             const auto L_ij_delta = tensor_gemm<false, false>(
                 tensor_gemm<false, false>(S_PNO(ij, in), lambda_iajb_[in]),
                 delta_ij_n_[ij][n_ij]);
-            linear_algebra::axpy(1.0, L_ij_delta, &Ln_iajb[ij]);
+            cg::axpy(1.0, L_ij_delta, &Ln_iajb[ij]);
             cg::permute("ba <- ab", 1.0, &Ln_iajb[ij], -0.5, L_ij_delta);
         } // end n_ij
 
@@ -1672,10 +1672,10 @@ void DLPNOCCSD::compute_L_iajb(std::vector<Tensor<double, 2>>& L_iajb, std::vect
             const int in = i_j_to_ij_[i][n];
             const auto S_ij_in = S_PNO(ij, in);
             const auto lambda_in_to_ij = tensor_project(S_ij_in, lambda_iajb_[in], false);
-            linear_algebra::axpy(-F_im_double_tilde_(j, n), lambda_in_to_ij, &Ln_iajb[ij]);
+            cg::axpy(-F_im_double_tilde_(j, n), lambda_in_to_ij, &Ln_iajb[ij]);
 
             const auto L_in_to_ij = tensor_project(S_ij_in, L_iajb_[in], false);
-            linear_algebra::axpy(-rho_oo_(j, n), L_in_to_ij, &Ln_iajb[ij]);
+            cg::axpy(-rho_oo_(j, n), L_in_to_ij, &Ln_iajb[ij]);
         } // end n_ij
     } // end ij
     } // end omp parallel
@@ -1683,7 +1683,7 @@ void DLPNOCCSD::compute_L_iajb(std::vector<Tensor<double, 2>>& L_iajb, std::vect
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const int ji = ij_to_ji_[ij];
-        linear_algebra::axpy(1.0, Ln_iajb[ij], &L_iajb[ij]);
+        cg::axpy(1.0, Ln_iajb[ij], &L_iajb[ij]);
         cg::permute("ba <- ab", 1.0, &L_iajb[ij], 1.0, Ln_iajb[ji]);
     }
 
@@ -1759,10 +1759,10 @@ static void add_adjoint_t(Tensor<double, 2>& target, const Tensor<double, 2>& te
 #ifdef _OPENMP
     omp_lock_t* lock = adjoint_locks().for_ptr(target.data());
     omp_set_lock(lock);
-    linear_algebra::axpy(scale, term, &target);
+    cg::axpy(scale, term, &target);
     omp_unset_lock(lock);
 #else
-    linear_algebra::axpy(scale, term, &target);
+    cg::axpy(scale, term, &target);
 #endif
 }
 
@@ -1771,10 +1771,10 @@ static void add_adjoint_v(Tensor<double, 1>& target, const Tensor<double, 1>& te
 #ifdef _OPENMP
     omp_lock_t* lock = adjoint_locks().for_ptr(target.data());
     omp_set_lock(lock);
-    linear_algebra::axpy(scale, term, &target);
+    cg::axpy(scale, term, &target);
     omp_unset_lock(lock);
 #else
-    linear_algebra::axpy(scale, term, &target);
+    cg::axpy(scale, term, &target);
 #endif
 }
 
@@ -1816,7 +1816,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
     for (int ij = 0; ij < npair; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
         const int v = n_pno_[ij];
-        L_iajb[ij] = L_iajb_[ij];  // Eq. 102, U^T L_large U
+        cg::axpby(1.0, L_iajb_[ij], 0.0, &L_iajb[ij]);  // Eq. 102, U^T L_large U
         dU[ij] = Tensor<double, 2>("dU", v, v);
         dU[ij].zero();
         dGamma[ij] = Tensor<double, 2>("dGamma", v, v);
@@ -1844,7 +1844,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
         // B and E (Eqs. 77, 80, 82, 85). Keep both ordered orientations
         // of the symmetric terms with weight 1/2, including diagonal pairs.
         Tensor<double, 2> dF = tensor_gemm<false, true>(lam, T, "dF");
-        if (singles) linear_algebra::axpy(1.0, dF, &dFab[ij]);
+        if (singles) cg::axpy(1.0, dF, &dFab[ij]);
         add_adjoint_t(L_iajb[ij], tensor_gemm<true, false>(F, lam));
         Tensor<double, 2> dBeta("dBeta", o, o);
         dBeta.zero();
@@ -1856,7 +1856,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
                 if (kl < 0) continue;
                 const auto S = S_PNO(ij, kl, S_ij, paos);
                 const auto lambda_kl = tensor_project(S, lam, true);
-                dBeta(k, l) = linear_algebra::dot(lambda_kl, T_iajb_[kl]);
+                dBeta(k, l) = cg::dot(lambda_kl, T_iajb_[kl]);
                 add_adjoint_t(L_iajb[kl], lambda_kl, 0.5 * beta_[ij](k, l));
                 const auto dUK = tensor_project(S, dF, true);
                 add_adjoint_t(dU[kl], tensor_gemm<false, false>(dUK, K_iajb_[kl]), -1.0);
@@ -1884,11 +1884,11 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
 
             if (singles) {
                 Tensor<double, 2> dQa("dQa", naux, v);
-                linear_algebra::gemm<false, true>(1.0, i_Qa_t1_[ji], lam, 0.0, &dQa);
+                cg::gemm<false, true>(1.0, i_Qa_t1_[ji], lam, 0.0, &dQa);
                 Tensor<double, 2> dQk("dQk", naux, o);
-                linear_algebra::gemm<false, true>(1.0, i_Qk_t1_[ji], dBeta, 0.0, &dQk);
-                linear_algebra::gemm<false, true>(-1.0, dQa, T_n_ij_[ij], 1.0, &dQk);
-                linear_algebra::gemm<true, false>(-1.0, i_Qk_t1_[ij], dQa, 1.0, &dTn[ij]);
+                cg::gemm<false, true>(1.0, i_Qk_t1_[ji], dBeta, 0.0, &dQk);
+                cg::gemm<false, true>(-1.0, dQa, T_n_ij_[ij], 1.0, &dQk);
+                cg::gemm<true, false>(-1.0, i_Qk_t1_[ij], dQa, 1.0, &dTn[ij]);
 
                 Tensor<double, 3> lam_Q("lam_Q", naux, v, v);
                 Tensor<double, 3> lamT_Q("lamT_Q", naux, v, v);
@@ -1910,7 +1910,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
         // cancels the ordered-pair factor for these nonsymmetric terms.
         Tensor<double, 2> dC("dC", v, v);
         cg::permute("ba <- ab", 0.0, &dC, 1.0, lam);
-        linear_algebra::axpy(0.5, lam, &dC);
+        cg::axpy(0.5, lam, &dC);
         for (int k_ij = 0; k_ij < o; ++k_ij) {
             const int k = lmopair_to_lmos_[ij][k_ij];
             const int ki = i_j_to_ij_[k][i], ik = ij_to_ji_[ki];
@@ -1941,7 +1941,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
             const auto S = S_PNO(ij, ik);
             const auto dT_ik = tensor_project(S, lam, true);
             add_adjoint_t(L_iajb[ik], dT_ik, -F_im_double_tilde_(k, j));
-            const double value = linear_algebra::dot(dT_ik, T_iajb_[ik]);
+            const double value = cg::dot(dT_ik, T_iajb_[ik]);
 #pragma omp atomic update
             dFkj(k, j) -= value;
         }
@@ -1966,7 +1966,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
             cg::einsum("c <- ac ; a", 0.0, &dF_ic, 1.0, Tt_iajb_[ji], lambda_j);
             Tensor<double, 1> t_i_jj("t_i_jj", n_pno_[jj]);
             cg::einsum("a <- ap ; p", 0.0, &t_i_jj, 1.0, S_PNO(jj, ii), T_ia_[i]);
-            dFkj(i, j) -= linear_algebra::dot(lambda_ia_[j], t_i_jj);
+            dFkj(i, j) -= cg::dot(lambda_ia_[j], t_i_jj);
 
             // Eq. 88, (ic|da) Lambda_j^a. Eq. 90, U_ji F_ic.
             Tensor<double, 2> dU_ij("dU_ij", v, v);
@@ -1987,23 +1987,23 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
             }
             Tensor<double, 2> K_injc(K_mibj_[ij]);
             const auto T_K = tensor_gemm<false, false>(T_n_ij_[ij], K_iajb_[ij]);
-            linear_algebra::axpy(1.0, T_K, &K_injc);
+            cg::axpy(1.0, T_K, &K_injc);
             add_adjoint_t(dU[ij], tensor_gemm<true, false>(lambda_n, K_injc), -1.0);
             const auto lam_U_K = tensor_gemm<false, true>(
                 tensor_gemm<false, false>(lambda_n, Tt_iajb_[ij]), K_iajb_[ij]);
-            linear_algebra::axpy(-1.0, lam_U_K, &dTn[ij]);
+            cg::axpy(-1.0, lam_U_K, &dTn[ij]);
 
             // Eqs. 83a,b and 84a,b share (ib|ac) in the ij frame.
             const auto J_dG = tensor_gemm<false, true>(J_ijmb_[ij], dGamma[ij]);
-            linear_algebra::axpy(-1.0, J_dG, &dTn[ij]);
+            cg::axpy(-1.0, J_dG, &dTn[ij]);
             Tensor<double, 2> M(K_mibj_[ji]);
-            linear_algebra::scale(2.0, &M);
-            linear_algebra::axpy(-1.0, J_ijmb_[ji], &M);
+            cg::scale(2.0, &M);
+            cg::axpy(-1.0, J_ijmb_[ji], &M);
             const auto M_dD = tensor_gemm<false, true>(M, dDelta[ji]);
-            linear_algebra::axpy(-1.0, M_dD, &dTn[ij]);
+            cg::axpy(-1.0, M_dD, &dTn[ij]);
 
             Tensor<double, 2> dK(dGamma[ij]);
-            linear_algebra::axpy(-1.0, dDelta[ji], &dK);
+            cg::axpy(-1.0, dDelta[ji], &dK);
             const int j_ij = lmopair_to_lmos_dense_[ij][j];
             auto dst_row = dTn[ij](j_ij, All);
             cg::einsum("a <- abc ; bc", 1.0, &dst_row, 1.0, K_ivvv_[ij], dK);
@@ -2036,7 +2036,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
             cg::einsum("a <- ap ; p", 0.0, &t_j, 1.0, S_PNO(il, jj), T_ia_[j]);
             auto G = tensor_gemm<false, true>(tensor_gemm<false, false>(dGamma[ij], S_il), K_iajb_[il]);
             const auto D = tensor_gemm<false, true>(tensor_gemm<false, false>(dDelta[ji], S_il), L_iajb_[li]);
-            linear_algebra::axpy(1.0, D, &G);
+            cg::axpy(1.0, D, &G);
             {
                 auto dst_row = dTn[ij](m, All);
                 cg::einsum("a <- ab ; b", 1.0, &dst_row, -1.0, G, t_j);
@@ -2065,18 +2065,18 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
         const int ji = ij_to_ji_[ij];
         const int o = lmopair_to_lmos_[ij].size(), v = n_pno_[ij];
         // U = 2T - T^T. The final ij + ji^T sum gives the raw Lambda2 residual.
-        linear_algebra::axpy(2.0, dU[ij], &L_iajb[ij]);
+        cg::axpy(2.0, dU[ij], &L_iajb[ij]);
         cg::permute("ba <- ab", 1.0, &L_iajb[ij], -1.0, dU[ij]);
         if (!singles) continue;
 
         // Fock dressing (Eqs. 94--101).
         auto& dt = dTn[ij];
-        linear_algebra::axpy(2.0 * dFkj(i, j), J_ijmb_[ij], &dt);
-        linear_algebra::axpy(-dFkj(i, j), K_mibj_[ji], &dt);
+        cg::axpy(2.0 * dFkj(i, j), J_ijmb_[ij], &dt);
+        cg::axpy(-dFkj(i, j), K_mibj_[ji], &dt);
         Tensor<double, 2> dFkc = tensor_gemm<false, false>(T_n_ij_[ij], dFab[ij], "dFkc");
-        linear_algebra::scale(-1.0, &dFkc);
+        cg::scale(-1.0, &dFkc);
         const auto Fbar_dFab = tensor_gemm<false, true>(Fkc_bar_[i <= j ? ij : ji], dFab[ij]);
-        linear_algebra::axpy(-1.0, Fbar_dFab, &dt);
+        cg::axpy(-1.0, Fbar_dFab, &dt);
         if (i == j) {
             cg::einsum("ab <- a ; b", 1.0, &dFab[ij], 1.0, lambda_ia_[i], T_ia_[i]);
             // Fab_ already contains -Tn^T Fbar_kc. Restore that part of Fbar_ab.
@@ -2110,7 +2110,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
                 cg::einsum("Q <- a ; Qa", 1.0, &coulomb, 1.0, lambda_ia_[i], i_Qa_ij_[ij]);
                 Tensor<double, 2> dQ("dQ_diag", naux, v);
                 cg::einsum("Qa <- Qba ; b", 0.0, &dQ, 1.0, Qab, lambda_ia_[i]);
-                linear_algebra::gemm<true, false>(-1.0, i_Qk_ij_[ij], dQ, 1.0, &dt);
+                cg::gemm<true, false>(-1.0, i_Qk_ij_[ij], dQ, 1.0, &dt);
             }
             cg::einsum("ma <- Q ; Qma", 1.0, &dt, 2.0, coulomb, Qma);
             Tensor<double, 3> tmp_fkc("Qma_dFkc", naux, o, o);
@@ -2146,7 +2146,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
             std::vector<Tensor<double, 2>> L2(npair);
             for (int ij = 0; ij < npair; ++ij) {
                 L2[ij] = lambda_iajb_[ij];
-                linear_algebra::scale(0.5, &L2[ij]);
+                cg::scale(0.5, &L2[ij]);
             }
             cc.Z_ia_ = std::move(L_ia);
             cc.Z_iajb_ = std::move(L_iajb);
@@ -2160,16 +2160,16 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
                 L3_iajb_cache->resize(npair);
                 for (int i = 0; i < naocc; ++i) {
                     (*L3_ia_cache)[i] = L_ia[i];
-                    linear_algebra::axpy(-1.0, L_ia_before[i], &(*L3_ia_cache)[i]);
+                    cg::axpy(-1.0, L_ia_before[i], &(*L3_ia_cache)[i]);
                 }
                 for (int ij = 0; ij < npair; ++ij) {
                     (*L3_iajb_cache)[ij] = L_iajb[ij];
-                    linear_algebra::axpy(-1.0, L_iajb_before[ij], &(*L3_iajb_cache)[ij]);
+                    cg::axpy(-1.0, L_iajb_before[ij], &(*L3_iajb_cache)[ij]);
                 }
             }
         } else if (L3_ia_cache && L3_iajb_cache) {
-            for (int i = 0; i < naocc; ++i) linear_algebra::axpy(1.0, (*L3_ia_cache)[i], &L_ia[i]);
-            for (int ij = 0; ij < npair; ++ij) linear_algebra::axpy(1.0, (*L3_iajb_cache)[ij], &L_iajb[ij]);
+            for (int i = 0; i < naocc; ++i) cg::axpy(1.0, (*L3_ia_cache)[i], &L_ia[i]);
+            for (int ij = 0; ij < npair; ++ij) cg::axpy(1.0, (*L3_iajb_cache)[ij], &L_iajb[ij]);
         }
     }
 #pragma omp parallel for schedule(dynamic, 1)
@@ -2208,10 +2208,10 @@ void DLPNOCCSD::solve_mp2_adjoint(const std::vector<Tensor<double, 2>>& dL_dT) {
         // Subtract the retained energy derivative on every pair. On weak
         // pairs restore the full derivative of the CC Lagrangian w.r.t. T_s.
         Tensor<double, 2> retained(L_iajb_[ij]);
-        linear_algebra::scale(-2.0, &retained);
-        if (i_j_to_ij_weak_[i][j] >= 0) linear_algebra::axpy(1.0, dL_dT[ij], &retained);
+        cg::scale(-2.0, &retained);
+        if (i_j_to_ij_weak_[i][j] >= 0) cg::axpy(1.0, dL_dT[ij], &retained);
         const auto proj = tensor_project(U, retained, false);
-        linear_algebra::axpy(1.0, proj, &src);
+        cg::axpy(1.0, proj, &src);
         source[ij] = std::move(src);
         lambda_iajb_large_[ij] = Tensor<double, 2>("lambda_iajb_large", K.dim(0), K.dim(1));
         lambda_iajb_large_[ij].zero();
@@ -2228,8 +2228,8 @@ void DLPNOCCSD::solve_mp2_adjoint(const std::vector<Tensor<double, 2>>& dL_dT) {
         if (R_sc_mp2_[ij].size() == 0) continue;
         const auto& [i, j] = ij_to_i_j_[ij];
         const double weight = i == j ? 0.5 : 1.0;
-        sc += weight * linear_algebra::dot(lambda_iajb_large_[ij], R_sc_mp2_[ij]);
-        dipole += weight * linear_algebra::dot(lambda_iajb_large_[ij], dR_sc_mp2_[ij]);
+        sc += weight * cg::dot(lambda_iajb_large_[ij], R_sc_mp2_[ij]);
+        dipole += weight * cg::dot(lambda_iajb_large_[ij], dR_sc_mp2_[ij]);
     }
     // Scale the right-hand driving terms, holding the energy integrals fixed.
     // Both direct terms are already present in the energy. Do not add them again.
@@ -2247,7 +2247,7 @@ void DLPNOCCSD::solve_mp2_adjoint(const std::vector<Tensor<double, 2>>& dL_dT) {
         const auto& [i, j] = ij_to_i_j_[ij];
         if (i_j_to_ij_strong_[i][j] >= 0) {
             const auto proj = tensor_project(U_ij_[ij], lambda_iajb_[ij], false);
-            linear_algebra::axpy(1.0, proj, &lambda_iajb_large_[ij]);
+            cg::axpy(1.0, proj, &lambda_iajb_large_[ij]);
         } else {
             lambda_iajb_[ij] = tensor_project(U_ij_[ij], lambda_iajb_large_[ij], true, "lambda_weak");
         }
@@ -2432,8 +2432,23 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     bool lambda_disk_diis = false;
     if (cc) lambda_disk_diis = cc->lambda_disk_diis_;
 
-    DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "LCCSD DIIS", DIISManager::RemovalPolicy::LargestError,
-                     lambda_disk_diis ? DIISManager::StoragePolicy::OnDisk : DIISManager::StoragePolicy::InCore);
+    std::unique_ptr<DIISManager> disk_diis;
+    std::unique_ptr<DlpnoDiisGraph> cg_diis;
+    if (lambda_disk_diis) {
+        disk_diis = std::make_unique<DIISManager>(
+            options_.get_int("DIIS_MAX_VECS"), "LCCSD DIIS", DIISManager::RemovalPolicy::LargestError,
+            DIISManager::StoragePolicy::OnDisk);
+    } else {
+        cg_diis = std::make_unique<DlpnoDiisGraph>(options_.get_int("DIIS_MAX_VECS"), "dlpno_lambda_diis");
+        if (include_singles) {
+            for (int i = 0; i < naocc; ++i) cg_diis->add_pair(lambda_ia_[i], L_ia[i]);
+        }
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) cg_diis->add_pair(*lambda2[ij], L_iajb[ij]);
+        for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
+            if (lambda3_amps[idx] && lambda3_res[idx]) cg_diis->add_pair(*lambda3_amps[idx], *lambda3_res[idx]);
+        }
+        cg_diis->finalize();
+    }
 
     std::vector<Tensor<double, 1>> L3_ia_cache;
     std::vector<Tensor<double, 2>> L3_iajb_cache;
@@ -2476,7 +2491,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                             if (i_j_to_ij_weak_[m][n] == -1) continue;
                             const int mn = i_j_to_ij_[m][n];
                             const auto proj = tensor_project(S_PNO(ij, mn), *lambda2[mn], false);
-                            linear_algebra::axpy(-F_lmo_(p, k), proj, &L_iajb[ij]);
+                            cg::axpy(-F_lmo_(p, k), proj, &L_iajb[ij]);
                         }
                     }
                 }
@@ -2489,7 +2504,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                     const double rms3 = cc->update_lambda3(0.0);
                     e_curr = singles_fock_energy(lambda_ia_);
                     for (int i = 0; i < naocc; ++i) {
-                        if (L_ia[i].size() > 0) linear_algebra::axpy(1.0, dE_ia[i], &L_ia[i]);
+                        if (L_ia[i].size() > 0) cg::axpy(1.0, dE_ia[i], &L_ia[i]);
                         const double rms = tensor_rms(L_ia[i]);
                         if (!std::isfinite(rms)) throw PSIEXCEPTION("Nonfinite Lambda1 residual.");
                         rms1 = std::max(rms1, rms);
@@ -2500,7 +2515,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                         const double rms = tensor_rms(L_iajb[ij]);
                         if (!std::isfinite(rms)) throw PSIEXCEPTION("Nonfinite Lambda2 residual.");
                         rms2 = std::max(rms2, rms);
-                        e_curr += 0.5 * linear_algebra::dot(K_iajb_[ij], *lambda2[ij]);
+                        e_curr += 0.5 * cg::dot(K_iajb_[ij], *lambda2[ij]);
                     }
                     if (!std::isfinite(e_curr + rms3)) throw PSIEXCEPTION("Nonfinite CCSDT Lambda iteration.");
                     const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - time_start;
@@ -2524,7 +2539,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                     cc->update_lambda3(1.0 - damping);
                 } else {
                     for (int i = 0; i < naocc; ++i) {
-                        if (L_ia[i].size() > 0) linear_algebra::axpy(1.0, dE_ia[i], &L_ia[i]);
+                        if (L_ia[i].size() > 0) cg::axpy(1.0, dE_ia[i], &L_ia[i]);
                     }
                     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
                         const auto [i, j] = ij_to_i_j_[ij];
@@ -2569,7 +2584,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 #pragma omp parallel for schedule(dynamic, 1)
                 for (int i = 0; i < naocc; ++i) {
                     if (transpose && !triples && L_ia[i].size() > 0) {
-                        linear_algebra::axpy(1.0, dE_ia[i], &L_ia[i]);
+                        cg::axpy(1.0, dE_ia[i], &L_ia[i]);
                     }
                     L_ia_rms[i] = tensor_rms(L_ia[i]);
                 }
@@ -2590,32 +2605,36 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         }
         if (triples_converged) break;
 
-        // Pulay DIIS: pack active amplitude and residual blocks.
-        std::vector<std::pair<double*, size_t>> amp_blocks;
-        std::vector<std::pair<const double*, size_t>> res_blocks;
-        const size_t est = (include_singles ? naocc : 0) + n_lmo_pairs + lambda3_amps.size();
-        amp_blocks.reserve(est);
-        res_blocks.reserve(est);
-        if (include_singles) {
-            for (int i = 0; i < naocc; ++i) {
-                const size_t n = lambda_ia_[i].size();
-                amp_blocks.emplace_back(n > 0 ? lambda_ia_[i].data() : nullptr, n);
-                res_blocks.emplace_back(n > 0 ? L_ia[i].data() : nullptr, n);
+        // Pulay DIIS: in-core ComputeGraph DIIS when memory permits, chunked OnDisk DIIS fallback otherwise.
+        if (cg_diis) {
+            cg_diis->step();
+        } else {
+            std::vector<std::pair<double*, size_t>> amp_blocks;
+            std::vector<std::pair<const double*, size_t>> res_blocks;
+            const size_t est = (include_singles ? naocc : 0) + n_lmo_pairs + lambda3_amps.size();
+            amp_blocks.reserve(est);
+            res_blocks.reserve(est);
+            if (include_singles) {
+                for (int i = 0; i < naocc; ++i) {
+                    const size_t n = lambda_ia_[i].size();
+                    amp_blocks.emplace_back(n > 0 ? lambda_ia_[i].data() : nullptr, n);
+                    res_blocks.emplace_back(n > 0 ? L_ia[i].data() : nullptr, n);
+                }
             }
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                const size_t n = lambda2[ij]->size();
+                amp_blocks.emplace_back(n > 0 ? lambda2[ij]->data() : nullptr, n);
+                res_blocks.emplace_back(n > 0 ? L_iajb[ij].data() : nullptr, n);
+            }
+            for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
+                auto* t = lambda3_amps[idx];
+                const auto* r = lambda3_res[idx];
+                const size_t n = t ? t->size() : 0;
+                amp_blocks.emplace_back(n > 0 ? t->data() : nullptr, n);
+                res_blocks.emplace_back(n > 0 ? r->data() : nullptr, n);
+            }
+            lambda_diis(*disk_diis, iteration, amp_blocks, res_blocks);
         }
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            const size_t n = lambda2[ij]->size();
-            amp_blocks.emplace_back(n > 0 ? lambda2[ij]->data() : nullptr, n);
-            res_blocks.emplace_back(n > 0 ? L_iajb[ij].data() : nullptr, n);
-        }
-        for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
-            auto* t = lambda3_amps[idx];
-            const auto* r = lambda3_res[idx];
-            const size_t n = t ? t->size() : 0;
-            amp_blocks.emplace_back(n > 0 ? t->data() : nullptr, n);
-            res_blocks.emplace_back(n > 0 ? r->data() : nullptr, n);
-        }
-        lambda_diis(diis, iteration, amp_blocks, res_blocks);
         if (triples) {
             ++iteration;
             e_prev = e_curr;
@@ -2633,7 +2652,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                 cg::permute("ab <- ba", 1.0, &lambda_iajb_bar_[ij], 1.0, lambda_iajb_[ij]);
             }
 
-            e_curr += 0.5 * linear_algebra::dot(K_iajb_[ij], *lambda2[ij]);
+            e_curr += 0.5 * cg::dot(K_iajb_[ij], *lambda2[ij]);
         }
 
         const double l_curr1 = *max_element(L_ia_rms.begin(), L_ia_rms.end());
@@ -2667,8 +2686,8 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
             const int ij = i_j_to_ij_[i][j];
             if (R_sc_mp2_[ij].size() == 0) continue;
             const auto Z = tensor_project(U_ij_[ij], *lambda2[ij], false);
-            sc_response += linear_algebra::dot(Z, R_sc_mp2_[ij]);
-            dipole_response += linear_algebra::dot(Z, dR_sc_mp2_[ij]);
+            sc_response += cg::dot(Z, R_sc_mp2_[ij]);
+            dipole_response += cg::dot(Z, dR_sc_mp2_[ij]);
         }
         set_scalar_variable("DLPNO WEAK LAMBDA SC-LMP2 RESPONSE", sc_response);
         set_scalar_variable("DLPNO WEAK LAMBDA DIPOLE RESPONSE", dipole_response);
@@ -2676,7 +2695,8 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         outfile->Printf("    Weak Lambda response through dipole pairs  = %16.9e\n", dipole_response);
         // Re-evaluate the weak CC source at the final extrapolate, without
         // A_ww^T Lambda_w. Release the CC intermediates before MP2 DIIS.
-        diis.reset_subspace();
+        if (cg_diis) cg_diis->reset();
+        if (disk_diis) disk_diis->reset_subspace();
         schur_cc_adjoint(L_ia, L_iajb);
         clear_lambda_intermediates();
         solve_mp2_adjoint(L_iajb);
@@ -2770,7 +2790,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
             dDelta[is][it].resize(npair);
             for (int ij = 0; ij < npair; ++ij) {
                 if (delta[is][it][ij].size() > 0) {
-                    linear_algebra::axpy(1.0, delta_bar[is][it][ij], &delta[is][it][ij]);
+                    cg::axpy(1.0, delta_bar[is][it][ij], &delta[is][it][ij]);
                 }
                 dGamma[is][it][ij] = Tensor<double, 2>("RO dGamma", n_pno_[ij], n_pno_[ij]);
                 dGamma[is][it][ij].zero();
@@ -2857,9 +2877,38 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
     const int n_microiterations = triples ? std::max(1, options_.get_int("DLPNO_TRIPLES_MICROITERATIONS")) : 1;
     bool lambda_disk_diis = false;
     if (cc) lambda_disk_diis = cc->lambda_disk_diis_ro_;
-    DIISManager diis(options_.get_int("DIIS_MAX_VECS"), "RO Lambda DIIS",
-                     DIISManager::RemovalPolicy::LargestError,
-                     lambda_disk_diis ? DIISManager::StoragePolicy::OnDisk : DIISManager::StoragePolicy::InCore);
+    std::unique_ptr<DIISManager> disk_diis;
+    std::unique_ptr<DlpnoDiisGraph> cg_diis;
+    if (lambda_disk_diis) {
+        disk_diis = std::make_unique<DIISManager>(
+            options_.get_int("DIIS_MAX_VECS"), "RO Lambda DIIS",
+            DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::OnDisk);
+    } else {
+        cg_diis = std::make_unique<DlpnoDiisGraph>(options_.get_int("DIIS_MAX_VECS"), "dlpno_ro_lambda_diis");
+        if (include_singles) {
+            for (const auto s : spins) {
+                const int is = static_cast<int>(s);
+                for (int i = 0; i < naocc; ++i) {
+                    if (s == beta && i >= nbocc) continue;
+                    cg_diis->add_pair(lambda_ia_spin_[is][i], L_ia[is][i]);
+                }
+            }
+        }
+        for (const auto st : pairs) {
+            const int ds = static_cast<int>(st);
+            const auto [s, t] = get_spin_pair(st);
+            for (int ij = 0; ij < npair; ++ij) {
+                const auto [i, j] = ij_to_i_j_[ij];
+                if ((s == beta && i >= nbocc) || (t == beta && j >= nbocc) || (s == t && i == j)) continue;
+                if (i_j_to_ij_strong_[i][j] == -1) continue;
+                cg_diis->add_pair(lambda_iajb_spin_[ds][ij], L_iajb[ds][ij]);
+            }
+        }
+        for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
+            if (lambda3_amps[idx] && lambda3_res[idx]) cg_diis->add_pair(*lambda3_amps[idx], *lambda3_res[idx]);
+        }
+        cg_diis->finalize();
+    }
     outfile->Printf("                      Pseudoenergy    Delta E    Max RMS1   Max RMS2 %s Time (s)\n", triples ? " Max RMS3 " : "");
     double previous = 0.0;
     std::array<std::vector<Tensor<double, 1>>, 2> L3_ia_cache;
@@ -2871,7 +2920,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
         for (int s = 0; s < 2; ++s) {
             dFki[s].zero();
             for (int i = 0; i < naocc; ++i) {
-                if (L_ia[s][i].size() > 0) linear_algebra::axpby(1.0, dE_ia[s][i], 0.0, &L_ia[s][i]);
+                if (L_ia[s][i].size() > 0) cg::axpby(1.0, dE_ia[s][i], 0.0, &L_ia[s][i]);
             }
             for (int t = 0; t < 2; ++t)
                 for (int ij = 0; ij < npair; ++ij) {
@@ -2980,14 +3029,14 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
                 const auto& T = T_iajb_spin_[ds][ij];
                 lambda[ds] = Tensor<double, 2>(lambda_iajb_spin_[ds][ij]);
-                if (s == t) linear_algebra::scale(0.25, &lambda[ds]);
+                if (s == t) cg::scale(0.25, &lambda[ds]);
                 has_lambda[ds] = true;
                 dBeta[ds] = Tensor<double, 2>("RO dBeta", o, o);
                 dBeta[ds].zero();
                 const auto df_s = tensor_gemm<false, true>(lambda[ds], T);
                 const auto df_t = tensor_gemm<true, false>(lambda[ds], T);
-                linear_algebra::axpy(1.0, df_s, &dFab[s]);
-                linear_algebra::axpy(1.0, df_t, &dFab[t]);
+                cg::axpy(1.0, df_s, &dFab[s]);
+                cg::axpy(1.0, df_t, &dFab[t]);
             }
 
             // Hole ladder and F''_ab (RO Eqs. 21-22). Share the same
@@ -3015,7 +3064,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                         const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
                         const auto L_kl = tensor_gemm<false, false>(
                             tensor_gemm<true, false>(get_P(s), lambda[ds]), get_P(t));
-                        dBeta[ds](m, n) = linear_algebra::dot(L_kl, T_iajb_spin_[ds][kl]);
+                        dBeta[ds](m, n) = cg::dot(L_kl, T_iajb_spin_[ds][kl]);
                         add_adjoint_t(L_iajb[ds][kl], L_kl, beta_ijkl[ds][ij](m, n));
                     }
                     for (const auto sigma : spins) {
@@ -3029,7 +3078,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                                 const auto T_kl = T_iajb_spin_helper(kl, sigma, tau);
                                 const auto TK = tensor_gemm<false, true>(T_kl, K_iajb_[kl]);
                                 const auto proj = tensor_project(P_s, TK, false);
-                                linear_algebra::axpy(-1.0, proj, &Fab[s][ij]);
+                                cg::axpy(-1.0, proj, &Fab[s][ij]);
                             }
                             add_spin_adjoint_t(L_iajb, kl, ij_to_ji_[kl], sigma, tau,
                                                tensor_gemm<false, false>(dT_kl, K_iajb_[kl]), -1.0);
@@ -3068,7 +3117,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 const auto& T = T_iajb_spin_[ds][ij];
                 auto dT = tensor_gemm<true, false>(Fab[s][ij], L, "RO dT");
                 const auto L_Fab = tensor_gemm<false, false>(L, Fab[t][ij]);
-                linear_algebra::axpy(1.0, L_Fab, &dT);
+                cg::axpy(1.0, L_Fab, &dT);
 
                 // Spin-enforce dBeta[ds] on occupied beta SOMO rows/cols
                 tensor_spin_enforcer_oo(dBeta[ds], ij, sigma, tau);
@@ -3099,22 +3148,22 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                         Tensor<double, 2> dQa = reverse
                             ? tensor_gemm<false, false>(i_Qa_t1_spin_[w][qp], L, "RO dQa")
                             : tensor_gemm<false, true>(i_Qa_t1_spin_[w][qp], L, "RO dQa");
-                        if (s == t) linear_algebra::scale(2.0, &dQa);
+                        if (s == t) cg::scale(2.0, &dQa);
                         Tensor<double, 2> dQk = reverse
                             ? tensor_gemm<false, false>(i_Qk_t1_spin_[w][qp], dBeta[ds], "RO dQk")
                             : tensor_gemm<false, true>(i_Qk_t1_spin_[w][qp], dBeta[ds], "RO dQk");
                         const auto dQa_Tn = tensor_gemm<false, true>(dQa, T_n_ij_spin_[u][pq]);
-                        linear_algebra::axpy(-1.0, dQa_Tn, &dQk);
+                        cg::axpy(-1.0, dQa_Tn, &dQk);
                         tensor_spin_enforcer_qo(dQk, pq, spins[u]);
                         const auto Qk_dQa = tensor_gemm<true, false>(i_Qk_t1_spin_[u][pq], dQa);
-                        linear_algebra::axpy(-1.0, Qk_dQa, &dT_n[u]);
+                        cg::axpy(-1.0, Qk_dQa, &dT_n[u]);
 
                         const int p = reverse ? j : i, row = lmopair_to_lmos_dense_[ij][p];
                         Tensor<double, 1> dt_row("RO dt_row", v);
                         cg::einsum("a <- Qb ; Qba", 0.0, &dt_row, 1.0, dQa, Qab);
                         cg::einsum("a <- Qk ; Qka", 1.0, &dt_row, 1.0, dQk, Qma);
                         auto dst_row = dT_n[u](row, All);
-                        linear_algebra::axpy(1.0, dt_row, &dst_row);
+                        cg::axpy(1.0, dt_row, &dst_row);
                     }
                 }
 
@@ -3142,7 +3191,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                         const auto L_pk_left = tensor_gemm<true, false>(S_ij_pk_u, L_orient);
                         const auto L_pk = tensor_gemm<false, false>(L_pk_left, S_ij_pk_w);
                         add_spin_adjoint_t(L_iajb, pk, kp, spin_u, spin_w, L_pk, -Fki[s_w](k, r));
-                        const double dF = linear_algebra::dot(L_pk, T_pk);
+                        const double dF = cg::dot(L_pk, T_pk);
 #pragma omp atomic
                         dFki[s_w](k, r) -= dF;
 
@@ -3155,9 +3204,9 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                             auto D = tensor_gemm<false, true>(
                                 tensor_gemm<false, false>(S_ij_rk_w, delta[s_w][s_g][rk]),
                                 S_pk_rk_g, "RO D_adj");
-                            linear_algebra::axpy(1.0, K_iakc_non_proj_[rp][m], &D);
+                            cg::axpy(1.0, K_iakc_non_proj_[rp][m], &D);
                             if (spin_g == spin_w) {
-                                linear_algebra::axpy(-1.0, J_ikac_non_proj_[rp][m], &D);
+                                cg::axpy(-1.0, J_ikac_non_proj_[rp][m], &D);
                             }
                             const double factor = s == t ? 2.0 : 1.0;
                             add_spin_adjoint_t(L_iajb, pk, kp, spin_u, spin_g,
@@ -3172,7 +3221,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                         auto G = tensor_gemm<false, true>(
                             tensor_gemm<false, false>(S_ij_kr_u, gamma[s_w][s_u][kr]),
                             S_pk_kr_u, "RO G_adj");
-                        linear_algebra::axpy(1.0, J_ikac_non_proj_[rp][m], &G);
+                        cg::axpy(1.0, J_ikac_non_proj_[rp][m], &G);
                         const auto L_pk_right = tensor_gemm<false, false>(L_orient, S_ij_pk_w);
                         add_spin_adjoint_t(L_iajb, pk, kp, spin_u, spin_w,
                                            tensor_gemm<true, false>(G, L_pk_right), -1.0);
@@ -3194,9 +3243,9 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     add_adjoint_v(L_ia[s][i], dL_i);
                 }
                 const auto Fbar_dFab = tensor_gemm<false, true>(Fkc_bar[s][ij], dFab[s]);
-                linear_algebra::axpy(-1.0, Fbar_dFab, &dT_n[s]);
+                cg::axpy(-1.0, Fbar_dFab, &dT_n[s]);
                 Tensor<double, 2> dFkc = tensor_gemm<false, false>(T_n_ij_spin_[s][ij], dFab[s], "RO dFkc");
-                linear_algebra::scale(-1.0, &dFkc);
+                cg::scale(-1.0, &dFkc);
                 if (i == j) {
                     for (int m = 0; m < o; ++m) {
                         const int k = lmopair_to_lmos_[ij][m];
@@ -3213,7 +3262,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                         cg::einsum("Q <- a ; Qa", 1.0, &rho, 1.0, lambda_ia_spin_[s][i], i_Qa_ij_[ij]);
                         Tensor<double, 2> dt("dt_diag", naux, v);
                         cg::einsum("Qa <- Qba ; b", 0.0, &dt, 1.0, Qab, lambda_ia_spin_[s][i]);
-                        linear_algebra::gemm<true, false>(-1.0, i_Qk_ij_[ij], dt, 1.0, &dT_n[s]);
+                        cg::gemm<true, false>(-1.0, i_Qk_ij_[ij], dt, 1.0, &dT_n[s]);
                     }
                     Tensor<double, 3> tmp_fkc("Qma_dFkc", naux, o, o);
                     cg::einsum("Qmn <- Qmb ; nb", 0.0, &tmp_fkc, 1.0, Qma, dFkc);
@@ -3269,7 +3318,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                             Fbar_row(a) = Fbar_v(m, a);
                         }
                         add_adjoint_v(L_ia[s][i], Fbar_row, df_ki);
-                        dFbar[s](k, i) -= linear_algebra::dot(Tn_v(m, All), lam_i);
+                        dFbar[s](k, i) -= cg::dot(Tn_v(m, All), lam_i);
                     }
                     Tensor<double, 2> J("RO J_dfki", o_ii, v_ii);
                     Tensor<double, 2> K("RO K_dfki", o_ii, v_ii);
@@ -3283,7 +3332,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                         cg::einsum("ma <- Qmn ; Qna", 0.0, &K, 1.0, tmp_k, Qma);
                     }
                     Tensor<double, 2> J_minus_K(J);
-                    linear_algebra::axpy(-1.0, K, &J_minus_K);
+                    cg::axpy(-1.0, K, &J_minus_K);
                     for (int t = 0; t < 2; ++t) {
                         const auto& src_mat = (s == t) ? J_minus_K : J;
                         for (int m = 0; m < o_ii; ++m) {
@@ -3328,8 +3377,8 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     cg::einsum("a <- ap ; p", 0.0, &row, 1.0, S, lambda_ia_spin_[s][l]);
                 }
                 if (i_j_to_ij_strong_[i][k] != -1) {
-                    linear_algebra::axpy(dFbar[0](i, k) + dFbar[1](i, k), J_ijmb_[ik], &dN[s]);
-                    linear_algebra::axpy(-dFbar[s](i, k), K_mibj_[ki], &dN[s]);
+                    cg::axpy(dFbar[0](i, k) + dFbar[1](i, k), J_ijmb_[ik], &dN[s]);
+                    cg::axpy(-dFbar[s](i, k), K_mibj_[ki], &dN[s]);
                 }
             }
             for (const auto sigma : spins) {
@@ -3344,14 +3393,14 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     const bool use_gamma = sigma == alpha || k < nbocc;
                     if (!use_delta && !use_gamma) continue;
                     if (include_singles) {
-                        linear_algebra::axpy(-1.0, tensor_gemm<false, true>(K_mibj_[ik], D), &dN[s]);
+                        cg::axpy(-1.0, tensor_gemm<false, true>(K_mibj_[ik], D), &dN[s]);
                         if (s == t) {
-                            linear_algebra::axpy(1.0, tensor_gemm<false, true>(J_ijmb_[ik], D), &dN[s]);
+                            cg::axpy(1.0, tensor_gemm<false, true>(J_ijmb_[ik], D), &dN[s]);
                         }
-                        linear_algebra::axpy(-1.0, tensor_gemm<false, true>(J_ijmb_[ki], G), &dN[t]);
+                        cg::axpy(-1.0, tensor_gemm<false, true>(J_ijmb_[ki], G), &dN[t]);
 
                         Tensor<double, 2> exchange(G);
-                        if (s == t) linear_algebra::axpy(-1.0, D, &exchange);
+                        if (s == t) cg::axpy(-1.0, D, &exchange);
                         Tensor<double, 1> dt("RO dt_kivvv", v);
                         cg::einsum("c <- abc ; ba", 0.0, &dt, 1.0, K_ivvv_[ki], D);
                         cg::einsum("a <- abc ; bc", 1.0, &dt, 1.0, K_ivvv_[ki], exchange);
@@ -3437,9 +3486,9 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     Tensor<double, 2> dT("RO dT_r1", v, v);
                     cg::einsum("ab <- abc ; c", 0.0, &dT, 1.0, K_ivvv_[ik], lambda_k);
                     Tensor<double, 2> B(K_mibj_[ik]);
-                    linear_algebra::axpy(1.0, tensor_gemm<false, false>(T_n_ij_spin_[s][ik], K_iajb_[ik]), &B);
-                    linear_algebra::axpy(-1.0, tensor_gemm<true, false>(lambda_n[s], B), &dT);
-                    linear_algebra::axpy(
+                    cg::axpy(1.0, tensor_gemm<false, false>(T_n_ij_spin_[s][ik], K_iajb_[ik]), &B);
+                    cg::axpy(-1.0, tensor_gemm<true, false>(lambda_n[s], B), &dT);
+                    cg::axpy(
                         -1.0, tensor_gemm<false, true>(tensor_gemm<false, false>(lambda_n[s], T), K_iajb_[ik]),
                         &dN[s]);
                     Tensor<double, 2> lam_Fkc("RO lam_Fkc", v, v);
@@ -3458,8 +3507,8 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                             Tensor<double, 1> dl("RO dl", n_pno_[ll]);
                             cg::einsum("p <- ap ; a", 0.0, &dl, 1.0,
                                        spin_pno_overlap(kk, ll, tau), lambda_ia_spin_[t][k]);
-                            linear_algebra::axpy(-linear_algebra::dot(dl, T_ia_spin_[t][l]), K_il, &dT);
-                            add_adjoint_v(L_ia[t][l], dl, -linear_algebra::dot(T, K_il));
+                            cg::axpy(-cg::dot(dl, T_ia_spin_[t][l]), K_il, &dT);
+                            add_adjoint_v(L_ia[t][l], dl, -cg::dot(T, K_il));
                         }
                         // F'_ic, Jiang Eq. 95, has its own ik -> il -> ll chain.
                         Tensor<double, 1> dF_il("RO dF_il", n_pno_[il]);
@@ -3521,7 +3570,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     for (int ij = 0; ij < npair; ++ij) {
                         if (lambda_iajb_spin_[ds][ij].size() > 0) {
                             L2[ds][ij] = lambda_iajb_spin_[ds][ij];
-                            if (scale_quarter) linear_algebra::scale(0.25, &L2[ds][ij]);
+                            if (scale_quarter) cg::scale(0.25, &L2[ds][ij]);
                         } else {
                             L2[ds][ij] = Tensor<double, 2>("L2_empty", 0, 0);
                         }
@@ -3540,7 +3589,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                         for (int i = 0; i < naocc; ++i) {
                             if (L_ia[s][i].size() > 0) {
                                 L3_ia_cache[s][i] = L_ia[s][i];
-                                linear_algebra::axpy(-1.0, L_ia_before[s][i], &L3_ia_cache[s][i]);
+                                cg::axpy(-1.0, L_ia_before[s][i], &L3_ia_cache[s][i]);
                             }
                         }
                     }
@@ -3550,7 +3599,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                         for (int ij = 0; ij < npair; ++ij) {
                             if (L_iajb[ds][ij].size() > 0) {
                                 L3_iajb_cache[ds][ij] = L_iajb[ds][ij];
-                                linear_algebra::axpy(-1.0, L_iajb_before[ds][ij], &L3_iajb_cache[ds][ij]);
+                                cg::axpy(-1.0, L_iajb_before[ds][ij], &L3_iajb_cache[ds][ij]);
                             }
                         }
                     }
@@ -3558,10 +3607,10 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
             } else {
                 for (int s = 0; s < 2; ++s)
                     for (int i = 0; i < naocc; ++i)
-                        if (L_ia[s][i].size() > 0) linear_algebra::axpy(1.0, L3_ia_cache[s][i], &L_ia[s][i]);
+                        if (L_ia[s][i].size() > 0) cg::axpy(1.0, L3_ia_cache[s][i], &L_ia[s][i]);
                 for (int ds = 0; ds < 3; ++ds)
                     for (int ij = 0; ij < npair; ++ij)
-                        if (L_iajb[ds][ij].size() > 0) linear_algebra::axpy(1.0, L3_iajb_cache[ds][ij], &L_iajb[ds][ij]);
+                        if (L_iajb[ds][ij].size() > 0) cg::axpy(1.0, L3_iajb_cache[ds][ij], &L_iajb[ds][ij]);
             }
         }
         // Apply (1-P_ij)(1-P_ab) to the ordered AA and BB gradients.
@@ -3583,18 +3632,18 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 }
                 const auto [i, j] = ij_to_i_j_[ij];
                 if (s == t) {
-                    linear_algebra::axpy(-1.0, L_iajb[ds][ji], &L);
+                    cg::axpy(-1.0, L_iajb[ds][ji], &L);
                     Tensor<double, 2> L_copy(L);
                     cg::permute("ba <- ab", 1.0, &L, -1.0, L_copy);
                 }
                 if (i_j_to_ij_strong_[i][j] == -1) continue;
-                linear_algebra::axpy(1.0, dE_iajb[ds][ij], &L);
+                cg::axpy(1.0, dE_iajb[ds][ij], &L);
                 if (s == t && ij != ji) {
                     cg::permute("ba <- ab", 0.0, &L_iajb[ds][ji], 1.0, L);
                 }
                 const double rms = tensor_rms(L);
                 rms2 = std::isfinite(rms) ? std::max(rms2, rms) : std::numeric_limits<double>::infinity();
-                energy += (s == t ? 0.5 : 1.0) * linear_algebra::dot(dE_iajb[ds][ij], lambda_iajb_spin_[ds][ij]);
+                energy += (s == t ? 0.5 : 1.0) * cg::dot(dE_iajb[ds][ij], lambda_iajb_spin_[ds][ij]);
             }
         }
         if (include_singles) {
@@ -3605,7 +3654,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     if (!std::isfinite(rms)) throw PSIEXCEPTION("Nonfinite RO Lambda singles residual.");
                     rms1 = std::max(rms1, rms);
                     if (lambda_ia_spin_[s][i].size() > 0) {
-                        energy += linear_algebra::dot(lambda_ia_spin_[s][i], dE_ia[s][i]);
+                        energy += cg::dot(lambda_ia_spin_[s][i], dE_ia[s][i]);
                     }
                 }
             }
@@ -3677,42 +3726,47 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
         }  // end miter
         if (stop_iter) break;
 
-        std::vector<std::pair<double*, size_t>> amp_blocks;
-        std::vector<std::pair<const double*, size_t>> res_blocks;
-        for (const auto s : spins) {
-            const int is = static_cast<int>(s);
-            if (!include_singles) break;
-            for (int i = 0; i < naocc; ++i) {
-                if (s == beta && i >= nbocc) continue;
-                const size_t n = lambda_ia_spin_[is][i].size();
-                amp_blocks.emplace_back(n > 0 ? lambda_ia_spin_[is][i].data() : nullptr, n);
-                res_blocks.emplace_back(n > 0 ? L_ia[is][i].data() : nullptr, n);
+        if (cg_diis) {
+            cg_diis->step();
+        } else {
+            std::vector<std::pair<double*, size_t>> amp_blocks;
+            std::vector<std::pair<const double*, size_t>> res_blocks;
+            for (const auto s : spins) {
+                const int is = static_cast<int>(s);
+                if (!include_singles) break;
+                for (int i = 0; i < naocc; ++i) {
+                    if (s == beta && i >= nbocc) continue;
+                    const size_t n = lambda_ia_spin_[is][i].size();
+                    amp_blocks.emplace_back(n > 0 ? lambda_ia_spin_[is][i].data() : nullptr, n);
+                    res_blocks.emplace_back(n > 0 ? L_ia[is][i].data() : nullptr, n);
+                }
             }
-        }
-        for (const auto st : pairs) {
-            const int ds = static_cast<int>(st);
-            const auto [s, t] = get_spin_pair(st);
-            for (int ij = 0; ij < npair; ++ij) {
-                const auto [i, j] = ij_to_i_j_[ij];
-                if ((s == beta && i >= nbocc) || (t == beta && j >= nbocc) || (s == t && i == j)) continue;
-                if (i_j_to_ij_strong_[i][j] == -1) continue;
-                const size_t n = lambda_iajb_spin_[ds][ij].size();
-                amp_blocks.emplace_back(n > 0 ? lambda_iajb_spin_[ds][ij].data() : nullptr, n);
-                res_blocks.emplace_back(n > 0 ? L_iajb[ds][ij].data() : nullptr, n);
+            for (const auto st : pairs) {
+                const int ds = static_cast<int>(st);
+                const auto [s, t] = get_spin_pair(st);
+                for (int ij = 0; ij < npair; ++ij) {
+                    const auto [i, j] = ij_to_i_j_[ij];
+                    if ((s == beta && i >= nbocc) || (t == beta && j >= nbocc) || (s == t && i == j)) continue;
+                    if (i_j_to_ij_strong_[i][j] == -1) continue;
+                    const size_t n = lambda_iajb_spin_[ds][ij].size();
+                    amp_blocks.emplace_back(n > 0 ? lambda_iajb_spin_[ds][ij].data() : nullptr, n);
+                    res_blocks.emplace_back(n > 0 ? L_iajb[ds][ij].data() : nullptr, n);
+                }
             }
+            for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
+                auto* t = lambda3_amps[idx];
+                const auto* r = lambda3_res[idx];
+                const size_t n = t ? t->size() : 0;
+                amp_blocks.emplace_back(n > 0 ? t->data() : nullptr, n);
+                res_blocks.emplace_back(n > 0 ? r->data() : nullptr, n);
+            }
+            lambda_diis(*disk_diis, iter, amp_blocks, res_blocks);
         }
-        for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
-            auto* t = lambda3_amps[idx];
-            const auto* r = lambda3_res[idx];
-            const size_t n = t ? t->size() : 0;
-            amp_blocks.emplace_back(n > 0 ? t->data() : nullptr, n);
-            res_blocks.emplace_back(n > 0 ? r->data() : nullptr, n);
-        }
-        lambda_diis(diis, iter, amp_blocks, res_blocks);
     }
     if (!lambda_solved_) throw PSIEXCEPTION("Maximum RO-DLPNO-CCSD Lambda iterations exceeded.");
 
-    diis.reset_subspace();
+    if (cg_diis) cg_diis->reset();
+    if (disk_diis) disk_diis->reset_subspace();
     // Schur Level I. Frozen weak pairs and the external MP2 complement
     // use their spin-resolved first-order left amplitudes. Lift into the
     // dedicated large-PNO buffer only for (T)_L and (Q)_L, keeping
@@ -3744,7 +3798,7 @@ void DLPNOCCSD::compute_opdm() {
 
     // Occupied-occupied correlation block (Toth Eq. A2).
     Doo_ = rho_oo_;
-    linear_algebra::scale(-1.0, &Doo_);
+    cg::scale(-1.0, &Doo_);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
@@ -3752,7 +3806,7 @@ void DLPNOCCSD::compute_opdm() {
 
         Tensor<double, 1> S_tj("S_tj", n_pno_[ii]);
         cg::einsum("a <- ab ; b", 0.0, &S_tj, 1.0, S_PNO(ii, jj), T_ia_[j]);
-        Doo_(i, j) -= linear_algebra::dot(lambda_ia_[i], S_tj);
+        Doo_(i, j) -= cg::dot(lambda_ia_[i], S_tj);
     } // end ij
 
     // Zero out buffers
@@ -3780,7 +3834,7 @@ void DLPNOCCSD::compute_opdm() {
     for (int i = 0; i < naocc; ++i) {
         const int ii = i_j_to_ij_[i][i];
         Dov_[i] = Tensor<double, 1>("Dov", n_pno_[ii]);
-        linear_algebra::axpby(2.0, T_ia_[i], 0.0, &Dov_[i]);
+        cg::axpby(2.0, T_ia_[i], 0.0, &Dov_[i]);
     }
 
 #pragma omp parallel for schedule(dynamic, 1)
@@ -3829,7 +3883,7 @@ void DLPNOCCSD::compute_opdm() {
 
     for (int i = 0; i < naocc; ++i) {
         for (int thread = 0; thread < nthreads; ++thread) {
-            linear_algebra::axpy(1.0, D_ov_buffer[thread][i], &Dov_[i]);
+            cg::axpy(1.0, D_ov_buffer[thread][i], &Dov_[i]);
         } // end thread
     } // end int i
 
@@ -3869,22 +3923,22 @@ SharedMatrix DLPNOCCSD::compute_ao_opdm() {
     // reference, so rebuilding this block from reference C_occ would give an
     // inconsistent OEProp density.
     auto D_ao = tensor_gemm<false, true>(C_lmo_, C_lmo_, "D_ao");
-    linear_algebra::scale(2.0, &D_ao);
+    cg::scale(2.0, &D_ao);
     auto C_core = reference_wavefunction_->Ca_subset("AO", "FROZEN_OCC");
     if (C_core->ncol() > 0) {
         const auto C_core_t = matrix_to_tensor(*C_core, "C_core");
         const auto D_core = tensor_gemm<false, true>(C_core_t, C_core_t);
-        linear_algebra::axpy(2.0, D_core, &D_ao);
+        cg::axpy(2.0, D_core, &D_ao);
     }
 
     // Correlated occupied-occupied block (Toth Eq. A2).
-    linear_algebra::axpy(1.0, tensor_project(C_lmo_, Doo_, false), &D_ao);
+    cg::axpy(1.0, tensor_project(C_lmo_, Doo_, false), &D_ao);
 
     // Correlated pair virtual-virtual blocks (Toth Eq. A4).
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto C_pno = tensor_gemm<false, false>(
             subtensor_cols(C_pao_, lmopair_to_paos_[ij]), X_pno_[ij]);
-        linear_algebra::axpy(1.0, tensor_project(C_pno, Dvv_pair_[ij], false), &D_ao);
+        cg::axpy(1.0, tensor_project(C_pno, Dvv_pair_[ij], false), &D_ao);
     }
 
     for (int i = 0; i < naocc; ++i) {
@@ -3897,14 +3951,14 @@ SharedMatrix DLPNOCCSD::compute_ao_opdm() {
         // the opposite-direction block. Hermitization supplies the transpose
         // without changing contractions with Hermitian one-electron operators.
         Tensor<double, 1> Dov_total(Dov_[i]);
-        linear_algebra::axpy(1.0, lambda_ia_[i], &Dov_total);
+        cg::axpy(1.0, lambda_ia_[i], &Dov_total);
         Tensor<double, 1> C_pno_d("C_pno_d", C_pno.dim(0));
         cg::einsum("m <- ma ; a", 0.0, &C_pno_d, 1.0, C_pno, Dov_total);
         const auto C_i_col = C_i(All, 0);
         cg::einsum("mn <- m ; n", 1.0, &D_ao, 1.0, C_i_col, C_pno_d);
 
         // Correlated singles virtual-virtual block (Toth Eq. A5).
-        linear_algebra::axpy(1.0, tensor_project(C_pno, Dvv_singles_[i], false), &D_ao);
+        cg::axpy(1.0, tensor_project(C_pno, Dvv_singles_[i], false), &D_ao);
     }
 
     Tensor<double, 2> D_sym("D_sym", D_ao.dim(0), D_ao.dim(1));
