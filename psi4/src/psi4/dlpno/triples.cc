@@ -120,7 +120,7 @@ void DLPNOCCSD_T::print_header(DLPNOCCSDPhase phase) {
         outfile->Printf("          DOI: 10.1021/acs.jctc.6c00758        \n");
     }
     outfile->Printf("   --------------------------------------------\n\n");
-    outfile->Printf("  DLPNO convergence set to %s.\n\n", options_.get_str("PNO_CONVERGENCE").c_str());
+    print_pno_convergence();
     outfile->Printf("  Detailed DLPNO thresholds and cutoffs:\n");
     outfile->Printf("    ALGORITHM    = %6s   \n", triples_algorithm.c_str());
     outfile->Printf("    T_CUT_TNO (T0)             = %6.3e \n", t_cut_tno);
@@ -966,38 +966,40 @@ void DLPNOCCSD_T::estimate_triples_memory() {
     size_t tno_total_memory = 0;
 #pragma omp parallel for reduction(+ : tno_total_memory)
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-        tno_total_memory += n_tno_[ijk] * n_tno_[ijk] * n_tno_[ijk];
+        tno_total_memory += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ijk] * n_tno_[ijk];
     }
 
     // Depending on which intermediates are written to disk, the RAM usage varies
-    double W3_memory = tno_total_memory;
-    double V3_memory = tno_total_memory;
-    double L3_memory = lambda_requested_ ? tno_total_memory : 0.0;
-    double T3_memory = tno_total_memory;
+    size_t W3_memory = tno_total_memory;
+    size_t V3_memory = tno_total_memory;
+    size_t L3_memory = lambda_requested_ ? tno_total_memory : 0;
+    size_t T3_memory = tno_total_memory;
 
     // Write W and V intermediates to disk (this is more efficient than writing amplitudes)
     write_intermediates_ = options_.get_bool("WRITE_TRIPLES_INTERMEDIATES");
     if (write_intermediates_) W3_memory = 0.0, V3_memory = 0.0, L3_memory = 0.0;
 
     // Write T3 amplitudes to disk (this should only be turned on as a last resort)
-    write_amplitudes_ = options_.get_bool("WRITE_TRIPLES_AMPLITUDES");
+    write_amplitudes_ = !is_post_ccsd_t() && options_.get_bool("WRITE_TRIPLES_AMPLITUDES");
+    if (is_post_ccsd_t() && options_.get_bool("WRITE_TRIPLES_AMPLITUDES"))
+        outfile->Printf("    Warning: CCSDT and higher require in-core T3. Ignoring WRITE_TRIPLES_AMPLITUDES.\n");
     if (write_amplitudes_) T3_memory = 0.0;
 
-    size_t total_memory = qij_memory_ + qia_memory_ + qab_memory_ + W3_memory + V3_memory + L3_memory + T3_memory;
+    // The CCSD baseline already includes the retained DF integrals.
+    const size_t baseline = is_post_ccsd_t() ? ccsd_baseline_memory_doubles_ : qij_memory_ + qia_memory_ + qab_memory_;
+    size_t total_memory = baseline + W3_memory + V3_memory + L3_memory + T3_memory;
+    print_memory_line("Retained lower-rank state (including DF integrals)", baseline);
 
-    // 1 GB = 1000^3 = 10^9 Bytes
-    const double DOUBLES_TO_GB = pow(10.0, -9) * sizeof(double);
-    const double WORDS_TO_GB = pow(10.0, -9);
 
-    outfile->Printf("    (q | i j) integrals    : %.3f [GB]\n", qij_memory_ * DOUBLES_TO_GB);
-    outfile->Printf("    (q | i a) integrals    : %.3f [GB]\n", qia_memory_ * DOUBLES_TO_GB);
-    outfile->Printf("    (q | a b) integrals    : %.3f [GB]\n", qab_memory_ * DOUBLES_TO_GB);
-    outfile->Printf("    W_{ijk}^{abc}          : %.3f [GB]\n", W3_memory * DOUBLES_TO_GB);
-    outfile->Printf("    V_{ijk}^{abc}          : %.3f [GB]\n", V3_memory * DOUBLES_TO_GB);
-    outfile->Printf("    L_{ijk}^{abc}          : %.3f [GB]\n", L3_memory * DOUBLES_TO_GB);
-    outfile->Printf("    T_{ijk}^{abc}          : %.3f [GB]\n", T3_memory * DOUBLES_TO_GB);
-    outfile->Printf("    Total Memory Required  : %.3f [GB]\n", total_memory * DOUBLES_TO_GB);
-    outfile->Printf("    Total Memory Given     : %.3f [GB]\n\n", memory_ * WORDS_TO_GB);
+    outfile->Printf("    (q | i j) integrals    : %.3f [GiB]\n", qij_memory_ * DOUBLES_TO_GIB);
+    outfile->Printf("    (q | i a) integrals    : %.3f [GiB]\n", qia_memory_ * DOUBLES_TO_GIB);
+    outfile->Printf("    (q | a b) integrals    : %.3f [GiB]\n", qab_memory_ * DOUBLES_TO_GIB);
+    outfile->Printf("    W_{ijk}^{abc}          : %.3f [GiB]\n", W3_memory * DOUBLES_TO_GIB);
+    outfile->Printf("    V_{ijk}^{abc}          : %.3f [GiB]\n", V3_memory * DOUBLES_TO_GIB);
+    outfile->Printf("    L_{ijk}^{abc}          : %.3f [GiB]\n", L3_memory * DOUBLES_TO_GIB);
+    outfile->Printf("    T_{ijk}^{abc}          : %.3f [GiB]\n", T3_memory * DOUBLES_TO_GIB);
+    outfile->Printf("    Total Memory Required  : %.3f [GiB]\n", total_memory * DOUBLES_TO_GIB);
+    outfile->Printf("    Total Memory Given     : %.3f [GiB]\n\n", memory_ * BYTES_TO_GIB);
 
 
     // Memory checks!!!
@@ -1011,10 +1013,10 @@ void DLPNOCCSD_T::estimate_triples_memory() {
         W3_memory = 0.0, V3_memory = 0.0, L3_memory = 0.0;
         write_intermediates_ = true;
         memory_changed = true;
-        outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", total_memory * DOUBLES_TO_GB);
+        outfile->Printf("    Required Memory Reduced to %.3f [GiB]\n\n", total_memory * DOUBLES_TO_GIB);
     }
 
-    if (toggle_memory_ && !write_amplitudes_ && total_memory * sizeof(double) > 0.9 * memory_) {
+    if (toggle_memory_ && !is_post_ccsd_t() && !write_amplitudes_ && total_memory * sizeof(double) > 0.9 * memory_) {
         outfile->Printf("  Total Required Memory is (still) more than 90%% of Available Memory!\n");
         outfile->Printf("    Attempting to switch to disk IO for T3 amplitudes...\n");
 
@@ -1022,27 +1024,25 @@ void DLPNOCCSD_T::estimate_triples_memory() {
         T3_memory = 0.0;
         write_amplitudes_ = true;
         memory_changed = true;
-        outfile->Printf("    Required Memory Reduced to %.3f [GB]\n\n", total_memory * DOUBLES_TO_GB);
+        outfile->Printf("    Required Memory Reduced to %.3f [GiB]\n\n", total_memory * DOUBLES_TO_GIB);
     }
 
-    // This will likely never be executed, barring a pathological case
-    // (as the memory here is less than what is needed for CCSD)
-    if (toggle_memory_ && total_memory * sizeof(double) > 0.9 * memory_) {
+    if ((toggle_memory_ || is_post_ccsd_t()) && total_memory * sizeof(double) > 0.9 * memory_) {
         outfile->Printf("  Total Required Memory is (still) more than 90%% of Available Memory!\n");
         throw PSIEXCEPTION("   Too little memory given for DLPNO-(T) Algorithm!");
     }
 
     if (memory_changed) {
         outfile->Printf("\n  ==> (Updated) DLPNO-(T) Memory Requirements <== \n\n");
-        outfile->Printf("    (q | i j) integrals    : %.3f [GB]\n", qij_memory_ * DOUBLES_TO_GB);
-        outfile->Printf("    (q | i a) integrals    : %.3f [GB]\n", qia_memory_ * DOUBLES_TO_GB);
-        outfile->Printf("    (q | a b) integrals    : %.3f [GB]\n", qab_memory_ * DOUBLES_TO_GB);
-        outfile->Printf("    W_{ijk}^{abc}          : %.3f [GB]\n", W3_memory * DOUBLES_TO_GB);
-        outfile->Printf("    V_{ijk}^{abc}          : %.3f [GB]\n", V3_memory * DOUBLES_TO_GB);
-        outfile->Printf("    L_{ijk}^{abc}          : %.3f [GB]\n", L3_memory * DOUBLES_TO_GB);
-        outfile->Printf("    T_{ijk}^{abc}          : %.3f [GB]\n", T3_memory * DOUBLES_TO_GB);
-        outfile->Printf("    Total Memory Required  : %.3f [GB]\n", total_memory * DOUBLES_TO_GB);
-        outfile->Printf("    Total Memory Given     : %.3f [GB]\n\n", memory_ * WORDS_TO_GB);
+        outfile->Printf("    (q | i j) integrals    : %.3f [GiB]\n", qij_memory_ * DOUBLES_TO_GIB);
+        outfile->Printf("    (q | i a) integrals    : %.3f [GiB]\n", qia_memory_ * DOUBLES_TO_GIB);
+        outfile->Printf("    (q | a b) integrals    : %.3f [GiB]\n", qab_memory_ * DOUBLES_TO_GIB);
+        outfile->Printf("    W_{ijk}^{abc}          : %.3f [GiB]\n", W3_memory * DOUBLES_TO_GIB);
+        outfile->Printf("    V_{ijk}^{abc}          : %.3f [GiB]\n", V3_memory * DOUBLES_TO_GIB);
+        outfile->Printf("    L_{ijk}^{abc}          : %.3f [GiB]\n", L3_memory * DOUBLES_TO_GIB);
+        outfile->Printf("    T_{ijk}^{abc}          : %.3f [GiB]\n", T3_memory * DOUBLES_TO_GIB);
+        outfile->Printf("    Total Memory Required  : %.3f [GiB]\n", total_memory * DOUBLES_TO_GIB);
+        outfile->Printf("    Total Memory Given     : %.3f [GiB]\n\n", memory_ * BYTES_TO_GIB);
 
     }
 
@@ -2134,7 +2134,8 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
 
     const double e_tol = options_.get_double("E_CONVERGENCE");
     const double r_tol = options_.get_double("R_CONVERGENCE");
-    std::vector<bool> force_unscreened(n_lmo_triplets, false);
+    // OpenMP workers reset distinct flags concurrently. Packed vector<bool> would share words.
+    std::vector<uint8_t> force_unscreened(n_lmo_triplets, false);
 
     while (!(e_converged && r_converged)) {
         // RMS of residual per LMO triplet, for assessing convergence
@@ -2235,7 +2236,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
         if (lambda_requested_) e_t_lambda = compute_t_l_iteration_energy();
         e_curr = lambda_requested_ ? e_t_lambda : e_t;
 
-        const double r_curr =
+        double r_curr =
             R_iajbkc_rms.empty() ? 0.0 : *std::max_element(R_iajbkc_rms.begin(), R_iajbkc_rms.end());
         if (!std::isfinite(e_curr) || !std::isfinite(r_curr)) {
             throw PSIEXCEPTION("Nonfinite energy or residual encountered in LCCSD(T) iterations.");
@@ -2309,6 +2310,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
                 }
             }
             if (reactivated > 0) {
+                r_curr = max_checked_rms;
                 r_converged = false;
                 outfile->Printf(
                     "    Unscreened residual check: active=%d skipped=%d reactivated=%d max_R=%.3e (triplet %d) -> resuming\n",
@@ -2321,7 +2323,9 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
         }
 
         if (!(e_converged && r_converged) && iteration >= max_iteration) {
-            throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
+            throw ConvergenceError<int>("DLPNO-CCSD(T)", max_iteration, r_converged ? e_tol : r_tol,
+                                        r_converged ? std::abs(e_curr - e_prev) : r_curr,
+                                        __FILE__, __LINE__);
         }
         iteration++;
     }
@@ -2469,6 +2473,9 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         is_strong_triplet_.assign(n_lmo_triplets, true);
         tno_cutoff_.assign(n_lmo_triplets, t_cut_tno_full);
         tno_transform(t_cut_tno_full, false);
+        timer_on("DLPNO-CCSDT : Estimate Memory");
+        estimate_ccsdt_memory();
+        timer_off("DLPNO-CCSDT : Estimate Memory");
         estimate_triples_memory();
 
         std::tie(E_T0, E_T_L0) = compute_lccsd_t0(true);
@@ -2586,26 +2593,6 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         if (correct_tno) set_scalar_variable("DLPNO ASYMMETRIC TNO TRUNCATION ERROR", de_tno_l_);
     }
 
-    // Iterative CCSDT needs the converged T3 amplitudes in memory. If the
-    // preceding (T) stage used disk storage, hydrate that final generation
-    // before deleting its PSIO file.
-    if (full_triples_follow && write_amplitudes_) {
-        const int n_lmo_triplets = ijk_to_i_j_k_.size();
-        OmpFirstError hydrate_err;
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-            if (hydrate_err.has_error()) continue;
-            try {
-                T_iajbkc_[ijk] = load_triples_tensor("T", ijk, n_tno_[ijk]);
-            } catch (const std::exception& e) {
-                hydrate_err.record("Failed to hydrate T3 amplitude for triplet " + std::to_string(ijk), e);
-            } catch (...) {
-                hydrate_err.record_unknown("Failed to hydrate T3 amplitude for triplet " + std::to_string(ijk));
-            }
-        }
-        hydrate_err.rethrow_if_failed();
-    }
-
     if (lambda_requested_) {
         const double left_corr = e_lccsd_t_l_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
         const double left_total = e_scf + left_corr;
@@ -2649,11 +2636,6 @@ void DLPNOCCSD_T::post_ccsd_correction(DLPNOCCSDPhase phase) {
     lambda_requested_ = solve_left;
 }
 
-double DLPNOCCSD_T::compute_energy() {
-    DLPNOCCSD::compute_energy();
-    return scalar_variable("CURRENT ENERGY");
-}
-
 void DLPNOCCSD_T::print_results(DLPNOCCSDPhase phase) {
     const bool correct_tno = algorithm_ == DLPNOMethod::CCSD_T && options_.get_bool("DLPNO_TNO_CORRECTION");
     const double de_tno = correct_tno ? de_tno_ : 0.0;
@@ -2694,7 +2676,8 @@ void DLPNOCCSD_T::print_results(DLPNOCCSDPhase phase) {
 
 
 DLPNOCCSDT::DLPNOCCSDT(SharedWavefunction ref_wfn, Options& options)
-    : DLPNOCCSD_T(ref_wfn, options), disk_ints_(options.get_bool("DLPNO_CCSDT_DISK_INTS")) {}
+    : DLPNOCCSD_T(ref_wfn, options), disk_ints_(options["DLPNO_CCSDT_DISK_INTS"].has_changed()
+          ? options.get_bool("DLPNO_CCSDT_DISK_INTS") : algorithm_ == DLPNOMethod::CCSDTQ) {}
 DLPNOCCSDT::~DLPNOCCSDT() {}
 
 namespace {
@@ -2774,7 +2757,7 @@ void DLPNOCCSDT::print_header() {
     outfile->Printf("                   by Andy Jiang               \n");
     outfile->Printf("              DOI: 10.1021/acs.jctc.4c01716   \n");
     outfile->Printf("   --------------------------------------------\n\n");
-    outfile->Printf("  DLPNO convergence set to %s.\n\n", options_.get_str("PNO_CONVERGENCE").c_str());
+    print_pno_convergence();
     outfile->Printf("  Inherited CCSD parameters are reported in the preceding DLPNO-CCSD header.\n");
     outfile->Printf("  Full-triples and inherited triples parameters:\n");
     outfile->Printf("    T_CUT_TNO                  = %6.3e \n", t_cut_tno);
@@ -2791,8 +2774,8 @@ void DLPNOCCSDT::print_header() {
     outfile->Printf("    T_CUT_ITER                 = %6.3e \n", options_.get_double("T_CUT_ITER"));
     outfile->Printf("    MIN_TNOS                   = %6d   \n", options_.get_int("MIN_TNOS"));
     outfile->Printf("    TRIPLES_MAX_WEAK_PAIRS     = %6d   \n", options_.get_int("TRIPLES_MAX_WEAK_PAIRS"));
-    outfile->Printf("    TRIPLES_MICROITERATIONS    = %6d   \n", options_.get_int("DLPNO_TRIPLES_MICROITERATIONS"));
-    outfile->Printf("    TRIPLES_DAMPING_RATIO      = %6.3e \n", options_.get_double("TRIPLES_DAMPING_RATIO"));
+    outfile->Printf("    TRIPLES_MICROITERATIONS    = %6d   \n", ccsdt_microiterations_);
+    outfile->Printf("    DLPNO_CCSDT_DAMPING      = %6.3e \n", ccsdt_damping_);
     outfile->Printf("    E_CONVERGENCE              = %6.3e \n", options_.get_double("E_CONVERGENCE"));
     outfile->Printf("    R_CONVERGENCE              = %6.3e \n", options_.get_double("R_CONVERGENCE"));
     outfile->Printf("    DLPNO_MAXITER              = %6d   \n", options_.get_int("DLPNO_MAXITER"));
@@ -2804,7 +2787,13 @@ void DLPNOCCSDT::print_header() {
     outfile->Printf("    WRITE_TRIPLES_AMPLITUDES   = %6s   \n\n", write_amplitudes_ ? "TRUE" : "FALSE");
 }
 
-void DLPNOCCSDT::estimate_memory() {
+void DLPNOCCSDT::estimate_ccsdt_memory() {
+    nthread_ = 1;
+#ifdef _OPENMP
+    nthread_ = Process::environment.get_n_threads();
+#endif
+    // The iterative (T) guess temporarily suppresses Lambda. Budget the later Lambda3 solve here.
+    const bool solve_left = options_.get_bool("DLPNO_DO_LAMBDA");
     const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
     const size_t n_lmo_pairs = ij_to_i_j_.size();
     const size_t nthreads = static_cast<size_t>(nthread_);
@@ -2898,12 +2887,8 @@ void DLPNOCCSDT::estimate_memory() {
     // form one item and T3 is split into bounded chunks. Include one caller-owned
     // solution/error pair and the two largest cloned items used by a dot product.
     const size_t lower_rank_diis_words = singles_words + doubles_words;
-    if (lower_rank_diis_words > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        throw PSIEXCEPTION("The combined DLPNO-CCSDT T1/T2 DIIS item exceeds the Psi4 Vector dimension limit.");
-    }
     const size_t iteration_vector_words = lower_rank_diis_words + triples_amplitude_memory;
-    const size_t largest_diis_item_words =
-        std::max(lower_rank_diis_words, std::min(triples_amplitude_memory, DLPNO_DIIS_CHUNK_WORDS));
+    const size_t largest_diis_item_words = std::min(iteration_vector_words, DLPNO_DIIS_CHUNK_WORDS);
     const size_t diis_memory =
         2 * (static_cast<size_t>(options_.get_int("DIIS_MAX_VECS")) + 1) * iteration_vector_words +
         2 * largest_diis_item_words;
@@ -2930,9 +2915,10 @@ void DLPNOCCSDT::estimate_memory() {
     contraction_workspace_per_thread = std::max(contraction_workspace_per_thread, rho_workspace_per_thread);
 
     size_t in_core_disk_eligible_df_memory = disk_ints_ ? 0 : disk_eligible_df_memory;
+    ccsdt_disk_diis_ = false;
+    const size_t disk_workspace = 2 * (iteration_vector_words + largest_diis_item_words);
     lambda_disk_diis_ = false;
 
-    const double BYTES_TO_GB = 1.0e-9;
     const char* title = "DLPNO-CCSDT Memory Requirements";
     size_t required_memory;
     while (true) {
@@ -2942,22 +2928,22 @@ void DLPNOCCSDT::estimate_memory() {
                                      in_core_disk_eligible_df_memory;
         const size_t integral_peak = common_memory + nthreads * integral_workspace_per_thread;
         const size_t iteration_resident = common_memory + triples_iteration_memory +
-                                          lower_rank_iteration_memory + diis_memory;
+                                          lower_rank_iteration_memory + (ccsdt_disk_diis_ ? disk_workspace : diis_memory);
         const size_t ccsd_residual_peak = iteration_resident + ccsd_iteration_workspace_doubles_;
         const size_t triples_residual_peak = iteration_resident + rho_intermediate_memory +
                                              nthreads * contraction_workspace_per_thread;
         const size_t lambda_amp_res_memory =
-            lambda_requested_
+            solve_left
                 ? 2 * triples_amplitude_memory + 2 * lower_rank_diis_words + 2 * rho_intermediate_memory
                 : 0;
         const size_t lambda_diis_memory =
-            lambda_requested_
+            solve_left
                 ? (lambda_disk_diis_
                        ? 2 * triples_amplitude_memory + 2 * largest_diis_item_words
                        : diis_memory)
                 : 0;
         const size_t lambda_peak =
-            lambda_requested_
+            solve_left
                 ? common_memory + triples_iteration_resident_memory + lambda_amp_res_memory +
                       lambda_diis_memory + nthreads * contraction_workspace_per_thread
                 : 0;
@@ -2975,8 +2961,9 @@ void DLPNOCCSDT::estimate_memory() {
         print_memory_line("CCSDT amplitudes/intermediates", triples_iteration_memory);
         print_memory_line("Lower-rank amplitudes/residual buffers", lower_rank_iteration_memory);
         print_memory_line("Largest T1/T2-or-chunk DIIS item", largest_diis_item_words);
-        print_memory_line("Chunked in-core DIIS upper bound", diis_memory);
-        if (lambda_requested_) {
+        print_memory_line(ccsdt_disk_diis_ ? "Disk DIIS workspace" : "ComputeGraph DIIS upper bound",
+                          ccsdt_disk_diis_ ? disk_workspace : diis_memory);
+        if (solve_left) {
             print_memory_line("Lambda3 amplitudes/residual/densities", lambda_amp_res_memory);
             print_memory_line(lambda_disk_diis_ ? "Lambda3 DIIS working buffer (on-disk)"
                                                 : "Lambda3 DIIS upper bound (in-core)",
@@ -2989,17 +2976,22 @@ void DLPNOCCSDT::estimate_memory() {
                           contraction_workspace_per_thread);
         print_memory_line("Estimated integral-build peak", integral_peak);
         print_memory_line("Estimated CCSDT-iteration peak", std::max(ccsd_residual_peak, triples_residual_peak));
-        if (lambda_requested_) {
+        if (solve_left) {
             print_memory_line("Estimated Lambda-CCSDT peak", lambda_peak);
         }
-        outfile->Printf("    %-52s : %8.3f [GB]\n\n", "Total memory given", memory_ * BYTES_TO_GB);
+        outfile->Printf("    %-52s : %8.3f [GiB]\n\n", "Total memory given", memory_ * BYTES_TO_GIB);
         required_memory = std::max(integral_peak, iteration_peak);
         if (!toggle_memory_ || required_memory * sizeof(double) <= 0.9 * memory_) break;
-        if (lambda_requested_ && !lambda_disk_diis_ && lambda_peak * sizeof(double) > 0.9 * memory_) {
+        if (solve_left && !lambda_disk_diis_ && lambda_peak * sizeof(double) > 0.9 * memory_) {
             outfile->Printf("  Total required memory is more than 90%% of available memory.\n");
             outfile->Printf("    Switching Lambda3 DIIS history to disk...\n");
             lambda_disk_diis_ = true;
             title = "Updated DLPNO-CCSDT Memory Requirements";
+            continue;
+        }
+        if (!ccsdt_disk_diis_ && disk_workspace < diis_memory) {
+            outfile->Printf("    Switching CCSDT DIIS history to disk...\n");
+            ccsdt_disk_diis_ = true;
             continue;
         }
         if (!disk_ints_) {
@@ -3013,7 +3005,7 @@ void DLPNOCCSDT::estimate_memory() {
         break;
     }
 
-    if (toggle_memory_ && required_memory * sizeof(double) > 0.9 * memory_) {
+    if (required_memory * sizeof(double) > 0.9 * memory_) {
         outfile->Printf("  Total required memory remains more than 90%% of available memory after all safe toggles.\n");
         throw PSIEXCEPTION("Too little memory given for the DLPNO-CCSDT algorithm.");
     }
@@ -5171,7 +5163,7 @@ void DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 3>*>& amplitudes,
         rho_dbck_cont_lambda_[k].zero();
     }
     rho_dbck_contribution(rho_dbck_cont_lambda_, nullptr);
-    outfile->Printf("    Lambda3 + residual (%s DIIS): %8.3f [GB]\n",
+    outfile->Printf("    Lambda3 + residual (%s DIIS): %8.3f [GiB]\n",
                     lambda_disk_diis_ ? "on-disk" : "in-core",
                     2.0e-9 * sizeof(double) * words);
 }
@@ -5295,7 +5287,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
     int iteration = 1, max_iteration = options_.get_int("DLPNO_MAXITER");
     double e_curr = 0.0, e_prev = 0.0, e_weak = 0.0, r_curr1 = 1.0, r_curr2 = 1.0, r_curr3 = 1.0;
     bool e_converged = false, r_converged = false;
-    const int n_microiterations = options_.get_int("DLPNO_TRIPLES_MICROITERATIONS");
+    const int n_microiterations = ccsdt_microiterations_;
 
     DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), "dlpno_lccsdt_diis");
     for (int i = 0; i < naocc; ++i) {
@@ -5309,7 +5301,15 @@ void DLPNOCCSDT::lccsdt_iterations() {
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         diis.add_pair(T_iajbkc_[ijk], R_iajbkc[ijk]);
     }
-    diis.finalize();
+    ScopedPsioFile diis_file;
+    std::unique_ptr<DIISManager> disk_diis;
+    if (ccsdt_disk_diis_ && diis.enabled()) {
+        if (!psio_->open_check(PSIF_LIBDIIS)) diis_file.open(psio_, PSIF_LIBDIIS, PSIO_OPEN_NEW, false);
+        disk_diis = std::make_unique<DIISManager>(diis.max_vecs_, diis.name_, DIISManager::RemovalPolicy::LargestError,
+                                                  DIISManager::StoragePolicy::OnDisk);
+    } else {
+        diis.finalize();
+    }
 
     // Adaptive damping history persisted across macroiterations for each orbital/pair/triplet.
     // Initialized to +inf so iteration 1 takes an undamped step; subsequent updates damp a block
@@ -5347,7 +5347,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
 
                 // Update triples amplitude via per-thread symbolic DlpnoTripletUpdateGraph (DenominatorFusion).
                 r_curr3 = 0.0;
-#pragma omp parallel reduction(+ : r_curr3)
+#pragma omp parallel reduction(max : r_curr3)
                 {
                     DlpnoTripletUpdateGraph upd_tpl;
 #pragma omp for schedule(dynamic, 1)
@@ -5358,7 +5358,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
                         const double alpha = (fabs(r3_rms) > fabs(R_iajbkc_rms[ijk])) ? damping_ratio_ : 0.0;
                         const double inv_scale = 1.0 / (1.0 - alpha);
                         R_iajbkc_rms[ijk] = r3_rms;
-                        r_curr3 += r3_rms * r3_rms;
+                        r_curr3 = std::max(r_curr3, std::isfinite(r3_rms) ? r3_rms : std::numeric_limits<double>::infinity());
 
                         const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k);
                         const double f_occ_third = f_occ_sum / 3.0;
@@ -5391,7 +5391,6 @@ void DLPNOCCSDT::lccsdt_iterations() {
                         U_iajbkc_[ijk] = triples_spin_summation(T_iajbkc_[ijk]);
                     }
                 }
-                r_curr3 = n_lmo_triplets ? std::sqrt(r_curr3 / n_lmo_triplets) : 0.0;
             } // end if
             timer_off("DLPNO-CCSDT : R_iajbkc");
 
@@ -5401,7 +5400,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
 
             // Update doubles amplitude
             r_curr2 = 0.0;
-    #pragma omp parallel for schedule(dynamic, 1) reduction(+ : r_curr2)
+    #pragma omp parallel for schedule(dynamic, 1) reduction(max : r_curr2)
             for (int ij = 0; ij < n_lmo_pairs; ++ij) {
                 const auto& [i, j] = ij_to_i_j_[ij];
                 // Higher-rank feedback relaxes only the strong small-space doubles.
@@ -5424,9 +5423,8 @@ void DLPNOCCSDT::lccsdt_iterations() {
                 cg::permute("ba <- ab", 1.0, &Tt_iajb_[ij], -1.0, T_iajb_[ij]);
 
                 R_iajb_rms[ij] = r2_rms;
-                r_curr2 += R_iajb_rms[ij] * R_iajb_rms[ij];
+                r_curr2 = std::max(r_curr2, std::isfinite(R_iajb_rms[ij]) ? R_iajb_rms[ij] : std::numeric_limits<double>::infinity());
             }
-            r_curr2 = n_lmo_pairs > 0 ? std::sqrt(r_curr2 / n_lmo_pairs) : 0.0;
             timer_off("DLPNO-CCSDT : R_iajb");
 
             // Singles residual: canonical Eq. (32), DLPNO Eq. (80).
@@ -5435,7 +5433,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
 
             // Update singles amplitude
             r_curr1 = 0.0;
-    #pragma omp parallel for reduction(+ : r_curr1)
+    #pragma omp parallel for reduction(max : r_curr1)
             for (int i = 0; i < naocc; ++i) {
                 int ii = i_j_to_ij_[i][i];
                 const double r1_rms = tensor_rms(R_ia[i]);
@@ -5448,16 +5446,18 @@ void DLPNOCCSDT::lccsdt_iterations() {
                     }
                 }
                 R_ia_rms[i] = r1_rms;
-                r_curr1 += R_ia_rms[i] * R_ia_rms[i];
+                r_curr1 = std::max(r_curr1, std::isfinite(R_ia_rms[i]) ? R_ia_rms[i] : std::numeric_limits<double>::infinity());
             }
-            r_curr1 = naocc > 0 ? std::sqrt(r_curr1 / naocc) : 0.0;
             timer_off("DLPNO-CCSDT : R_ia");
         } // end miter
 
         // ComputeGraph Pulay DIIS Extrapolation directly in-place on T1/T2/T3
         // (strictly in the small CC PNO space; large-space T2 is lifted after DIIS
         // solely for the completed energy and subsequent perturbative (Q) stage).
-        diis.step();
+        if (disk_diis)
+            ccsdt_diis_step(diis, *disk_diis, iteration);
+        else
+            diis.step();
         if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
 
         // Evaluate the canonical CCSDT energy of Eq. (51) in the local representation;
@@ -5516,13 +5516,15 @@ void DLPNOCCSDT::lccsdt_iterations() {
 
         ++iteration;
 
-        if (iteration > max_iteration) {
-            throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
+        if (!(e_converged && r_converged) && iteration > max_iteration) {
+            const double residual = std::max({r_curr1, r_curr2, r_curr3});
+            throw ConvergenceError<int>("DLPNO-CCSDT", max_iteration,
+                                        options_.get_double(r_converged ? "E_CONVERGENCE" : "R_CONVERGENCE"),
+                                        r_converged ? std::abs(e_curr - e_prev) : residual, __FILE__, __LINE__);
         }
     }
 }
 
-double DLPNOCCSDT::compute_energy() { return DLPNOCCSD::compute_energy(); }
 
 double DLPNOCCSDT::compute_orbital_reference_energy() {
     DLPNOCCSD::compute_orbital_reference_energy();
@@ -5563,7 +5565,7 @@ double DLPNOCCSDT::compute_full_triples_energy() {
 
     print_header();
 
-    damping_ratio_ = options_.get_double("TRIPLES_DAMPING_RATIO");
+    damping_ratio_ = ccsdt_damping_;
 
     const int n_lmo_triplets = ijk_to_i_j_k_.size();
 
@@ -5583,16 +5585,7 @@ double DLPNOCCSDT::compute_full_triples_energy() {
         sorted_triplets_[ijk] = ijk_tnos[ijk].first;
     }
 
-    nthread_ = 1;
-#ifdef _OPENMP
-    nthread_ = Process::environment.get_n_threads();
-#endif
-
-    timer_on("DLPNO-CCSDT : Estimate Memory");
-    estimate_memory();
-    timer_off("DLPNO-CCSDT : Estimate Memory");
-
-    // estimate_memory() may activate disk-backed storage, so open the Einsums 2.0
+    // estimate_ccsdt_memory() may activate disk-backed storage, so open the Einsums 2.0
     // .etn tensor store only after the automatic memory decision has been made.
     if (disk_ints_) {
         tno_ints_etn_.open_write(dlpno_etn_scratch_path("dlpno_tno_ints", PSIF_DLPNO_QIA_TNO, this));
@@ -5644,7 +5637,7 @@ double DLPNOCCSDT::compute_full_triples_energy() {
     set_scalar_variable("CCSDT TOTAL ENERGY", e_ccsdt_total);
     set_scalar_variable("CURRENT ENERGY", e_ccsdt_total);
     set_scalar_variable("T CORRECTION ENERGY",
-                        e_ccsdt_total - variables_["CCSD TOTAL ENERGY"]);
+                        e_ccsdt_total - variables_.at("CCSD TOTAL ENERGY"));
 
     print_results();
 
@@ -5675,9 +5668,9 @@ void DLPNOCCSDT::print_results() {
     double e_total = e_lccsdt_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ +
                      de_pno_total_;
     const double e_ccsdt_total = reference_energy_ + e_total;
-    const double ccsdt_minus_ccsd = e_ccsdt_total - variables_["CCSD TOTAL ENERGY"];
+    const double ccsdt_minus_ccsd = e_ccsdt_total - variables_.at("CCSD TOTAL ENERGY");
     // The weak-pair T1 T1 energy changes when the singles relax in CCSDT.
-    const double ccsdt_minus_ccsd_t = e_ccsdt_total - variables_["CCSD(T) TOTAL ENERGY"];
+    const double ccsdt_minus_ccsd_t = e_ccsdt_total - variables_.at("CCSD(T) TOTAL ENERGY");
 
     outfile->Printf("  \n");
     outfile->Printf("  Total DLPNO-CCSDT Correlation Energy: %16.12f \n", e_total);

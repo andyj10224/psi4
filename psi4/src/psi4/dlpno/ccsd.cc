@@ -86,15 +86,6 @@ Tensor<double, 2> spin_adapt_pair(const Tensor<double, 2>& T, const std::string&
     return Tt;
 }
 
-/// Transpose a rank-2 Tensor<double, 2> into a new contiguous Tensor<double, 2>.
-Tensor<double, 2> transpose_tensor(const Tensor<double, 2>& A, const std::string& name = "T") {
-    Tensor<double, 2> out(name, A.dim(1), A.dim(0));
-    if (A.size() > 0) {
-        cg::permute("ba <- ab", 0.0, &out, 1.0, A);
-    }
-    return out;
-}
-
 }  // namespace
 
 DLPNOCCSD::DLPNOCCSD(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_wfn, options) {
@@ -547,7 +538,7 @@ void DLPNOCCSD::estimate_memory() {
                     low_memory_overlap_ ? "semi-direct" : "in-core", write_qia_pno_ ? "disk" : "RAM",
                     write_qab_pno_ ? "disk" : "RAM");
     if (ccsd_peak_memory_doubles_ > limit) {
-        if (toggle_memory_) throw PSIEXCEPTION("DLPNO-CCSD requires more than 90% of available memory.");
+        if (toggle_memory_ || is_post_ccsd_t()) throw PSIEXCEPTION("DLPNO-CCSD requires more than 90% of available memory.");
         outfile->Printf("    Warning: estimate exceeds 90%% of available memory. Keeping requested storage modes.\n\n");
     }
 }
@@ -964,7 +955,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
     print_memory_line("Estimated iteration peak", total_memory);
     print_memory_line("Available memory", memory_ / sizeof(double));
     if (total_memory > 0.9 * memory_ / sizeof(double)) {
-        if (toggle_memory_) throw PSIEXCEPTION("PNO-LMP2 requires more than 90% of available memory.");
+        if (toggle_memory_ || is_post_ccsd_t()) throw PSIEXCEPTION("PNO-LMP2 Algorithm requires more than 90% of available memory.");
         outfile->Printf("    Warning: estimate exceeds 90%% of available memory.\n");
     }
 
@@ -1151,8 +1142,10 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
 
         iteration++;
 
-        if (iteration > max_iteration + 1) {
-            throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
+        if (!(e_converged && r_converged) && iteration > max_iteration) {
+            throw ConvergenceError<int>(label, max_iteration,
+                                        0.01 * options_.get_double(r_converged ? "E_CONVERGENCE" : "R_CONVERGENCE"),
+                                        r_converged ? std::abs(e_curr - e_prev) : r_curr, __FILE__, __LINE__);
         }
     }
 
@@ -1909,7 +1902,7 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
         // nondistant pairs to CCSD at their adaptive per-pair rank.
         const bool adaptive_all = options_.get_bool("DLPNO_ADAPTIVE_ALL_PAIRS") &&
                                   options_.get_str("DLPNO_PNO_METRIC") != "OCCUPATION";
-        const bool force_strong = (!schur_ && (lambda_requested_ || brueckner_orbs_)) || adaptive_all;
+        const bool force_strong = (!schur_ && (is_post_ccsd_t() || lambda_requested_ || brueckner_orbs_)) || adaptive_all;
         int ij_strong = 0, ij_weak = 0;
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
@@ -2060,7 +2053,7 @@ int DLPNOCCSD::solve_metric_tensor(const einsums::Tensor<double, 2>& J_PQ,
 }
 
 void DLPNOCCSD::print_memory_line(const std::string& label, size_t words) const {
-    outfile->Printf("    %-52s : %8.3f [GB]\n", label.c_str(), words * (sizeof(double) * 1.0e-9));
+    outfile->Printf("    %-52s : %8.3f [GiB]\n", label.c_str(), words * DOUBLES_TO_GIB);
 }
 
 SparseMap DLPNOCCSD::repeated_domains(const SparseMap& domains, size_t words, bool pairs) const {
@@ -3902,7 +3895,9 @@ void DLPNOCCSD::lccsd_iterations() {
         iteration++;
 
         if (!(e_converged && r_converged) && iteration > max_iteration) {
-            throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
+            throw ConvergenceError<int>("DLPNO-CCSD", max_iteration, r_converged ? e_conv : r_conv,
+                                        r_converged ? std::abs(e_curr - e_prev) : std::max(r_curr1, r_curr2),
+                                        __FILE__, __LINE__);
         }
     }
 
@@ -4173,7 +4168,7 @@ SharedMatrix RO_DLPNOCCSD::brueckner_singles_generator(const SharedMatrix& C_opt
     return kappa;
 }
 
-double DLPNOCCSD::compute_energy() {
+double DLPNOCCSD::compute_energy_impl() {
 
     if (brueckner_orbs_) {
         // Rank information
@@ -4436,6 +4431,42 @@ double DLPNOCCSD::compute_energy() {
         compute_orbital_reference_energy();
         post_ccsd_correction(DLPNOCCSDPhase::SinglePoint);
     }
+    // Orbital updates and the left equations use the parent energies until the last
+    // stage finishes. Only now distinguish those stages from standalone CBS results.
+    if (is_post_ccsd_t()) {
+        set_scalar_variable("DLPNO MP2 STAGE CORRELATION ENERGY", variables_.at("MP2 CORRELATION ENERGY"));
+        set_scalar_variable("DLPNO MP2 STAGE TOTAL ENERGY", variables_.at("MP2 TOTAL ENERGY"));
+        set_scalar_variable("DLPNO CCSD STAGE CORRELATION ENERGY", variables_.at("CCSD CORRELATION ENERGY"));
+        set_scalar_variable("DLPNO CCSD STAGE TOTAL ENERGY", variables_.at("CCSD TOTAL ENERGY"));
+        set_scalar_variable("DLPNO CCSD(T) STAGE CORRELATION ENERGY", variables_.at("CCSD(T) CORRELATION ENERGY"));
+        set_scalar_variable("DLPNO CCSD(T) STAGE TOTAL ENERGY", variables_.at("CCSD(T) TOTAL ENERGY"));
+        set_scalar_variable("DLPNO (T) STAGE CORRECTION ENERGY", variables_.at("(T) CORRECTION ENERGY"));
+        for (const auto* label : {"MP2 CORRELATION ENERGY", "MP2 TOTAL ENERGY", "MP2 SINGLES ENERGY",
+                                  "MP2 DOUBLES ENERGY", "CCSD CORRELATION ENERGY", "CCSD TOTAL ENERGY",
+                                  "CCSD(T) CORRELATION ENERGY", "CCSD(T) TOTAL ENERGY", "(T) CORRECTION ENERGY"})
+            variables_.erase(label);
+
+        if (algorithm_ != DLPNOMethod::CCSDT) {
+            set_scalar_variable("DLPNO CCSDT STAGE CORRELATION ENERGY", variables_.at("CCSDT CORRELATION ENERGY"));
+            set_scalar_variable("DLPNO CCSDT STAGE TOTAL ENERGY", variables_.at("CCSDT TOTAL ENERGY"));
+            set_scalar_variable("DLPNO T STAGE CORRECTION ENERGY", variables_.at("T CORRECTION ENERGY"));
+            variables_.erase("CCSDT CORRELATION ENERGY");
+            variables_.erase("CCSDT TOTAL ENERGY");
+            variables_.erase("T CORRECTION ENERGY");
+        }
+        if (algorithm_ == DLPNOMethod::CCSDTQ) {
+            set_scalar_variable("DLPNO CCSDT(Q) STAGE CORRELATION ENERGY", variables_.at("CCSDT(Q) CORRELATION ENERGY"));
+            set_scalar_variable("DLPNO CCSDT(Q) STAGE TOTAL ENERGY", variables_.at("CCSDT(Q) TOTAL ENERGY"));
+            set_scalar_variable("DLPNO (Q) STAGE CORRECTION ENERGY", variables_.at("(Q) CORRECTION ENERGY"));
+            variables_.erase("CCSDT(Q) CORRELATION ENERGY");
+            variables_.erase("CCSDT(Q) TOTAL ENERGY");
+            variables_.erase("(Q) CORRECTION ENERGY");
+        }
+    } else if (algorithm_ == DLPNOMethod::CCSD_T && options_.get_bool("T0_APPROXIMATION")) {
+        variables_.erase("CCSD(T) CORRELATION ENERGY");
+        variables_.erase("CCSD(T) TOTAL ENERGY");
+        variables_.erase("(T) CORRECTION ENERGY");
+    }
     write_orbitals();
     return scalar_variable("CURRENT ENERGY");
 }
@@ -4530,11 +4561,9 @@ void DLPNOCCSD::print_header() {
     outfile->Printf("                   by Andy Jiang               \n");
     outfile->Printf("              DOI: 10.1063/5.0219963           \n");
     outfile->Printf("   --------------------------------------------\n\n");
-    outfile->Printf("  DLPNO convergence            : %s\n\n", options_.get_str("PNO_CONVERGENCE").c_str());
+    print_pno_convergence();
     print_ccsd_thresholds();
-    const bool post_ccsd_t = algorithm_ == DLPNOMethod::CCSDT || algorithm_ == DLPNOMethod::CCSDT_Q ||
-                             algorithm_ == DLPNOMethod::CCSDTQ;
-    if (post_ccsd_t && !schur_ && options_["T_CUT_PAIRS_MP2"].has_changed()) {
+    if (is_post_ccsd_t() && !schur_ && options_["T_CUT_PAIRS_MP2"].has_changed()) {
         outfile->Printf(
             "\n    WARNING: T_CUT_PAIRS_MP2 does not define a separate weak-pair interval for\n"
             "             DLPNO-CCSDT and higher methods. Its value is overridden by\n"
@@ -4563,6 +4592,7 @@ void DLPNOCCSD::print_results() {
         }
     }
     t1diag = std::sqrt(t1diag / (2.0 * naocc));
+    if (is_post_ccsd_t()) set_scalar_variable("DLPNO CCSD STAGE T1 DIAGNOSTIC", t1diag);
     set_scalar_variable("CC T1 DIAGNOSTIC", t1diag);
     print_ccsd_results(t1diag);
 }
@@ -4632,8 +4662,7 @@ void RO_DLPNOCCSD::print_header() {
     }
     outfile->Printf("  PNO selector                 : spin-independent SROMP2\n");
     outfile->Printf("  SOMO treatment               : appended to every pair space\n");
-    outfile->Printf("  DLPNO convergence            : %s\n\n",
-                    options_.get_str("PNO_CONVERGENCE").c_str());
+    print_pno_convergence();
 
     print_ccsd_thresholds();
     outfile->Printf("\n");
@@ -4691,6 +4720,7 @@ double RO_DLPNOCCSD::ro_t1_diagnostic() const {
 
 void RO_DLPNOCCSD::print_results() {
     const double t1diag = ro_t1_diagnostic();
+    if (is_post_ccsd_t()) set_scalar_variable("DLPNO CCSD STAGE T1 DIAGNOSTIC", t1diag);
     set_scalar_variable("CC T1 DIAGNOSTIC", t1diag);
     print_ccsd_results(t1diag);
 }
@@ -4965,7 +4995,7 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
     std::vector<bool> keep_pair(n_lmo_pairs);
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        keep_pair[ij] = i == j || (!crude && (brueckner_orbs_ || lambda_requested_) && !schur_);
+        keep_pair[ij] = i == j || (!crude && !schur_ && (is_post_ccsd_t() || brueckner_orbs_ || lambda_requested_));
         const int ji = ij_to_ji_[ij];
         // A spatial pair is discarded if and only if AA, AB/BA, and BB all
         // fail.  Inspecting both ordered orientations makes the decision
@@ -7263,7 +7293,9 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         iteration++;
 
         if (!(e_converged && r_converged) && iteration > max_iteration) {
-            throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
+            throw ConvergenceError<int>("RO-DLPNO-CCSD", max_iteration, r_converged ? e_conv : r_conv,
+                                        r_converged ? std::abs(e_curr - e_prev) : std::max(r_curr1, r_curr2),
+                                        __FILE__, __LINE__);
         }
     }
 
@@ -7411,7 +7443,6 @@ double RO_DLPNOCCSD::compute_dlpno_ccsd_energy() {
     return e_ccsd_total;
 }
 
-double RO_DLPNOCCSD::compute_energy() { return DLPNOCCSD::compute_energy(); }
 
 }  // namespace dlpno
 }  // namespace psi

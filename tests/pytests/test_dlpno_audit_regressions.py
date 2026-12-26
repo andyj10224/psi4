@@ -47,6 +47,10 @@ symmetry c1
         {"dlpno_t1_damping": 1.0},
         {"dlpno_t2_damping": -0.05},
         {"dlpno_lambda_damping": 1.0},
+        {"dlpno_ccsdt_microiterations": 0},
+        {"dlpno_ccsdtq_microiterations": 0},
+        {"dlpno_ccsdt_damping": -0.1},
+        {"dlpno_ccsdtq_damping": 1.0},
         {"dlpno_triples_microiterations": 0},
         {"dlpno_quads_microiterations": 0},
         {"t_cut_iter": -1.0e-4},
@@ -68,7 +72,7 @@ def test_invalid_option_bounds_and_clean_recovery(bad_opt):
     }
     opts.update(bad_opt)
     psi4.set_options(opts)
-    with pytest.raises((RuntimeError, psi4.PsiException)):
+    with pytest.raises(RuntimeError, match=next(iter(bad_opt)).upper()):
         psi4.energy("dlpno-mp2")
 
     # Clean recovery in the same process
@@ -237,7 +241,7 @@ def test_rohf_disk_q_and_triples_fock_graph_parity():
     res = {}
     for mode, overrides in [
         ("ram", {"write_triples_amplitudes": False, "write_quadruples_intermediates": False}),
-        ("disk", {"write_triples_amplitudes": True, "write_quadruples_intermediates": True}),
+        ("disk", {"write_quadruples_intermediates": True}),
     ]:
         psi4.core.clean()
         psi4.core.clean_options()

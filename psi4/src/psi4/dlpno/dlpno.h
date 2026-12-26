@@ -90,6 +90,9 @@ inline int domain_index(const std::unordered_map<size_t, int>& domains, size_t k
     return it == domains.end() ? -1 : it->second;
 }
 
+constexpr double BYTES_TO_GIB = 1.0 / (size_t{1} << 30);
+constexpr double DOUBLES_TO_GIB = sizeof(double) * BYTES_TO_GIB;
+
 /// Maximum number of doubles in one Psi4 Vector used as a DLPNO DIIS item.
 /// Keeping chunks at 1 GiB avoids the signed-int Vector dimension limit and
 /// prevents PyDIIS from loading multi-gigabyte logical vectors contiguously.
@@ -132,6 +135,15 @@ struct DlpnoSymbolicGraph {
         graph.execute();
     }
 };
+
+/// Transpose a rank-2 einsums::Tensor<double, 2> into a new contiguous einsums::Tensor<double, 2>.
+inline einsums::Tensor<double, 2> transpose_tensor(const einsums::Tensor<double, 2>& A, const std::string& name = "T") {
+    einsums::Tensor<double, 2> out(name, A.dim(1), A.dim(0));
+    if (A.size() > 0) {
+        einsums::compute_graph::permute("ba <- ab", 0.0, &out, 1.0, A);
+    }
+    return out;
+}
 
 /// Checked size_t arithmetic helpers for peak memory preflight estimates.
 inline size_t checked_mul_size(size_t a, size_t b) {
@@ -2274,8 +2286,21 @@ class DLPNO : public Wavefunction {
     SparseMap lmopair_to_paoatoms_;
 
    protected:
+    // All solvers enter through compute_energy() so failed iterations unwind nested timers.
+    std::vector<std::string> active_timers_;
+    void timer_on(const std::string& label);
+    void timer_off(const std::string& label);
+    virtual double compute_energy_impl() = 0;
+
     /// what quantum chemistry module are we running
     DLPNOMethod algorithm_;
+    void print_pno_convergence() const;
+    bool is_post_ccsd_t() const {
+        return algorithm_ == DLPNOMethod::CCSDT || algorithm_ == DLPNOMethod::CCSDT_Q ||
+               algorithm_ == DLPNOMethod::CCSDTQ;
+    }
+    int ccsdt_microiterations_, ccsdtq_microiterations_;
+    double ccsdt_damping_, ccsdtq_damping_;
     /// Using Brueckner orbitals?
     bool brueckner_orbs_;
     /// Iterative rank whose singles define the optimized reference (0, 2, 3, 4).
@@ -2625,7 +2650,7 @@ class DLPNO : public Wavefunction {
     DLPNO(SharedWavefunction ref_wfn, Options& options);
     ~DLPNO() override;
 
-    double compute_energy() override;
+    double compute_energy() final;
 };
 
 // Equations refer to Pinski et al. (JCP 143, 034108, 2015; DOI: 10.1063/1.4926879)
@@ -2658,7 +2683,7 @@ class DLPNOMP2 : public DLPNO {
     DLPNOMP2(SharedWavefunction ref_wfn, Options& options);
     ~DLPNOMP2() override;
 
-    double compute_energy() override;
+    double compute_energy_impl() override;
 };
 
 // Right-hand DLPNO-CCSD equations refer to Jiang et al.
@@ -2712,6 +2737,30 @@ class PSI_API DLPNOCCSD : public DLPNO {
                      const einsums::Tensor<double, 2>& F_pao, int nsomo, size_t words,
                      const std::vector<double>& tno_cutoff, TensorOrbitalEigenpairs* tno_cache,
                      std::vector<einsums::Tensor<double, 2>>& X_tno, std::vector<einsums::Tensor<double, 1>>& e_tno);
+    // Share the same active spin blocks and weak-pair exclusions as in-core ComputeGraph DIIS.
+    bool ccsdt_disk_diis_ = false;
+    void ccsdt_diis_step(DlpnoDiisGraph& diis, DIISManager& disk, int iteration) const;
+    // Called when final TNO dimensions are known, before allocating the iterative (T) guess.
+    virtual void estimate_ccsdt_memory() {}
+    void set_quadruples_energies(double q0, double screened, double correlation, double total);
+    size_t retained_lower_rank_memory_ = 0, quadruplet_domain_words_ = 0;
+    void check_quadruples_memory(size_t words, const char* stage) const;
+    size_t qno_workspace(const SparseMap& paos, const SparseMap& lmos, const SparseMap& ribfs,
+                         size_t nthreads) const;
+
+    // Spatial domains shared by the RHF and ROHF XPNO transformations (Jiang Eq. 82).
+    SparseMap lmopair_to_paos_ext_;
+    std::vector<std::vector<std::tuple<int, int, int>>> active_mnkl_;
+    void preflight_ccsdtq(const std::unordered_map<size_t, int>& quadruplets, const SparseMap& paos,
+                          size_t resident, size_t t4, size_t max_nqno, size_t nthreads);
+
+    // One fixed extent per PSIO label. ROHF shares the energy integrals across spin quadruplets.
+    std::vector<size_t> quad_tensor_offsets_, quad_energy_offsets_;
+    void initialize_quadruples_records(const std::vector<int>& tensor_ranks, const std::vector<int>& n_qno,
+                                       const SparseMap& lmos, size_t pair_blocks);
+    void save_quads_record(const std::string& name, const std::vector<size_t>& offsets, int q, const double* data);
+    void load_quads_record(const std::string& name, const std::vector<size_t>& offsets, int q, double* data);
+
     void print_memory_line(const std::string& label, size_t words) const;
     void release_df_integrals();
     [[nodiscard]] int solve_metric_tensor(const einsums::Tensor<double, 2>& metric,
@@ -3018,7 +3067,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     DLPNOCCSD(SharedWavefunction ref_wfn, Options& options);
     ~DLPNOCCSD() override;
 
-    double compute_energy() override;
+    double compute_energy_impl() override;
 };
 
 class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
@@ -3158,7 +3207,6 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
      RO_DLPNOCCSD(SharedWavefunction ref_wfn, Options& options);
      ~RO_DLPNOCCSD() override;
 
-     double compute_energy() override;
 };
 
 // Equations refer to Jiang et al. (JCP 161, 082502, 2024; DOI: 10.1063/5.0219963)
@@ -3243,7 +3291,6 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     DLPNOCCSD_T(SharedWavefunction ref_wfn, Options& options);
     ~DLPNOCCSD_T() override;
 
-    double compute_energy() override;
 };
 
 class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
@@ -3317,7 +3364,6 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     RO_DLPNOCCSD_T(SharedWavefunction ref_wfn, Options& options);
     ~RO_DLPNOCCSD_T() override;
 
-    double compute_energy() override;
 };
 
 // Densities of the T1-dressed intermediates for one spatial triplet.
@@ -3460,7 +3506,7 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
                                   std::vector<einsums::Tensor<double, 3>>* Z_iajbkc);
 
     void print_header();
-    void estimate_memory();
+    void estimate_ccsdt_memory() override;
     void compute_integrals();
     void lccsdt_iterations();
     void print_results();
@@ -3469,7 +3515,6 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     DLPNOCCSDT(SharedWavefunction ref_wfn, Options& options);
     ~DLPNOCCSDT() override;
 
-    double compute_energy() override;
 
     /// Adjoint of the three-index basis change and occupied permutation, Eqs. (91)-(96).
     static void accumulate_lambda3(einsums::Tensor<double, 3>& Z, const einsums::Tensor<double, 3>& density,
@@ -3597,7 +3642,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
                                   std::array<std::vector<einsums::Tensor<double, 3>>, 4>* Z_iajbkc);
 
     void ro_ccsdt_print_header();
-    void ro_ccsdt_estimate_memory();
+    void estimate_ccsdt_memory() override;
     void ro_ccsdt_compute_integrals();
     void ro_lccsdt_iterations();
     void ro_ccsdt_print_results();
@@ -3606,7 +3651,6 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     RO_DLPNOCCSDT(SharedWavefunction ref_wfn, Options& options);
     ~RO_DLPNOCCSDT() override;
 
-    double compute_energy() override;
 };
 
 /// Five spin cases of spin-integrated open-shell quadruples amplitudes T4(i,j,k,l; a,b,c,d).
@@ -3674,13 +3718,13 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     std::vector<einsums::Tensor<double, 4>> T_sq_ro_;
     std::vector<ROQuadrupletEnergyIntermediates> quadruplet_energy_intermediates_ro_;
     bool write_quadruples_intermediates_ro_ = false;
+    bool write_t4_to_disk() const { return write_quadruples_intermediates_ro_ && algorithm_ != DLPNOMethod::CCSDTQ; }
 
     // Final RO-DLPNO-CCSDT(Q) energy components
     double de_lccsdt_q_screened_ro_ = 0.0;
     std::array<double, 5> de_lccsdt_q_screened_spin_ro_{};
     double de_qno_ro_ = 0.0;                   ///< QNO truncation error, E_(Q0)[T_CUT_QNO] - E_(Q0)[T_CUT_QNO_FULL]
     double e_lccsdt_q_ro_ = 0.0;
-    double E_Q_ro_ = 0.0;
 
     /// Build shared spatial quadruplet domains and active oriented spin quadruplets.
     void ro_quadruples_sparsity(bool prescreening);
@@ -3689,7 +3733,7 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     /// Construct ONE shared SOMO-augmented QNO basis per spatial quadruplet domain.
     void ro_qno_transform(double qno_tolerance, bool use_tuple_cutoffs = false);
     /// Estimate resident and per-thread peaks for iterative RO-(Q) and select disk backing.
-    void ro_q_estimate_memory();
+    void ro_q_estimate_memory(bool q0_only = false);
 
     /// Save/load rank-four spin-quadruplet tensors and per-domain energy bundles via PSIO.
     void save_ro_quadruples_tensor(const einsums::Tensor<double, 4>& tensor, const std::string& label, int sq);
@@ -3713,7 +3757,6 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     RO_DLPNOCCSDT_Q(SharedWavefunction ref_wfn, Options& options);
     ~RO_DLPNOCCSDT_Q() override;
 
-    double compute_energy() override;
 };
 
 // Spin-integrated open-shell ROHF DLPNO-CCSDTQ and ROHF DLPNO-BCCDTQ.
@@ -3735,7 +3778,6 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     std::vector<einsums::Tensor<double, 3>> q_vv_qno_ro_;                 ///< (Q_{q_dom} | a_{q_dom} b_{q_dom})
 
     // Shared SOMO-augmented Extended PNO (XPNO) spaces per spatial pair (same across all spin cases)
-    SparseMap lmopair_to_paos_ext_ro_;                ///< LMO pair to extended PAO domain
     std::vector<einsums::Tensor<double, 2>> X_xpno_ro_;  ///< Extended-PAO-to-XPNO transforms (with trailing nsomo SOMOs)
     std::vector<int> n_xpno_ro_;           ///< Number of shared SOMO-augmented XPNOs per spatial pair
 
@@ -3791,7 +3833,6 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     RO_DLPNOCCSDTQ(SharedWavefunction ref_wfn, Options& options);
     ~RO_DLPNOCCSDTQ() override;
 
-    double compute_energy() override;
 };
 
 // Equations and algorithms for DLPNOCCSDT_Q refer to Jiang, Schaefer, and Turney,
@@ -3839,7 +3880,6 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     SparseMap lmoquadruplet_to_paos_; ///< which PAOs span the virtual space of a quadruplet of LMOs?
     std::unordered_map<size_t, int> i_j_k_l_to_ijkl_; ///< LMO indices (i, j, k, l) to significant LMO quadruplet index (ijkl), -1 if not found
     std::vector<std::tuple<int, int, int, int>> ijkl_to_i_j_k_l_; ///< LMO quadruplet index (ijkl) to LMO index tuple (i, j, k, l)
-    std::vector<std::tuple<int, int, int, int>> ijkl_to_i_j_k_l_full_; ///< LMO quadruplet indices with no i <= j <= k <= l restriction
     std::vector<int> sorted_quadruplets_; ///< quadruplets sorted by number of QNOs
 
     /// Quadruples natural orbitals (QNOs), formed from the six-pair density of Eq. (41).
@@ -3858,12 +3898,12 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
 
     /// Store iterative-(Q) source, amplitudes, and reusable energy intermediates on disk.
     bool write_quadruples_intermediates_ = false;
+    bool write_t4_to_disk() const { return write_quadruples_intermediates_ && algorithm_ != DLPNOMethod::CCSDTQ; }
 
     /// final energies
     double de_lccsdt_q_screened_; ///< energy contribution from screened quadruples
     double de_qno_ = 0.0; ///< QNO truncation error, E_(Q0)[T_CUT_QNO] - E_(Q0)[T_CUT_QNO_FULL]
     double e_lccsdt_q_; ///< local (Q) correlation energy
-    double E_Q_; ///< raw iterative (Q) energy at weaker quadruples cutoffs
 
     /// Create sparsity maps for quadruples
     void quadruples_sparsity(bool prescreening);
@@ -3898,7 +3938,7 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
         const QuadrupletEnergyIntermediates& intermediates,
         const std::array<einsums::Tensor<double, 4>, 10>* preprojected_T_mkl = nullptr);
     /// Estimate iterative-(Q) resident and thread-workspace peaks and select disk backing.
-    void estimate_memory();
+    void estimate_memory(bool q0_only = false);
     /// Iterate the non-semicanonical T4 equations (canonical Eqs. (23)-(24), DLPNO Algorithm 5).
     double lccsdt_q_iterations();
 
@@ -3921,7 +3961,6 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     DLPNOCCSDT_Q(SharedWavefunction ref_wfn, Options& options);
     ~DLPNOCCSDT_Q() override;
 
-    double compute_energy() override;
 };
 
 // Equations for DLPNOCCSDTQ refer to Jiang et al. (JCTC 22, 2825--2845, 2026;
@@ -3938,7 +3977,6 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     std::vector<einsums::Tensor<double, 3>> q_vv_ijkl_; ///< (Q_{ijkl} | a_{ijkl} b_{ijkl})
 
     // Extended PNO (XPNO) information
-    SparseMap lmopair_to_paos_ext_;                     ///< LMO pair to extended PAO domain
     std::vector<einsums::Tensor<double, 2>> X_xpno_;    ///< Extended-PAO-to-canonical-XPNO transforms
     std::vector<einsums::Tensor<double, 1>> e_xpno_;    ///< Canonical XPNO orbital energies
     std::vector<int> n_xpno_;                  ///< Number of XPNOs in each extended pair domain
@@ -4014,7 +4052,6 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     DLPNOCCSDTQ(SharedWavefunction ref_wfn, Options& options);
     ~DLPNOCCSDTQ() override;
 
-    double compute_energy() override;
 };
 
 }

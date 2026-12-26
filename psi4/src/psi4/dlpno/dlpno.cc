@@ -175,17 +175,28 @@ void DLPNO::common_init() {
         throw PSIEXCEPTION("DLPNO: S_CUT must be strictly less than 1.0.");
     }
     for (const char* damp_opt : {"DLPNO_T1_DAMPING", "DLPNO_T2_DAMPING", "DLPNO_LAMBDA_DAMPING",
-                                 "TRIPLES_DAMPING_RATIO", "QUADRUPLES_DAMPING_RATIO"}) {
+                                 "TRIPLES_DAMPING_RATIO", "QUADRUPLES_DAMPING_RATIO",
+                                 "DLPNO_CCSDT_DAMPING", "DLPNO_CCSDTQ_DAMPING"}) {
         const double v = options_.get_double(damp_opt);
         if (!std::isfinite(v) || v < 0.0 || v >= 1.0) {
             throw PSIEXCEPTION(std::string("DLPNO: ") + damp_opt + " must be finite and in [0.0, 1.0).");
         }
     }
-    for (const char* micro_opt : {"DLPNO_TRIPLES_MICROITERATIONS", "DLPNO_QUADS_MICROITERATIONS"}) {
+    for (const char* micro_opt : {"DLPNO_TRIPLES_MICROITERATIONS", "DLPNO_QUADS_MICROITERATIONS",
+                                  "DLPNO_CCSDT_MICROITERATIONS", "DLPNO_CCSDTQ_MICROITERATIONS"}) {
         if (options_.get_int(micro_opt) <= 0) {
             throw PSIEXCEPTION(std::string("DLPNO: ") + micro_opt + " must be a positive integer (>= 1).");
         }
     }
+    // The upstream names take precedence over the original grand_dlpno spellings.
+    ccsdt_microiterations_ = options_["DLPNO_CCSDT_MICROITERATIONS"].has_changed()
+        ? options_.get_int("DLPNO_CCSDT_MICROITERATIONS") : options_.get_int("DLPNO_TRIPLES_MICROITERATIONS");
+    ccsdtq_microiterations_ = options_["DLPNO_CCSDTQ_MICROITERATIONS"].has_changed()
+        ? options_.get_int("DLPNO_CCSDTQ_MICROITERATIONS") : options_.get_int("DLPNO_QUADS_MICROITERATIONS");
+    ccsdt_damping_ = options_["DLPNO_CCSDT_DAMPING"].has_changed()
+        ? options_.get_double("DLPNO_CCSDT_DAMPING") : options_.get_double("TRIPLES_DAMPING_RATIO");
+    ccsdtq_damping_ = options_["DLPNO_CCSDTQ_DAMPING"].has_changed()
+        ? options_.get_double("DLPNO_CCSDTQ_DAMPING") : options_.get_double("QUADRUPLES_DAMPING_RATIO");
     for (const char* iter_opt : {"T_CUT_ITER", "T_CUT_ITER_Q"}) {
         const double v = options_.get_double(iter_opt);
         if (!std::isfinite(v) || v < 0.0) {
@@ -260,7 +271,6 @@ void DLPNO::common_init() {
     const bool T_CUT_MKN_changed = options_["T_CUT_MKN"].has_changed();
     const bool T_CUT_PAIRS_changed = options_["T_CUT_PAIRS"].has_changed();
     const bool T_CUT_PRE_changed = options_["T_CUT_PRE"].has_changed();
-    const bool PNO_CONVERGENCE_changed = options_["PNO_CONVERGENCE"].has_changed();
 
     // if not, values are determined by the user-friendly "PNO_CONVERGENCE"
     if (algorithm_ == DLPNOMethod::MP2) {
@@ -285,7 +295,7 @@ void DLPNO::common_init() {
             if (!T_CUT_DO_changed) T_CUT_DO_ = 1e-4;
             if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-5;
         }
-    } else { // Coupled-cluster defaults
+    } else if (!is_post_ccsd_t()) { // Coupled-cluster defaults
         if (options_.get_str("PNO_CONVERGENCE") == "LOOSE") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-6;
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.9;
@@ -350,38 +360,40 @@ void DLPNO::common_init() {
             if (!T_CUT_DO_changed) T_CUT_DO_ = 1e-4;
             if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-5;
         }
-        if (!T_CUT_PRE_changed) T_CUT_PRE_ = std::min(T_CUT_PRE_, 0.01 * T_CUT_PAIRS_);
+    } else { // DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ defaults
+        // Higher-order DLPNO methods are intended for benchmark-quality work, so every
+        // post-CCSD(T) computation starts from the same thresholds regardless of
+        // PNO_CONVERGENCE. Advanced users can still tighten (or loosen) any of them by
+        // setting the corresponding expert option explicitly.
+        if (options_["PNO_CONVERGENCE"].has_changed()) {
+            outfile->Printf("  Warning: PNO_CONVERGENCE is ignored for DLPNO-CCSDT and higher methods.\n"
+                            "           Set individual thresholds to override the defaults.\n");
+        }
+        if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-8;
+        if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.999;
+        if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.997;
+        if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1e-8;
+        if (!T_DIAG_SCALE_changed) T_CUT_PNO_DIAG_SCALE_ = 3e-2;
 
-        // Set T_CUT_PNO_MP2 to 1.0e-11 and T_CUT_PNO to 1.0e-9 if Brueckner is requested, for orbital stability
-        if (brueckner_orbs_ && options_.get_str("PNO_CONVERGENCE") != "GLACIER" && !options_["T_CUT_PNO_MP2"].has_changed()) T_CUT_PNO_MP2_ = 1.0e-11;
-        if (brueckner_orbs_ && options_.get_str("PNO_CONVERGENCE") != "GLACIER" && !options_["T_CUT_PNO"].has_changed()) T_CUT_PNO_ = 1.0e-9;
-    }
+        if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1e-10;
+        if (!T_CUT_TRACE_MP2_changed) T_CUT_TRACE_MP2_ = 0.9999;
+        if (!T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.999;
 
-    // Post-CCSD(T) methods do not use a separate weak-pair treatment. Collapsing the
-    // strong/weak and weak/semicanonical boundaries to the same value removes that category.
-    const bool post_ccsd_t =
-        algorithm_ == DLPNOMethod::CCSDT || algorithm_ == DLPNOMethod::CCSDT_Q || algorithm_ == DLPNOMethod::CCSDTQ;
-    if (post_ccsd_t) {
-        // An explicitly selected preset is just as intentional as setting each
-        // expert option separately. Apply the post-CCSD(T) defaults only when
-        // neither source supplied a value.
-        if (!PNO_CONVERGENCE_changed && !T_CUT_PNO_changed) T_CUT_PNO_ = 1e-8;
-        if (!PNO_CONVERGENCE_changed && !T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.999;
-        if (!PNO_CONVERGENCE_changed && !T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.997;
-        if (!PNO_CONVERGENCE_changed && !T_CUT_TRACE_MP2_changed) T_CUT_TRACE_MP2_ = 0.9999;
-        if (!PNO_CONVERGENCE_changed && !T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.999;
-        if (!PNO_CONVERGENCE_changed && !T_CUT_DO_changed) T_CUT_DO_ = 5e-3;
-        if (!PNO_CONVERGENCE_changed && !T_DIAG_SCALE_changed) T_CUT_PNO_DIAG_SCALE_ = 3e-2;
-        if (!PNO_CONVERGENCE_changed && !T_CUT_MKN_changed) T_CUT_MKN_ = 1e-4;
+        if (!T_CUT_DO_changed) T_CUT_DO_ = 5e-3;
+        if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-4;
 
-        // By default, post-CCSD(T) methods do not retain a separate weak-pair category. Honor an
-        // explicitly requested pair cutoff, but otherwise use the method default and
-        // collapse the MP2 screening boundary onto the same value.
-        if (!PNO_CONVERGENCE_changed && !T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1.0e-8;
+        // Use the requested threshold for the crude screen. filter_pairs<false>
+        // promotes all survivors, since iterated LMP2 can change their energies.
         if (!schur_) T_CUT_PAIRS_MP2_ = T_CUT_PAIRS_;
     }
 
-    if ((!post_ccsd_t || schur_) && !options_["T_CUT_PAIRS_MP2"].has_changed()) {
+    // Preserve tighter Brueckner starting spaces for orbital stability.
+    if (brueckner_orbs_ && (is_post_ccsd_t() || options_.get_str("PNO_CONVERGENCE") != "GLACIER")) {
+        if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1.0e-11;
+        if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1.0e-9;
+    }
+
+    if ((!is_post_ccsd_t() || schur_) && !options_["T_CUT_PAIRS_MP2"].has_changed()) {
         T_CUT_PAIRS_MP2_ = std::min(1.0e-6, T_CUT_PAIRS_ * 0.1);
     }
 
@@ -589,6 +601,27 @@ void DLPNO::build_qro_reference() {
         outfile->Printf("    First virtual occupation:   %20.12f\n", qro_noons_->get(nalpha_));
     outfile->Printf("\n    QROs are not converged ROHF orbitals; nonzero occupied-virtual Fock\n");
     outfile->Printf("    elements and their singles contributions are retained.\n\n");
+}
+
+void DLPNOCCSD::ccsdt_diis_step(DlpnoDiisGraph& diis, DIISManager& disk, int iteration) const {
+    std::vector<std::pair<const double*, size_t>> amplitudes, residuals;
+    std::vector<std::pair<double*, size_t>> updated;
+    for (auto& T : diis.amp_views_) {
+        amplitudes.emplace_back(T.data(), T.size());
+        updated.emplace_back(T.data(), T.size());
+    }
+    for (const auto& R : diis.err_views_) residuals.emplace_back(R.data(), R.size());
+
+    auto T = flatten_diis_blocks(amplitudes, "CCSDT amplitudes");
+    auto R = flatten_diis_blocks(residuals, "CCSDT residuals");
+    if (iteration == 1) {
+        disk.set_error_vector_size_from_list(R);
+        disk.set_vector_size_from_list(T);
+    }
+    disk.add_entry_from_lists(R, T);
+    R.clear();
+    disk.extrapolate_from_list(T);
+    copy_diis_blocks(T, updated);
 }
 
 std::vector<SharedVector> DLPNO::flatten_diis_blocks(
@@ -2688,7 +2721,41 @@ void DLPNO::print_pao_pair_domains() {
     outfile->Printf("      Max     = %4d PAOs (%d atoms)\n", max_domain_pao, max_domain_atom);
 }
 
-double DLPNO::compute_energy() { return 0.0; }
+void DLPNO::print_pno_convergence() const {
+    if (is_post_ccsd_t()) {
+        outfile->Printf("  DLPNO convergence set to post-CCSD(T) defaults with individual overrides.\n\n");
+    } else {
+        outfile->Printf("  DLPNO convergence set to %s.\n\n", options_.get_str("PNO_CONVERGENCE").c_str());
+    }
+}
+
+void DLPNO::timer_on(const std::string& label) {
+    psi::timer_on(label);
+    active_timers_.push_back(label);
+}
+
+void DLPNO::timer_off(const std::string& label) {
+    psi::timer_off(label);
+    active_timers_.pop_back();
+}
+
+double DLPNO::compute_energy() {
+    memory_ = Process::environment.get_memory();
+    try {
+        return compute_energy_impl();
+    } catch (...) {
+        // PSIO and ETN stores own their files. Unwind only timers started by this module.
+        while (!active_timers_.empty()) {
+            try {
+                psi::timer_off(active_timers_.back());
+            } catch (...) {
+                // Preserve the solver exception.
+            }
+            active_timers_.pop_back();
+        }
+        throw;
+    }
+}
 
 }
 }

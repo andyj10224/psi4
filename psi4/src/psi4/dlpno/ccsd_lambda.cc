@@ -147,20 +147,18 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     const size_t scratch = nthreads * (alpha_buffer + overlap_buffer + df_buffer);
     const size_t total = lambda1 + fixed + iter + response + diis + std::max(vectors, scratch);
 
-    // 1 GB = 1000^3 = 10^9 Bytes
-    constexpr double gb = sizeof(double) * 1.e-9;
     outfile->Printf("  ==> Lambda DLPNO-CCSD Memory Estimate <==\n\n");
     outfile->Printf("    S(ij,kl) overlaps                 : %s\n", low_memory_overlap_ ? "semi-direct" : "stored");
-    outfile->Printf("    Lambda1 intermediates             : %8.3f [GB]\n", lambda1 * gb);
-    if (!transpose) outfile->Printf("      Three-virtual blocks            : %8.3f [GB]\n", vvv * gb);
-    outfile->Printf("    Fock, beta, gamma and delta       : %8.3f [GB]\n", fixed * gb);
-    outfile->Printf("    Amplitudes, residuals and density : %8.3f [GB]\n", iter * gb);
-    if (transpose) outfile->Printf("    Pair and singles sources          : %8.3f [GB]\n", response * gb);
-    outfile->Printf("    In-core DIIS history (full)       : %8.3f [GB]\n", diis * gb);
-    outfile->Printf("    Flattened DIIS vectors            : %8.3f [GB]\n", vectors * gb);
-    outfile->Printf("    Alpha and overlap setup           : %8.3f [GB]\n", nthreads * (alpha_buffer + overlap_buffer) * gb);
-    outfile->Printf("    Disk integral buffers             : %8.3f [GB]\n", nthreads * df_buffer * gb);
-    outfile->Printf("    Additional Lambda1/2 storage      : %8.3f [GB]\n", total * gb);
+    outfile->Printf("    Lambda1 intermediates             : %8.3f [GiB]\n", lambda1 * DOUBLES_TO_GIB);
+    if (!transpose) outfile->Printf("      Three-virtual blocks            : %8.3f [GiB]\n", vvv * DOUBLES_TO_GIB);
+    outfile->Printf("    Fock, beta, gamma and delta       : %8.3f [GiB]\n", fixed * DOUBLES_TO_GIB);
+    outfile->Printf("    Amplitudes, residuals and density : %8.3f [GiB]\n", iter * DOUBLES_TO_GIB);
+    if (transpose) outfile->Printf("    Pair and singles sources          : %8.3f [GiB]\n", response * DOUBLES_TO_GIB);
+    outfile->Printf("    In-core DIIS history (full)       : %8.3f [GiB]\n", diis * DOUBLES_TO_GIB);
+    outfile->Printf("    Flattened DIIS vectors            : %8.3f [GiB]\n", vectors * DOUBLES_TO_GIB);
+    outfile->Printf("    Alpha and overlap setup           : %8.3f [GiB]\n", nthreads * (alpha_buffer + overlap_buffer) * DOUBLES_TO_GIB);
+    outfile->Printf("    Disk integral buffers             : %8.3f [GiB]\n", nthreads * df_buffer * DOUBLES_TO_GIB);
+    outfile->Printf("    Additional Lambda1/2 storage      : %8.3f [GiB]\n", total * DOUBLES_TO_GIB);
     outfile->Printf("    Includes the larger of DIIS packing and workspace for %d threads.\n", nthreads);
     outfile->Printf("    Excludes resident CCSD data, other temporaries and allocator overhead.\n\n");
 }
@@ -2422,7 +2420,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     int iteration = 1;
     const int max_iteration = options_.get_int("DLPNO_MAXITER");
     const double damping = options_.get_double("DLPNO_LAMBDA_DAMPING");
-    const int n_microiterations = triples ? std::max(1, options_.get_int("DLPNO_TRIPLES_MICROITERATIONS")) : 1;
+    const int n_microiterations = triples ? std::max(1, ccsdt_microiterations_) : 1;
     double e_curr = 0.0, e_prev = 0.0;
     bool e_converged = false, l_converged = false;
     bool lambda_disk_diis = false;
@@ -2870,7 +2868,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
     if (cc) cc->initialize_lambda3(lambda3_amps, lambda3_res);
     const int maxiter = options_.get_int("DLPNO_MAXITER");
     const double step = 1.0 - options_.get_double("DLPNO_LAMBDA_DAMPING");
-    const int n_microiterations = triples ? std::max(1, options_.get_int("DLPNO_TRIPLES_MICROITERATIONS")) : 1;
+    const int n_microiterations = triples ? std::max(1, ccsdt_microiterations_) : 1;
     bool lambda_disk_diis = false;
     if (cc) lambda_disk_diis = cc->lambda_disk_diis_ro_;
     std::unique_ptr<DIISManager> disk_diis;

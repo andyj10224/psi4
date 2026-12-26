@@ -244,8 +244,10 @@ void DLPNOMP2::lmp2_iterations() {
 
         iteration++;
 
-        if(iteration > max_iteration) {
-            throw PSIEXCEPTION("Maximum DLPNO iterations exceeded.");
+        if (!(e_converged && r_converged) && iteration >= max_iteration) {
+            throw ConvergenceError<int>("DLPNO-MP2", max_iteration,
+                                        options_.get_double(r_converged ? "E_CONVERGENCE" : "R_CONVERGENCE"),
+                                        r_converged ? std::abs(e_curr - e_prev) : r_curr, __FILE__, __LINE__);
         }
     }
 
@@ -268,7 +270,7 @@ double DLPNOMP2::compute_iteration_energy(const std::vector<Tensor<double, 2>>& 
     return e_mp2;
 }
 
-double DLPNOMP2::compute_energy() {
+double DLPNOMP2::compute_energy_impl() {
     timer_on("DLPNO-MP2");
 
     print_header();
@@ -349,7 +351,7 @@ void DLPNOMP2::print_header() {
     outfile->Printf("                     DLPNO-MP2                 \n");
     outfile->Printf("                   by Zach Glick               \n");
     outfile->Printf("   --------------------------------------------\n\n");
-    outfile->Printf("  DLPNO convergence set to %s.\n\n", options_.get_str("PNO_CONVERGENCE").c_str());
+    print_pno_convergence();
     outfile->Printf("  Detailed DLPNO thresholds and cutoffs:\n");
     outfile->Printf("    T_CUT_DO     = %6.3e \n", T_CUT_DO_);
     outfile->Printf("    T_CUT_PNO    = %6.3e \n", T_CUT_PNO_);
@@ -406,9 +408,8 @@ void DLPNOMP2::print_integral_sparsity() {
             riatom_to_lmos_ext_[atom].size() * riatom_to_paos_ext_[atom].size() * atom_to_ribf_[atom].size();
     }
 
-    // number of doubles * (2^3 bytes / double) * (1 GiB / 2^30 bytes)
-    double total_memory = total_integrals * pow(2.0, -27);
-    double actual_memory = actual_integrals * pow(2.0, -27);
+    double total_memory = total_integrals * DOUBLES_TO_GIB;
+    double actual_memory = actual_integrals * DOUBLES_TO_GIB;
     double screened_memory = total_memory - actual_memory;
 
     outfile->Printf("\n");
@@ -417,7 +418,7 @@ void DLPNOMP2::print_integral_sparsity() {
     outfile->Printf("    Coefficient sparsity in combined transforms: %6.2f %% \n", screened_total * 100.0 / triplets);
     outfile->Printf("\n");
     outfile->Printf("    Storing transformed LMO/PAO integrals in sparse format.\n");
-    outfile->Printf("    Required memory: %.3f GiB (%.2f %% reduction from dense format) \n", actual_memory,
+    outfile->Printf("    Required memory: %.3f [GiB] (%.2f %% reduction from dense format)\n", actual_memory,
                     screened_memory * 100.0 / total_memory);
 }
 

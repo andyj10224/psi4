@@ -472,37 +472,9 @@ def return_energy_components():
                       'dlpno-mp2': 'MP2 TOTAL ENERGY',
                      'dlpno-ccsd': 'CCSD TOTAL ENERGY',
                   'dlpno-ccsd(t)': 'CCSD(T) TOTAL ENERGY'}
-    VARH['dlpno-ccsdt'] = {
-                             'hf': 'HF TOTAL ENERGY',
-                      'dlpno-mp2': 'MP2 TOTAL ENERGY',
-                     'dlpno-ccsd': 'CCSD TOTAL ENERGY',
-                  'dlpno-ccsd(t)': 'CCSD(T) TOTAL ENERGY',
-                    'dlpno-ccsdt': 'CCSDT TOTAL ENERGY'}
-    VARH['dlpno-ccsdt(q0)'] = {
-                             'hf': 'HF TOTAL ENERGY',
-                      'dlpno-mp2': 'MP2 TOTAL ENERGY',
-                     'dlpno-ccsd': 'CCSD TOTAL ENERGY',
-                  'dlpno-ccsd(t)': 'CCSD(T) TOTAL ENERGY',
-                    'dlpno-ccsdt': 'CCSDT TOTAL ENERGY',
-                'dlpno-ccsdt(q0)': 'CCSDT(Q0) TOTAL ENERGY'}
-    VARH['dlpno-ccsdt(q)'] = {
-                             'hf': 'HF TOTAL ENERGY',
-                      'dlpno-mp2': 'MP2 TOTAL ENERGY',
-                     'dlpno-ccsd': 'CCSD TOTAL ENERGY',
-                  'dlpno-ccsd(t)': 'CCSD(T) TOTAL ENERGY',
-                    'dlpno-ccsdt': 'CCSDT TOTAL ENERGY',
-                 'dlpno-ccsdt(q)': 'CCSDT(Q) TOTAL ENERGY'}
-    VARH['dlpno-ccsdtq'] = {
-                             'hf': 'HF TOTAL ENERGY',
-                      'dlpno-mp2': 'MP2 TOTAL ENERGY',
-                     'dlpno-ccsd': 'CCSD TOTAL ENERGY',
-                  'dlpno-ccsd(t)': 'CCSD(T) TOTAL ENERGY',
-                    'dlpno-ccsdt': 'CCSDT TOTAL ENERGY',
-                 'dlpno-ccsdt(q)': 'CCSDT(Q) TOTAL ENERGY',
-                   'dlpno-ccsdtq': 'CCSDTQ TOTAL ENERGY'}
-    # Brueckner references differ by optimization rank; only the same-rank
-    # Brueckner parent is guaranteed to have been evaluated for these routes.
-    for method in ("bccdt", "bccdt(q0)", "bccdt(q)", "bccdtq",
+    # Intermediate DLPNO stages have different domains from standalone calculations.
+    for method in ("ccsdt", "ccsdt(q0)", "ccsdt(q)", "ccsdtq",
+                   "bccdt", "bccdt(q0)", "bccdt(q)", "bccdtq",
                    "ccsdt(q0)_l", "ccsdt(q)_l", "bccdt(q0)_l", "bccdt(q)_l"):
         VARH['dlpno-' + method] = {'hf': 'HF TOTAL ENERGY',
                                   'dlpno-' + method: method.upper() + ' TOTAL ENERGY'}

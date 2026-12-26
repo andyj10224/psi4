@@ -59,7 +59,7 @@ The domain-based local pair natural orbital (DLPNO)-CCSD(T) approach of Neese an
 to canonical CCSD(T). These errors are controllable through user-set parameters. Computations on large molecules, 
 such as crambin (636 atoms) [Riplinger:2013:134101]_ and insulin [Jiang:2024:082502]_ have been performed
 with this algorithm. This algorithm was originally implemented in the ORCA software package, but it
-is now available in |PSIfour|. Psi4's in-tree implementation provides DLPNO-CCSD, DLPNO-CCSD(T0),
+is now available in |PSIfour|. |PSIfour| provides DLPNO-CCSD, DLPNO-CCSD(T0),
 DLPNO-CCSD(T), DLPNO-CCSDT, DLPNO-CCSDT(Q0), DLPNO-CCSDT(Q), and DLPNO-CCSDTQ energies.
 
 For a more comprehensive overview on local correlation and the DLPNO-CCSD(T) algorithm, the reader is referred
@@ -113,15 +113,36 @@ used for DLPNO-CCSD(T) are applied to full triples, perturbative quadruples, and
 quadruples, with local natural-orbital spaces constructed for each significant occupied
 orbital tuple.
 
+DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ do not use |dlpno__pno_convergence|.
+These methods are intended for benchmark-quality calculations, so every higher-order
+computation starts from the same PNO, domain, and pair thresholds, listed in
+:ref:`the table below <table:dlpno_post_ccsdt_defaults>`. They correspond to the
+``VERY_TIGHT`` coupled-cluster preset with |dlpno__t_cut_pairs| tightened to ``1.0e-8``.
+If |dlpno__pno_convergence| is set, it has no effect on these calculations and a warning is
+printed in the output. To tighten or loosen a threshold, set the corresponding
+option directly (for example, ``set t_cut_pno 1.0e-9``).
+
+.. _`table:dlpno_post_ccsdt_defaults`:
+
+.. table:: Default PNO thresholds for DLPNO-CCSDT and higher methods
+
+   +-----------+-------------+--------------+----------+-----------+-------------+---------------+
+   | T_CUT_PNO | T_CUT_TRACE | T_CUT_ENERGY | T_CUT_DO | T_CUT_MKN | T_CUT_PAIRS | T_CUT_PNO_MP2 |
+   +===========+=============+==============+==========+===========+=============+===============+
+   | 1.0e-8    | 0.999       | 0.997        | 5e-3     | 1e-4      | 1.0e-8      | 1.0e-10       |
+   +-----------+-------------+--------------+----------+-----------+-------------+---------------+
+
 .. note::
 
    By default, for DLPNO-CCSDT and higher methods, |PSIfour| sets
-   |dlpno__t_cut_pairs_mp2| equal to |dlpno__t_cut_pairs|. This collapses the
-   separate weak-pair interval used by the lower-order DLPNO methods: pairs below
-   the common threshold are eliminated, while every retained pair is treated as
-   strong. Triplets and quadruplets in these post-CCSD(T) methods are therefore
-   constructed only from retained strong pairs. The experimental
-   |dlpno__dlpno_schur| option retains the separate pair thresholds.
+   |dlpno__t_cut_pairs_mp2| equal to |dlpno__t_cut_pairs|. Every pair surviving
+   the semicanonical MP2 prescreen is treated as strong, even if its iterated
+   PNO-LMP2 energy subsequently falls below that threshold.
+   Triplets and quadruplets in these post-CCSD(T) methods are therefore
+   constructed only from retained strong pairs, and quadruplet construction has no
+   weak-pair selection step. The experimental ``DLPNO_SCHUR`` option
+   retains a distinct MP2 pair space and permits weak pairs according to
+   ``TRIPLES_MAX_WEAK_PAIRS`` and ``QUADS_MAX_WEAK_PAIRS``.
 
 Strong and Weak Pairs Versus Occupied Tuples
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
@@ -133,7 +154,7 @@ DLPNO implementation:
   :math:`ij`, classified from their estimated pair-correlation energies. This
   distinction controls whether a pair is treated at the coupled-cluster level,
   retained only through a lower-level correction, or eliminated. As noted above,
-  by default the weak-pair interval is collapsed for DLPNO-CCSDT and higher methods,
+  by default the separate weak-pair interval is collapsed for DLPNO-CCSDT and higher methods,
   so every pair retained by those methods is a strong pair.
 
 * **Strong and weak triplets or quadruplets** refer instead to energy-ranked
@@ -174,6 +195,52 @@ method is the final requested method: DLPNO-CCSDT and higher always form the
 iterative :math:`(T)` amplitudes, and DLPNO-CCSDTQ always forms the iterative
 :math:`(Q)` amplitudes, before proceeding to full amplitudes of the next rank.
 
+The default ``DLPNO_METRIC_SOLVE`` uses a condition-checked Cholesky
+factorization. The spectral fallback and explicit ``SPECTRAL`` path use
+an inverse square root with a relative eigenvalue cutoff of ``1.0e-14``.
+Discarding nearly linearly dependent directions can change triples energies
+compared with a direct solve.
+
+For full triples and quadruples, |dlpno__r_convergence| applies to the largest
+block RMS at each excitation rank. A single unconverged block can therefore
+require additional iterations even when the average residual is small.
+
+During iterative :math:`(T)` and :math:`(Q)`, ``T_CUT_ITER`` and ``T_CUT_ITER_Q``
+allow updates to be skipped when the relative change in a tuple's energy is small.
+On tentative convergence, |PSIfour| checks every surviving tuple at fixed
+amplitudes. A failed check reactivates the affected tuples and their coupled
+neighbors and resumes the iterations.
+Setting the corresponding threshold to zero disables this screening.
+
+Energy variables and intermediate stages
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For DLPNO-CCSDT and higher, the requested method and the reference retain
+their usual energy variables. For example, a DLPNO-CCSDTQ calculation returns
+``CCSDTQ TOTAL ENERGY`` and ``CURRENT ENERGY``. Its intermediate energies
+are available as ``DLPNO CCSDT STAGE TOTAL ENERGY`` and
+``DLPNO CCSDT(Q) STAGE TOTAL ENERGY``. The same naming applies to the MP2,
+CCSD, CCSD(T) and CCSDT(Q0) stages and their correlation energies.
+``CC T1 DIAGNOSTIC`` uses the final singles amplitudes. The earlier CCSD
+value is available as ``DLPNO CCSD STAGE T1 DIAGNOSTIC``.
+
+The stage energies use the thresholds of the parent calculation. For a
+standalone lower-level energy, request that method separately. CBS assembly
+only reuses the HF energy from a post-(T) calculation for other methods.
+Standalone semicanonical calculations use ``CCSD(T0) TOTAL ENERGY`` and
+``(T0) CORRECTION ENERGY`` or their Q0 counterparts.
+``DLPNO SEMICANONICAL (Q0) ENERGY`` includes the contribution reported as
+``DLPNO SCREENED QUADRUPLETS ENERGY``.
+
+.. versionchanged:: 1.12
+
+   For ``energy('dlpno-ccsd(t0)')``, update scripts to read the semicanonical
+   QCVariables below. The former aliases are now reserved for iterative (T).
+
+   * Replace ``CCSD(T) TOTAL ENERGY`` with ``CCSD(T0) TOTAL ENERGY``.
+   * Replace ``CCSD(T) CORRELATION ENERGY`` with ``CCSD(T0) CORRELATION ENERGY``.
+   * Replace ``(T) CORRECTION ENERGY`` with ``(T0) CORRECTION ENERGY``.
+
 .. warning::
 
    User-specified ``T_CUT_TNO_STRONG`` or ``T_CUT_TNO_WEAK`` values are ignored
@@ -182,39 +249,6 @@ iterative :math:`(T)` amplitudes, and DLPNO-CCSDTQ always forms the iterative
    ``T_CUT_QNO_WEAK`` values are ignored for DLPNO-CCSDTQ, where
    ``T_CUT_QNO_FULL`` controls both quadruplet classes. |PSIfour| prints a runtime
    warning when explicitly set values are superseded in this way.
-
-.. note::
-
-   **Post-publication TNO and QNO truncation corrections.**
-
-   The |PSIfour| implementation augments the published higher-order DLPNO
-   algorithms with additive semicanonical estimates of the correlation energy
-   omitted by the looser natural-orbital spaces used for the full-rank
-   iterations. For full triples, the correction is
-
-   .. math::
-
-      \Delta E_{\mathrm{TNO}} =
-      E_{(T0)}(\mathtt{T\_CUT\_TNO}) -
-      E_{(T0)}(\mathtt{T\_CUT\_TNO\_FULL}),
-
-   evaluated over the same surviving triplets. It is added to DLPNO-CCSDT and
-   every higher-method total energy. For full quadruples, the analogous
-   correction is
-
-   .. math::
-
-      \Delta E_{\mathrm{QNO}} =
-      E_{(Q0)}(\mathtt{T\_CUT\_QNO}) -
-      E_{(Q0)}(\mathtt{T\_CUT\_QNO\_FULL}),
-
-   evaluated over the same surviving quadruplets and added to the
-   DLPNO-CCSDTQ total energy. The corrections are reported as
-   :psivar:`DLPNO TNO TRUNCATION ERROR` and
-   :psivar:`DLPNO QNO TRUNCATION ERROR`, respectively. This correction scheme
-   is a post-publication implementation enhancement and was not part of the
-   algorithms documented in [Jiang:2025:2386]_, [Jiang:2025:144102]_, or
-   [Jiang:2026:2825]_.
 
 DLPNO-CCSDT
 ~~~~~~~~~~~
@@ -237,14 +271,11 @@ An example input file for a DLPNO-CCSDT computation is::
    O
    H 1 0.96
    H 1 0.96 2 104.5
-   symmetry c1
    }
 
    set basis cc-pvdz
    set scf_type df
    set freeze_core true
-   set pno_convergence very_tight
-   set t_cut_pairs 1.0e-8
    set t_cut_tno_full 1.0e-7
 
    energy('dlpno-ccsdt')
@@ -278,14 +309,11 @@ An example input file for an iterative DLPNO-CCSDT(Q) computation is::
    O
    H 1 0.96
    H 1 0.96 2 104.5
-   symmetry c1
    }
 
    set basis cc-pvdz
    set scf_type df
    set freeze_core true
-   set pno_convergence very_tight
-   set t_cut_pairs 1.0e-8
    set t_cut_tno_full 1.0e-7
    set t_cut_qno 3.33e-7
 
@@ -297,11 +325,9 @@ Representative Semibullvalene Calculation
 The Cope rearrangement of semibullvalene provides a representative small-molecule
 application of post-CCSD(T) local correlation. Fishman *et al.* used this reaction to
 benchmark canonical and LNO-based higher-order coupled-cluster methods
-[Fishman:2026:3233]_. A corresponding frozen-core Psi4 calculation used the same
-equilibrium and transition-state geometries and modified ``cc-pVDZ(p,p)`` primary basis,
-``VERY_TIGHT`` PNO settings, 16 OpenMP threads, and an AMD EPYC 9534 processor. The
-input, output, and timer files are available with the
-`PR 3506 benchmark archive <https://github.com/psi4/psi4/pull/3506#issuecomment-5415257893>`__.
+[Fishman:2026:3233]_. A corresponding frozen-core |PSIfour| calculation used the same
+equilibrium and transition-state geometries, modified ``cc-pVDZ(p,p)`` primary basis,
+default post-CCSD(T) thresholds, 16 OpenMP threads, and an AMD EPYC 9534 processor.
 
 The table below compares post-CCSD(T) contributions to the barrier height. All values are
 in :math:`\mathrm{kcal\,mol^{-1}}`; the error column is the absolute error in the combined
@@ -333,7 +359,7 @@ isolates the higher-order triples and quadruples effects of interest.
      - -0.255
      - -0.103
      - 0.026
-   * - Psi4 DLPNO ``VERY_TIGHT``
+   * - |PSIfour| DLPNO
      - 0.110
      - -0.264
      - -0.154
@@ -394,9 +420,8 @@ numbers of retained natural orbitals.
      - 56 min 44 s
      - 80 min 48 s
 
-The configured ``memory 200 GB`` value was an allocation ceiling, not the amount consumed.
-The values above are Psi4's internal estimates; the archived timer files do not contain an
-operating-system maximum-resident-set measurement. On both structures, nearly all wall time
+The values above are |PSIfour|'s internal memory estimates rather than operating-system
+maximum-resident-set measurements. On both structures, nearly all wall time
 is concentrated in three stages. Construction of the quadruples source and semicanonical
 :math:`T_4` amplitudes (the ``gamma ijkl`` timer) required 1573 s (46%) and 2337 s (48%)
 for the equilibrium and transition structures, respectively. The iterative CCSDT stage
@@ -405,14 +430,6 @@ accounting for most of that time. Finally, the iterative :math:`(Q)` stage requi
 (14%) and 918 s (19%); its repeated :math:`(Q)` energy contractions were the dominant
 substep. SCF, PNO construction, lower-rank CCSD iterations, and TNO/QNO transformations
 were comparatively inexpensive for this case.
-
-.. note::
-
-   This archived benchmark predates the replacement of QNO scale factors by separate
-   absolute strong- and weak-quadruplet cutoffs. It effectively used
-   ``T_CUT_QNO_STRONG = T_CUT_QNO_WEAK = 3.33e-6``. The current defaults now
-   match those archived settings, so no explicit QNO-class overrides are needed
-   to reproduce the tabulated energies and local-space sizes.
 
 DLPNO-CCSDTQ
 ~~~~~~~~~~~~
@@ -425,26 +442,13 @@ pair domains for the computationally dominant contractions. Their occupation cut
 controlled by |dlpno__t_cut_xpno|, which defaults to three times
 |dlpno__t_cut_qno_full| (approximately ``1.0e-5``).
 
-The iterative DLPNO-CCSDT and DLPNO-CCSDTQ solvers store their high-rank
-:math:`T_3/R_3` and :math:`T_4/R_4` DIIS data in bounded chunks. The chunks
-collectively form one DIIS error or amplitude vector, without introducing an
-additional approximation, while avoiding the signed-integer dimension limit
-of an individual Psi4 ``Vector``.
-
 The ROHF solver shares a SOMO-augmented QNO basis across the allowed
 AAAA, AAAB, AABB, BBBA and BBBB spin cases of each spatial quadruplet.
 The iterative (Q) amplitudes initialize :math:`T_4`. Each coupled iteration
 feeds :math:`T_4` back into the doubles and triples residuals and tests all
 four residual ranks and the energy for convergence. The reported
 ``Q CORRECTION ENERGY`` is the difference between CCSDTQ and CCSDT in
-the same orbitals. It already includes the QNO truncation correction.
-
-When |dlpno__dlpno_toggle_memory| is enabled, the ROHF memory estimate
-includes the lower-rank workspace and the buffers used to pack the current
-DIIS entry. If the estimate exceeds 90% of the memory budget, the solver
-first moves the largest QNO integrals to disk, then streams the XPNO
-projections and finally omits :math:`T_4` from DIIS if needed. The
-:math:`T_4` equations and convergence thresholds are unchanged.
+the same orbitals.
 
 An example input file for a DLPNO-CCSDTQ computation is::
 
@@ -455,14 +459,11 @@ An example input file for a DLPNO-CCSDTQ computation is::
    O
    H 1 0.96
    H 1 0.96 2 104.5
-   symmetry c1
    }
 
    set basis cc-pvdz
    set scf_type df
    set freeze_core true
-   set pno_convergence very_tight
-   set t_cut_pairs 1.0e-8
    set t_cut_tno_full 1.0e-7
    set t_cut_qno 3.33e-7
    set t_cut_qno_full 3.33e-6
@@ -475,13 +476,17 @@ Representative Benzene-Dimer DLPNO-CCSDTQ Calculation
 
 A cofacial benzene sandwich dimer with a 3.9 Angstrom interplanar separation
 provides a representative noncovalent test of the complete local hierarchy through
-DLPNO-CCSDTQ. The archived calculations used the frozen-core ``cc-pVDZ`` basis,
-``VERY_TIGHT`` PNO settings, Pipek--Mezey localized orbitals, direct SCF, energy
+DLPNO-CCSDTQ. The calculations used the frozen-core ``cc-pVDZ`` basis,
+the post-CCSD(T) thresholds listed below, Pipek--Mezey localized orbitals, direct SCF, energy
 and residual convergence thresholds of ``1.0e-7``, and 48 OpenMP threads on an
 AMD Genoa node. The dimer and counterpoise (CP) monomer calculations each used
 228 primary basis functions; 114 of the CP-monomer functions were ghosts on the
 partner fragment. The non-counterpoise (noCP) monomer used 114 primary basis
 functions.
+
+To reproduce the dimer and monomer results, set ``T_CUT_XPNO_DIAG_SCALE = 1.0``.
+The benchmark used the same XPNO occupation cutoff for diagonal and off-diagonal
+pairs. The current default of ``0.33`` scales the cutoff for diagonal pairs only.
 
 For the symmetric dimer, the interaction energies were evaluated as
 
@@ -543,15 +548,11 @@ All values in the preceding table are in :math:`\mathrm{kcal\,mol^{-1}}`.
 In particular, the full-quadruples increment relative to perturbative quadruples
 changes by only :math:`0.002\ \mathrm{kcal\,mol^{-1}}` between CP and noCP,
 while the complete post-CCSD(T) contribution changes by
-:math:`0.015\ \mathrm{kcal\,mol^{-1}}`. Slight differences from previously
-circulated benchmark values are expected because those calculations used a
-different cutoff set. The table above records the internally consistent CP/noCP
-results from the supplied calculation archive.
+:math:`0.015\ \mathrm{kcal\,mol^{-1}}`.
 
-The resource profile is summarized below. The memory values are Psi4's internal
+The resource profile is summarized below. The memory values are |PSIfour|'s internal
 peak estimates for each stage, rather than operating-system maximum-resident-set
-measurements. The configured ``memory 2880 GB`` value was only an allocation
-ceiling. All three calculations wrote the largest TNO- and QNO-basis density-fitting
+measurements. All three calculations wrote the largest TNO- and QNO-basis density-fitting
 integrals to disk.
 
 .. list-table:: Local-space sizes and resources for the benzene-dimer calculations.
@@ -623,13 +624,13 @@ integrals to disk.
      - 24
      - 24
 
-The dimer timing is conservative for this archived input: it explicitly set
+The dimer timing is conservative for this input: it explicitly set
 |dlpno__extrapolate_t4| to ``FALSE``, excluding the :math:`T_4` amplitudes
 from DIIS, whereas both monomer calculations used the default ``TRUE`` setting.
 Consequently, the dimer required 69 full-quadruples iterations and spent about
 98 hours in the DLPNO-CCSDTQ stage alone. Including :math:`T_4` in DIIS
-normally improves convergence at the cost of more total chunked DIIS data. The
-monomer comparison also shows the cost of the ghost basis: the CP monomer required about
+normally improves convergence at the cost of larger DIIS vectors. The monomer
+comparison also shows the cost of the ghost basis: the CP monomer required about
 10% more wall time and a 13% larger estimated DLPNO-CCSDTQ peak than the noCP
 monomer.
 
@@ -637,10 +638,12 @@ monomer.
 
    These calculations used ``T_CUT_TNO_STRONG = T_CUT_TNO_WEAK = 1.0e-7``,
    ``T_CUT_QNO_STRONG = T_CUT_QNO_WEAK = T_CUT_QNO_FULL = 3.33e-6``, and
-   ``T_CUT_XPNO = 9.99e-6``. Because natural-orbital cutoffs control both the
-   retained local spaces and the computational cost, timings and memory
-   requirements should be interpreted as order-of-magnitude planning data for
-   these settings and this hardware, not as universal performance guarantees.
+   ``T_CUT_XPNO = 9.99e-6``. To reproduce these occupation cutoffs in the current
+   DLPNO-CCSDTQ implementation, set ``T_CUT_TNO_FULL = 1.0e-7``,
+   ``T_CUT_QNO_FULL = 3.33e-6``, ``T_CUT_XPNO = 9.99e-6``, and
+   ``T_CUT_XPNO_DIAG_SCALE = 1.0``.
+   The tables retain the original benchmark units. Current memory estimates
+   are reported in GiB (one GiB is :math:`2^{30}` bytes).
 
 Reuse of local domains and triples intermediates
 ------------------------------------------------
@@ -973,8 +976,8 @@ for TNO construction are cached within a bounded part of the memory budget.
 With ``DLPNO_TOGGLE_MEMORY true``, triples memory estimates include resident
 orbital/amplitude data and initialization workspace; initialization may use
 fewer threads when its larger per-worker buffers would exceed the budget.
-Automatic disk selection moves W and V to disk first, followed by T
-if necessary. Each active spin triplet keeps a single amplitude record.
+Automatic disk selection moves W and V to disk first. Only standalone
+perturbative triples may then move T to disk. Each active spin triplet keeps a single amplitude record.
 Triplets skipped by ``T_CUT_ITER`` retain their last amplitudes.
 The ``DLPNO-ROCCSD: Compute R2``, ``RO TNO Transform``, ``RO LCCSD(T0)``, and
 ``RO LCCSD(T) Iterations`` timers distinguish the principal correlation stages.
@@ -1505,6 +1508,10 @@ as well as the percentage energy recovery of the PNOs compared to the non-trunca
    | Very_Tight               | 1.0e-8     | 0.999       | 0.997        | 5e-3     | 1e-4      | 1e-6        | Benchmarking, Focal Point |
    +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
 
+These presets apply to DLPNO-CCSD and DLPNO-CCSD(T). DLPNO-CCSDT and higher methods ignore
+|dlpno__pno_convergence|. Their defaults are given in
+:ref:`the post-CCSD(T) defaults table <table:dlpno_post_ccsdt_defaults>`.
+
 Practical Advice
 ----------------
 
@@ -1526,33 +1533,61 @@ Practical Advice
   considerably more demanding than DLPNO-CCSD(T), and the linear-scaling regime may not be reached
   at system sizes practical on a typical laboratory workstation.
 
-* Memory capacity and available disk space often determine the largest feasible higher-order
-  calculation. Resource requirements depend strongly on molecular sparsity, basis set, natural-orbital
-  thresholds, and whether expensive intermediates are retained in memory or written to disk. For an
-  iterative DLPNO-CCSDT(Q) calculation, |PSIfour| automatically moves the :math:`\Gamma_{ijkl}` source,
-  :math:`T_{ijkl}` amplitudes, and reusable energy intermediates to disk when its memory estimate exceeds
-  the available allocation. Expert users can force this behavior with
-  |dlpno__write_quadruples_intermediates|.
+* Setting |dlpno__dlpno_toggle_memory| to ``false`` disables automatic changes to
+  storage and DIIS settings. DLPNO-CCSDT and higher methods still check memory
+  requirements. A stage stops if its estimated peak exceeds 90% of the
+  allocated memory. These estimates are conservative and can exceed actual usage.
 
-* During construction of the DLPNO-CCSDTQ residual, the two contributions
-  related by :math:`j \leftrightarrow k` in :math:`K_{ijk}^{amn}` and by
-  :math:`i \leftrightarrow j` in :math:`L_{ijk}^{abm}` are formed together.
-  Only the current pair of unsymmetrized tensors is needed at a time.
-  When the exchanged occupied indices coincide, one tensor supplies both terms.
+* DLPNO-CCSDT and higher methods require in-memory triples amplitudes. They ignore
+  |dlpno__write_triples_amplitudes| and check the CCSDT memory and DIIS requirements
+  before iterative (T). Both streamed (Q0) passes check the thread-local workspace
+  and retained data before constructing the quadruples source.
+
+* |dlpno__dlpno_ccsdt_disk_ints| and |dlpno__dlpno_ccsdtq_disk_ints| select disk
+  storage for the largest TNO and QNO density-fitting integrals, respectively.
+  TNO integrals default to disk only for DLPNO-CCSDTQ, which retains them through
+  the quadruples iterations. QNO integrals default to memory. Automatic memory
+  management can select disk storage for TNO integrals and DIIS history during
+  the CCSDT memory check. Later checks can move QNO integrals to disk but cannot
+  change TNO storage. CCSDTQ stores its DIIS history on disk.
+
+* For iterative :math:`(Q)`, |dlpno__write_quadruples_intermediates| stores the
+  :math:`\Gamma_{ijkl}` source and reusable energy intermediates on disk. For
+  standalone DLPNO-CCSDT(Q), this also stores the current :math:`T_4` amplitudes
+  on disk. Automatic memory management can enable this option when the estimated
+  peak exceeds 90% of the memory allocation.
+
+* DLPNO-CCSDTQ keeps the single :math:`T_4` generation in memory during iterative
+  :math:`(Q)`. |PSIfour| checks this requirement before allocating the amplitudes.
+  A preliminary check uses the extended PAO domains before iterative
+  :math:`(Q)`. The default |dlpno__t_cut_xpno| is three times
+  |dlpno__t_cut_qno_full|. After XPNO truncation, the estimate includes the dense
+  XPNO cache and its tensor data. If necessary, automatic memory management
+  recomputes projected blocks on demand and can exclude :math:`T_4` from DIIS.
+  The calculation stops if the required in-core data and workspace exceed the budget.
 
 * DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require a |PSIfour| build with the optional
   Einsums 2.0 tensor library enabled (``ENABLE_Einsums=ON``). DLPNO-MP2, DLPNO-CCSD,
   and DLPNO-CCSD(T) remain available when Einsums support is disabled.
 
-* For higher-order calculations, the recommended starting settings are
-  |dlpno__pno_convergence| ``VERY_TIGHT`` and |dlpno__t_cut_pairs| = ``1.0e-8``.
-  These values are applied automatically by the higher-order drivers. Custom thresholds should be
-  validated carefully for the intended application.
+* Higher-order calculations ignore |dlpno__pno_convergence| and always start from the
+  thresholds in :ref:`the post-CCSD(T) defaults table <table:dlpno_post_ccsdt_defaults>`.
+  Individual thresholds can be tightened by setting the corresponding options explicitly.
+  Custom thresholds should be validated carefully for the intended application.
 
 * DLPNO-CCSDT(Q) is particularly useful in composite or focal-point schemes, where the
   higher-order correction is formed as the difference between DLPNO-CCSDT(Q) and a canonical
   DF-CCSD(T) or rank-corrected DLPNO-CCSD(T) energy. Such combinations can provide favorable
   cancellation of local-correlation truncation errors [Jiang:2025:144102]_.
+
+  .. warning::
+
+     Until `issue #3754 <https://github.com/psi4/psi4/issues/3754>`_ is resolved,
+     avoid using the CBS driver to combine a CCSD(T)/CBS energy with a DLPNO
+     post-CCSD(T) correction. When canonical and DLPNO methods share an energy
+     label in the same basis, the driver can silently use zero for a required
+     energy. Compute the CBS reference and the two terms of the correction
+     separately, then add the energy difference to the reference.
 
 * In DLPNO methods, it is recommended to freeze core orbitals (by setting |globals__freeze_core|
   to ``True``), since core excitations are known to be more sensitive to PNO truncations than
@@ -1563,9 +1598,9 @@ Practical Advice
   point group, after which the converged wavefunction is transformed to C1 for the DLPNO calculation. A
   user-supplied higher-symmetry SCF reference wavefunction is transformed in the same way.
 
-* ROHF and high-spin UHF via QRO support iterative triples and perturbative
-  quadruples through DLPNO-CCSDT(Q) and DLPNO-BCCDT(Q), including their
-  asymmetric variants.
+* ROHF and high-spin UHF via QRO support full triples and quadruples,
+  including the Brueckner variants. DLPNO-MP2 and the one-particle
+  property driver require a closed-shell RHF reference.
 
 Computation Size Limits
 -----------------------

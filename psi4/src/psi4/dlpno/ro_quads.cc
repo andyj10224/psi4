@@ -103,28 +103,6 @@ size_t ro_quadruplet_key(int i, int j, int k, int l, size_t nocc) {
     return (triplet_key(i, j, k, nocc) * nocc) + static_cast<size_t>(l);
 }
 
-std::string ro_quads_record_name(const std::string& label, int idx, int component = -1) {
-    std::string name = "RO " + label + " " + std::to_string(idx);
-    if (component >= 0) name += " " + std::to_string(component);
-    return name;
-}
-
-void save_ro_quads_record(const std::shared_ptr<PSIO>& psio, const std::string& name,
-                          size_t count, const double* data) {
-    if (count == 0) return;
-    const size_t bytes = count * sizeof(double);
-#pragma omp critical(ro_dlpno_quads_psio)
-    psio->write_entry(PSIF_DLPNO_QUADS, name, reinterpret_cast<char*>(const_cast<double*>(data)), bytes);
-}
-
-void load_ro_quads_record(const std::shared_ptr<PSIO>& psio, const std::string& name,
-                          size_t count, double* data) {
-    if (count == 0) return;
-    const size_t bytes = count * sizeof(double);
-#pragma omp critical(ro_dlpno_quads_psio)
-    psio->read_entry(PSIF_DLPNO_QUADS, name, reinterpret_cast<char*>(data), bytes);
-}
-
 /// Sort a 3-element array ascending and return its permutation parity (+1 or -1).
 double sort3_with_parity(std::array<int, 3>& a) {
     double sgn = 1.0;
@@ -448,7 +426,7 @@ void RO_DLPNOCCSDT_Q::ro_q_print_header() {
     outfile->Printf("                RO-DLPNO-CCSDT(Q)%s             \n", lambda_requested_ ? "_L" : "");
     outfile->Printf("        Spin-Integrated Open-Shell (Q)        \n");
     outfile->Printf("   --------------------------------------------\n\n");
-    outfile->Printf("  DLPNO convergence set to %s.\n\n", options_.get_str("PNO_CONVERGENCE").c_str());
+    print_pno_convergence();
     outfile->Printf("  Inherited RO-CCSD and RO-CCSDT parameters are reported in the preceding headers.\n");
     outfile->Printf("  Quadruples parameters:\n");
     outfile->Printf("    T_CUT_QNO                       = %6.3e \n", t_cut_qno);
@@ -474,67 +452,58 @@ void RO_DLPNOCCSDT_Q::ro_q_print_header() {
 }
 
 void RO_DLPNOCCSDT_Q::save_ro_quadruples_tensor(const Tensor<double, 4>& tensor, const std::string& label, int sq) {
-    const size_t nq = static_cast<size_t>(n_qno_ro_[spin_quadruplets_[sq].domain]);
-    const size_t nq4 = nq * nq * nq * nq;
-    save_ro_quads_record(psio_, ro_quads_record_name(label, sq), nq4, tensor.data());
+    save_quads_record(label, quad_tensor_offsets_, sq, tensor.data());
 }
 
 Tensor<double, 4> RO_DLPNOCCSDT_Q::load_ro_quadruples_tensor(const std::string& label, int sq) {
     const size_t nq = static_cast<size_t>(n_qno_ro_[spin_quadruplets_[sq].domain]);
-    const size_t nq4 = nq * nq * nq * nq;
     Tensor<double, 4> tensor(label, nq, nq, nq, nq);
-    load_ro_quads_record(psio_, ro_quads_record_name(label, sq), nq4, tensor.data());
+    load_quads_record(label, quad_tensor_offsets_, sq, tensor.data());
     return tensor;
 }
 
 void RO_DLPNOCCSDT_Q::save_ro_quadruplet_energy_intermediates(
     const ROQuadrupletEnergyIntermediates& intermediates, int q_dom) {
-    const size_t nq = static_cast<size_t>(n_qno_ro_[q_dom]);
-    const size_t nlmo = lmoquadruplet_to_lmos_ro_[q_dom].size();
-    for (int c = 0; c < 4; ++c) {
-        save_ro_quads_record(psio_, ro_quads_record_name("K_iabe", q_dom, c), nq * nq * nq,
-                             intermediates.K_iabe[c].data());
+    const size_t words = quad_energy_offsets_[q_dom + 1] - quad_energy_offsets_[q_dom];
+    std::vector<double> buffer;
+    buffer.reserve(words);
+    for (const auto& block : intermediates.K_iabe) buffer.insert(buffer.end(), block.data(), block.data() + block.size());
+    for (const auto& block : intermediates.K_iajm) buffer.insert(buffer.end(), block.data(), block.data() + block.size());
+    for (const auto& block : intermediates.K_iajb) buffer.insert(buffer.end(), block.data(), block.data() + block.size());
+    for (const auto& spin : intermediates.T2_qno) {
+        for (const auto& block : spin) buffer.insert(buffer.end(), block.data(), block.data() + block.size());
     }
-    for (int c = 0; c < 16; ++c) {
-        save_ro_quads_record(psio_, ro_quads_record_name("K_iajm", q_dom, c), nq * nlmo,
-                             intermediates.K_iajm[c].data());
-    }
-    for (int c = 0; c < 10; ++c) {
-        save_ro_quads_record(psio_, ro_quads_record_name("K_iajb", q_dom, c), nq * nq,
-                             intermediates.K_iajb[c].data());
-    }
-    for (int ds = 0; ds < 3; ++ds) {
-        for (int c = 0; c < 16; ++c) {
-            save_ro_quads_record(psio_, ro_quads_record_name("T2_qno_" + std::to_string(ds), q_dom, c), nq * nq,
-                                 intermediates.T2_qno[ds][c].data());
-        }
-    }
+    if (buffer.size() != words) throw PSIEXCEPTION("Inconsistent DLPNO quadruplet energy record size.");
+    save_quads_record("Energy Intermediates", quad_energy_offsets_, q_dom, buffer.data());
 }
 
 RO_DLPNOCCSDT_Q::ROQuadrupletEnergyIntermediates RO_DLPNOCCSDT_Q::load_ro_quadruplet_energy_intermediates(int q_dom) {
     const size_t nq = static_cast<size_t>(n_qno_ro_[q_dom]);
     const size_t nlmo = lmoquadruplet_to_lmos_ro_[q_dom].size();
     ROQuadrupletEnergyIntermediates intermediates;
-    for (int c = 0; c < 4; ++c) {
-        intermediates.K_iabe[c] = Tensor<double, 3>("K_iabe", nq, nq, nq);
-        load_ro_quads_record(psio_, ro_quads_record_name("K_iabe", q_dom, c), nq * nq * nq,
-                             intermediates.K_iabe[c].data());
+    std::vector<double> buffer(quad_energy_offsets_[q_dom + 1] - quad_energy_offsets_[q_dom]);
+    load_quads_record("Energy Intermediates", quad_energy_offsets_, q_dom, buffer.data());
+    const double* in = buffer.data();
+    for (auto& block : intermediates.K_iabe) {
+        block = Tensor<double, 3>("K_iabe", nq, nq, nq);
+        std::copy_n(in, block.size(), block.data());
+        in += block.size();
     }
-    for (int c = 0; c < 16; ++c) {
-        intermediates.K_iajm[c] = Tensor<double, 2>("K_iajm", nq, nlmo);
-        load_ro_quads_record(psio_, ro_quads_record_name("K_iajm", q_dom, c), nq * nlmo,
-                             intermediates.K_iajm[c].data());
+    for (auto& block : intermediates.K_iajm) {
+        block = Tensor<double, 2>("K_iajm", nq, nlmo);
+        std::copy_n(in, block.size(), block.data());
+        in += block.size();
     }
-    for (int c = 0; c < 10; ++c) {
-        intermediates.K_iajb[c] = Tensor<double, 2>("K_iajb", nq, nq);
-        load_ro_quads_record(psio_, ro_quads_record_name("K_iajb", q_dom, c), nq * nq,
-                             intermediates.K_iajb[c].data());
+    for (auto& block : intermediates.K_iajb) {
+        block = Tensor<double, 2>("K_iajb", nq, nq);
+        std::copy_n(in, block.size(), block.data());
+        in += block.size();
     }
-    for (int ds = 0; ds < 3; ++ds) {
-        for (int c = 0; c < 16; ++c) {
-            intermediates.T2_qno[ds][c] = Tensor<double, 2>("T2_qno", nq, nq);
-            load_ro_quads_record(psio_, ro_quads_record_name("T2_qno_" + std::to_string(ds), q_dom, c), nq * nq,
-                                 intermediates.T2_qno[ds][c].data());
+    for (auto& spin : intermediates.T2_qno) {
+        for (auto& block : spin) {
+            block = Tensor<double, 2>("T2_qno", nq, nq);
+            std::copy_n(in, block.size(), block.data());
+            in += block.size();
         }
     }
     return intermediates;
@@ -634,6 +603,15 @@ void RO_DLPNOCCSDT_Q::ro_quadruples_sparsity(bool prescreening) {
             ++spin_counts[static_cast<int>(qs)];
         }
     }
+
+    const size_t spin_bytes = spin_quadruplets_.size() *
+        (sizeof(spin_quadruplets_[0]) + sizeof(int) + sizeof(std::pair<const size_t, int>));
+    const size_t domain_bytes = ijkl_to_i_j_k_l_ro_.size() *
+        (sizeof(ijkl_to_i_j_k_l_ro_[0]) + 4 * sizeof(std::vector<int>)) +
+        i_j_k_l_to_ijkl_ro_.size() * sizeof(*i_j_k_l_to_ijkl_ro_.begin()) + spin_bytes;
+    quadruplet_domain_words_ = (domain_bytes + sizeof(double) - 1) / sizeof(double);
+    check_quadruples_memory(checked_add_size(retained_lower_rank_memory_, quadruplet_domain_words_),
+                             "DLPNO quadruplet domains");
 
     const double t_cut_mkn = options_.get_double(prescreening ? "T_CUT_MKN_QUADS_PRE" : "T_CUT_MKN_QUADS");
     const double t_cut_do = options_.get_double(prescreening ? "T_CUT_DO_QUADS_PRE" : "T_CUT_DO_QUADS");
@@ -746,6 +724,10 @@ void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs)
 
     // Spin-averaged pair densities D_ij (exact match to RO_DLPNOCCSD::tno_pair_density, which
     // reduces identically to the closed-shell pair density when alpha and beta amplitudes coincide).
+    const size_t workspace = qno_workspace(lmoquadruplet_to_paos_ro_, lmoquadruplet_to_lmos_ro_,
+                                           lmoquadruplet_to_ribfs_ro_, nthread_ro_) + F_pao_a_.size();
+    std::atomic<size_t> transform_words{workspace};
+    const size_t budget = 0.9 * memory_ / sizeof(double);
     std::vector<Tensor<double, 2>> D_ij_list(n_lmo_pairs);
     prime_tensor_liveness_tokens(T_iajb_spin_);
 #pragma omp parallel for schedule(dynamic, 1)
@@ -833,6 +815,9 @@ void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs)
         // preserving trailing SOMO columns with unit weights (identical to RO_DLPNOCCSD_T::ro_tno_transform).
         const int nqno = nqno_ext + nsomo;
 
+        const size_t words = static_cast<size_t>(nqno) * (npao + 2 * static_cast<size_t>(nqno));
+        if (transform_words.fetch_add(words, std::memory_order_relaxed) + words > budget) continue;
+
         Tensor<double, 2> X_qno_dom("X_qno_ro", npao, nqno);
         X_qno_dom.zero();
         for (int u = 0; u < npao_ext; ++u) {
@@ -855,6 +840,8 @@ void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs)
         X_qno_ro_[q_dom] = std::move(X_qno_dom);
         n_qno_ro_[q_dom] = nqno;
     }
+
+    check_quadruples_memory(transform_words.load(), "the retained DLPNO QNO transforms");
 
     int qno_total = 0, qno_min = static_cast<int>(C_pao_.dim(1)), qno_max = 0;
     double occ_total = 0.0, occ_min = 2.0, occ_max = 0.0;
@@ -890,12 +877,13 @@ void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs)
     timer_off("RO QNO transform");
 }
 
-void RO_DLPNOCCSDT_Q::ro_q_estimate_memory() {
+void RO_DLPNOCCSDT_Q::ro_q_estimate_memory(bool q0_only) {
     const size_t n_domains = ijkl_to_i_j_k_l_ro_.size();
     const size_t n_spin_quads = spin_quadruplets_.size();
     const size_t nthreads = static_cast<size_t>(std::max(1, nthread_ro_));
 
-    size_t qno_basis_memory = 0;
+    size_t qno_basis_memory = quadruplet_domain_words_;
+    size_t max_energy_record = 0;
     size_t energy_intermediate_memory = 0;
     size_t quadruples_tensor_memory = 0;
     size_t gamma_workspace_per_thread = 0;
@@ -918,6 +906,7 @@ void RO_DLPNOCCSDT_Q::ro_q_estimate_memory() {
         const size_t dom_energy_ints = checked_add_size(
             checked_mul_size(4, nq3),
             checked_add_size(checked_mul_size(16, checked_mul_size(nq, nlmo)), checked_mul_size(58, nq2)));
+        max_energy_record = std::max(max_energy_record, dom_energy_ints);
         energy_intermediate_memory = checked_add_size(energy_intermediate_memory, dom_energy_ints);
 
         size_t df_ws = checked_mul_size(8, checked_mul_size(naux, nlmo));
@@ -951,61 +940,67 @@ void RO_DLPNOCCSDT_Q::ro_q_estimate_memory() {
         quadruples_tensor_memory = checked_add_size(quadruples_tensor_memory, checked_mul_size(2, checked_mul_size(nq2, nq2)));
     }
 
-    // The shared resident count includes both pair spaces and the TNO bases.
-    size_t retained_lower_rank_memory = ro_triples_fixed_memory();
-    for (size_t ijk = 0; ijk < ijk_to_i_j_k_ro_.size(); ++ijk) {
-        const size_t ntno = static_cast<size_t>(n_tno_ro_[ijk]);
-        const size_t ntno3 = checked_mul_size(ntno, checked_mul_size(ntno, ntno));
-        size_t active_spins = 0;
-        for (int ts = 0; ts < 4; ++ts) active_spins += active_ijk_spin_[ts][ijk] ? 1 : 0;
-        retained_lower_rank_memory = checked_add_size(
-            retained_lower_rank_memory,
-            checked_mul_size(1 + (lambda_requested_ ? 1 : 0), checked_mul_size(active_spins, ntno3)));
+    if (q0_only) {
+        // The prescreen and the final (Q0) pass stream Gamma and T4 one domain at a time.
+        const size_t resident = checked_add_size(retained_lower_rank_memory_, qno_basis_memory);
+        const size_t peak = checked_add_size(resident, checked_mul_size(nthreads, gamma_workspace_per_thread));
+        outfile->Printf("    Estimated RO-DLPNO-(Q0) build peak: %8.3f [GiB]\n", peak * sizeof(double) * BYTES_TO_GIB);
+        check_quadruples_memory(peak, "the RO-DLPNO-(Q0) build");
+        return;
     }
 
-    constexpr double BYTES_TO_GB = 1.0e-9;
+    if (algorithm_ == DLPNOMethod::CCSDTQ) {
+        preflight_ccsdtq(i_j_k_l_to_ijkl_ro_, lmoquadruplet_to_paos_ro_,
+                          checked_add_size(retained_lower_rank_memory_, qno_basis_memory),
+                          quadruples_tensor_memory / 2, max_nqno, nthreads);
+    }
+
     const char* title = "RO-DLPNO-CCSDT(Q) Memory Requirements";
     size_t required_memory = 0;
     while (true) {
+        // CCSDTQ consumes T4 directly. Only Gamma and the energy intermediates can be evicted.
+        const size_t resident_t4 = algorithm_ == DLPNOMethod::CCSDTQ ? quadruples_tensor_memory / 2 : 0;
+        const size_t packing = write_quadruples_intermediates_ro_ ? max_energy_record : 0;
         const size_t disk_eligible =
-            write_quadruples_intermediates_ro_ ? 0 : checked_add_size(energy_intermediate_memory, quadruples_tensor_memory);
+            write_quadruples_intermediates_ro_ ? resident_t4 : checked_add_size(energy_intermediate_memory, quadruples_tensor_memory);
         const size_t resident =
-            checked_add_size(retained_lower_rank_memory, checked_add_size(qno_basis_memory, disk_eligible));
-        const size_t build_peak = checked_add_size(resident, checked_mul_size(nthreads, gamma_workspace_per_thread));
-        const size_t iter_ws = write_quadruples_intermediates_ro_ ? disk_workspace : in_core_workspace;
+            checked_add_size(retained_lower_rank_memory_, checked_add_size(qno_basis_memory, disk_eligible));
+        const size_t build_peak = checked_add_size(resident, checked_mul_size(nthreads, checked_add_size(gamma_workspace_per_thread, packing)));
+        const size_t iter_ws = write_quadruples_intermediates_ro_ ? checked_add_size(disk_workspace, packing) : in_core_workspace;
         const size_t iter_peak = checked_add_size(resident, checked_mul_size(nthreads, iter_ws));
 
         outfile->Printf("\n  ==> %s <==\n\n", title);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "Retained lower-rank RO-CCSDT state",
-                        retained_lower_rank_memory * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "Shared QNO transforms and spin Fock matrices",
-                        qno_basis_memory * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "Reusable per-domain energy intermediates",
-                        (write_quadruples_intermediates_ro_ ? 0 : energy_intermediate_memory) * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "In-core spin-resolved Gamma and T4 tensors",
-                        (write_quadruples_intermediates_ro_ ? 0 : quadruples_tensor_memory) * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "Estimated Gamma/(Q0) build peak",
-                        build_peak * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "Estimated iterative-(Q) peak",
-                        iter_peak * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n\n", "Total memory given", memory_ * BYTES_TO_GB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "Retained lower-rank RO-CCSDT state",
+                        retained_lower_rank_memory_ * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "Shared QNO transforms and spin Fock matrices",
+                        qno_basis_memory * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "Reusable per-domain energy intermediates",
+                        (write_quadruples_intermediates_ro_ ? 0 : energy_intermediate_memory) * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "In-core spin-resolved Gamma and T4 tensors",
+                        (write_quadruples_intermediates_ro_ ? resident_t4 : quadruples_tensor_memory) * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "Estimated Gamma/(Q0) build peak",
+                        build_peak * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "Estimated iterative-(Q) peak",
+                        iter_peak * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n\n", "Total memory given", memory_ * BYTES_TO_GIB);
 
         required_memory = std::max(build_peak, iter_peak);
         if (!toggle_memory_ || write_quadruples_intermediates_ro_ || required_memory * sizeof(double) <= 0.9 * memory_) {
             break;
         }
         outfile->Printf("  Total required memory exceeds 90%% of available memory.\n");
-        outfile->Printf("    Switching RO Gamma, T4, and reusable energy intermediates to disk...\n");
+        outfile->Printf("    Switching eligible RO iterative-(Q) intermediates to disk...\n");
         write_quadruples_intermediates_ro_ = true;
         title = "Updated RO-DLPNO-CCSDT(Q) Memory Requirements";
     }
 
-    if (toggle_memory_ && required_memory * sizeof(double) > 0.9 * memory_) {
+    if (required_memory * sizeof(double) > 0.9 * memory_) {
         throw PSIEXCEPTION("Too little memory given for the RO-DLPNO-CCSDT(Q) algorithm.");
     }
 
     if (write_quadruples_intermediates_ro_) {
-        outfile->Printf("    Writing RO Gamma, T4, and reusable iterative-(Q) intermediates to disk.\n\n");
+        outfile->Printf("    Writing Gamma and reusable iterative-(Q) energy intermediates to disk.\n"
+                        "    T4 amplitudes %s.\n\n", write_t4_to_disk() ? "are stored on disk" : "stay in memory for CCSDTQ");
     } else {
         outfile->Printf("    Keeping all persistent RO iterative-(Q) quantities in core.\n\n");
     }
@@ -1205,7 +1200,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
         const Tensor<double, 4>* T4_ptr = nullptr;
         if (T4_override) {
             T4_ptr = &(*T4_override)[local_idx];
-        } else if (write_quadruples_intermediates_ro_) {
+        } else if (write_t4_to_disk()) {
             T4_disk = load_ro_quadruples_tensor("T4", sq);
             T4_ptr = &T4_disk;
         } else {
@@ -1392,6 +1387,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
 }
 
 double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
+    if (!store_amplitudes) ro_q_estimate_memory(true);
     timer_on("RO gamma ijkl");
 
     const int naocc = nalpha_ - nfrzc();
@@ -1411,8 +1407,13 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
     if (store_amplitudes && !write_quadruples_intermediates_ro_) {
         quadruplet_energy_intermediates_ro_.resize(n_domains);
         gamma_sq_ro_.resize(n_spin_quads);
-        T_sq_ro_.resize(n_spin_quads);
+    } else if (store_amplitudes) {
+        std::vector<int> spin_ranks;
+        spin_ranks.reserve(n_spin_quads);
+        for (const auto& sq : spin_quadruplets_) spin_ranks.push_back(n_qno_ro_[sq.domain]);
+        initialize_quadruples_records(spin_ranks, n_qno_ro_, lmoquadruplet_to_lmos_ro_, 58);
     }
+    if (store_amplitudes && !write_t4_to_disk()) T_sq_ro_.resize(n_spin_quads);
 
     const std::array<const Tensor<double, 2>*, 2> F_lmo_spin = {&F_lmo_a_, &F_lmo_b_};
     const std::array<Tensor<double, 2>, 2> F_lmo_pao_spin = {
@@ -1878,7 +1879,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
         // =====================================================================
         const auto& sq_list = domain_to_spin_quads_[q_dom];
         std::vector<Tensor<double, 4>> local_T4;
-        if (!store_amplitudes || write_quadruples_intermediates_ro_) {
+        if (!store_amplitudes || write_t4_to_disk()) {
             local_T4.reserve(sq_list.size());
         }
 
@@ -2208,12 +2209,14 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
             enforce_qno_t4(T4, qs, nqno, nsomo);
 
             if (store_amplitudes) {
-                if (write_quadruples_intermediates_ro_) {
+                if (write_quadruples_intermediates_ro_)
                     save_ro_quadruples_tensor(G, "Gamma", sq);
+                else
+                    gamma_sq_ro_[sq] = std::move(G);
+                if (write_t4_to_disk()) {
                     save_ro_quadruples_tensor(T4, "T4", sq);
                     local_T4.push_back(std::move(T4));
                 } else {
-                    gamma_sq_ro_[sq] = std::move(G);
                     T_sq_ro_[sq] = std::move(T4);
                 }
             } else {
@@ -2233,7 +2236,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
         // Evaluate (Q0) energy for all spin quadruplets in q_dom
         const double e_dom = ro_compute_domain_energy(
             q_dom, energy_ints, F_lmo_pao_spin,
-            (!store_amplitudes || write_quadruples_intermediates_ro_) ? &local_T4 : nullptr);
+            (!store_amplitudes || write_t4_to_disk()) ? &local_T4 : nullptr);
         E_Q0 += e_dom;
 
         if (store_amplitudes) {
@@ -2434,9 +2437,9 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                 const int nb_dom = spin_quadruplets_[nb_sq].domain;
 
                 Tensor<double, 4> T_nb_disk;
-                if (write_quadruples_intermediates_ro_) T_nb_disk = load_ro_quadruples_tensor("T4", nb_sq);
+                if (write_t4_to_disk()) T_nb_disk = load_ro_quadruples_tensor("T4", nb_sq);
                 const Tensor<double, 4>& T_nb =
-                    write_quadruples_intermediates_ro_ ? T_nb_disk : T_sq_ro_[nb_sq];
+                    write_t4_to_disk() ? T_nb_disk : T_sq_ro_[nb_sq];
                 const double coeff = sgn * f_mip;
 
                 if (nb_dom == q_dom) {
@@ -2463,11 +2466,12 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
 
     const double e_tol = options_.get_double("E_CONVERGENCE");
     const double r_tol = options_.get_double("R_CONVERGENCE");
-    std::vector<bool> force_unscreened(n_spin_quads, false);
+    // OpenMP workers reset distinct flags concurrently. Packed vector<bool> would share words.
+    std::vector<uint8_t> force_unscreened(n_spin_quads, false);
 
     while (!(e_converged && r_converged)) {
+        if (!write_t4_to_disk()) prime_tensor_liveness_tokens(T_sq_ro_);
         if (!write_quadruples_intermediates_ro_) {
-            prime_tensor_liveness_tokens(T_sq_ro_);
             prime_tensor_liveness_tokens(gamma_sq_ro_);
         }
         std::vector<double> R_sq_rms(n_spin_quads, 0.0);
@@ -2503,8 +2507,8 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
 
                     try {
                         Tensor<double, 4> T_disk;
-                        if (write_quadruples_intermediates_ro_) T_disk = load_ro_quadruples_tensor("T4", sq);
-                        Tensor<double, 4>& T_sq = write_quadruples_intermediates_ro_ ? T_disk : T_sq_ro_[sq];
+                        if (write_t4_to_disk()) T_disk = load_ro_quadruples_tensor("T4", sq);
+                        Tensor<double, 4>& T_sq = write_t4_to_disk() ? T_disk : T_sq_ro_[sq];
 
                         Tensor<double, 4> R_sq;
                         eval_ro_quadruplet_residual(sq, T_sq, R_sq, fock_tpls, proj4_tpl);
@@ -2563,7 +2567,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                         antisymmetrize_ro_t4_tensor(T_sq, qs);
                         enforce_qno_t4(T_sq, qs, nqno, nsomo);
 
-                        if (write_quadruples_intermediates_ro_) save_ro_quadruples_tensor(T_sq, "T4", sq);
+                        if (write_t4_to_disk()) save_ro_quadruples_tensor(T_sq, "T4", sq);
                         R_sq_rms[sq] = std::sqrt(r_norm2) / (static_cast<double>(nqno) * nqno);
                     } catch (const std::exception& e) {
                         omp_err.record("RO-LCCSDT(Q) iteration failed for spin quadruplet " + std::to_string(sq) +
@@ -2604,7 +2608,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
         timer_off("RO Compute (Q) Energy");
         ene_err.rethrow_if_failed();
 
-        const double r_curr = R_sq_rms.empty() ? 0.0 : *std::max_element(R_sq_rms.begin(), R_sq_rms.end());
+        double r_curr = R_sq_rms.empty() ? 0.0 : *std::max_element(R_sq_rms.begin(), R_sq_rms.end());
         if (!std::isfinite(e_curr) || !std::isfinite(r_curr)) {
             throw PSIEXCEPTION("Nonfinite energy or residual encountered in RO-LCCSDT(Q) iterations.");
         }
@@ -2630,8 +2634,8 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                     const int nqno = n_qno_ro_[spin_quadruplets_[sq].domain];
                     try {
                         Tensor<double, 4> T_disk;
-                        if (write_quadruples_intermediates_ro_) T_disk = load_ro_quadruples_tensor("T4", sq);
-                        const Tensor<double, 4>& T_sq = write_quadruples_intermediates_ro_ ? T_disk : T_sq_ro_[sq];
+                        if (write_t4_to_disk()) T_disk = load_ro_quadruples_tensor("T4", sq);
+                        const Tensor<double, 4>& T_sq = write_t4_to_disk() ? T_disk : T_sq_ro_[sq];
                         Tensor<double, 4> R_sq;
                         eval_ro_quadruplet_residual(sq, T_sq, R_sq, fock_tpls, proj4_tpl);
                         const double r_norm2 = cg::dot(R_sq, R_sq);
@@ -2681,6 +2685,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                 }
             }
             if (reactivated > 0) {
+                r_curr = max_checked_rms;
                 r_converged = false;
                 outfile->Printf(
                     "    Unscreened residual check: active=%d skipped=%d reactivated=%d max_R=%.3e (spin quadruplet %d) -> resuming\n",
@@ -2693,7 +2698,9 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
         }
 
         if (!(e_converged && r_converged) && iteration >= max_iteration) {
-            throw PSIEXCEPTION("Maximum RO-DLPNO-CCSDT(Q) iterations exceeded.");
+            throw ConvergenceError<int>("RO-DLPNO-CCSDT(Q)", max_iteration, r_converged ? e_tol : r_tol,
+                                        r_converged ? std::abs(e_curr - e_prev) : r_curr,
+                                        __FILE__, __LINE__);
         }
         ++iteration;
     }
@@ -2707,7 +2714,6 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
     return e_curr;
 }
 
-double RO_DLPNOCCSDT_Q::compute_energy() { return DLPNOCCSD::compute_energy(); }
 
 void RO_DLPNOCCSDT_Q::post_ccsd_correction(DLPNOCCSDPhase phase) {
     RO_DLPNOCCSDT::post_ccsd_correction(phase);
@@ -2780,6 +2786,21 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
         for (auto& vec : T_n_ijk_spin_) vec.clear();
     }
 
+    // The shared resident count includes both pair spaces and the TNO bases.
+    retained_lower_rank_memory_ = ro_triples_fixed_memory();
+    for (size_t ijk = 0; ijk < ijk_to_i_j_k_ro_.size(); ++ijk) {
+        const size_t ntno = static_cast<size_t>(n_tno_ro_[ijk]);
+        const size_t ntno3 = checked_mul_size(ntno, checked_mul_size(ntno, ntno));
+        size_t active_spins = 0;
+        for (int ts = 0; ts < 4; ++ts) active_spins += active_ijk_spin_[ts][ijk] ? 1 : 0;
+        retained_lower_rank_memory_ = checked_add_size(
+            retained_lower_rank_memory_,
+            checked_mul_size(1 + (lambda_requested_ ? 1 : 0), checked_mul_size(active_spins, ntno3)));
+    }
+
+    if (algorithm_ == DLPNOMethod::CCSDTQ)
+        retained_lower_rank_memory_ = std::max(retained_lower_rank_memory_, ro_ccsdt_resident_memory_doubles_);
+
     const double t_cut_qno_pre = options_.get_double("T_CUT_QNO_PRE");
     const double t_cut_qno = options_.get_double("T_CUT_QNO");
 
@@ -2804,6 +2825,7 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
     const bool full_quadruples_follow = (algorithm_ == DLPNOMethod::CCSDTQ);
     const bool q0_only = (algorithm_ == DLPNOMethod::CCSDT_Q) && options_.get_bool("Q0_APPROXIMATION");
     const double lower_rank_corr = scalar_variable("CCSDT CORRELATION ENERGY");
+    double q0_energy = 0.0;
     double e_ccsdt_q_corr = 0.0;
     double e_ccsdt_q_total = 0.0;
     std::array<double, 5> e_spin_final{};
@@ -2830,31 +2852,12 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
         }
 
         const double E_Q0_iter = ro_compute_gamma_ijkl(true);
+        q0_energy = E_Q0_iter;
         const double E_Q = ro_lccsdt_q_iterations();
-        E_Q_ro_ = E_Q;
         e_lccsdt_q_ro_ = E_Q;
         e_spin_final = e_spin_ro_;
 
-        if (write_quadruples_intermediates_ro_) {
-            // Rehydrate T_sq_ro_ for full RO-DLPNO-CCSDTQ before closing PSIF_DLPNO_QUADS.
-            const int n_sq = static_cast<int>(spin_quadruplets_.size());
-            T_sq_ro_.resize(n_sq);
-            OmpFirstError hydrate_err;
-#pragma omp parallel for schedule(dynamic, 1)
-            for (int sq = 0; sq < n_sq; ++sq) {
-                if (hydrate_err.has_error()) continue;
-                try {
-                    T_sq_ro_[sq] = load_ro_quadruples_tensor("T4", sq);
-                } catch (const std::exception& e) {
-                    hydrate_err.record("Failed to hydrate RO T4 amplitude for spin quadruplet " + std::to_string(sq), e);
-                } catch (...) {
-                    hydrate_err.record_unknown("Failed to hydrate RO T4 amplitude for spin quadruplet " +
-                                               std::to_string(sq));
-                }
-            }
-            hydrate_err.rethrow_if_failed();
-            quads_psio.close(false);
-        }
+        if (write_quadruples_intermediates_ro_) quads_psio.close(false);
 
         gamma_sq_ro_.clear();
         quadruplet_energy_intermediates_ro_.clear();
@@ -2874,9 +2877,9 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
 
         ro_qno_transform(t_cut_qno);
         const double E_Q0 = ro_compute_gamma_ijkl(false);
+        q0_energy = E_Q0;
         const std::array<double, 5> e_spin_q0 = e_spin_ro_;
         e_lccsdt_q_ro_ = E_Q0;
-        E_Q_ro_ = E_Q0;
 
         outfile->Printf("    (Total) RO-DLPNO-(Q0)%s Correlation Energy:   %16.12f\n", left, E_Q0 + de_lccsdt_q_screened_ro_);
         outfile->Printf("    * Screened Quadruplets Contribution:        %16.12f\n", de_lccsdt_q_screened_ro_);
@@ -2907,7 +2910,6 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
             const std::array<double, 5> e_spin_q0_iter = e_spin_ro_;
             const double E_Q = ro_lccsdt_q_iterations();
             const double dE_Q = E_Q - E_Q0_iter_domains;
-            E_Q_ro_ = E_Q;
             e_lccsdt_q_ro_ = E_Q0 + dE_Q;
             for (int qs = 0; qs < 5; ++qs) {
                 e_spin_final[qs] = e_spin_q0[qs] + (e_spin_ro_[qs] - e_spin_q0_iter[qs]);
@@ -2942,16 +2944,9 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
         e_spin_ro_[qs] = e_spin_final[qs] + de_lccsdt_q_screened_spin_ro_[qs];
     }
 
+    set_quadruples_energies(q0_energy, de_lccsdt_q_screened_ro_, e_ccsdt_q_corr, e_ccsdt_q_total);
     std::string quadruples_correction_label = q0_only ? "(Q0)" : "(Q)";
     if (lambda_requested_) quadruples_correction_label += "_L";
-    const std::string quadruples_energy_label = "CCSDT" + quadruples_correction_label;
-
-    set_scalar_variable(quadruples_energy_label + " CORRELATION ENERGY", e_ccsdt_q_corr);
-    set_scalar_variable("CURRENT CORRELATION ENERGY", e_ccsdt_q_corr);
-    set_scalar_variable(quadruples_energy_label + " TOTAL ENERGY", e_ccsdt_q_total);
-    set_scalar_variable("CURRENT ENERGY", e_ccsdt_q_total);
-    set_scalar_variable(quadruples_correction_label + " CORRECTION ENERGY",
-                        e_ccsdt_q_total - variables_["CCSDT TOTAL ENERGY"]);
     for (const QuadrupleSpinCase qs : kQuadSpins) {
         set_scalar_variable(std::string(quad_spin_label(qs)) + " " + quadruples_correction_label + " CORRECTION ENERGY",
                             e_spin_ro_[static_cast<int>(qs)]);
@@ -3006,7 +3001,7 @@ RO_DLPNOCCSDTQ::RO_DLPNOCCSDTQ(SharedWavefunction ref_wfn, Options& options) : R
     algorithm_ = DLPNOMethod::CCSDTQ;
     disk_qno_integrals_ro_ = options_.get_bool("DLPNO_CCSDTQ_DISK_INTS");
     extrapolate_t4_ro_ = options_.get_bool("EXTRAPOLATE_T4");
-    quadruples_damping_ratio_ro_ = options_.get_double("QUADRUPLES_DAMPING_RATIO");
+    quadruples_damping_ratio_ro_ = ccsdtq_damping_;
 }
 
 RO_DLPNOCCSDTQ::~RO_DLPNOCCSDTQ() = default;
@@ -3024,8 +3019,8 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_print_header() {
     outfile->Printf("    T_CUT_QNO_FULL              = %.2e\n", options_.get_double("T_CUT_QNO_FULL"));
     outfile->Printf("    T_CUT_XPNO                  = %.2e\n", options_.get_double("T_CUT_XPNO"));
     outfile->Printf("    MIN_XPNOS                   = %d\n", options_.get_int("MIN_XPNOS"));
-    outfile->Printf("    DLPNO_QUADS_MICROITERATIONS = %d\n", options_.get_int("DLPNO_QUADS_MICROITERATIONS"));
-    outfile->Printf("    QUADRUPLES_DAMPING_RATIO    = %.3f\n", quadruples_damping_ratio_ro_);
+    outfile->Printf("    DLPNO_CCSDTQ_MICROITERATIONS = %d\n", ccsdtq_microiterations_);
+    outfile->Printf("    DLPNO_CCSDTQ_DAMPING    = %.3f\n", quadruples_damping_ratio_ro_);
     outfile->Printf("    DLPNO_CCSDTQ_DISK_INTS      = %s\n", disk_qno_integrals_ro_ ? "true" : "false");
     outfile->Printf("    EXTRAPOLATE_T4              = %s\n", extrapolate_t4_ro_ ? "true" : "false");
     outfile->Printf("    NTHREADS                    = %d\n\n", nthread_ro_);
@@ -3071,7 +3066,6 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
     cg::axpy(1.0, F_pao_b_, &F_pao_avg);
     cg::scale(0.5, &F_pao_avg);
 
-    lmopair_to_paos_ext_ro_.assign(n_lmo_pairs, {});
     X_xpno_ro_.clear();
     X_xpno_ro_.resize(n_lmo_pairs);
     n_xpno_ro_.assign(n_lmo_pairs, 0);
@@ -3089,31 +3083,14 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
         const auto [k, l] = ij_to_i_j_[kl];
         if (k > l) continue;
 
-        std::vector<std::tuple<int, int, int>> active_mn_doms;
-        std::unordered_set<int> seen_dom;
-        std::vector<int> ext_paos = lmopair_to_paos_[kl];
-        for (const int m : lmopair_to_lmos_[kl]) {
-            for (const int n : lmopair_to_lmos_[kl]) {
-                if (m > n) continue;
-                const int mn = i_j_to_ij_[m][n];
-                if (mn == -1) continue;
-                const int mnkl = domain_index(i_j_k_l_to_ijkl_ro_, ro_quadruplet_key(m, n, k, l, naocc));
-                if (mnkl == -1) continue;
-                if (seen_dom.insert(mnkl).second) {
-                    active_mn_doms.emplace_back(m, n, mnkl);
-                    ext_paos = merge_lists(ext_paos, lmoquadruplet_to_paos_ro_[mnkl]);
-                }
-            }
-        }
+        const auto& active_mn_doms = active_mnkl_[kl];
         if (active_mn_doms.empty()) continue;
-
         pair_active[kl] = 1;
-        lmopair_to_paos_ext_ro_[kl] = std::move(ext_paos);
-        const int npao_ext_total = static_cast<int>(lmopair_to_paos_ext_ro_[kl].size());
+        const int npao_ext_total = static_cast<int>(lmopair_to_paos_ext_[kl].size());
         const int npao_ext = npao_ext_total - nsomo;
 
-        std::vector<int> paos_ext_only(lmopair_to_paos_ext_ro_[kl].begin(),
-                                       lmopair_to_paos_ext_ro_[kl].begin() + npao_ext);
+        std::vector<int> paos_ext_only(lmopair_to_paos_ext_[kl].begin(),
+                                       lmopair_to_paos_ext_[kl].begin() + npao_ext);
         auto S_pao_ext = subtensor_rows_and_cols(S_pao_, paos_ext_only, paos_ext_only);
         auto F_pao_ext = subtensor_rows_and_cols(F_pao_avg, paos_ext_only, paos_ext_only);
 
@@ -3227,7 +3204,7 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
         const auto [k, l] = ij_to_i_j_[kl];
         if (k <= l) continue;
         const int lk = ij_to_ji_[kl];
-        lmopair_to_paos_ext_ro_[kl] = lmopair_to_paos_ext_ro_[lk];
+        lmopair_to_paos_ext_[kl] = lmopair_to_paos_ext_[lk];
         if (X_xpno_ro_[lk].size() > 0) X_xpno_ro_[kl] = X_xpno_ro_[lk];
         n_xpno_ro_[kl] = n_xpno_ro_[lk];
     }
@@ -3255,6 +3232,7 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
         outfile->Printf("      Avg Trace Sum:      %.6f\n\n", trace_sum / n_active);
     }
 
+    active_mnkl_.clear();
     timer_off("RO XPNO transform");
 }
 
@@ -3317,8 +3295,12 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
         delta_lm_memory += n_dm * np4 + n_dl * nlmo * nlmo * np2;
     }
 
-    const size_t base_resident = ro_ccsdt_resident_memory_doubles_ + small_qno_ints + t4_r4_memory;
-    constexpr double BYTES_TO_GB = 1.0e-9;
+    size_t orbital_words = 0;
+    for (const auto& X : X_xpno_ro_) orbital_words = checked_add_size(orbital_words, X.size());
+    for (const auto& X : X_qno_ro_) orbital_words = checked_add_size(orbital_words, X.size());
+    for (const auto& spin : F_qno_spin_)
+        for (const auto& F : spin) orbital_words = checked_add_size(orbital_words, F.size());
+    const size_t base_resident = ro_ccsdt_resident_memory_doubles_ + small_qno_ints + t4_r4_memory + orbital_words;
 
     xpno_threads_ro_ = static_cast<int>(nthreads);
     const char* title = "RO-DLPNO-CCSDTQ Memory Requirements";
@@ -3334,22 +3316,24 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
                                  std::max({diis_t4, r4_body_ws, xpno_mem});
 
         outfile->Printf("\n  ==> %s <==\n\n", title);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "Retained RO-CCSDT state & small QNO integrals",
-                        (ro_ccsdt_resident_memory_doubles_ + small_qno_ints) * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "Resident QNO 3-index integrals",
-                        qno_int_mem * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "Spin-resolved T4 and R4 tensors",
-                        t4_r4_memory * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n",
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "Retained RO-CCSDT state & small QNO integrals",
+                        (ro_ccsdt_resident_memory_doubles_ + small_qno_ints) * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "Resident QNO 3-index integrals",
+                        qno_int_mem * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "QNO and XPNO transforms and virtual Fock matrices",
+                        orbital_words * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "Spin-resolved T4 and R4 tensors",
+                        t4_r4_memory * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n",
                         ("kl-batched XPNO ladder peak (" + std::to_string(xpno_threads_ro_) + " threads)").c_str(),
-                        xpno_mem * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "Pair-PNO delta_L and delta_M banks",
-                        delta_lm_memory * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "T4 and R4 DIIS packing",
-                        diis_t4 * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n", "Estimated RO-LCCSDTQ iteration peak",
-                        iter_peak * sizeof(double) * BYTES_TO_GB);
-        outfile->Printf("    %-48s : %8.3f [GB]\n\n", "Total memory given", memory_ * BYTES_TO_GB);
+                        xpno_mem * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "Pair-PNO delta_L and delta_M banks",
+                        delta_lm_memory * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "T4 and R4 DIIS packing",
+                        diis_t4 * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "Estimated RO-LCCSDTQ iteration peak",
+                        iter_peak * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n\n", "Total memory given", memory_ * BYTES_TO_GIB);
 
         required_memory = iter_peak;
         if (!toggle_memory_ || required_memory * sizeof(double) <= 0.9 * memory_) break;
@@ -3379,9 +3363,10 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
             extrapolate_t4_ro_ = false;
             continue;
         }
-        outfile->Printf("  Warning: estimated RO-CCSDTQ peak still exceeds 90%% of available memory.\n");
         break;
     }
+    if (required_memory * sizeof(double) > 0.9 * memory_)
+        throw PSIEXCEPTION("Too little memory given for the RO-DLPNO-CCSDTQ algorithm.");
 
     // Keep RO-CCSDTQ DIIS vectors in core when total resident + DIIS history fits comfortably within 85% of memory.
     const size_t diis_max_vecs = static_cast<size_t>(std::max(1, options_.get_int("DIIS_MAX_VECS")));
@@ -3403,7 +3388,6 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
     if (extrapolate_t4_ro_) diis_vec_words += t4_r4_memory / 2;
     const size_t final_resident = base_resident + (disk_qno_integrals_ro_ ? 0 : large_qno_ints);
     in_core_diis_ro_ =
-        !toggle_memory_ ||
         ((final_resident + 2 * (1 + diis_max_vecs) * diis_vec_words) * sizeof(double) <= 0.85 * memory_);
 }
 
@@ -5953,7 +5937,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(std::vector<Tensor<double, 4
             if (it != S_xpno_qno_cache.end()) return it->second;
             auto S = tensor_overlap(
                 X_xpno_ro_[canon_kl],
-                subtensor_rows_and_cols(S_pao_, lmopair_to_paos_ext_ro_[canon_kl],
+                subtensor_rows_and_cols(S_pao_, lmopair_to_paos_ext_[canon_kl],
                                         lmoquadruplet_to_paos_ro_[dom]),
                 X_qno_ro_[dom]);
             return S_xpno_qno_cache.emplace(dom, std::move(S)).first->second;
@@ -6077,14 +6061,12 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
     }
 
     std::array<std::vector<Tensor<double, 3>>, 4> R_iajbkc_spin;
-    size_t n_active_t3 = 0;
     for (int ts = 0; ts < 4; ++ts) {
         R_iajbkc_spin[ts].resize(n_triplets);
         for (int ijk = 0; ijk < n_triplets; ++ijk) {
             if (!active_ijk_spin_[ts][ijk]) continue;
             const int nt = n_tno_ro_[ijk];
             R_iajbkc_spin[ts][ijk] = Tensor<double, 3>("RO R3", nt, nt, nt);
-            ++n_active_t3;
         }
     }
 
@@ -6102,12 +6084,13 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
     outfile->Printf("                           Corr. Energy    Delta E    RMS R1     RMS R2     RMS R3     RMS R4     Time (s)\n");
 
     const int max_iteration = options_.get_int("DLPNO_MAXITER");
-    const int n_microiterations = options_.get_int("DLPNO_QUADS_MICROITERATIONS");
+    const int n_microiterations = ccsdtq_microiterations_;
     int iteration = 1;
     double e_curr = 0.0, e_prev = 0.0, e_weak = 0.0;
     double r_curr1 = 1.0, r_curr2 = 1.0, r_curr3 = 1.0, r_curr4 = 1.0;
     bool e_converged = false, r_converged = false;
 
+    ScopedPsioFile diis_file;
     std::unique_ptr<DIISManager> disk_diis;
     std::unique_ptr<DlpnoDiisGraph> cg_diis;
     if (in_core_diis_ro_) {
@@ -6133,6 +6116,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
         }
         cg_diis->finalize();
     } else {
+        if (!psio_->open_check(PSIF_LIBDIIS)) diis_file.open(psio_, PSIF_LIBDIIS, PSIO_OPEN_NEW, false);
         disk_diis = std::make_unique<DIISManager>(
             options_.get_int("DIIS_MAX_VECS"), "RO-LCCSDTQ DIIS",
             DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::OnDisk);
@@ -6227,7 +6211,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                 ro_compute_quadruples_residual(R_sq);
 
                 r_curr4 = 0.0;
-#pragma omp parallel reduction(+ : r_curr4)
+#pragma omp parallel reduction(max : r_curr4)
                 {
                     DlpnoRoQuadUpdateGraph q4_upd_tpl(false);
 #pragma omp for schedule(dynamic, 1)
@@ -6288,10 +6272,9 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                     enforce_qno_t4(T_sq_ro_[sq], qs, nqno, nsomo);
 
                     R_sq_rms[sq] = rms;
-                    r_curr4 += rms * rms;
+                    r_curr4 = std::max(r_curr4, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
                 }
                 } // end omp parallel
-                r_curr4 = (n_sq > 0) ? std::sqrt(r_curr4 / n_sq) : 0.0;
             }
             timer_off("RO-DLPNO-CCSDTQ : R_sq");
 
@@ -6301,7 +6284,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                 ro_add_t4_to_triples_residual(R_iajbkc_spin);
 
                 r_curr3 = 0.0;
-#pragma omp parallel reduction(+ : r_curr3)
+#pragma omp parallel reduction(max : r_curr3)
                 {
                     DlpnoRoTripletUpdateGraph t3_upd_tpl;
 #pragma omp for schedule(dynamic, 1)
@@ -6369,11 +6352,10 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                         antisymmetrize_ro_t3(T_iajbkc_spin_[ts][ijk], spin);
                         triples_spin_enforcer(T_iajbkc_spin_[ts][ijk], spin, i, j, k);
                         R_iajbkc_rms[ts][ijk] = rms;
-                        r_curr3 += rms * rms;
+                        r_curr3 = std::max(r_curr3, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
                     }
                 }
                 } // end omp parallel
-                r_curr3 = (n_active_t3 > 0) ? std::sqrt(r_curr3 / n_active_t3) : 0.0;
             }
             timer_off("RO-DLPNO-CCSDTQ : R_iajbkc");
 
@@ -6382,8 +6364,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
             ro_add_t4_to_doubles_residual(R_iajb_spin, Rn_iajb_spin, R_iajb_buffer);
 
             r_curr2 = 0.0;
-            size_t n_strong_blocks = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : r_curr2, n_strong_blocks)
+#pragma omp parallel for schedule(dynamic, 1) reduction(max : r_curr2)
             for (int ij = 0; ij < n_pairs; ++ij) {
                 const auto [i, j] = ij_to_i_j_[ij];
                 if (i_j_to_ij_strong_[i][j] == -1) continue;
@@ -6413,15 +6394,13 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                         }
                     }
                     R_iajb_rms[ds][ij] = rms;
-                    r_curr2 += rms * rms;
-                    ++n_strong_blocks;
+                    r_curr2 = std::max(r_curr2, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
                 }
             }
             for (const DoubleSpinCase ds_enum : kDoubleSpins) {
                 double_spin_enforcer(T_iajb_spin_[static_cast<int>(ds_enum)], ds_enum);
             }
             restore_srolmp2_weak_amplitudes();
-            r_curr2 = (n_strong_blocks > 0) ? std::sqrt(r_curr2 / n_strong_blocks) : 0.0;
             timer_off("RO-DLPNO-CCSDTQ : R_iajb");
 
             // (4) Singles residual (CCSDT; no direct T4 -> R1) and Jacobi update
@@ -6429,8 +6408,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
             ro_ccsdt_compute_R_ia(R_ia_spin, R_ia_buffer);
 
             r_curr1 = 0.0;
-            size_t n_singles_blocks = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : r_curr1, n_singles_blocks)
+#pragma omp parallel for schedule(dynamic, 1) reduction(max : r_curr1)
             for (int i = 0; i < naocc; ++i) {
                 const int ii = i_j_to_ij_[i][i];
                 const int alpha_virtual_end = n_pno_[ii] - nsomo;
@@ -6449,12 +6427,10 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                         }
                     }
                     R_ia_rms[s][i] = rms;
-                    r_curr1 += rms * rms;
-                    ++n_singles_blocks;
+                    r_curr1 = std::max(r_curr1, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
                 }
             }
             for (const SpinCase sigma : kSpins) spin_enforcer(T_ia_spin_[static_cast<int>(sigma)], sigma);
-            r_curr1 = (n_singles_blocks > 0) ? std::sqrt(r_curr1 / n_singles_blocks) : 0.0;
             timer_off("RO-DLPNO-CCSDTQ : R_ia");
         }
 
@@ -6574,13 +6550,15 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                         iteration, e_curr, e_curr - e_prev, r_curr1, r_curr2, r_curr3, r_curr4, iter_elapsed);
 
         ++iteration;
-        if (iteration > max_iteration) {
-            throw PSIEXCEPTION("Maximum RO-DLPNO-CCSDTQ iterations exceeded.");
+        if (!(e_converged && r_converged) && iteration > max_iteration) {
+            const double residual = std::max({r_curr1, r_curr2, r_curr3, r_curr4});
+            throw ConvergenceError<int>("RO-DLPNO-CCSDTQ", max_iteration,
+                                        options_.get_double(r_converged ? "E_CONVERGENCE" : "R_CONVERGENCE"),
+                                        r_converged ? std::abs(e_curr - e_prev) : residual, __FILE__, __LINE__);
         }
     }
 }
 
-double RO_DLPNOCCSDTQ::compute_energy() { return DLPNOCCSD::compute_energy(); }
 
 double RO_DLPNOCCSDTQ::compute_orbital_reference_energy() {
     RO_DLPNOCCSDT::compute_orbital_reference_energy();
@@ -6661,7 +6639,7 @@ double RO_DLPNOCCSDTQ::compute_ro_full_quadruples_energy() {
     set_scalar_variable("CURRENT CORRELATION ENERGY", e_ccsdtq_corr);
     set_scalar_variable("CCSDTQ TOTAL ENERGY", e_ccsdtq_total);
     set_scalar_variable("CURRENT ENERGY", e_ccsdtq_total);
-    set_scalar_variable("Q CORRECTION ENERGY", e_ccsdtq_total - variables_["CCSDT TOTAL ENERGY"]);
+    set_scalar_variable("Q CORRECTION ENERGY", e_ccsdtq_total - variables_.at("CCSDT TOTAL ENERGY"));
 
     if (schur_) set_scalar_variable("DLPNO LMP2 WEAK PAIR ENERGY", de_weak_);
     ro_ccsdtq_print_results();
@@ -6682,8 +6660,8 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_print_results() {
                                      de_lccsd_t_screened_ro_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ +
                                      de_pno_total_;
     const double total_energy = reference_energy_ + total_correlation;
-    const double ccsdtq_minus_ccsdt = total_energy - variables_["CCSDT TOTAL ENERGY"];
-    const double ccsdtq_minus_ccsdt_q = total_energy - variables_["CCSDT(Q) TOTAL ENERGY"];
+    const double ccsdtq_minus_ccsdt = total_energy - variables_.at("CCSDT TOTAL ENERGY");
+    const double ccsdtq_minus_ccsdt_q = total_energy - variables_.at("CCSDT(Q) TOTAL ENERGY");
 
     outfile->Printf("\n  Total RO-DLPNO-CCSDTQ Correlation Energy: %16.12f \n", total_correlation);
     outfile->Printf("    RO-LCCSDTQ Correlation Energy:            %16.12f \n", e_lccsdtq_ro_);

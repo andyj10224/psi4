@@ -4660,6 +4660,7 @@ def run_dlpno(name, **kwargs):
         ["DLPNO", "DF_BASIS_CC"],
         ["SCF_TYPE"],
         ["DLPNO", "DLPNO_ALGORITHM"],
+        ["REFERENCE"],
         ["DLPNO", "T0_APPROXIMATION"],
         ["DLPNO", "Q0_APPROXIMATION"],
         ["DLPNO", "T_CUT_XPNO"],
@@ -4685,7 +4686,9 @@ def run_dlpno(name, **kwargs):
 
         do_brueckner = method["brueckner"]
         do_onepdm = kwargs.pop("_dlpno_do_onepdm", False)
-        if do_onepdm and core.get_global_option("REFERENCE") != "RHF":
+        ref_wfn = kwargs.get("ref_wfn")
+        reference = core.get_option("SCF", "REFERENCE") if ref_wfn is None else core.get_global_option("REFERENCE")
+        if do_onepdm and reference != "RHF":
             raise ValidationError("DLPNO OPDM requires RHF.")
         do_lambda = method.get("use_lambda", False) or do_onepdm
         user_do_lambda = core.get_option("DLPNO", "DLPNO_DO_LAMBDA")
@@ -4697,7 +4700,7 @@ def run_dlpno(name, **kwargs):
                 "select the explicit asymmetric method name (e.g., dlpno-ccsd(t)_l or dlpno-ccsdt(q)_l)."
             )
         brueckner_lambda1 = core.get_option("DLPNO", "DLPNO_BRUECKNER_LAMBDA1")
-        _validate_dlpno_reference(method, core.get_global_option("REFERENCE"), do_lambda, brueckner_lambda1)
+        _validate_dlpno_reference(method, reference, do_lambda, brueckner_lambda1)
         core.set_local_option("DLPNO", "DLPNO_REFERENCE_ORBITALS", method["reference_orbitals"])
         if do_brueckner and core.get_global_option("SCF_TYPE") == "PK":
             core.set_global_option("SCF_TYPE", "DIRECT")
@@ -4715,7 +4718,6 @@ def run_dlpno(name, **kwargs):
         # orbital, pair, triplet, and quadruplet domains do not carry irrep block structure.
         # The SCF itself may still exploit molecular point-group symmetry; only its completed
         # reference wavefunction is cast to C1 before entering the DLPNO code.
-        ref_wfn = kwargs.get("ref_wfn")
         if ref_wfn is None:
             ref_wfn = scf_helper(method_name, use_c1=True, **kwargs)
         elif ref_wfn.nirrep() != 1:
@@ -4724,6 +4726,13 @@ def run_dlpno(name, **kwargs):
                 "casting the supplied reference wavefunction to C1.\n\n"
             )
             ref_wfn = proc_util.prepare_c1_reference(ref_wfn)
+
+        # The supplied wavefunction need not match REFERENCE. Only UHF uses the QRO transformation.
+        if reference == "RHF" and not (ref_wfn.same_a_b_orbs() and ref_wfn.same_a_b_dens()):
+            raise ValidationError(f"{method['banner']} requires a closed-shell RHF reference wavefunction.")
+        if reference == "ROHF" and not ref_wfn.same_a_b_orbs():
+            raise ValidationError(f"{method['banner']} requires common spatial orbitals for ROHF. "
+                                  "Select UHF to use the QRO transformation.")
 
         core.tstart()
         timer_started = True
@@ -4755,6 +4764,8 @@ def run_dlpno(name, **kwargs):
             if not core.has_option_changed("DLPNO", "T_CUT_XPNO"):
                 core.set_local_option("DLPNO", "T_CUT_XPNO", 3.0 * t_cut_qno_full)
 
+        # The C++ module reads the global reference. Restore it with the other driver options.
+        core.set_global_option("REFERENCE", reference)
         dlpno_wfn = core.dlpno(ref_wfn)
         dlpno_wfn.compute_energy()
 

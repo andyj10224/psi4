@@ -935,11 +935,40 @@ PSI Variables by Alpha
 
    Various corrections in the overall DLPNO-CCSD correlation energy
 
-.. psivar:: DLPNO QNO TRUNCATION ERROR
+.. psivar:: DLPNO MP2 STAGE TOTAL ENERGY
+   DLPNO MP2 STAGE CORRELATION ENERGY
+   DLPNO CCSD STAGE TOTAL ENERGY
+   DLPNO CCSD STAGE CORRELATION ENERGY
+   DLPNO CCSD(T) STAGE TOTAL ENERGY
+   DLPNO CCSD(T) STAGE CORRELATION ENERGY
+   DLPNO CCSDT STAGE TOTAL ENERGY
+   DLPNO CCSDT STAGE CORRELATION ENERGY
+   DLPNO CCSDT(Q0) STAGE TOTAL ENERGY
+   DLPNO CCSDT(Q0) STAGE CORRELATION ENERGY
+   DLPNO CCSDT(Q) STAGE TOTAL ENERGY
+   DLPNO CCSDT(Q) STAGE CORRELATION ENERGY
 
-   Semicanonical quadruples correction [E_h] defined as the DLPNO-(Q0) energy
-   at |dlpno__t_cut_qno| minus that at |dlpno__t_cut_qno_full|. Included in
-   the DLPNO-CCSDTQ total energy.
+   Total and correlation energies [E_h] of intermediate stages in DLPNO-CCSDT
+   and higher calculations. Each stage uses the thresholds of the requested
+   method, so its energy can differ from a standalone calculation at that level.
+
+.. psivar:: DLPNO (T) STAGE CORRECTION ENERGY
+   DLPNO T STAGE CORRECTION ENERGY
+
+   Triples corrections [E_h] relative to the DLPNO-CCSD stage. The (T)
+   correction gives the CCSD(T) increment and the T correction gives the
+   full CCSDT increment.
+
+.. psivar:: DLPNO (Q0) STAGE CORRECTION ENERGY
+   DLPNO (Q) STAGE CORRECTION ENERGY
+
+   Semicanonical (Q0) and iterative (Q) quadruples corrections [E_h],
+   each relative to the DLPNO-CCSDT stage.
+
+.. psivar:: DLPNO CCSD STAGE T1 DIAGNOSTIC
+
+   T1 diagnostic from the intermediate DLPNO-CCSD singles amplitudes.
+   :psivar:`CC T1 DIAGNOSTIC` uses the final singles amplitudes.
 
 .. psivar:: DLPNO SEMICANONICAL (T0) ENERGY
    DLPNO SCREENED TRIPLETS ENERGY
@@ -950,10 +979,20 @@ PSI Variables by Alpha
    Various components of the ordinary or asymmetric DLPNO-(T) correlation energy.
 
 .. psivar:: DLPNO TNO TRUNCATION ERROR
+   DLPNO ASYMMETRIC TNO TRUNCATION ERROR
 
-   Semicanonical triples correction [E_h] defined as the DLPNO-(T0) energy at
-   |dlpno__t_cut_tno| minus that at |dlpno__t_cut_tno_full|. Included in
-   DLPNO-CCSDT and higher total energies.
+   Optional first-order Coulombic correction [E_h] for TNO truncation in
+   standalone perturbative triples. The asymmetric correction uses the
+   left-hand amplitudes for the corresponding Lambda energy.
+
+.. psivar:: DLPNO SEMICANONICAL (Q0) ENERGY
+
+   Semicanonical quadruples correction [E_h], including the contribution
+   from :psivar:`DLPNO SCREENED QUADRUPLETS ENERGY`.
+
+.. psivar:: DLPNO SCREENED QUADRUPLETS ENERGY
+
+   Contribution [E_h] from quadruplets removed during prescreening.
 
 .. psivar:: DOUBLE-HYBRID CORRECTION ENERGY
 

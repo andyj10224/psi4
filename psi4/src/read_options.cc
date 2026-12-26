@@ -2754,7 +2754,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Auxiliary basis set for density-fitted coupled cluster computations.
         :ref:`Defaults <apdx:basisFamily>` to a RI basis. -*/
         options.add_str("DF_BASIS_CC", "");
-        /*- General convergence criteria for DLPNO methods -*/
+        /*- General convergence criteria for DLPNO methods. CCSDT and higher use fixed
+            defaults and honor individual threshold overrides independently of this preset. -*/
         options.add_str("PNO_CONVERGENCE", "NORMAL", "LOOSE NORMAL TIGHT VERY_TIGHT GLACIER");
         /*- Relative objective convergence criterion for orbital localization -*/
         options.add_double("LOCAL_CONVERGENCE", 1.0E-12);
@@ -2790,7 +2791,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str("MINAO_BASIS", "CC-PVTZ-MINAO");
         /*- Maximum number of iterations to determine the MP2/CCSD/CCSD(T) amplitudes. -*/
         options.add_int("DLPNO_MAXITER", 50);
-        /*- Automatically select in-core or disk-backed intermediates from the available memory -*/
+        /*- Automatically select in-core or disk-backed intermediates from the available memory.
+            CCSDT and higher enforce memory checks even when automatic selection is off. -*/
         options.add_bool("DLPNO_TOGGLE_MEMORY", true);
         /*- Write final LMO, PNO, TNO, QNO, and (when optimized) Brueckner AO
             coefficients as Molden files under dlpno_info. Only retained spaces
@@ -2946,8 +2948,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_TNO_FULL", 1.0e-7);
         /*- Number of T1/T2 microiteration updates per full-triples iteration
             (increase this value for systems with strong multireference character) !expert -*/
+        options.add_int("DLPNO_CCSDT_MICROITERATIONS", 3);
+        /*- Compatibility alias for DLPNO_CCSDT_MICROITERATIONS. !expert -*/
         options.add_int("DLPNO_TRIPLES_MICROITERATIONS", 3);
         /*- Damping factor on triples amplitude updates in CCSDT iterations !expert -*/
+        options.add_double("DLPNO_CCSDT_DAMPING", 0.0);
+        /*- Compatibility alias for DLPNO_CCSDT_DAMPING. !expert -*/
         options.add_double("TRIPLES_DAMPING_RATIO", 0.0);
 
         /*- SUBSECTION DLPNO-CCSDT(Q) Specific Options -*/
@@ -2986,17 +2992,21 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Occupation number threshold for removing QNOs with full quadruples. !expert -*/
         options.add_double("T_CUT_QNO_FULL", 3.33e-6);
         /*- Occupation number threshold for extended pair natural orbitals (XPNOs) !expert -*/
-        options.add_double("T_CUT_XPNO", 1.0e-5);
+        options.add_double("T_CUT_XPNO", 9.99e-6);
         /*- Occupation number threshold scaling to apply to XPNOs for diagonal pairs ii !expert -*/
-        options.add_double("T_CUT_XPNO_DIAG_SCALE", 1.0);
+        options.add_double("T_CUT_XPNO_DIAG_SCALE", 0.33);
         /*- Occupation trace sum threshold for removing XPNOs !expert -*/
         options.add_double("T_CUT_TRACE_XPNO", 0.0);
         /*- Minimum number of XPNOs required in each active extended pair domain !expert -*/
         options.add_int("MIN_XPNOS", 5);
         /*- Number of T1/T2 microiteration updates per full-quadruples iteration
             (increase this value for systems with strong multireference character) !expert -*/
+        options.add_int("DLPNO_CCSDTQ_MICROITERATIONS", 3);
+        /*- Compatibility alias for DLPNO_CCSDTQ_MICROITERATIONS. !expert -*/
         options.add_int("DLPNO_QUADS_MICROITERATIONS", 3);
         /*- Damping factor applied to quadruples-amplitude updates in CCSDTQ iterations !expert -*/
+        options.add_double("DLPNO_CCSDTQ_DAMPING", 0.0);
+        /*- Compatibility alias for DLPNO_CCSDTQ_DAMPING. !expert -*/
         options.add_double("QUADRUPLES_DAMPING_RATIO", 0.0);
 
         /*- SUBSECTION Memory Control Options -*/
@@ -3009,12 +3019,12 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("WRITE_QAB_PNO", false);
         /*- Write triples (W and V intermediates) to disk? !expert -*/
         options.add_bool("WRITE_TRIPLES_INTERMEDIATES", false);
-        /*- Write triples amplitudes to disk? !expert -*/
+        /*- Write standalone (T) amplitudes to disk? CCSDT and higher keep them in memory. !expert -*/
         options.add_bool("WRITE_TRIPLES_AMPLITUDES", false);
-        /*- Write iterative DLPNO-(Q) amplitudes, source terms, and reusable energy
-            intermediates to disk? !expert -*/
+        /*- Write iterative DLPNO-(Q) source terms and reusable energy intermediates to disk?
+            Standalone (Q) also writes amplitudes. CCSDTQ keeps T4 in memory. !expert -*/
         options.add_bool("WRITE_QUADRUPLES_INTERMEDIATES", false);
-        /*- Write expensive DLPNO-CCSDT TNO integrals to disk? May be enabled automatically
+        /*- Write expensive DLPNO-CCSDT TNO integrals to disk? On by default for CCSDTQ. May be enabled automatically
             by ``DLPNO_TOGGLE_MEMORY`` when the estimated peak is too large. !expert -*/
         options.add_bool("DLPNO_CCSDT_DISK_INTS", false);
         /*- Write expensive DLPNO-CCSDTQ QNO integrals to disk? May be enabled automatically
