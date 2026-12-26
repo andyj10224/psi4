@@ -2903,6 +2903,29 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
         }
         cg_diis->finalize();
     }
+    // With the right amplitudes fixed, the two Qma*T2*Qab_t1 contractions are independent of Lambda.
+    // Cache only the active ordered spin pairs, within the estimated headroom and 2% of available RAM.
+    std::array<std::vector<Tensor<double, 2>>, 3> M_mc, N_ma;
+    size_t mn_words = 0;
+    if (include_singles) {
+        mn_words = checked_mul_size(6 * size_t(npair), sizeof(Tensor<double, 2>)) / sizeof(double);
+        for (int ij = 0; ij < npair; ++ij) {
+            const auto [i, j] = ij_to_i_j_[ij];
+            if (i_j_to_ij_strong_[i][j] == -1) continue;
+            for (const auto& spin : dE_iajb)
+                if (spin[ij].size()) mn_words = checked_add_size(mn_words, 2 * lmopair_to_lmos_[ij].size() * n_pno_[ij]);
+        }
+    }
+    const size_t peak_words = cc ? cc->lambda_peak_words_ro_ : ccsd_peak_memory_doubles_;
+    const size_t limit = static_cast<size_t>(0.9 * memory_ / sizeof(double));
+    const bool cache_mn = mn_words && mn_words <= memory_ / (50 * sizeof(double)) &&
+                          peak_words < limit && mn_words <= limit - peak_words;
+    if (cache_mn) {
+        for (auto& spin : M_mc) spin.resize(npair);
+        for (auto& spin : N_ma) spin.resize(npair);
+    }
+    if (include_singles) print_memory_line("Retained RO Lambda M_mc and N_ma", cache_mn ? mn_words : 0);
+
     outfile->Printf("                      Pseudoenergy    Delta E    Max RMS1   Max RMS2 %s Time (s)\n", triples ? " Max RMS3 " : "");
     double previous = 0.0;
     std::array<std::vector<Tensor<double, 1>>, 2> L3_ia_cache;
@@ -2941,7 +2964,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
             Tensor<double, 3> B{"B", 1, 1, 1};
             Tensor<double, 3> Qma{"Qma", 1, 1, 1};
             Tensor<double, 2> L{"L", 1, 1};
-            Tensor<double, 2> T{"T", 1, 1};
+            Tensor<double, 2> M{"M", 1, 1}, N{"N", 1, 1};
             Tensor<double, 2> dBeta{"dBeta", 1, 1};
             Tensor<double, 2> dT{"dT", 1, 1};
             Tensor<double, 2> dTn_s{"dTn_s", 1, 1};
@@ -2951,8 +2974,6 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 : graph(same ? "ro_lam_ss_tpl" : "ro_lam_ab_tpl"), same_spin(same), with_singles(singles) {
                 auto& A_L = graph.scratch<double, 3>("A_L", 1, 1, 1);
                 auto& Qma_db = graph.scratch<double, 3>("Qma_db", 1, 1, 1);
-                auto& Q_T = graph.scratch<double, 3>("Q_T", 1, 1, 1);
-                auto& M_mc = graph.scratch<double, 2>("M_mc", 1, 1);
                 const Tensor<double, 3>& B_ref = same ? A : B;
                 const double beta_scale = same ? 0.5 : 1.0;
                 {
@@ -2964,14 +2985,8 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     cg::einsum("ab <- Qan ; Qnb", 1.0, &dT, beta_scale, Qma_db, Qma);
 
                     if (singles) {
-                        // Factorize O(naux*v^3) -> O(naux*o*v^2) by contracting Qma with T first and pulling L out of Q.
-                        cg::einsum("Qmd <- Qmb ; bd", 0.0, &Q_T, 1.0, Qma, T);
-                        cg::einsum("mc <- Qmd ; Qcd", 0.0, &M_mc, 1.0, Q_T, B_ref);
-                        cg::einsum("ma <- mc ; ac", 1.0, &dTn_s, -1.0, M_mc, L);
-
-                        cg::einsum("Qmd <- Qmb ; db", 0.0, &Q_T, 1.0, Qma, T);
-                        cg::einsum("ma <- Qmd ; Qad", 0.0, &M_mc, 1.0, Q_T, A);
-                        cg::einsum("mb <- ma ; ab", 1.0, same ? &dTn_s : &dTn_t, -1.0, M_mc, L);
+                        cg::einsum("ma <- mc ; ac", 1.0, &dTn_s, -1.0, M, L);
+                        cg::einsum("mb <- ma ; ab", 1.0, same ? &dTn_s : &dTn_t, -1.0, N, L);
                     }
                 }
                 graph.annotate_dims(A, {"naux", "npno", "npno"});
@@ -2981,7 +2996,8 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 graph.annotate_dims(dBeta, {"nlmo", "nlmo"});
                 graph.annotate_dims(dT, {"npno", "npno"});
                 if (singles) {
-                    graph.annotate_dims(T, {"npno", "npno"});
+                    graph.annotate_dims(M, {"nlmo", "npno"});
+                    graph.annotate_dims(N, {"nlmo", "npno"});
                     graph.annotate_dims(dTn_s, {"nlmo", "npno"});
                     if (!same) graph.annotate_dims(dTn_t, {"nlmo", "npno"});
                 }
@@ -2991,12 +3007,14 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
             }
         };
 
+        OmpFirstError lambda_error;
 #pragma omp parallel
         {
-            RoLambdaSpinGraph ro_lam_ss_tpl(true, include_singles);
-            RoLambdaSpinGraph ro_lam_ab_tpl(false, include_singles);
+            std::optional<RoLambdaSpinGraph> ro_lam_ss_tpl, ro_lam_ab_tpl;
 #pragma omp for schedule(dynamic, 1)
         for (int ij = 0; ij < npair; ++ij) {
+            if (lambda_error.has_error()) continue;
+            try {
             const auto [i, j] = ij_to_i_j_[ij];
             if (i_j_to_ij_strong_[i][j] == -1) continue;
             const int ji = ij_to_ji_[ij], v = n_pno_[ij], o = lmopair_to_lmos_[ij].size();
@@ -3117,7 +3135,22 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 tensor_spin_enforcer_oo(dBeta[ds], ij, sigma, tau);
 
                 {
-                    auto& tpl = (s == t) ? ro_lam_ss_tpl : ro_lam_ab_tpl;
+                    auto& spin_graph = (s == t) ? ro_lam_ss_tpl : ro_lam_ab_tpl;
+                    if (!spin_graph) spin_graph.emplace(s == t, include_singles);
+                    auto& tpl = *spin_graph;
+                    Tensor<double, 2> M_local, N_local;
+                    auto& M = cache_mn ? M_mc[ds][ij] : M_local;
+                    auto& N = cache_mn ? N_ma[ds][ij] : N_local;
+                    if (include_singles && (!cache_mn || (iter == 1 && miter == 0))) {
+                        // Factorize O(naux*v^3) -> O(naux*o*v^2) by contracting Qma with T first and pulling L out of Q.
+                        Tensor<double, 3> Q_T("RO Q_T", naux, o, v);
+                        M = Tensor<double, 2>("RO M_mc", o, v);
+                        N = Tensor<double, 2>("RO N_ma", o, v);
+                        cg::einsum("Qmd <- Qmb ; bd", 0.0, &Q_T, 1.0, Qma, T);
+                        cg::einsum("mc <- Qmd ; Qcd", 0.0, &M, 1.0, Q_T, Qab_t1_s[t]);
+                        cg::einsum("Qmd <- Qmb ; db", 0.0, &Q_T, 1.0, Qma, T);
+                        cg::einsum("ma <- Qmd ; Qad", 0.0, &N, 1.0, Q_T, Qab_t1_s[s]);
+                    }
                     tpl.graph.clear_bindings();
                     tpl.graph.bind_begin();
                     tpl.graph.bind_add("A", Qab_t1_s[s]);
@@ -3127,7 +3160,8 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     tpl.graph.bind_add("dBeta", dBeta[ds]);
                     tpl.graph.bind_add("dT", dT);
                     if (include_singles) {
-                        tpl.graph.bind_add("T", T);
+                        tpl.graph.bind_add("M", M);
+                        tpl.graph.bind_add("N", N);
                         tpl.graph.bind_add("dTn_s", dT_n[s]);
                         if (s != t) tpl.graph.bind_add("dTn_t", dT_n[t]);
                     }
@@ -3280,8 +3314,14 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     add_adjoint_v(L_ia[s][k], dL_k);
                 }
             }
+            } catch (const std::exception& e) {
+                lambda_error.record("RO Lambda pair " + std::to_string(ij), e);
+            } catch (...) {
+                lambda_error.record_unknown("RO Lambda pair");
+            }
         }
         } // end omp parallel
+        lambda_error.rethrow_if_failed();
 
         std::array<Tensor<double, 2>, 2> dFbar = {dFki[0], dFki[1]};
         // F'_ki = Fbar_ki + Fbar_kc t_i. Only its diagonal pair

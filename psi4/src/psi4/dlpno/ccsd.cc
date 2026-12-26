@@ -184,8 +184,8 @@ Tensor<double, 2> DLPNOCCSD::S_PNO(int ij, int kl, const Tensor<double, 2>& S_ij
 }
 
 // Jiang Eq. 65. Transform the common side once over the union of the requested columns.
-void DLPNOCCSD::project_pno_row(int ij, const std::vector<Tensor<double, 2>>& X,
-                                 const std::vector<std::pair<int, Tensor<double, 2>*>>& overlaps) const {
+void DLPNO::project_pno_row(int ij, const std::vector<Tensor<double, 2>>& X,
+                            const std::vector<std::pair<int, Tensor<double, 2>*>>& overlaps) const {
     if (overlaps.empty()) return;
     std::vector<int> pao_union;
     for (const auto& [mn, S_ij_mn] : overlaps) pao_union = merge_lists(pao_union, lmopair_to_paos_[mn]);
@@ -910,7 +910,8 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
     const char* label = adjoint ? "Lambda-PNO-LMP2" : "PNO-LMP2";
     outfile->Printf("\n  ==> %s Memory Estimate <== \n\n", label);
 
-    const double F_CUT_MP2 = options_.get_double("F_CUT");
+    const double F_CUT = options_.get_double("F_CUT");
+    auto couplings = lmp2_neighbors();
 
     size_t pno_transform_memory = 0, amplitude_memory = 0, pno_overlap_memory = 0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : pno_transform_memory, amplitude_memory, pno_overlap_memory)
@@ -921,18 +922,14 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
         if (i > j) continue;
         pno_transform_memory += (lmopair_to_paos_[ij].size() + 1) * npno_ij;
 
-        for (int k = 0; k < naocc; ++k) {
-            int kj = i_j_to_ij_[k][j];
-            int ik = i_j_to_ij_[i][k];
-
-            if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT_MP2) {
-                pno_overlap_memory += npno_ij * rank[kj];
-            }
-            if (i != j && ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT_MP2) {
-                pno_overlap_memory += npno_ij * rank[ik];
-            }
+        pno_overlap_memory += couplings[ij].capacity() * sizeof(LMP2Coupling) / sizeof(double);
+        for (const auto& pair : couplings[ij]) {
+            if (pair.kj != -1) pno_overlap_memory += npno_ij * rank[pair.kj];
+            if (pair.ik != -1 && (i != j || pair.kj == -1)) pno_overlap_memory += npno_ij * rank[pair.ik];
         }
     }
+
+    pno_overlap_memory += couplings.capacity() * sizeof(LMP2Overlaps::value_type) / sizeof(double);
 
     // PNO-LMP2 extrapolates all ordered pairs, before the strong-pair screen.
     const auto R_sc = schur_ && !adjoint ? screened_pair_residual() : std::vector<Tensor<double, 2>>{};
@@ -961,33 +958,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
 
     // => Form PNO overlap integrals for preceding DLPNO-MP2 iterations
 
-    std::vector<std::vector<Tensor<double, 2>>> S_pno_ij_ik(n_lmo_pairs);
-    std::vector<std::vector<Tensor<double, 2>>> S_pno_ij_kj(n_lmo_pairs);
-
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        const auto& [i, j] = ij_to_i_j_[ij];
-
-        if (i > j) continue;
-
-        S_pno_ij_ik[ij].resize(naocc);
-        S_pno_ij_kj[ij].resize(naocc);
-
-        std::vector<std::pair<int, Tensor<double, 2>*>> overlaps;
-        for (int k = 0; k < naocc; ++k) {
-            int kj = i_j_to_ij_[k][j];
-            int ik = i_j_to_ij_[i][k];
-
-            if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT_MP2) {
-                overlaps.emplace_back(kj, &S_pno_ij_kj[ij][k]);
-            }
-            if (i != j && ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT_MP2) {
-                overlaps.emplace_back(ik, &S_pno_ij_ik[ij][k]);
-            }
-        } // end k
-        project_pno_row(ij, X, overlaps);
-        if (i == j) S_pno_ij_ik[ij] = copy_tensor_vec(S_pno_ij_kj[ij]);
-    } // end ij
+    compute_lmp2_overlaps(couplings, X);
 
     // Store the energy for each pair (used to filter out strong and weak pairs later)
     std::vector<double> e_ijs(n_lmo_pairs);
@@ -1057,21 +1028,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
 
             if (!R_sc.empty() && R_sc[ij].size() > 0) cg::axpy(1.0, R_sc[ij], &R_iajb[ij]);
 
-            for (int k = 0; k < naocc; ++k) {
-                int kj = i_j_to_ij_[k][j];
-                int ik = i_j_to_ij_[i][k];
-
-                if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT_MP2) {
-                    const auto& S_ij_kj = S_pno_ij_kj[ij][k];
-                    const auto proj = tensor_project(S_ij_kj, T[kj], false);
-                    cg::axpy(-F_lmo_(i, k), proj, &R_iajb[ij]);
-                }
-                if (ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT_MP2) {
-                    const auto& S_ij_ik = S_pno_ij_ik[ij][k];
-                    const auto proj = tensor_project(S_ij_ik, T[ik], false);
-                    cg::axpy(-F_lmo_(k, j), proj, &R_iajb[ij]);
-                }
-            }
+            add_lmp2_couplings(ij, F_CUT, couplings, T, R_iajb[ij]);
 
             R_iajb_rms[ij] = tensor_rms(R_iajb[ij]);
 
@@ -1082,7 +1039,10 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
             }
         }
 
-// use residuals to get next amplitudes via DenominatorFusion ComputeGraph
+        r_curr = R_iajb_rms.empty() ? 0.0 : *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+        if (!std::isfinite(r_curr)) throw PSIEXCEPTION("Nonfinite PNO-LMP2 residual.");
+
+        // Use residuals to get next amplitudes via DenominatorFusion ComputeGraph
 #pragma omp parallel
         {
         DlpnoPairUpdateGraph pair_upd_tpl;
@@ -1131,7 +1091,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
             e_curr += e_ijs[ij];
         }
 
-        r_curr = *max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+        if (!std::isfinite(e_curr)) throw PSIEXCEPTION("Nonfinite PNO-LMP2 energy.");
 
         r_converged = (fabs(r_curr) < 0.01 * options_.get_double("R_CONVERGENCE"));
         e_converged = (fabs(e_curr - e_prev) < 0.01 * options_.get_double("E_CONVERGENCE"));
@@ -3728,8 +3688,8 @@ void DLPNOCCSD::lccsd_iterations() {
 
         times.record(times.r2);
 
-        const double r_curr1 = *std::max_element(R_ia_rms.begin(), R_ia_rms.end());
-        const double r_curr2 = *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+        const double r_curr1 = R_ia_rms.empty() ? 0.0 : *std::max_element(R_ia_rms.begin(), R_ia_rms.end());
+        const double r_curr2 = R_iajb_rms.empty() ? 0.0 : *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
         const double max_rms = std::max(r_curr1, r_curr2);
         if (!std::isfinite(max_rms)) {
             throw PSIEXCEPTION("Nonfinite LCCSD residual.");
@@ -7140,8 +7100,8 @@ void RO_DLPNOCCSD::lccsd_iterations() {
 
         times.record(times.r2);
 
-        const double r_curr1 = *std::max_element(R_ia_rms.begin(), R_ia_rms.end());
-        const double r_curr2 = *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+        const double r_curr1 = R_ia_rms.empty() ? 0.0 : *std::max_element(R_ia_rms.begin(), R_ia_rms.end());
+        const double r_curr2 = R_iajb_rms.empty() ? 0.0 : *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
         const double max_rms = std::max(r_curr1, r_curr2);
         if (!std::isfinite(max_rms)) {
             throw PSIEXCEPTION("Nonfinite RO-LCCSD residual.");

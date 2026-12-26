@@ -41,7 +41,9 @@
 #include "psi4/libpsio/psio.hpp"
 #include "psi4/psifiles.h"
 
+#include <algorithm>
 #include <cstddef>
+#include <exception>
 #include <cstdint>
 #include <cstdio>
 #include <chrono>
@@ -1146,6 +1148,16 @@ struct DlpnoRoTripletUpdateGraph {
     }
 };
 
+// A symbolic replay can hold all three intermediate tensors simultaneously.
+// Retain the two-buffer bound for permutations and the destination as well.
+inline size_t quad_projection_workspace(size_t n_old, size_t n_new) {
+    const size_t old2 = checked_mul_size(n_old, n_old), new2 = checked_mul_size(n_new, n_new);
+    const size_t cross = checked_mul_size(n_old, n_new);
+    const size_t first = checked_mul_size(cross, old2), last = checked_mul_size(cross, new2);
+    const size_t scratch = checked_add_size(checked_add_size(first, last), checked_mul_size(old2, new2));
+    return std::max(scratch, checked_mul_size(2, std::max({first, last, checked_mul_size(new2, new2)})));
+}
+
 /// Reusable per-thread symbolic ComputeGraph for 4-index QNO/XPNO overlap projection:
 ///   T_out(a,b,c,d) = sum_{I,J,K,L} S(a,I) S(b,J) S(c,K) S(d,L) T_in(I,J,K,L).
 struct DlpnoQuadProj4Graph {
@@ -1400,8 +1412,29 @@ struct EtnTensorStore {
     std::unique_ptr<einsums::tensor_io::TensorFile> writer;
     std::vector<std::unique_ptr<einsums::tensor_io::TensorFile>> readers;
     std::mutex write_mutex;
+    std::exception_ptr write_error;
+
+    // Each TensorFile::write rewrites the directory. Coalesce small immutable DF blocks
+    // into flat records and read just the requested slab through the existing worker handle.
+    struct Block {
+        size_t record, offset;
+        einsums::Dim<3> dims;
+    };
+    std::unordered_map<std::string, Block> blocks;
+    std::vector<double> buffer;
+    size_t record = 0, pending = 0;
 
     ~EtnTensorStore() { cleanup(); }
+
+    void flush_record() {
+        if (!pending) return;
+        einsums::Tensor<double, 1> packed("DF", buffer.size());
+        std::copy(buffer.begin(), buffer.end(), packed.data());
+        writer->write("DF_" + std::to_string(record), packed);
+        ++record;
+        pending = 0;
+        buffer.clear();
+    }
 
     void open_write(const std::string& file_path) {
         cleanup();
@@ -1418,17 +1451,44 @@ struct EtnTensorStore {
     template <size_t Rank>
     void write(std::string_view name, const einsums::Tensor<double, Rank>& tensor) {
         std::lock_guard<std::mutex> lock(write_mutex);
-        if (!writer) {
-            throw PSIEXCEPTION("EtnTensorStore::write called before open_write (or after finish_writes).");
+        // Writes may originate inside an OpenMP loop. Propagate the first failure after the join.
+        if (write_error) return;
+        try {
+            if (!writer) {
+                throw PSIEXCEPTION("EtnTensorStore::write called before open_write (or after finish_writes).");
+            }
+            if constexpr (Rank == 3) {
+                // At most 64 blocks, 64 KiB per block and 1 MiB per record.
+                constexpr size_t max_words = (1024 * 1024) / sizeof(double);
+                if (tensor.size() && tensor.size() <= max_words / 16) {
+                    if (pending == 64 || buffer.size() + tensor.size() > max_words) flush_record();
+                    blocks.insert_or_assign(std::string(name), Block{record, buffer.size(), tensor.dims()});
+                    buffer.insert(buffer.end(), tensor.data(), tensor.data() + tensor.size());
+                    ++pending;
+                    return;
+                }
+                blocks.erase(std::string(name));
+            }
+            writer->write(name, tensor);
+        } catch (...) {
+#ifdef _OPENMP
+            if (omp_get_level() > 0) {
+                write_error = std::current_exception();
+                return;
+            }
+#endif
+            throw;
         }
-        writer->write(name, tensor);
     }
 
     void finish_writes_and_open_readers(int nthreads) {
         if (path.empty()) {
             throw PSIEXCEPTION("EtnTensorStore::finish_writes_and_open_readers called without an open store.");
         }
+        if (write_error) std::rethrow_exception(write_error);
         if (writer) {
+            flush_record();
+            std::vector<double>().swap(buffer);
             writer->close();
             writer.reset();
         }
@@ -1462,6 +1522,15 @@ struct EtnTensorStore {
             throw PSIEXCEPTION("EtnTensorStore::read thread id " + std::to_string(tid) +
                                " exceeds configured unique reader pool size " + std::to_string(readers.size()) + ".");
         }
+        if constexpr (Rank == 3) {
+            if (const auto it = blocks.find(std::string(name)); it != blocks.end()) {
+                const auto& [id, offset, dims] = it->second;
+                if (!tensor.data() || tensor.dims() != dims)
+                    tensor = einsums::Tensor<double, 3>("etn_read_buf", dims);
+                readers[tid]->read_slab("DF_" + std::to_string(id), tensor.data(), {{offset, offset + tensor.size()}});
+                return;
+            }
+        }
         // Guard against Einsums Tensor::resize(Dim<Rank>) returning early on a default-constructed
         // tensor whose internal _impl.dims() vector is empty (3-arg std::equal vacuously returns true).
         if (tensor.data() == nullptr) {
@@ -1476,6 +1545,10 @@ struct EtnTensorStore {
         try {
             readers.clear();
             writer.reset();
+            write_error = nullptr;
+            blocks.clear();
+            std::vector<double>().swap(buffer);
+            record = pending = 0;
         } catch (...) {
         }
         if (!path.empty()) {
@@ -1739,7 +1812,9 @@ inline double tensor_rms(const einsums::Tensor<double, Rank>& t) {
     const size_t n = t.size();
     if (n == 0) return 0.0;
     const double nrm = einsums::linear_algebra::vec_norm(t);
-    return nrm / std::sqrt(static_cast<double>(n));
+    // A NaN can disappear in std::max (including the RO spin reduction).
+    // Propagate a nonfinite block through the maximum to the solver's convergence check.
+    return std::isfinite(nrm) ? nrm / std::sqrt(static_cast<double>(n)) : std::numeric_limits<double>::infinity();
 }
 
 /// Symmetric eigendecomposition via Einsums 2.0 syev returning eigenvectors in columns
@@ -2404,6 +2479,20 @@ class DLPNO : public Wavefunction {
     // One-center data for reconstructing distant amplitudes on demand.
     bool schur_ = false;
     SparseMap dipole_paos_, fock_neighbors_;
+
+    // Pinski Eq. (13). Only retained Fock couplings have a PNO overlap.
+    struct LMP2Coupling {
+        int k, kj, ik;
+        einsums::Tensor<double, 2> S_ij_kj, S_ij_ik;
+    };
+    using LMP2Overlaps = std::vector<std::vector<LMP2Coupling>>;
+    LMP2Overlaps lmp2_neighbors() const;
+    void compute_lmp2_overlaps(LMP2Overlaps& couplings, const std::vector<einsums::Tensor<double, 2>>& X) const;
+    void add_lmp2_couplings(int ij, double F_CUT, const LMP2Overlaps& couplings,
+                            const std::vector<einsums::Tensor<double, 2>>& T, einsums::Tensor<double, 2>& R) const;
+    void project_pno_row(int ij, const std::vector<einsums::Tensor<double, 2>>& X,
+                         const std::vector<std::pair<int, einsums::Tensor<double, 2>*>>& overlaps) const;
+
     std::vector<einsums::Tensor<double, 2>> X_dipole_, mu_dipole_;
     std::vector<einsums::Tensor<double, 1>> eps_dipole_;
     einsums::Tensor<double, 2> dipole_centers_;
@@ -2657,23 +2746,18 @@ class DLPNO : public Wavefunction {
 
 class DLPNOMP2 : public DLPNO {
    protected:
-    // PNO overlap matrices
-    std::vector<std::vector<einsums::Tensor<double, 2>>> S_pno_ij_kj_; ///< pno overlaps
-    std::vector<std::vector<einsums::Tensor<double, 2>>> S_pno_ij_ik_; ///< pnooverlaps
-    
     // final energies
     double e_lmp2_; ///< raw (uncorrected) local MP2 correlation energy
     double e_lmp2_ss_; ///< same-spin component of e_lmp2_
     double e_lmp2_os_; ///< opposite-spin component of e_lmp2_
 
-    /// compute PNO/PNO overlap matrices for DLPNO-MP2
-    void compute_pno_overlaps();
+
     
     /// compute MP2 correlation energy w/ current amplitudes (EQ 14)
     double compute_iteration_energy(const std::vector<einsums::Tensor<double, 2>>& R_iajb);
 
     /// iteratively solve local MP2 equations  (EQ 13)
-    void lmp2_iterations();
+    void lmp2_iterations(const LMP2Overlaps& couplings);
 
     void print_header();
     void print_results();
@@ -2926,8 +3010,6 @@ class PSI_API DLPNOCCSD : public DLPNO {
     einsums::Tensor<double, 2> half_transform_overlap(int ij, std::vector<int>& paos) const;
     einsums::Tensor<double, 2> S_PNO(int ij, int kl, const einsums::Tensor<double, 2>& S_ij,
                                      const std::vector<int>& paos);
-    void project_pno_row(int ij, const std::vector<einsums::Tensor<double, 2>>& X,
-                         const std::vector<std::pair<int, einsums::Tensor<double, 2>*>>& overlaps) const;
 
     /// Cache only repeated ordered domains within the memory budget. The caller builds uncached blocks.
     SparseMap repeated_domains(const SparseMap& domains, size_t words, bool pairs) const;
@@ -3585,6 +3667,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     EtnTensorStore tno_ints_etn_ro_;
     // Spill RO-Lambda-CCSDT DIIS history to disk only when in-core DIIS exceeds the memory budget.
     bool lambda_disk_diis_ro_ = false;
+    size_t lambda_peak_words_ro_ = 0;  ///< Before optional RO singles-adjoint intermediates
     // Damping ratio applied when a residual RMS increases during microiterations
     double damping_ratio_ro_ = 0.0;
     // Triplet indices sorted in descending order of TNO count for OpenMP load balance
@@ -3801,13 +3884,10 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     bool extrapolate_t4_ro_ = true;
     bool in_core_diis_ro_ = false;
     int xpno_threads_ro_ = 1;
+    int r4_threads_ro_ = 1;  ///< Concurrent spatial domains in the A--M/R4 build
     double quadruples_damping_ratio_ro_ = 0.0;
     double e_lccsdtq_ro_ = 0.0;
 
-    /// Load disk-backed (Q_{q_dom} | m_{q_dom} a_{q_dom}) integrals into q_ov_qno_ro_[q_dom].
-    void load_qia_qno_ro(int q_dom);
-    /// Load disk-backed (Q_{q_dom} | a_{q_dom} b_{q_dom}) integrals into q_vv_qno_ro_[q_dom].
-    void load_qab_qno_ro(int q_dom);
 
     /// Construct ONE shared SOMO-augmented XPNO basis per active spatial pair via T4 1-RDM HOSVD.
     void ro_xpno_transform(double xpno_tolerance);

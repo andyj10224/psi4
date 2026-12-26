@@ -61,60 +61,83 @@ namespace cg = einsums::compute_graph;
 DLPNOMP2::DLPNOMP2(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_wfn, options) {}
 DLPNOMP2::~DLPNOMP2() {}
 
-void DLPNOMP2::compute_pno_overlaps() {
-    const int n_lmo_pairs = ij_to_i_j_.size();
-    const int naocc = nalpha_ - nfrzc();
+DLPNO::LMP2Overlaps DLPNO::lmp2_neighbors() const {
+    const int naocc = i_j_to_ij_.size();
     const double F_CUT = options_.get_double("F_CUT");
-
-    S_pno_ij_kj_.clear();
-    S_pno_ij_kj_.resize(n_lmo_pairs);
-    S_pno_ij_ik_.clear();
-    S_pno_ij_ik_.resize(n_lmo_pairs);
-
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        const auto& [i, j] = ij_to_i_j_[ij];
-        int ji = ij_to_ji_[ij];
-
-        if (i < j) continue;
-
-        S_pno_ij_kj_[ij].clear();
-        S_pno_ij_kj_[ij].resize(naocc);
-        S_pno_ij_ik_[ij].clear();
-        S_pno_ij_ik_[ij].resize(naocc);
-
+    SparseMap neighbors(naocc);
+    // Both ij and ji use these overlaps. Keep the union if F_ik and F_ki straddle the cutoff.
+    for (int i = 0; i < naocc; ++i) {
         for (int k = 0; k < naocc; ++k) {
-            int kj = i_j_to_ij_[k][j];
-            if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT) {
-                const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kj]);
-                S_pno_ij_kj_[ij][k] = tensor_overlap(X_pno_[ij], S_uv, X_pno_[kj], "S_pno_ij_kj");
-            }
+            if (i != k && (std::fabs(F_lmo_(i, k)) > F_CUT || std::fabs(F_lmo_(k, i)) > F_CUT))
+                neighbors[i].push_back(k);
+        }
+    }
 
-            int ik = i_j_to_ij_[i][k];
-            if (ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT) {
-                const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ik]);
-                S_pno_ij_ik_[ij][k] = tensor_overlap(X_pno_[ij], S_uv, X_pno_[ik], "S_pno_ij_ik");
+    LMP2Overlaps couplings(ij_to_i_j_.size());
+    for (size_t ij = 0; ij < ij_to_i_j_.size(); ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        if (i > j) continue;
+        for (const int k : merge_lists(neighbors[i], neighbors[j])) {
+            const bool couple_i = i != k && (std::fabs(F_lmo_(i, k)) > F_CUT || std::fabs(F_lmo_(k, i)) > F_CUT);
+            const bool couple_j = j != k && (std::fabs(F_lmo_(k, j)) > F_CUT || std::fabs(F_lmo_(j, k)) > F_CUT);
+            const int kj = couple_i ? i_j_to_ij_[k][j] : -1;
+            const int ik = couple_j ? i_j_to_ij_[i][k] : -1;
+            if (kj != -1 || ik != -1) couplings[ij].push_back({k, kj, ik, {}, {}});
+        }
+    }
+    return couplings;
+}
+
+void DLPNO::compute_lmp2_overlaps(LMP2Overlaps& couplings, const std::vector<Tensor<double, 2>>& X) const {
+    OmpFirstError overlap_error;
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t ij = 0; ij < couplings.size(); ++ij) {
+        if (couplings[ij].empty() || overlap_error.has_error()) continue;
+        try {
+            const auto [i, j] = ij_to_i_j_[ij];
+            std::vector<std::pair<int, Tensor<double, 2>*>> overlaps;
+            for (auto& [k, kj, ik, S_ij_kj, S_ij_ik] : couplings[ij]) {
+                if (kj != -1) overlaps.emplace_back(kj, &S_ij_kj);
+                if (ik != -1 && (i != j || kj == -1)) overlaps.emplace_back(ik, &S_ij_ik);
+            }
+            project_pno_row(ij, X, overlaps);
+        } catch (const std::exception& e) {
+            overlap_error.record("LMP2 overlap pair " + std::to_string(ij), e);
+        } catch (...) {
+            overlap_error.record_unknown("LMP2 overlaps");
+        }
+    }
+    overlap_error.rethrow_if_failed();
+}
+
+// R_ij -= sum_k [F_ik S_ij,kj T_kj S_ij,kj^T + F_kj S_ij,ik T_ik S_ij,ik^T] (Eq. 13).
+void DLPNO::add_lmp2_couplings(int ij, double F_CUT, const LMP2Overlaps& couplings,
+                               const std::vector<Tensor<double, 2>>& T, Tensor<double, 2>& R) const {
+    const auto [i, j] = ij_to_i_j_[ij];
+    const bool reverse = i > j;
+    // The ij and ji PNO frames coincide. Exchange the two overlaps, keeping T directed.
+    for (const auto& [k, kj, ik, S_ij_kj, S_ij_ik] : couplings[reverse ? ij_to_ji_[ij] : ij]) {
+        if ((reverse ? ik : kj) != -1 && std::fabs(F_lmo_(i, k)) > F_CUT) {
+            const auto& S = reverse ? S_ij_ik : S_ij_kj;
+            if (S.size()) {
+                const auto ST = tensor_gemm<false, false>(S, T[i_j_to_ij_[k][j]]);
+                cg::gemm<false, true>(-F_lmo_(i, k), ST, S, 1.0, &R);
             }
         }
-
-        if (i > j) {
-            S_pno_ij_kj_[ji].clear();
-            S_pno_ij_kj_[ji].resize(naocc);
-            S_pno_ij_ik_[ji].clear();
-            S_pno_ij_ik_[ji].resize(naocc);
-            for (int k = 0; k < naocc; ++k) {
-                if (S_pno_ij_ik_[ij][k].size() > 0) S_pno_ij_kj_[ji][k] = S_pno_ij_ik_[ij][k];
-                if (S_pno_ij_kj_[ij][k].size() > 0) S_pno_ij_ik_[ji][k] = S_pno_ij_kj_[ij][k];
+        if ((reverse ? kj : ik) != -1 && std::fabs(F_lmo_(k, j)) > F_CUT) {
+            const auto& S = reverse || (i == j && kj != -1) ? S_ij_kj : S_ij_ik;
+            if (S.size()) {
+                const auto ST = tensor_gemm<false, false>(S, T[i_j_to_ij_[i][k]]);
+                cg::gemm<false, true>(-F_lmo_(k, j), ST, S, 1.0, &R);
             }
         }
     }
 }
 
-void DLPNOMP2::lmp2_iterations() {
+void DLPNOMP2::lmp2_iterations(const LMP2Overlaps& couplings) {
     const int n_lmo_pairs = ij_to_i_j_.size();
-    const int naocc = nalpha_ - nfrzc();
-    const double F_CUT = options_.get_double("F_CUT");
 
+    const double F_CUT = options_.get_double("F_CUT");
     outfile->Printf("\n  ==> Local MP2 <==\n\n");
     outfile->Printf("    E_CONVERGENCE = %.2e\n", options_.get_double("E_CONVERGENCE"));
     outfile->Printf("    R_CONVERGENCE = %.2e\n\n", options_.get_double("R_CONVERGENCE"));
@@ -154,21 +177,7 @@ void DLPNOMP2::lmp2_iterations() {
                 }
             }
 
-            for (int k = 0; k < naocc; ++k) {
-                int kj = i_j_to_ij_[k][j];
-                int ik = i_j_to_ij_[i][k];
-
-                if (kj != -1 && i != k && fabs(F_lmo_(i, k)) > F_CUT) {
-                    const auto& S_ij_kj = S_pno_ij_kj_[ij][k];
-                    const auto proj = tensor_project(S_ij_kj, T_iajb_[kj], false);
-                    cg::axpy(-F_lmo_(i, k), proj, &R_iajb[ij]);
-                }
-                if (ik != -1 && j != k && fabs(F_lmo_(k, j)) > F_CUT) {
-                    const auto& S_ij_ik = S_pno_ij_ik_[ij][k];
-                    const auto proj = tensor_project(S_ij_ik, T_iajb_[ik], false);
-                    cg::axpy(-F_lmo_(k, j), proj, &R_iajb[ij]);
-                }
-            }
+            add_lmp2_couplings(ij, F_CUT, couplings, T_iajb_, R_iajb[ij]);
 
             R_iajb_rms[ij] = tensor_rms(R_iajb[ij]);
         }
@@ -302,11 +311,12 @@ double DLPNOMP2::compute_energy_impl() {
     timer_off("PNO Transform");
 
     timer_on("PNO Overlaps");
-    compute_pno_overlaps();
+    auto couplings = lmp2_neighbors();
+    compute_lmp2_overlaps(couplings, X_pno_);
     timer_off("PNO Overlaps");
 
     timer_on("LMP2");
-    lmp2_iterations();
+    lmp2_iterations(couplings);
     timer_off("LMP2");
 
     print_results();

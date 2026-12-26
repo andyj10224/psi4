@@ -1749,19 +1749,9 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
         const size_t old_dim = max_nqno;
         const size_t new_dim = nqno;
         const size_t old2 = checked_mul_size(old_dim, old_dim);
-        const size_t old3 = checked_mul_size(old2, old_dim);
         const size_t old4 = checked_mul_size(old2, old2);
-        const size_t new2 = nqno2;
-        const size_t new3 = nqno3;
         const size_t new4 = nqno4;
-        const size_t transform_buffers = std::max(
-            {checked_mul_size(2, checked_mul_size(old3, new_dim)),
-             checked_add_size(checked_mul_size(old3, new_dim), checked_mul_size(old2, new2)),
-             checked_mul_size(2, checked_mul_size(old2, new2)),
-             checked_add_size(checked_mul_size(old2, new2), checked_mul_size(old_dim, new3)),
-             checked_mul_size(2, checked_mul_size(old_dim, new3)),
-             checked_add_size(checked_mul_size(old_dim, new3), new4),
-             checked_mul_size(2, new4)});
+        const size_t transform_buffers = quad_projection_workspace(old_dim, new_dim);
         const size_t s_ext_buf = checked_mul_size(total_paos, new_dim);
         const size_t phase_a_incore = checked_add_size(checked_mul_size(2, new4), s_ext_buf);
         const size_t phase_b_incore = checked_add_size(
@@ -1826,7 +1816,7 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
         print_memory_line("Estimated iterative-(Q) peak", iteration_peak);
         outfile->Printf("    %-48s : %8.3f [GiB]\n\n", "Total memory given", memory_ * BYTES_TO_GIB);
         required_memory = std::max(build_peak, iteration_peak);
-        if (!toggle_memory_ || write_quadruples_intermediates_ || required_memory * sizeof(double) <= 0.9 * memory_)
+        if (!toggle_memory_ || write_quadruples_intermediates_ || required_memory <= 0.9 * memory_ / sizeof(double))
             break;
         outfile->Printf("  Total required memory is more than 90%% of available memory.\n");
         outfile->Printf(
@@ -1836,7 +1826,7 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
         title = "Updated DLPNO-CCSDT(Q) Memory Requirements";
     }
 
-    if (required_memory * sizeof(double) > 0.9 * memory_) {
+    if (required_memory > 0.9 * memory_ / sizeof(double)) {
         outfile->Printf(
             "  Total required memory remains more than 90%% of available memory after all safe toggles.\n");
         throw PSIEXCEPTION("Too little memory given for the DLPNO-CCSDT(Q) algorithm.");
@@ -3330,19 +3320,8 @@ void DLPNOCCSDTQ::estimate_memory() {
         const size_t pair_df_words = naux * nlmo * npno;
         const size_t old_dim = max_nqno;
         const size_t new_dim = npno;
-        const size_t old2 = old_dim * old_dim;
-        const size_t old3 = old2 * old_dim;
-        const size_t new2 = new_dim * new_dim;
-        const size_t new3 = new2 * new_dim;
-        const size_t new4 = new2 * new2;
-        const size_t transform_buffers = std::max(
-            {2 * old3 * new_dim,
-             old3 * new_dim + old2 * new2,
-             2 * old2 * new2,
-             old2 * new2 + old_dim * new3,
-             2 * old_dim * new3,
-             old_dim * new3 + new4,
-             2 * new4});
+        const size_t new4 = new_dim * new_dim * new_dim * new_dim;
+        const size_t transform_buffers = quad_projection_workspace(old_dim, new_dim);
         // The fused routine retains one packed DF tensor and one streamed
         // g_m^{ef} slice. Delta-L and delta-M share both before advancing n.
         const size_t delta_lm_workspace =
@@ -3391,19 +3370,8 @@ void DLPNOCCSDTQ::estimate_memory() {
         const size_t local_integrals = 3 * ntno * nlmo * nlmo + nlmo * ntno3;
         const size_t old_dim = max_nqno;
         const size_t new_dim = ntno;
-        const size_t old2 = old_dim * old_dim;
-        const size_t old3 = old2 * old_dim;
-        const size_t new2 = new_dim * new_dim;
-        const size_t new3 = new2 * new_dim;
-        const size_t new4 = new2 * new2;
-        const size_t transform_buffers = std::max(
-            {2 * old3 * new_dim,
-             old3 * new_dim + old2 * new2,
-             2 * old2 * new2,
-             old2 * new2 + old_dim * new3,
-             2 * old_dim * new3,
-             old_dim * new3 + new4,
-             2 * new4});
+        const size_t new4 = new_dim * new_dim * new_dim * new_dim;
+        const size_t transform_buffers = quad_projection_workspace(old_dim, new_dim);
         const size_t cross_domain_t4 =
             old_dim * new_dim + transform_buffers + 3 * new4 + 5 * ntno3;
         triples_t4_workspace_per_thread =
@@ -3459,7 +3427,8 @@ void DLPNOCCSDTQ::estimate_memory() {
             2 * naux * nqno2 + naux + 4 * naux * nlmo2;
         const size_t projected_amplitude_workspace =
             16 * nqno2 + 8 * nlmo * nqno2 + nlmo2 * nqno2 +
-            4 * nlmo2 * nqno3 + 4 * nlmo * nqno4;
+            4 * nlmo2 * nqno3 + std::max(4 * nlmo2 * nqno3, (4 * nlmo + 1) * nqno4 +
+                                               quad_projection_workspace(max_nqno, nqno));
         const size_t four_index_integral_workspace =
             16 * nqno * nlmo2 + 4 * nlmo2 * nqno2 + 8 * nlmo * nqno2 +
             5 * nlmo * nqno3;
@@ -3490,8 +3459,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     size_t in_core_disk_eligible_df_memory = disk_qno_integrals_ ? 0 : disk_eligible_df_memory;
     xpno_threads_ = static_cast<int>(nthreads);
     size_t required_memory;
-    size_t final_iteration_resident = 0;
-    size_t final_iteration_vector_words = 0;
+    const int diis_max_vecs = options_.get_int("DIIS_MAX_VECS");
     while (true) {
         const size_t iteration_vector_words = lower_rank_diis_words + triples_words +
             (extrapolate_t4_ ? quadruples_amplitude_memory : 0);
@@ -3529,12 +3497,15 @@ void DLPNOCCSDTQ::estimate_memory() {
         const size_t r2_peak =
             iteration_resident +
             std::max(ccsd_iteration_workspace_doubles_, nthreads * doubles_t4_workspace_per_thread);
-        // The caller owns one complete chunked solution/error pair. On-disk
-        // PyDIIS loads only two individual stored chunks for each dot product.
-        const size_t diis_peak = iteration_resident + 2 * iteration_vector_words +
-                                 2 * largest_diis_item_words;
-        const size_t iteration_peak =
-            std::max({spin_peak, r4_peak, r3_peak, r2_peak, diis_peak});
+        // In-core DIIS owns k copies of T and R throughout the next residual build.
+        // On disk the caller packs one pair and PyDIIS reads two chunks for each dot.
+        const size_t residual_peak = std::max({spin_peak, r4_peak, r3_peak, r2_peak});
+        const size_t history = diis_max_vecs < 2 ? 0 : checked_mul_size(2 * size_t(diis_max_vecs), iteration_vector_words);
+        const size_t core_peak = checked_add_size(residual_peak, history);
+        in_core_diis_ = diis_max_vecs < 2 || core_peak <= 0.85 * memory_ / sizeof(double);
+        const size_t packing = in_core_diis_ ? 0 : checked_mul_size(2, checked_add_size(iteration_vector_words, largest_diis_item_words));
+        const size_t diis_peak = checked_add_size(iteration_resident, in_core_diis_ ? history : packing);
+        const size_t iteration_peak = in_core_diis_ ? core_peak : std::max(residual_peak, diis_peak);
         outfile->Printf("\n  ==> %s <==\n\n", title);
         print_memory_line("Retained DLPNO-CCSDT state", ccsdt_resident_memory_doubles_);
         print_memory_line("Inherited PNO/T1 storage supplement", inherited_supplemental_memory);
@@ -3564,25 +3535,22 @@ void DLPNOCCSDTQ::estimate_memory() {
                           doubles_t4_workspace_per_thread);
         print_memory_line("Spin transform workspace per thread (" + std::to_string(nthreads) + ")",
                           spin_workspace_per_thread);
-        print_memory_line("Caller-owned chunked DIIS vectors", 2 * iteration_vector_words);
-        print_memory_line("Largest T1/T2-or-chunk DIIS item", largest_diis_item_words);
-        print_memory_line("Peak chunked/on-disk DIIS working data",
-                          2 * iteration_vector_words + 2 * largest_diis_item_words);
+        const size_t resident_history = in_core_diis_ ? history : 0;
+        print_memory_line("Resident T/R DIIS history", resident_history);
+        print_memory_line("Disk DIIS packing and dot products", packing);
         print_memory_line("Estimated common resident memory", common_resident);
         print_memory_line("Estimated XPNO-construction peak", xpno_peak);
         print_memory_line("Estimated integral-build peak", integral_peak);
         print_memory_line("Estimated iteration-resident memory", iteration_resident);
-        print_memory_line("Estimated spin-transform peak", spin_peak);
-        print_memory_line("Estimated R4-construction peak", r4_peak);
-        print_memory_line("Estimated R3-construction peak", r3_peak);
-        print_memory_line("Estimated R2-construction peak", r2_peak);
+        print_memory_line("Estimated spin-transform peak", spin_peak + resident_history);
+        print_memory_line("Estimated R4-construction peak", r4_peak + resident_history);
+        print_memory_line("Estimated R3-construction peak", r3_peak + resident_history);
+        print_memory_line("Estimated R2-construction peak", r2_peak + resident_history);
         print_memory_line("Estimated DIIS peak", diis_peak);
-        print_memory_line("Estimated DLPNO-CCSDTQ peak", iteration_peak);
-        outfile->Printf("    %-52s : %8.3f [GiB]\n\n", "Total memory given", memory_ * BYTES_TO_GIB);
         required_memory = std::max({xpno_peak, integral_peak, iteration_peak});
-        final_iteration_resident = iteration_resident;
-        final_iteration_vector_words = iteration_vector_words;
-        if (!toggle_memory_ || required_memory * sizeof(double) <= 0.9 * memory_) break;
+        print_memory_line("Estimated DLPNO-CCSDTQ peak", required_memory);
+        outfile->Printf("    %-52s : %8.3f [GiB]\n\n", "Total memory given", memory_ * BYTES_TO_GIB);
+        if (!toggle_memory_ || required_memory <= 0.9 * memory_ / sizeof(double)) break;
         if (!disk_qno_integrals_) {
             outfile->Printf("  Total required memory is more than 90%% of available memory.\n");
             outfile->Printf(
@@ -3608,16 +3576,11 @@ void DLPNOCCSDTQ::estimate_memory() {
         title = "Updated DLPNO-CCSDTQ Memory Requirements";
     }
 
-    if (required_memory * sizeof(double) > 0.9 * memory_) {
+    if (required_memory > 0.9 * memory_ / sizeof(double)) {
         outfile->Printf(
             "  Total required memory remains more than 90%% of available memory after all safe toggles.\n");
         throw PSIEXCEPTION("Too little memory given for the DLPNO-CCSDTQ algorithm.");
     }
-
-    const size_t diis_max_vecs = static_cast<size_t>(std::max(1, options_.get_int("DIIS_MAX_VECS")));
-    const size_t in_core_diis_peak =
-        final_iteration_resident + 2 * (1 + diis_max_vecs) * final_iteration_vector_words;
-    in_core_diis_ = (in_core_diis_peak * sizeof(double) <= 0.85 * memory_);
 
     if (disk_qno_integrals_) {
         outfile->Printf("    Writing the largest QNO-basis DF integrals to disk.\n");
@@ -4895,52 +4858,40 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         T_tno_proj_cache.clear();
 
         // Quadruples amplitude intermediates stored ALREADY in complementary order (m, c0, c1, c2)
-        // where (c0, c1, c2) = complementary_triplets[idx]. Only cache projected nijk when occupied
-        // indices repeat (i==j || j==k || k==l); for distinct i<j<k<l, reuse ONE single T_proj_buf
-        // to avoid holding ~30 extra 4D allocations simultaneously.
+        // where (c0, c1, c2) = complementary_triplets[idx]. A non-self neighbor can
+        // recur only for the same m and equal omitted orbitals. These are adjacent
+        // in sorted (i,j,k,l), but their complementary orders can still differ.
         std::array<Tensor<double, 5>, 4> T_mijk_complement;
         std::array<std::vector<uint8_t>, 4> T_mijk_present;
+        for (int idx = 0; idx < FOUR; ++idx) {
+            T_mijk_complement[idx] = Tensor<double, 5>("T_mijk_comp", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            T_mijk_complement[idx].zero();
+            T_mijk_present[idx].assign(static_cast<size_t>(nlmo_ijkl), 0);
+        }
         {
-            const bool can_collide = (i == j || j == k || k == l);
-            std::unordered_map<int, Tensor<double, 4>> T_qno_proj_cache;
-            Tensor<double, 4> T_proj_buf("T_nijk_qno", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
-            for (int idx = 0; idx < FOUR; ++idx) {
-                const auto& [c0, c1, c2] = complementary_triplets[idx];
-                T_mijk_complement[idx] = Tensor<double, 5>("T_mijk_comp", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
-                T_mijk_complement[idx].zero();
-                T_mijk_present[idx].assign(static_cast<size_t>(nlmo_ijkl), 0);
-
-                for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                    const int m = lmos_ijkl[m_ijkl];
+            Tensor<double, 4> T_proj("T_nijk_qno", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+            for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
+                const int m = lmos_ijkl[m_ijkl];
+                int projected = -1;
+                for (int idx = 0; idx < FOUR; ++idx) {
+                    const auto& [c0, c1, c2] = complementary_triplets[idx];
                     const int nijk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, c0, c1, c2, naocc));
                     if (nijk == -1) continue;
                     T_mijk_present[idx][m_ijkl] = 1;
-
-                    const Tensor<double, 4>* T_base_ptr = nullptr;
-                    if (nijk == ijkl) {
-                        T_base_ptr = &T_iajbkcld_[ijkl];
-                    } else if (can_collide) {
-                        auto it_q = T_qno_proj_cache.find(nijk);
-                        if (it_q == T_qno_proj_cache.end()) {
-                            auto S_ijkl_nijk = qno_overlap_with(lmoquadruplet_to_paos_[nijk], X_qno_[nijk]);
-                            Tensor<double, 4> T_proj("T_nijk_qno", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
-                            proj4_tpl.run(T_iajbkcld_[nijk], S_ijkl_nijk, T_proj);
-                            it_q = T_qno_proj_cache.emplace(nijk, std::move(T_proj)).first;
-                        }
-                        T_base_ptr = &it_q->second;
-                    } else {
-                        auto S_ijkl_nijk = qno_overlap_with(lmoquadruplet_to_paos_[nijk], X_qno_[nijk]);
-                        proj4_tpl.run(T_iajbkcld_[nijk], S_ijkl_nijk, T_proj_buf);
-                        T_base_ptr = &T_proj_buf;
+                    if (nijk != ijkl && nijk != projected) {
+                        const auto S_ijkl_nijk = qno_overlap_with(lmoquadruplet_to_paos_[nijk], X_qno_[nijk]);
+                        proj4_tpl.run(T_iajbkcld_[nijk], S_ijkl_nijk, T_proj);
+                        projected = nijk;
                     }
+                    const auto& T_nijk = nijk == ijkl ? T_iajbkcld_[ijkl] : T_proj;
                     auto dst_slice = T_mijk_complement[idx](m_ijkl, All, All, All, All);
                     const char* ord = quadruples_perm_order(m, c0, c1, c2);
                     if (ord == quadruple_perm_labels_[0]) {
-                        ::memcpy(&T_mijk_complement[idx](m_ijkl, 0, 0, 0, 0), T_base_ptr->data(),
-                                 nq3_bytes * static_cast<size_t>(nqno_ijkl));
+                        std::memcpy(&T_mijk_complement[idx](m_ijkl, 0, 0, 0, 0), T_nijk.data(),
+                                    nq3_bytes * static_cast<size_t>(nqno_ijkl));
                     } else {
                         cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord),
-                                    0.0, &dst_slice, 1.0, *T_base_ptr);
+                                    0.0, &dst_slice, 1.0, T_nijk);
                     }
                 }
             }

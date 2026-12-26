@@ -2301,6 +2301,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
                 ? common_memory + triples_iteration_memory + lambda_amp_res_memory +
                       lambda_diis_memory + nthreads * contraction_workspace_per_thread
                 : 0;
+        lambda_peak_words_ro_ = lambda_peak;
         const size_t iteration_peak = std::max(right_iteration_peak, lambda_peak);
         required_memory = std::max(integral_peak, iteration_peak);
 
@@ -2359,7 +2360,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
 
     ro_ccsdt_resident_memory_doubles_ = base_memory + triples_amplitude_memory +
                                         inexpensive_df_memory + k_ovov_cache_memory + in_core_disk_eligible_df_memory;
-    // The coupled T4 solver keeps its DIIS history on disk. Only the current entry is packed.
+    // The coupled T4 solver prices its persistent DIIS history separately.
     ro_ccsdt_iteration_workspace_doubles_ = triples_iteration_memory +
         std::max(diis_words, rho_intermediate_memory + nthreads * contraction_workspace_per_thread);
 
@@ -5132,6 +5133,7 @@ double RO_DLPNOCCSDT::update_lambda3(double step) {
                 RuntimeTensor<double> ea("e0", {static_cast<size_t>(n)});
                 RuntimeTensor<double> eb("e1", {static_cast<size_t>(n)});
                 RuntimeTensor<double> ec("e2", {static_cast<size_t>(n)});
+                bool finite_e = std::isfinite(inv_step);
                 double min_a = std::numeric_limits<double>::infinity();
                 double min_b = std::numeric_limits<double>::infinity();
                 double min_c = std::numeric_limits<double>::infinity();
@@ -5139,12 +5141,17 @@ double RO_DLPNOCCSDT::update_lambda3(double step) {
                     const double da = (a < a_end) ? (Fa(a, a) - f_occ_third) : 1.0;
                     const double db = (a < b_end) ? (Fb(a, a) - f_occ_third) : 1.0;
                     const double dc = (a < c_end) ? (Fc(a, a) - f_occ_third) : 1.0;
+                    finite_e = finite_e && std::isfinite(da) && std::isfinite(db) && std::isfinite(dc);
                     min_a = std::min(min_a, da);
                     min_b = std::min(min_b, db);
                     min_c = std::min(min_c, dc);
                     ea(a) = da * inv_step;
                     eb(a) = db * inv_step;
                     ec(a) = dc * inv_step;
+                }
+                if (!finite_e) {
+                    max_rms = std::numeric_limits<double>::infinity();
+                    continue;
                 }
                 if (min_a + min_b + min_c > 1.0e-12) {
                     upd_tpl.run(Z, ea, eb, ec, L);
@@ -5160,6 +5167,7 @@ double RO_DLPNOCCSDT::update_lambda3(double step) {
             }
         }
     }
+    if (!std::isfinite(max_rms)) throw PSIEXCEPTION("Nonfinite RO Lambda3 residual or denominator.");
     return max_rms;
 }
 
@@ -5388,6 +5396,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
                         RuntimeTensor<double> ea("e0", {static_cast<size_t>(ntno)});
                         RuntimeTensor<double> eb("e1", {static_cast<size_t>(ntno)});
                         RuntimeTensor<double> ec("e2", {static_cast<size_t>(ntno)});
+                        bool finite_e = std::isfinite(rms) && std::isfinite(inv_scale);
                         double min_a = std::numeric_limits<double>::infinity();
                         double min_b = std::numeric_limits<double>::infinity();
                         double min_c = std::numeric_limits<double>::infinity();
@@ -5395,12 +5404,17 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
                             const double da = (a < a_end) ? (Fa(a, a) - f_occ_third) : 1.0;
                             const double db = (a < b_end) ? (Fb(a, a) - f_occ_third) : 1.0;
                             const double dc = (a < c_end) ? (Fc(a, a) - f_occ_third) : 1.0;
+                            finite_e = finite_e && std::isfinite(da) && std::isfinite(db) && std::isfinite(dc);
                             min_a = std::min(min_a, da);
                             min_b = std::min(min_b, db);
                             min_c = std::min(min_c, dc);
                             ea(a) = da * inv_scale;
                             eb(a) = db * inv_scale;
                             ec(a) = dc * inv_scale;
+                        }
+                        if (!finite_e) {
+                            r_curr3 = std::numeric_limits<double>::infinity();
+                            continue;
                         }
                         if (min_a + min_b + min_c > 1.0e-12) {
                             t3_upd_tpl.run(R3, ea, eb, ec, T3);
@@ -5426,6 +5440,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
                 } // end omp parallel
             }
             timer_off("RO-DLPNO-CCSDT : R_iajbkc");
+            if (!std::isfinite(r_curr3)) throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSDT R_iajbkc residual or update.");
 
             // (2) Doubles residual and Jacobi update (strong pairs only)
             timer_on("RO-DLPNO-CCSDT : R_iajb");
@@ -5470,6 +5485,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             }
             restore_srolmp2_weak_amplitudes();
             timer_off("RO-DLPNO-CCSDT : R_iajb");
+            if (!std::isfinite(r_curr2)) throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSDT R_iajb residual or update.");
 
             // (3) Singles residual and Jacobi update
             timer_on("RO-DLPNO-CCSDT : R_ia");
@@ -5499,6 +5515,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             }
             for (const SpinCase sigma : kSpins) spin_enforcer(T_ia_spin_[static_cast<int>(sigma)], sigma);
             timer_off("RO-DLPNO-CCSDT : R_ia");
+            if (!std::isfinite(r_curr1)) throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSDT R_ia residual or update.");
         }
 
         // ComputeGraph Pulay DIIS directly in-place over T1 (Alpha/Beta), strong-pair small-space
