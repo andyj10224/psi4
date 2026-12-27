@@ -172,19 +172,41 @@ symmetry c1
         assert (Path('dlpno_info') / name).read_bytes() == contents
 
 
-@pytest.mark.parametrize('reference,mode', [('rhf', 'localized'), ('rohf', 'semicanonical'),
-                                            ('rohf', 'fock_alpha'), ('rohf', 'auto')])
-def test_dlpno_localization_metric(reference, mode, tmp_path, monkeypatch):
+@pytest.mark.parametrize('localizer', ['ibo', 'er'])
+def test_dlpno_unweighted_localizers(localizer):
+    """IBO and ER keep their original objectives when the Fock weight is omitted."""
+    mol = psi4.geometry('0 1\nO\nH 1 0.96\nH 1 0.99 2 104.5\nsymmetry c1')
+    _options()
+    psi4.set_options({'dlpno_local_orbitals': localizer})
+    _, ref = psi4.energy('scf', molecule=mol, return_wfn=True)
+    implicit = psi4.energy('dlpno-mp2', ref_wfn=ref)
+    psi4.set_options({'dlpno_local_fock_weight': 0.0})
+    assert psi4.energy('dlpno-mp2', ref_wfn=ref) == pytest.approx(implicit, abs=1.e-10, rel=0)
+    psi4.set_options({'dlpno_local_fock_weight': 1.0})
+    with pytest.raises(RuntimeError, match='Fock weighting'):
+        psi4.energy('dlpno-mp2', ref_wfn=ref)
+
+
+@pytest.mark.parametrize('reference,mode,m', [('rhf', 'localized', 0.0), ('rhf', 'localized', 2.0),
+                                              ('rohf', 'localized', 0.0), ('rohf', 'semicanonical', 2.0),
+                                              ('rohf', 'fock_alpha', 2.0), ('rohf', 'auto', 2.0)])
+def test_dlpno_localization_metric(reference, mode, m, tmp_path, monkeypatch):
     """Rebuild the combined PM gradient independently from the exported valence orbitals."""
     monkeypatch.chdir(tmp_path)
     rhf = reference == 'rhf'
     geometry = '0 1\nO\nH 1 0.96\nH 1 0.99 2 104.5' if rhf else '0 3\nC\nH 1 1.08\nH 1 1.10 2 133.0'
     mol = psi4.geometry(geometry + '\nsymmetry c1')
     _options()
-    m, weight = 2.0, 1.0
-    psi4.set_options({'reference': reference, 'dlpno_write_orbitals': True, 'dlpno_somo_orbitals': mode,
-                      'dlpno_local_orbitals': 'pipek_mezey', 'dlpno_local_pm_inverse_power': m,
-                      'dlpno_local_fock_weight': weight, 'local_gradient_convergence': 1.e-8})
+    assert psi4.core.get_option('DLPNO', 'DLPNO_LOCAL_ORBITALS') == 'PIPEK_MEZEY'
+    assert psi4.core.get_option('DLPNO', 'LOCAL_AH_MAX_SUBSPACE') == 40
+    weight = psi4.core.get_option('DLPNO', 'DLPNO_LOCAL_FOCK_WEIGHT')
+    assert weight == 1.0
+    psi4.set_options({'reference': reference, 'dlpno_write_orbitals': True})
+    if m:
+        psi4.set_options({'dlpno_somo_orbitals': mode, 'dlpno_local_pm_inverse_power': m})
+    else:
+        assert psi4.core.get_option('DLPNO', 'DLPNO_SOMO_ORBITALS') == 'LOCALIZED'
+        assert psi4.core.get_option('DLPNO', 'DLPNO_LOCAL_PM_INVERSE_POWER') == 0.0
     _, ref = psi4.energy('scf', molecule=mol, return_wfn=True)
     _, wfn = psi4.energy('dlpno-mp2' if rhf else 'dlpno-ccsd', ref_wfn=ref, return_wfn=True)
     raw, occ, _ = _read_molden(Path('dlpno_info/LMO/lmo.molden'), wfn)
@@ -197,15 +219,15 @@ def test_dlpno_localization_metric(reference, mode, tmp_path, monkeypatch):
     Q = np.stack([C[centers == a].T @ SC[centers == a] for a in range(mol.natom())])
     Q = (Q + Q.transpose(0, 2, 1)) / 2
     q = np.diagonal(Q, axis1=1, axis2=2)
-    # h'(p_i) = m / p_i^(m+1). The two spin Fock squares enter separately.
-    w = m / np.sum(q**2, axis=0)**(m + 1)
+    # h'(p_i) = 1 for ordinary PM or m / p_i^(m+1) for inverse PM. The two spin Fock squares enter separately.
+    w = m / np.sum(q**2, axis=0)**(m + 1) if m else 1.0
     G = 4 * np.sum(Q * (q * w)[:, :, None], axis=0)
     Fa, Fb = ref.Fa().np, ref.Fb().np
     for F in (Fa, Fb):
         f = C.T @ F @ C
         G += 2 * weight * f * np.diag(f)[:, None]
     np.testing.assert_allclose(G - G.T, 0, atol=1.01e-8, rtol=0)
-    if not rhf:
+    if not rhf and mode != 'localized':
         B = L[:, occ == 1]
         assert B.shape[1] == 2
         F = Fa if mode == 'fock_alpha' else (Fa + Fb) / 2

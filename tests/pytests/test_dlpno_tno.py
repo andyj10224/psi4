@@ -12,10 +12,12 @@ WATER = "0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5"
 
 @pytest.fixture
 def tno_run(reference, geometry):
+    # The stored TNO corrections were evaluated in unweighted Boys orbitals.
     # Diffuse functions leave a nonempty discarded space at the production cutoff.
     mol = psi4.geometry(geometry + "\nsymmetry c1")
     psi4.set_options(dict(reference=reference, basis="aug-cc-pvdz", scf_type="direct", freeze_core=True,
                           e_convergence=1.e-10, r_convergence=1.e-9, d_convergence=1.e-10,
+                          dlpno_local_orbitals="boys", dlpno_local_fock_weight=0.0, local_ah_max_subspace=20,
                           t_cut_tno_strong_scale=1.0, t_cut_tno_weak_scale=1.0,
                           brueckner_orbs_r_convergence=1.e-7, brueckner_maxiter=80,
                           t_cut_do=0.0, t_cut_mkn=0.0, t_cut_pno=0.0, t_cut_pno_mp2=0.0,
@@ -283,6 +285,8 @@ def test_schur_pairs(reference, first_monomer):
     rhf = reference == "rhf"
     method = "dlpno-ccsd(at)" if rhf else "dlpno-ccsd(t)"
     psi4.set_options(dict(basis="6-31g", reference=reference, freeze_core=True, scf_type="df",
+                          # Keep the Boys pair classes used in the finite differences below.
+                          dlpno_local_orbitals="boys", dlpno_local_fock_weight=0.0, local_ah_max_subspace=20,
                           dlpno_schur=True, t_cut_do_ij=0.08, t_cut_pre=1.e-4, t_cut_pairs_mp2=1.e-4,
                           t_cut_pairs=4.e-4 if rhf else 3.e-3, min_pnos=2, t_cut_pno=2.e-5,
                           t_cut_tno_strong_scale=1., t_cut_tno_weak_scale=1.,

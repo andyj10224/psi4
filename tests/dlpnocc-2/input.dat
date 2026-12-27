@@ -28,6 +28,11 @@ H        1.02525314    -0.36248173     0.00000000
 units angstrom
 }
 
+# Reproduce the unweighted Boys orbitals used for the stored DLPNO energies.
+set dlpno_local_orbitals boys
+set dlpno_local_fock_weight 0.0
+set local_ah_max_subspace 20
+
 set basis aug-cc-pvtz
 set freeze_core False
 set scf_type df

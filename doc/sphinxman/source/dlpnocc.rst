@@ -1446,9 +1446,11 @@ BCCDT orbital optimization, use ``dlpno-ccsdtq`` with
 Orbital Localization
 ~~~~~~~~~~~~~~~~~~~~
 
-``DLPNO_LOCAL_ORBITALS`` accepts ``BOYS``, ``PIPEK_MEZEY``,
+DLPNO defaults to Fock-weighted Mulliken Pipek--Mezey localization
+(``DLPNO_LOCAL_ORBITALS PIPEK_MEZEY``). Other choices are ``BOYS``,
 ``PIPEK_MEZEY_MBIS``, ``IBO``, and ``ER``. The ER implementation uses THC
-integrals. Boys, generalized Pipek--Mezey and IBO maximize
+integrals. Before adding the Fock term, Boys, generalized Pipek--Mezey
+and IBO maximize
 
 .. math::
 
@@ -1476,7 +1478,7 @@ For :math:`r` independent rotations and a Davidson subspace of size
 :math:`m`, the trial vectors and their products require :math:`O(mr)`
 storage and the projected matrix requires :math:`O(m^2)`. No
 :math:`r\times r` Hessian is stored. ``LOCAL_AH_MAX_SUBSPACE`` (default
-20, minimum 2) bounds the subspace. ``LOCAL_AH_MAX_ROTATIONS`` is
+40 in DLPNO, minimum 2) bounds the subspace. ``LOCAL_AH_MAX_ROTATIONS`` is
 deprecated and accepted for input compatibility only.
 
 A small relative objective change alone does not establish convergence.
@@ -1507,9 +1509,14 @@ use the same SOMOs for occupied alpha and virtual beta orbitals.
   guarantee fewer iterations. Use a fixed mode to avoid switches along
   a potential energy curve.
 
-**Fock weighting and diffuse orbitals.** Both options default to zero.
-For Boys, Mulliken PM and MBIS-PM, ``DLPNO_LOCAL_FOCK_WEIGHT`` sets
-:math:`\lambda \ge 0`. In each occupation class the maximized objective is
+**Fock weighting and diffuse orbitals.** For Boys, Mulliken PM and
+MBIS-PM, ``DLPNO_LOCAL_FOCK_WEIGHT`` defaults to 1.0. Set it to zero for
+unweighted localization. IBO and ER automatically use zero and reject
+an explicit nonzero weight. To reproduce the previous DLPNO settings,
+select ``BOYS``, set the weight to zero and set ``LOCAL_AH_MAX_SUBSPACE``
+to 20.
+
+For a weight :math:`\lambda \ge 0`, the objective in each occupation class is
 
 .. math::
 
@@ -1526,7 +1533,7 @@ Each spin adds one scaled operator to the quadratic solver. See Subotnik
 and Head-Gordon, Eqs. (1) and (2), doi:10.1063/1.1834911, for the Boys
 functional. Tibor Győri suggested its extension to PM.
 
-For either PM partition, ``DLPNO_LOCAL_PM_INVERSE_POWER`` set to
+For either PM partition, ``DLPNO_LOCAL_PM_INVERSE_POWER`` (default zero) set to
 :math:`m>1` replaces :math:`h(p)` by :math:`-p^{-m}`. This emphasizes
 orbitals with small population scores. Győri's inverse-PM proposal
 adapts the outlier penalty of Jansík et al. (doi:10.1063/1.3590361),

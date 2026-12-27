@@ -899,14 +899,18 @@ void DLPNO::setup_orbitals() {
     }
     const auto local_orbitals = options_.get_str("DLPNO_LOCAL_ORBITALS");
     const auto somo_orbitals = options_.get_str("DLPNO_SOMO_ORBITALS");
-    const double fock_weight = options_.get_double("DLPNO_LOCAL_FOCK_WEIGHT");
     const double inverse_power = options_.get_double("DLPNO_LOCAL_PM_INVERSE_POWER");
     const bool pm = local_orbitals == "PIPEK_MEZEY" || local_orbitals == "PIPEK_MEZEY_MBIS";
+    const bool boys_or_pm = local_orbitals == "BOYS" || pm;
+    // IBO and ER have no Fock term. Only validate a weight for them if the user supplied it.
+    const double fock_weight = boys_or_pm || options_["DLPNO_LOCAL_FOCK_WEIGHT"].has_changed()
+                                   ? options_.get_double("DLPNO_LOCAL_FOCK_WEIGHT")
+                                   : 0.0;
     if (!std::isfinite(fock_weight) || fock_weight < 0.0)
         throw PSIEXCEPTION("DLPNO_LOCAL_FOCK_WEIGHT must be finite and nonnegative");
     if (inverse_power && (!pm || !std::isfinite(inverse_power) || inverse_power <= 1.0))
         throw PSIEXCEPTION("DLPNO_LOCAL_PM_INVERSE_POWER requires Pipek-Mezey localization and m > 1");
-    if (!pm && local_orbitals != "BOYS" && (fock_weight || (nsomo > 1 && somo_orbitals == "AUTO")))
+    if (!boys_or_pm && (fock_weight || (nsomo > 1 && somo_orbitals == "AUTO")))
         throw PSIEXCEPTION("Fock weighting and AUTO SOMOs require Boys or Pipek-Mezey localization");
     if (nsomo) outfile->Printf("    SOMO orbitals          = %s (%d SOMOs)\n", somo_orbitals.c_str(), nsomo);
     if (fock_weight) outfile->Printf("    Local Fock weight      = %.6g\n", fock_weight);
@@ -987,7 +991,7 @@ void DLPNO::setup_orbitals() {
         // Choose algorithm based on user settings
         if (!localize) {
             L = std::move(C_localizer_input_t);
-        } else if (local_orbitals == "BOYS" || pm) {
+        } else if (boys_or_pm) {
             std::shared_ptr<Localizer> localizer;
             if (local_orbitals == "PIPEK_MEZEY_MBIS") {
                 // MBIS is fitted to the current determinant density, not the stale SCF

@@ -2770,7 +2770,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Deprecated, accepted for compatibility. All allowed orbital rotations enter the matrix-free Hessian. !expert -*/
         options.add_int("LOCAL_AH_MAX_ROTATIONS", 2048);
         /*- Maximum Davidson subspace dimension for a matrix-free localization augmented Hessian !expert -*/
-        options.add_int("LOCAL_AH_MAX_SUBSPACE", 20);
+        options.add_int("LOCAL_AH_MAX_SUBSPACE", 40);
         /*- Initial Euclidean trust radius for augmented-Hessian localization rotations !expert -*/
         options.add_double("LOCAL_AH_TRUST_RADIUS", 0.25);
         /*- Positive-curvature threshold for rejecting a localization saddle !expert -*/
@@ -2780,12 +2780,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Residual convergence criterion for iterative DLPNO amplitude equations -*/
         options.add_double("R_CONVERGENCE", 1e-6);
         /*- Orbital localizer -*/
-        options.add_str("DLPNO_LOCAL_ORBITALS", "BOYS", "BOYS PIPEK_MEZEY PIPEK_MEZEY_MBIS IBO ER");
+        options.add_str("DLPNO_LOCAL_ORBITALS", "PIPEK_MEZEY", "BOYS PIPEK_MEZEY PIPEK_MEZEY_MBIS IBO ER");
         /*- SOMO frame. SEMICANONICAL diagonalizes the spin average, FOCK_ALPHA the alpha block.
             AUTO tests a Boys or PM rotation starting from the spin average. -*/
         options.add_str("DLPNO_SOMO_ORBITALS", "LOCALIZED", "LOCALIZED SEMICANONICAL FOCK_ALPHA AUTO");
-        /*- Nonnegative weight on squared diagonal Fock elements in Boys or PM localization. -*/
-        options.add_double("DLPNO_LOCAL_FOCK_WEIGHT", 0.0);
+        /*- Nonnegative weight on squared diagonal Fock elements in Boys or PM localization.
+            IBO and ER use zero and reject an explicit nonzero weight. -*/
+        options.add_double("DLPNO_LOCAL_FOCK_WEIGHT", 1.0);
         /*- Minimize the sum of inverse powers of orbital PM scores. Zero disables, otherwise use m > 1. -*/
         options.add_double("DLPNO_LOCAL_PM_INVERSE_POWER", 0.0);
         /*- Use minimal-basis functions on ghost atoms in the IAO/IBO population metric !expert -*/

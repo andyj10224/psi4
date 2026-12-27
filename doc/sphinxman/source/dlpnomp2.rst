@@ -64,10 +64,12 @@ defining insight of DLPNO-MP2 and all related "local correlation" methods.
 
 The DLPNO-MP2 code is a linear-scaling alternative to the :ref:`DF-MP2 <sec:dfmp2>`
 code, and is intended for use with large systems for which DF-MP2 is intractable.
-When running DLPNO-MP2 with default settings, approximately 99.9% of the DF-MP2 
-correlation energy is recovered. The general outline of the method is as follows:
+The previous DLPNO-MP2 defaults with unweighted Foster--Boys localization
+recovered approximately 99.9% of the DF-MP2 correlation energy. Recovery
+depends on the orbital choice and screening thresholds. The general outline
+of the method is as follows:
 
-    (1) Localize the active occupied MOs (with the Foster-Boys method)
+    (1) Localize the active occupied MOs (by default with Fock-weighted Pipek--Mezey)
     (2) Construct projected AOs (PAOs) from the virtual MOs
     (3) Calculate three-index integrals in the (sparse) LMO/PAO basis
     (4) Perform local density fitting to construct (sparse) exchange integrals
@@ -97,10 +99,13 @@ keyword, which determines the accuracy of the local approximations underlying
 the DLPNO-MP2 method. Note that the water molecule in this example is not large
 enough for DLPNO-MP2 to be of any benefit relative to DF-MP2.
 
-The occupied orbitals are Foster--Boys localized by default.  The
-|dlpno__dlpno_local_orbitals| option also provides Mulliken and MBIS variants
-of generalized Pipek--Mezey localization through ``PIPEK_MEZEY`` and
-``PIPEK_MEZEY_MBIS``, respectively.  The latter fits MBIS pro-atom densities
+The default |dlpno__dlpno_local_orbitals| is Mulliken Pipek--Mezey
+(``PIPEK_MEZEY``).  The |dlpno__dlpno_local_fock_weight| defaults to 1.0
+for both Pipek--Mezey variants and Foster--Boys.  For conventional
+Foster--Boys localization, select ``BOYS`` and set the weight to zero.
+IBO and ER automatically use zero and reject an explicit nonzero weight.
+
+``PIPEK_MEZEY_MBIS`` fits MBIS pro-atom densities
 to the current determinant and integrates atom-resolved stockholder population
 matrices on the MBIS grid.  It is consequently more expensive than Mulliken PM,
 is currently restricted to all-electron calculations, and is experimental.
@@ -116,11 +121,11 @@ occupied determinant at every macroiteration.
 
 Boys, generalized PM, and IBO localization use Jacobi pair rotations followed
 by trust-region augmented-Hessian steps.  Convergence requires both a small
-orbital gradient and, when the dense Hessian is available, absence of positive
-curvature in the maximization problem.  This stability check prevents a small
-change in the localization metric from being mistaken for convergence at a
-saddle point.  The behavior is controlled by the ``LOCAL_*`` augmented-Hessian
-options in :ref:`apdx:dlpno`.
+orbital gradient and, when the matrix-free stability check is enabled,
+absence of positive curvature in the maximization problem.  This stability
+check prevents a small change in the localization metric from being mistaken
+for convergence at a saddle point.  The behavior is controlled by the
+``LOCAL_*`` augmented-Hessian options in :ref:`apdx:dlpno`.
 
 The theory of the DLPNO-MP2 method and practical recommendations for using the
 code are presented below. 

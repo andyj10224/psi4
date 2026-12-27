@@ -16,6 +16,11 @@ units angstrom
 symmetry c1
 }
 
+# Reproduce the unweighted Boys orbitals used for the stored DLPNO energies.
+set dlpno_local_orbitals boys
+set dlpno_local_fock_weight 0.0
+set local_ah_max_subspace 20
+
 set freeze_core True
 set scf_type df
 set pno_convergence tight
