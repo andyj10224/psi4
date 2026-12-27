@@ -221,13 +221,36 @@ struct LocalizationDiagnostics {
     double max_pair_gain = 0.0;
 };
 
-double localization_objective(const std::vector<SharedMatrix>& operators, int power) {
+// Keep the population operators distinct from the appended quadratic Fock terms
+// in the objective, pair sweeps and matrix-free Hessian.
+struct LocalizationMetric {
+    int power;
+    size_t nspatial;
+    double inverse_power;
+};
+
+double localization_objective(const std::vector<SharedMatrix>& operators, const LocalizationMetric& metric,
+                              bool spatial_only = false) {
     if (operators.empty()) return 0.0;
     const int nmo = operators.front()->nrow();
     double value = 0.0;
-    for (const auto& op : operators) {
-        double** Ap = op->pointer();
-        if (power == 2) {
+    // Tibor Győri's inverse-PM proposal. Adapt the outlier penalty of Jansík et al.,
+    // JCP 134, 194104 (2011), doi:10.1063/1.3590361, from spatial moments to 1/p_i.
+    // Maximize sum_i h(p_i), p_i = sum_A (Q^A_ii)^2, h(p) = -p^(-m).
+    if (metric.inverse_power) {
+        for (int i = 0; i < nmo; ++i) {
+            double p = 0.0;
+            for (size_t atom = 0; atom < metric.nspatial; ++atom) {
+                const double q = operators[atom]->get(i, i);
+                p += q * q;
+            }
+            value -= std::pow(p, -metric.inverse_power);
+        }
+    }
+    const size_t end = spatial_only ? metric.nspatial : operators.size();
+    for (size_t k = metric.inverse_power ? metric.nspatial : 0; k < end; ++k) {
+        double** Ap = operators[k]->pointer();
+        if (metric.power == 2) {
             value += C_DDOT(nmo, Ap[0], nmo + 1, Ap[0], nmo + 1);
         } else {
             for (int i = 0; i < nmo; ++i) {
@@ -236,6 +259,7 @@ double localization_objective(const std::vector<SharedMatrix>& operators, int po
             }
         }
     }
+    if (!std::isfinite(value)) throw PSIEXCEPTION("Localizer: non-finite objective");
     return value;
 }
 
@@ -271,9 +295,61 @@ struct LocalizationJacobiStep {
 };
 
 LocalizationJacobiStep localization_jacobi_step(const std::vector<SharedMatrix>& operators, int i, int j,
-                                                 int power) {
+                                                 const LocalizationMetric& metric) {
     LocalizationJacobiStep result;
-    if (power == 2) {
+    if (const double m = metric.inverse_power) {
+        // For each atom, Q'ii = Qii + dq, Q'jj = Qjj - dq, where
+        // dq = (Qjj - Qii) sin^2(theta) + Qij sin(2 theta).
+        // Accumulate the scalar products once, independent of the line search.
+        double pi = 0.0, pj = 0.0, qi_d = 0.0, qj_d = 0.0, qi_o = 0.0, qj_o = 0.0;
+        double dd = 0.0, oo = 0.0, od = 0.0;
+        for (size_t atom = 0; atom < metric.nspatial; ++atom) {
+            const auto Q = operators[atom]->pointer();
+            const double a = Q[i][i], b = Q[j][j], d = b - a, o = Q[i][j];
+            pi += a * a;
+            pj += b * b;
+            qi_d += a * d;
+            qj_d += b * d;
+            qi_o += a * o;
+            qj_o += b * o;
+            dd += d * d;
+            oo += o * o;
+            od += o * d;
+        }
+        const double wi = m * std::pow(pi, -m - 1.0), wj = m * std::pow(pj, -m - 1.0);
+        // h'(p) = w, h''(p) = -(m+1) w/p. Fock terms stay outside h.
+        double Hd = 0.0, Ho = 0.0;
+        for (size_t k = metric.nspatial; k < operators.size(); ++k) {
+            const auto F = operators[k]->pointer();
+            const double d = F[i][i] - F[j][j], o = 2.0 * F[i][j];
+            Hd += d * d - o * o;
+            Ho += 2.0 * d * o;
+        }
+        result.gradient = 4.0 * (wi * qi_o - wj * qj_o) + Ho;
+        result.curvature = 4.0 * (wi * (qi_d + 2.0 * oo) + wj * (2.0 * oo - qj_d) - Hd)
+                           - 16.0 * (m + 1.0) * (wi * qi_o * qi_o / pi + wj * qj_o * qj_o / pj);
+        // Match the local slope and curvature to a fourfold harmonic. Backtrack
+        // on the exact gain, retaining tiny improvements near a stationary point.
+        if (result.gradient == 0.0 && result.curvature <= 0.0) return result;
+        double theta = 0.25 * std::atan2(4.0 * result.gradient, -result.curvature);
+        for (int trial = 0; trial < 24 && theta != 0.0; ++trial, theta *= 0.5) {
+            const double sn = std::sin(theta), s = sn * sn, t = std::sin(2.0 * theta);
+            const double dq2 = s * s * dd + t * t * oo + 2.0 * s * t * od;
+            const double dpi = dq2 + 2.0 * (s * qi_d + t * qi_o);
+            const double dpj = dq2 - 2.0 * (s * qj_d + t * qj_o);
+            if (dpi <= -pi || dpj <= -pj) continue;
+            const double gain = 0.5 * t * (Ho * std::cos(2.0 * theta) - Hd * t)
+                                - wi * pi / m * std::expm1(-m * std::log1p(dpi / pi))
+                                - wj * pj / m * std::expm1(-m * std::log1p(dpj / pj));
+            if (gain > 0.0) {
+                result.theta = theta;
+                result.gain = gain;
+                break;
+            }
+        }
+        return result;
+    }
+    if (metric.power == 2) {
         double a = 0.0;
         double b = 0.0;
         double c = 0.0;
@@ -343,7 +419,8 @@ LocalizationJacobiStep localization_jacobi_step(const std::vector<SharedMatrix>&
 }
 
 LocalizationDiagnostics localization_diagnostics(const std::vector<SharedMatrix>& operators,
-                                                   const std::vector<LocalizationPair>& pairs, int power) {
+                                                   const std::vector<LocalizationPair>& pairs,
+                                                   const LocalizationMetric& metric) {
     LocalizationDiagnostics result;
     result.gradient.resize(pairs.size());
     result.hessian_diagonal.resize(pairs.size());
@@ -351,11 +428,16 @@ LocalizationDiagnostics localization_diagnostics(const std::vector<SharedMatrix>
 #pragma omp parallel for reduction(max : max_gradient, max_pair_gain) if(pairs.size() > 256)
     for (int pq = 0; pq < static_cast<int>(pairs.size()); ++pq) {
         const auto& [i, j] = pairs[pq];
-        const auto step = localization_jacobi_step(operators, i, j, power);
+        const auto step = localization_jacobi_step(operators, i, j, metric);
         result.gradient[pq] = step.gradient;
         result.hessian_diagonal[pq] = step.curvature;
         max_gradient = std::max(max_gradient, std::fabs(step.gradient));
         max_pair_gain = std::max(max_pair_gain, step.gain);
+    }
+    if (metric.inverse_power) {
+        for (size_t pq = 0; pq < pairs.size(); ++pq)
+            if (!std::isfinite(result.gradient[pq]) || !std::isfinite(result.hessian_diagonal[pq]))
+                throw PSIEXCEPTION("Localizer: non-finite inverse PM derivative");
     }
     result.max_gradient = max_gradient;
     result.max_pair_gain = max_pair_gain;
@@ -411,11 +493,32 @@ void add_localization_connection(const SharedMatrix& G, const SharedMatrix& K,
 
 // Apply the exact Boys/PM/IBO Hessian without forming a rotation-by-rotation matrix.
 std::vector<double> localization_hessian_product(const std::vector<SharedMatrix>& operators,
-                                                 const std::vector<LocalizationPair>& pairs, int power,
-                                                 const SharedMatrix& G, const std::vector<double>& direction) {
+                                                 const std::vector<LocalizationPair>& pairs,
+                                                 const LocalizationMetric& metric, const SharedMatrix& G,
+                                                 const std::vector<double>& direction) {
     const auto K = localization_generator(pairs, direction, 1.0, G->nrow());
     std::vector<double> product(pairs.size(), 0.0);
-    for (const auto& op : operators) {
+    // For inverse PM, differentiate w_i = h'(p_i) once per direction.
+    // dp_i = 4 sum_A Q^A_ii (Q^A K)_ii needs only the diagonal of Q^A K.
+    std::vector<double> w, dw;
+    if (const double m = metric.inverse_power) {
+        const int nmo = G->nrow();
+        const auto rotation = K->pointer();
+        w.resize(nmo);
+        dw.resize(nmo);
+        for (int i = 0; i < nmo; ++i) {
+            double p = 0.0, dp = 0.0;
+            for (size_t atom = 0; atom < metric.nspatial; ++atom) {
+                const auto Q = operators[atom]->pointer();
+                p += Q[i][i] * Q[i][i];
+                dp -= 4.0 * Q[i][i] * std::inner_product(Q[i], Q[i] + nmo, rotation[i], 0.0);
+            }
+            w[i] = m * std::pow(p, -m - 1.0);
+            dw[i] = -(m + 1.0) * w[i] * dp / p;
+        }
+    }
+    for (size_t k = 0; k < operators.size(); ++k) {
+        const auto& op = operators[k];
         // dA/dx = A K - K A for K_kl = -1 and K_lk = +1.
         // A is symmetric, so dA = A K + (A K)^T for an arbitrary direction K.
         const auto AK = linalg::doublet(op, K);
@@ -425,7 +528,10 @@ std::vector<double> localization_hessian_product(const std::vector<SharedMatrix>
             const auto& [i, j] = pairs[pq];
             const double Aii = A[i][i], Ajj = A[j][j], Aij = A[i][j];
             const double dAii = 2.0 * B[i][i], dAjj = 2.0 * B[j][j], dAij = B[i][j] + B[j][i];
-            if (power == 2) {
+            if (metric.inverse_power && k < metric.nspatial) {
+                product[pq] += 4.0 * ((w[i] * Aii - w[j] * Ajj) * dAij +
+                                      (w[i] * dAii - w[j] * dAjj + dw[i] * Aii - dw[j] * Ajj) * Aij);
+            } else if (metric.power == 2) {
                 product[pq] += 4.0 * ((dAii - dAjj) * Aij + (Aii - Ajj) * dAij);
             } else {
                 product[pq] += 8.0 * (dAij * (Aii * Aii * Aii - Ajj * Ajj * Ajj) +
@@ -728,11 +834,18 @@ void Localizer::localize_matrix_objective(std::vector<SharedMatrix> operators,
     U_->identity();
     converged_ = false;
 
+    spatial_gain_ = 0.0;
     if (nmo < 2) {
         converged_ = true;
         return;
     }
     if (operators.empty()) throw PSIEXCEPTION("Localizer: the localization objective has no operators");
+    if ((!weighted_fock_.empty() || pm_inverse_power_) && power != 2)
+        throw PSIEXCEPTION("Localizer: weighted Fock and inverse PM require quadratic operators");
+    if (pm_inverse_power_ && (label != "PM" || !std::isfinite(pm_inverse_power_) || pm_inverse_power_ <= 1.0))
+        throw PSIEXCEPTION("Localizer: inverse PM requires PM populations and m > 1");
+    const LocalizationMetric metric{power, operators.size(), pm_inverse_power_};
+    operators.insert(operators.end(), weighted_fock_.begin(), weighted_fock_.end());
     for (const auto& op : operators) {
         if (!op || op->nirrep() != 1 || op->nrow() != nmo || op->ncol() != nmo)
             throw PSIEXCEPTION("Localizer: invalid matrix-objective operator dimensions");
@@ -752,10 +865,11 @@ void Localizer::localize_matrix_objective(std::vector<SharedMatrix> operators,
         std::iota(order.begin(), order.end(), blocks[block]);
         block_orders.push_back(std::move(order));
     }
-    double objective = localization_objective(operators, power);
+    double objective = localization_objective(operators, metric);
+    const double initial_spatial = weighted_fock_.empty() ? objective : localization_objective(operators, metric, true);
     double old_objective = objective;
     double trust_radius = augmented_hessian_trust_radius_;
-    auto diagnostics = localization_diagnostics(operators, pairs, power);
+    auto diagnostics = localization_diagnostics(operators, pairs, metric);
     bool hessian_stable_at_convergence = false;
 
     outfile->Printf("    Iteration %24s %14s %14s %14s\n", "Metric", "Rel. change", "Max |grad|", "Max curvature");
@@ -776,7 +890,7 @@ void Localizer::localize_matrix_objective(std::vector<SharedMatrix> operators,
                 for (size_t q = p + 1; q < order.size(); ++q) {
                     const int i = order[p];
                     const int j = order[q];
-                    const auto step = localization_jacobi_step(operators, i, j, power);
+                    const auto step = localization_jacobi_step(operators, i, j, metric);
                     // A resolvable angle can lower |g| even when the total metric rounds to the same value.
                     // Conversely, preserve the transported Brueckner frame for a flat pair
                     // whose gradient and gain are both at the numerical noise floor.
@@ -792,8 +906,8 @@ void Localizer::localize_matrix_objective(std::vector<SharedMatrix> operators,
             }
         }
 
-        objective = localization_objective(operators, power);
-        diagnostics = localization_diagnostics(operators, pairs, power);
+        objective = localization_objective(operators, metric);
+        diagnostics = localization_diagnostics(operators, pairs, metric);
         bool stability_checked = false;
         bool stable = false;
         bool ah_accepted = false;
@@ -804,8 +918,8 @@ void Localizer::localize_matrix_objective(std::vector<SharedMatrix> operators,
             const double curvature_tolerance = saddle_tolerance_ * scale;
             const double tolerance = 0.1 * (stationary ? curvature_tolerance : gradient_convergence_);
             const auto G = localization_generator(pairs, diagnostics.gradient, 0.5, nmo);
-            const auto apply_hessian = [&operators, &pairs, power, &G](const std::vector<double>& direction) {
-                return localization_hessian_product(operators, pairs, power, G, direction);
+            const auto apply_hessian = [&operators, &pairs, &metric, &G](const std::vector<double>& direction) {
+                return localization_hessian_product(operators, pairs, metric, G, direction);
             };
             auto root = localization_root(diagnostics.gradient, !stationary, augmented_hessian_max_subspace_,
                                           std::max(1.e-13, tolerance), apply_hessian, curvature_mode,
@@ -839,10 +953,10 @@ void Localizer::localize_matrix_objective(std::vector<SharedMatrix> operators,
 #pragma omp parallel for if(operators.size() > 8)
                         for (int atom = 0; atom < static_cast<int>(operators.size()); ++atom)
                             trial_operators[atom] = linalg::triplet(R, operators[atom], R, true, false, false);
-                        const double trial_objective = localization_objective(trial_operators, power);
+                        const double trial_objective = localization_objective(trial_operators, metric);
                         const double gain = trial_objective - objective;
                         if (gain < -ah_roundoff) continue;
-                        auto trial_diagnostics = localization_diagnostics(trial_operators, pairs, power);
+                        auto trial_diagnostics = localization_diagnostics(trial_operators, pairs, metric);
                         if (gain <= ah_roundoff && (stationary || trial_diagnostics.max_gradient >= diagnostics.max_gradient))
                             continue;
                         operators = std::move(trial_operators);
@@ -897,6 +1011,8 @@ void Localizer::localize_matrix_objective(std::vector<SharedMatrix> operators,
                         "max pair gain = %.3E).\n\n", label.c_str(), maxiter_, diagnostics.max_gradient,
                         gradient_convergence_, diagnostics.max_pair_gain);
 
+    spatial_gain_ = (weighted_fock_.empty() ? objective : localization_objective(operators, metric, true)) -
+                    initial_spatial;
     L_ = linalg::doublet(C_, U_, false, false);
 }
 

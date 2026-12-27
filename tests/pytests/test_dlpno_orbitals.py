@@ -172,6 +172,51 @@ symmetry c1
         assert (Path('dlpno_info') / name).read_bytes() == contents
 
 
+@pytest.mark.parametrize('reference,mode', [('rhf', 'localized'), ('rohf', 'semicanonical'),
+                                            ('rohf', 'fock_alpha'), ('rohf', 'auto')])
+def test_dlpno_localization_metric(reference, mode, tmp_path, monkeypatch):
+    """Rebuild the combined PM gradient independently from the exported valence orbitals."""
+    monkeypatch.chdir(tmp_path)
+    rhf = reference == 'rhf'
+    geometry = '0 1\nO\nH 1 0.96\nH 1 0.99 2 104.5' if rhf else '0 3\nC\nH 1 1.08\nH 1 1.10 2 133.0'
+    mol = psi4.geometry(geometry + '\nsymmetry c1')
+    _options()
+    m, weight = 2.0, 1.0
+    psi4.set_options({'reference': reference, 'dlpno_write_orbitals': True, 'dlpno_somo_orbitals': mode,
+                      'dlpno_local_orbitals': 'pipek_mezey', 'dlpno_local_pm_inverse_power': m,
+                      'dlpno_local_fock_weight': weight, 'local_gradient_convergence': 1.e-8})
+    _, ref = psi4.energy('scf', molecule=mol, return_wfn=True)
+    _, wfn = psi4.energy('dlpno-mp2' if rhf else 'dlpno-ccsd', ref_wfn=ref, return_wfn=True)
+    raw, occ, _ = _read_molden(Path('dlpno_info/LMO/lmo.molden'), wfn)
+    L = _psi4_coefficients(raw, wfn)
+    S = ref.S().np
+    np.testing.assert_allclose(L.T @ S @ L, np.eye(len(occ)), atol=1.e-10, rtol=0)
+    C = L[:, occ == 2]
+    SC = S @ C
+    centers = np.array([ref.basisset().function_to_center(mu) for mu in range(len(C))])
+    Q = np.stack([C[centers == a].T @ SC[centers == a] for a in range(mol.natom())])
+    Q = (Q + Q.transpose(0, 2, 1)) / 2
+    q = np.diagonal(Q, axis1=1, axis2=2)
+    # h'(p_i) = m / p_i^(m+1). The two spin Fock squares enter separately.
+    w = m / np.sum(q**2, axis=0)**(m + 1)
+    G = 4 * np.sum(Q * (q * w)[:, :, None], axis=0)
+    Fa, Fb = ref.Fa().np, ref.Fb().np
+    for F in (Fa, Fb):
+        f = C.T @ F @ C
+        G += 2 * weight * f * np.diag(f)[:, None]
+    np.testing.assert_allclose(G - G.T, 0, atol=1.01e-8, rtol=0)
+    if not rhf:
+        B = L[:, occ == 1]
+        assert B.shape[1] == 2
+        F = Fa if mode == 'fock_alpha' else (Fa + Fb) / 2
+        if mode == 'auto':
+            _, U = np.linalg.eigh(B.T @ F @ B)
+            start = B @ U
+            assert abs((B.T @ Fa @ B)[0, 1]) <= max(1.e-3, abs((start.T @ Fa @ start)[0, 1])) + 1.e-10
+        else:
+            assert abs((B.T @ F @ B)[0, 1]) < 1.e-10
+
+
 def test_dlpno_molden_rohf_brueckner(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     mol = psi4.geometry('''0 3

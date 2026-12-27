@@ -897,6 +897,21 @@ void DLPNO::setup_orbitals() {
             C_lmo_ = tensor_horzcat(C_docc, C_somo, "C_lmo");
         }
     }
+    const auto local_orbitals = options_.get_str("DLPNO_LOCAL_ORBITALS");
+    const auto somo_orbitals = options_.get_str("DLPNO_SOMO_ORBITALS");
+    const double fock_weight = options_.get_double("DLPNO_LOCAL_FOCK_WEIGHT");
+    const double inverse_power = options_.get_double("DLPNO_LOCAL_PM_INVERSE_POWER");
+    const bool pm = local_orbitals == "PIPEK_MEZEY" || local_orbitals == "PIPEK_MEZEY_MBIS";
+    if (!std::isfinite(fock_weight) || fock_weight < 0.0)
+        throw PSIEXCEPTION("DLPNO_LOCAL_FOCK_WEIGHT must be finite and nonnegative");
+    if (inverse_power && (!pm || !std::isfinite(inverse_power) || inverse_power <= 1.0))
+        throw PSIEXCEPTION("DLPNO_LOCAL_PM_INVERSE_POWER requires Pipek-Mezey localization and m > 1");
+    if (!pm && local_orbitals != "BOYS" && (fock_weight || (nsomo > 1 && somo_orbitals == "AUTO")))
+        throw PSIEXCEPTION("Fock weighting and AUTO SOMOs require Boys or Pipek-Mezey localization");
+    if (nsomo) outfile->Printf("    SOMO orbitals          = %s (%d SOMOs)\n", somo_orbitals.c_str(), nsomo);
+    if (fock_weight) outfile->Printf("    Local Fock weight      = %.6g\n", fock_weight);
+    if (inverse_power) outfile->Printf("    Local PM inverse power = %.6g\n", inverse_power);
+
     const Tensor<double, 2> complete_active(C_lmo_);
     const auto C_core_t = matrix_to_tensor(*C_reference_core_, "C_core");
     std::vector<int> do_indices(nbocc), so_indices(nsomo);
@@ -948,40 +963,93 @@ void DLPNO::setup_orbitals() {
                 transport_sigma_min = std::min(transport_sigma_min, sigma(i));
             }
         }
-        auto C_localizer_input = tensor_to_matrix(C_localizer_input_t, "C_localizer_input");
+        // The occupied projector fixes the SOMO space but its unit eigenvalues
+        // do not fix a frame. Use the QRO spin average (Hansen, Liakos and Neese,
+        // JCP 135, 214102, 2011) or diagonalize the occupied alpha block alone.
+        const bool diagonalize_somos = s == 1 && somo_orbitals != "LOCALIZED";
+        const bool auto_somos = diagonalize_somos && somo_orbitals == "AUTO";
+        Tensor<double, 2> F_start;
+        if (diagonalize_somos) {
+            auto F_somo = tensor_project(C_localizer_input_t, F_reference_a_, true, "F_somo");
+            if (auto_somos) F_start = F_somo;
+            if (somo_orbitals != "FOCK_ALPHA") {
+                la::axpy(1.0, tensor_project(C_localizer_input_t, F_reference_b_, true), &F_somo);
+                la::scale(0.5, &F_somo);
+            }
+            Tensor<double, 1> epsilon("SOMO energies", nloc);
+            const auto U_somo = tensor_syev_ascending(F_somo, epsilon);
+            C_localizer_input_t = tensor_gemm<false, false>(C_localizer_input_t, U_somo, "C_somo");
+            if (auto_somos) F_start = tensor_project(U_somo, F_start, true);
+        }
+        const bool localize = !diagonalize_somos || auto_somos;
+        const auto C_localizer_input = localize ? tensor_to_matrix(C_localizer_input_t, "C_localizer_input") : nullptr;
 
         // Choose algorithm based on user settings
-        if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "BOYS") {
-            BoysLocalizer localizer = BoysLocalizer(basisset_, C_localizer_input);
-            localizer.configure(options_);
-            localizer.localize();
-            L = matrix_to_tensor(*localizer.L(), "L");
-        } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "PIPEK_MEZEY") {
-            PMLocalizer localizer = PMLocalizer(basisset_, C_localizer_input);
-            localizer.configure(options_);
-            localizer.localize();
-            L = matrix_to_tensor(*localizer.L(), "L");
-        } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "PIPEK_MEZEY_MBIS") {
-            // MBIS is fitted to the current determinant density, not the stale SCF
-            // density stored on the reference wavefunction.  Include frozen core
-            // orbitals in that density even though only active occupied orbitals
-            // participate in the PM rotation.
-            auto mbis_density = tensor_gemm<false, true>(complete_active, complete_active, "mbis_density");
-            if (nsomo) {
-                const auto C_docc = subtensor_cols(complete_active, do_indices);
-                la::axpy(1.0, tensor_gemm<false, true>(C_docc, C_docc), &mbis_density);
-                la::scale(0.5, &mbis_density);
-            }
-            if (C_core_t.dim(1) > 0) la::axpy(1.0, tensor_gemm<false, true>(C_core_t, C_core_t), &mbis_density);
+        if (!localize) {
+            L = std::move(C_localizer_input_t);
+        } else if (local_orbitals == "BOYS" || pm) {
+            std::shared_ptr<Localizer> localizer;
+            if (local_orbitals == "PIPEK_MEZEY_MBIS") {
+                // MBIS is fitted to the current determinant density, not the stale SCF
+                // density stored on the reference wavefunction.  Include frozen core
+                // orbitals in that density even though only active occupied orbitals
+                // participate in the PM rotation.
+                auto mbis_density = tensor_gemm<false, true>(complete_active, complete_active, "mbis_density");
+                if (nsomo) {
+                    const auto C_docc = subtensor_cols(complete_active, do_indices);
+                    la::axpy(1.0, tensor_gemm<false, true>(C_docc, C_docc), &mbis_density);
+                    la::scale(0.5, &mbis_density);
+                }
+                if (C_core_t.dim(1) > 0) la::axpy(1.0, tensor_gemm<false, true>(C_core_t, C_core_t), &mbis_density);
 
-            PopulationAnalysisCalc mbis(reference_wavefunction_);
-            mbis.set_Da_ao(tensor_to_matrix(mbis_density, "mbis_density"));
-            auto populations = mbis.compute_mbis_orbital_populations(C_localizer_input, print_ > 1);
-            PMLocalizer localizer = PMLocalizer(basisset_, C_localizer_input, populations, "MBIS");
-            localizer.configure(options_);
-            localizer.localize();
-            L = matrix_to_tensor(*localizer.L(), "L");
-        } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "IBO") {
+                PopulationAnalysisCalc mbis(reference_wavefunction_);
+                mbis.set_Da_ao(tensor_to_matrix(mbis_density, "mbis_density"));
+                auto populations = mbis.compute_mbis_orbital_populations(C_localizer_input, print_ > 1);
+                localizer = std::make_shared<PMLocalizer>(basisset_, C_localizer_input, populations, "MBIS");
+                localizer->configure(options_);
+            } else {
+                localizer = Localizer::build(local_orbitals, basisset_, C_localizer_input, options_);
+            }
+            localizer->set_pm_inverse_power(inverse_power);
+            if (fock_weight) {
+                // Subotnik and Head-Gordon, JCP 122, 034109 (2005), Eqs. (1)-(2).
+                // Tibor Győri suggested extending the Boys penalty to PM. Append
+                // sqrt(lambda/nspin) (F - Tr(F)/n I) as extra quadratic operators.
+                // Centering changes only a constant. Only alpha occupies the SOMOs.
+                const int nspin = nsomo && s == 0 ? 2 : 1;
+                for (int spin = 0; spin < nspin; ++spin) {
+                    const auto& F = spin == 0 ? F_reference_a_ : F_reference_b_;
+                    auto F_occ = auto_somos ? F_start : tensor_project(C_localizer_input_t, F, true, "F_occ");
+                    double trace = 0.0;
+                    for (int i = 0; i < nloc; ++i) trace += F_occ(i, i);
+                    for (int i = 0; i < nloc; ++i) F_occ(i, i) -= trace / nloc;
+                    la::scale(std::sqrt(fock_weight / nspin), &F_occ);
+                    localizer->add_weighted_fock(tensor_to_matrix(F_occ, "Weighted occupied Fock"));
+                }
+            }
+            localizer->localize();
+            if (!localizer->converged() && (auto_somos || fock_weight || inverse_power))
+                throw PSIEXCEPTION("DLPNO: orbital localization did not converge");
+            L = matrix_to_tensor(*localizer->L(), "L");
+            if (auto_somos) {
+                // Keep a spatial gain only if the largest alpha SOMO coupling
+                // stays below F_CUT_T or does not exceed its starting value.
+                const auto U = matrix_to_tensor(*localizer->U(), "SOMO localization");
+                const auto F_local = tensor_project(U, F_start, true);
+                double max_start = 0.0, max_local = 0.0;
+                for (int i = 0; i < nloc; ++i) {
+                    for (int j = 0; j < i; ++j) {
+                        max_start = std::max(max_start, std::abs(F_start(i, j)));
+                        max_local = std::max(max_local, std::abs(F_local(i, j)));
+                    }
+                }
+                const bool accept = localizer->spatial_gain() > options_.get_double("LOCAL_CONVERGENCE") &&
+                                    (max_local < options_.get_double("F_CUT_T") || max_local <= max_start);
+                outfile->Printf("    AUTO SOMOs: spatial gain %.3e, max |F_pq(alpha)| %.3e -> %.3e Eh, using %s\n",
+                                localizer->spatial_gain(), max_start, max_local, accept ? "LOCALIZED" : "SEMICANONICAL");
+                if (!accept) L = std::move(C_localizer_input_t);
+            }
+        } else if (local_orbitals == "IBO") {
             // Only active occupied orbitals are localized in DLPNO, but Knizia's
             // IAO projector must represent the complete determinant.  Append the
             // unchanged frozen core to the current (possibly Brueckner-rotated)
@@ -998,7 +1066,7 @@ void DLPNO::setup_orbitals() {
             localizer.set_power(options_.get_int("LOCAL_IBO_POWER"));
             localizer.localize();
             L = matrix_to_tensor(*localizer.L(), "L");
-        } else if (options_.get_str("DLPNO_LOCAL_ORBITALS") == "ER") {
+        } else if (local_orbitals == "ER") {
             // The LS-THC AO collocation and coupling factors are invariant under
             // occupied-orbital rotations.  Their construction (grid pruning and
             // AO integral fitting) is substantially more expensive than the

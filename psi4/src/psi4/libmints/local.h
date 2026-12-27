@@ -70,6 +70,11 @@ class PSI_API Localizer {
     /// Positive-curvature threshold used to identify localization saddles
     double saddle_tolerance_;
 
+    /// Additional quadratic operators in the input MO frame, separate from PM populations.
+    std::vector<std::shared_ptr<Matrix>> weighted_fock_;
+    double pm_inverse_power_ = 0.0;
+    double spatial_gain_ = 0.0;
+
     /// Primary orbital basis set
     std::shared_ptr<BasisSet> primary_;
     /// Delocalized Orbitals
@@ -134,6 +139,10 @@ class PSI_API Localizer {
 
     /// Apply common localization controls from an Options object
     void configure(Options &options);
+
+    void add_weighted_fock(const std::shared_ptr<Matrix>& F) { weighted_fock_.push_back(F); }
+    void set_pm_inverse_power(double m) { pm_inverse_power_ = m; }
+    double spatial_gain() const { return spatial_gain_; }
 
     void set_print(int print) { print_ = print; }
 

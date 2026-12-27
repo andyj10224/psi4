@@ -1487,6 +1487,64 @@ stationary point must pass a separate largest-curvature check using
 from its best Ritz vector. A positive curvature above tolerance gives
 a direction for leaving a saddle.
 
+**Singly occupied orbitals.** ``DLPNO_SOMO_ORBITALS`` selects the SOMO
+frame independently of the doubly occupied orbitals. With fewer than
+two SOMOs there is no rotation. ROHF and UHF-derived QRO calculations
+use the same SOMOs for occupied alpha and virtual beta orbitals.
+
+* ``LOCALIZED`` (default) applies ``DLPNO_LOCAL_ORBITALS`` separately to
+  each occupation class, preserving the original algorithm.
+* ``SEMICANONICAL`` diagonalizes the SOMO block of
+  :math:`(F^\alpha + F^\beta)/2`, following the spin average used in the
+  QRO construction of Hansen, Liakos and Neese (doi:10.1063/1.3663855).
+* ``FOCK_ALPHA`` diagonalizes the occupied alpha SOMO block alone.
+* ``AUTO`` starts from the spin-average frame and tries Boys or PM
+  localization. This experimental rule accepts the rotation when the
+  spatial objective increases by more than ``LOCAL_CONVERGENCE`` and
+  the largest absolute off-diagonal alpha SOMO coupling either stays
+  below ``F_CUT_T`` or does not increase. The output reports both
+  couplings and the choice. This test does not bound domain sizes or
+  guarantee fewer iterations. Use a fixed mode to avoid switches along
+  a potential energy curve.
+
+**Fock weighting and diffuse orbitals.** Both options default to zero.
+For Boys, Mulliken PM and MBIS-PM, ``DLPNO_LOCAL_FOCK_WEIGHT`` sets
+:math:`\lambda \ge 0`. In each occupation class the maximized objective is
+
+.. math::
+
+   P = \sum_i h(p_i) + \frac{\lambda}{n_s}
+       \sum_{\sigma i} (f^\sigma_{ii}-\bar f^\sigma)^2,
+   \qquad p_i = \sum_A (Q^A_{ii})^2.
+
+Here :math:`h(p)=p` by default. Boys uses Cartesian position operators in
+place of the populations. The weight has units of :math:`E_h^{-2}` for PM
+and :math:`a_0^2 E_h^{-2}` for Boys. Doubly occupied open-shell blocks
+average the squared terms over both spins. RHF and localized SOMO blocks
+use alpha alone. Subtracting the block mean changes only a constant.
+Each spin adds one scaled operator to the quadratic solver. See Subotnik
+and Head-Gordon, Eqs. (1) and (2), doi:10.1063/1.1834911, for the Boys
+functional. Tibor Győri suggested its extension to PM.
+
+For either PM partition, ``DLPNO_LOCAL_PM_INVERSE_POWER`` set to
+:math:`m>1` replaces :math:`h(p)` by :math:`-p^{-m}`. This emphasizes
+orbitals with small population scores. Győri's inverse-PM proposal
+adapts the outlier penalty of Jansík et al. (doi:10.1063/1.3590361),
+who raised spatial variances to a power. The Fock penalty stays outside
+the inverse power. A safeguarded Jacobi step evaluates the actual gain
+from pairwise scalar products. The Hessian product adds the response
+of :math:`h'(p_i)` with two orbital-length work vectors. Keep the
+augmented Hessian enabled, since Jacobi sweeps alone can converge very
+slowly for diffuse orbitals. Neither option changes the gradient target.
+The following values illustrate a combined PM calculation::
+
+   set {
+       dlpno_local_orbitals          pipek_mezey
+       dlpno_somo_orbitals           semicanonical
+       dlpno_local_fock_weight       1.0
+       dlpno_local_pm_inverse_power  2.0
+   }
+
 Exporting Orbitals for Visualization
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
