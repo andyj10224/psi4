@@ -52,6 +52,7 @@
 #include <chrono>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <unordered_map>
 #include <unordered_set>
@@ -3291,7 +3292,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     size_t disk_eligible_df_memory = 0;
     size_t projected_quadruplet_singles_memory = 0;
     size_t quadruples_residual_memory = 0;
-    size_t xpno_pair_bank_max = 0;
+    std::vector<size_t> xpno_ws(n_lmo_pairs);
     size_t delta_l_memory = 0;
     size_t delta_m_memory = 0;
 
@@ -3305,8 +3306,17 @@ void DLPNOCCSDTQ::estimate_memory() {
     size_t disk_integral_workspace_per_thread = 0;
 
     // XPNO transforms are computed once and copied to the reverse orientation. The
-    // kl-batched ladder pass (Eqs. (83)--(85)) holds only one pair's projected
-    // T_mnkl blocks per active thread at a time.
+    // kl-batched ladder pass (Eqs. (83)--(85)) has six pair orientations
+    // per target, including repeated spatial indices.
+    std::vector<size_t> xpno_targets(n_lmo_pairs);
+    for (const auto& [i, j, k, l] : ijkl_to_i_j_k_l_) {
+        const std::array<int, 4> occ{i, j, k, l};
+        for (int u = 0; u < 4; ++u)
+            for (int v = u + 1; v < 4; ++v) {
+                const int kl = i_j_to_ij_[std::min(occ[u], occ[v])][std::max(occ[u], occ[v])];
+                if (kl >= 0) ++xpno_targets[kl];
+            }
+    }
     for (size_t kl = 0; kl < n_lmo_pairs; ++kl) {
         const auto& [k, l] = ij_to_i_j_[kl];
         const size_t npno = n_pno_[kl];
@@ -3343,18 +3353,18 @@ void DLPNOCCSDTQ::estimate_memory() {
 
         const size_t nxpno2 = nxpno * nxpno;
         const size_t nxpno4 = nxpno2 * nxpno2;
-        size_t pair_bank_words = 2 * nxpno4;  // R_xpno + transform scratch
-        for (const int m : lmopair_to_lmos_[kl]) {
-            for (const int n : lmopair_to_lmos_[kl]) {
-                if (m > n) continue;
-                const int mn = i_j_to_ij_[m][n];
-                const size_t mnkl_index = quadruplet_key(m, n, k, l, naocc);
-                if (mn == -1 || i_j_k_l_to_ijkl_.count(mnkl_index) == 0) continue;
-                pair_bank_words += nxpno4;
-            }
-        }
-        xpno_pair_bank_max = std::max(xpno_pair_bank_max, pair_bank_words);
+        const size_t tile = std::min(xpno_targets[kl], xpno_tile_size(nxpno, memory_, nthreads));
+        const size_t projection = std::max(quad_projection_workspace(nxpno, max_nqno),
+                                           quad_projection_workspace(max_nqno, nxpno));
+        const size_t pair_bank_words = checked_add_size(checked_mul_size(tile + 2, nxpno4),
+            checked_add_size(projection, 2 * max_nqno * max_nqno * max_nqno * max_nqno));
+        if (tile) xpno_ws[kl] = checked_add_size(pair_bank_words, checked_mul_size(xpno_targets[kl], nxpno * max_nqno));
     }
+
+    // One worker owns each canonical pair. Sum the heaviest simultaneous tiles.
+    std::sort(xpno_ws.rbegin(), xpno_ws.rend());
+    xpno_ws.resize(nthreads, 0);
+    for (size_t w = 1; w < nthreads; ++w) xpno_ws[w] = checked_add_size(xpno_ws[w], xpno_ws[w - 1]);
 
     // T4-dependent triples work is separate from the inherited CCSDT residual
     // workspace because the two phases execute sequentially.
@@ -3368,12 +3378,11 @@ void DLPNOCCSDTQ::estimate_memory() {
             3 * ntno + 6 * naux * (nlmo + ntno) + 2 * naux * nlmo * ntno +
             naux * ntno2 + naux + 2 * naux * nlmo * nlmo;
         const size_t local_integrals = 3 * ntno * nlmo * nlmo + nlmo * ntno3;
-        const size_t old_dim = max_nqno;
-        const size_t new_dim = ntno;
-        const size_t new4 = new_dim * new_dim * new_dim * new_dim;
-        const size_t transform_buffers = quad_projection_workspace(old_dim, new_dim);
-        const size_t cross_domain_t4 =
-            old_dim * new_dim + transform_buffers + 3 * new4 + 5 * ntno3;
+        const size_t rank = std::max(max_nqno, ntno);
+        const size_t dense = reuse_t4_projection(max_nqno, ntno, 3)
+                                 ? ntno * ntno3 + quad_projection_workspace(max_nqno, ntno) : 0;
+        const size_t cross_domain_t4 = max_nqno * ntno + 2 * max_nqno * max_nqno * max_nqno * max_nqno +
+                                       std::max(dense + ntno3, 6 * rank * rank * rank);
         triples_t4_workspace_per_thread =
             std::max(triples_t4_workspace_per_thread, t1_dressed_df + local_integrals + cross_domain_t4);
     }
@@ -3445,7 +3454,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     }
 
     const size_t lower_rank_residual_memory =
-        singles_words + 2 * doubles_words + triples_words;
+        singles_words + 3 * doubles_words + triples_words;  // R2, Rn and frozen Eq. (93)
     const size_t thread_accumulation_buffers = nthreads * (singles_words + doubles_words);
     // The legacy CCSD estimate does not explicitly include PNO transforms,
     // T1 amplitudes, or the pair-domain T1 projections retained by CCSDTQ.
@@ -3457,6 +3466,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     }
     const char* title = "DLPNO-CCSDTQ Memory Requirements";
     size_t in_core_disk_eligible_df_memory = disk_qno_integrals_ ? 0 : disk_eligible_df_memory;
+    r3_threads_ = static_cast<int>(nthreads);
     xpno_threads_ = static_cast<int>(nthreads);
     size_t required_memory;
     const int diis_max_vecs = options_.get_int("DIIS_MAX_VECS");
@@ -3485,15 +3495,14 @@ void DLPNOCCSDTQ::estimate_memory() {
         const size_t integral_peak =
             common_resident + nthreads * effective_integral_workspace;
         const size_t spin_peak = iteration_resident + nthreads * spin_workspace_per_thread;
-        const size_t xpno_ladder_peak =
-            iteration_resident + static_cast<size_t>(xpno_threads_) * xpno_pair_bank_max;
+        const size_t xpno_ladder_peak = checked_add_size(iteration_resident, xpno_ws[xpno_threads_ - 1]);
         const size_t r4_body_peak =
             iteration_resident + delta_l_memory + delta_m_memory +
             nthreads * std::max(delta_lm_workspace_per_thread, quadruples_workspace_per_thread);
         const size_t r4_peak = std::max(r4_body_peak, xpno_ladder_peak);
         const size_t r3_peak =
             iteration_resident +
-            std::max(ccsdt_iteration_workspace_doubles_, nthreads * triples_t4_workspace_per_thread);
+            std::max(ccsdt_iteration_workspace_doubles_, r3_threads_ * triples_t4_workspace_per_thread);
         const size_t r2_peak =
             iteration_resident +
             std::max(ccsd_iteration_workspace_doubles_, nthreads * doubles_t4_workspace_per_thread);
@@ -3520,7 +3529,8 @@ void DLPNOCCSDTQ::estimate_memory() {
                               quadruples_residual_memory);
         print_memory_line("Thread-private R1/R2 accumulation buffers", thread_accumulation_buffers);
         print_memory_line("kl-batched XPNO ladder peak (" + std::to_string(xpno_threads_) + " threads)",
-                          static_cast<size_t>(xpno_threads_) * xpno_pair_bank_max);
+                          xpno_ws[xpno_threads_ - 1]);
+        print_memory_line("Frozen T4-to-R2 contribution", doubles_words);
         print_memory_line("Pair-domain delta-L/delta-M intermediates", delta_l_memory + delta_m_memory);
         print_memory_line("XPNO-build workspace per thread (" + std::to_string(nthreads) + ")",
                           xpno_transform_workspace_per_thread);
@@ -3529,7 +3539,7 @@ void DLPNOCCSDTQ::estimate_memory() {
                                               : integral_workspace_per_thread);
         print_memory_line("A--M/R4 workspace per thread (" + std::to_string(nthreads) + ")",
                           std::max(delta_lm_workspace_per_thread, quadruples_workspace_per_thread));
-        print_memory_line("T4-to-R3 workspace per thread (" + std::to_string(nthreads) + ")",
+        print_memory_line("T4-to-R3 workspace per thread (" + std::to_string(r3_threads_) + ")",
                           triples_t4_workspace_per_thread);
         print_memory_line("T4-to-R2 workspace per thread (" + std::to_string(nthreads) + ")",
                           doubles_t4_workspace_per_thread);
@@ -3551,19 +3561,23 @@ void DLPNOCCSDTQ::estimate_memory() {
         print_memory_line("Estimated DLPNO-CCSDTQ peak", required_memory);
         outfile->Printf("    %-52s : %8.3f [GiB]\n\n", "Total memory given", memory_ * BYTES_TO_GIB);
         if (!toggle_memory_ || required_memory <= 0.9 * memory_ / sizeof(double)) break;
-        if (!disk_qno_integrals_) {
+        const double budget = 0.9 * memory_ / sizeof(double);
+        if (r3_threads_ > 1 && iteration_resident + double(r3_threads_) * triples_t4_workspace_per_thread > budget) {
+            do {
+                --r3_threads_;
+            } while (r3_threads_ > 1 && iteration_resident + double(r3_threads_) * triples_t4_workspace_per_thread > budget);
+            outfile->Printf("    Capping T4-to-R3 concurrency to %d threads...\n", r3_threads_);
+        } else if (!disk_qno_integrals_) {
             outfile->Printf("  Total required memory is more than 90%% of available memory.\n");
             outfile->Printf(
                 "    Switching (Q_{ijkl}|m_{ijkl} a_{ijkl}) and "
                 "(Q_{ijkl}|a_{ijkl} b_{ijkl}) to disk...\n");
             disk_qno_integrals_ = true;
             in_core_disk_eligible_df_memory = 0;
-        } else if (xpno_threads_ > 1 && xpno_ladder_peak * sizeof(double) > 0.9 * memory_ && xpno_pair_bank_max > 0) {
-            const double budget_words = 0.9 * memory_ / sizeof(double);
-            const int reduced = (budget_words > static_cast<double>(iteration_resident))
-                                    ? std::max(1, static_cast<int>((budget_words - iteration_resident) / xpno_pair_bank_max))
-                                    : 1;
-            xpno_threads_ = std::min(xpno_threads_ - 1, reduced);
+        } else if (xpno_threads_ > 1 && xpno_ladder_peak > budget) {
+            do {
+                --xpno_threads_;
+            } while (xpno_threads_ > 1 && iteration_resident + double(xpno_ws[xpno_threads_ - 1]) > budget);
             outfile->Printf("  Total required memory remains more than 90%% of available memory.\n");
             outfile->Printf("    Capping kl-batched XPNO ladder concurrency to %d threads...\n", xpno_threads_);
         } else if (extrapolate_t4_) {
@@ -4017,16 +4031,21 @@ void DLPNOCCSDTQ::quadruples_spin_project_inplace(Tensor<double, 4>& X) {
     cg::axpby(1.0, X_proj, 0.0, &X);
 }
 
+// Keep short iterations compact. Long phases report progress even at default PRINT.
+void report_ccsdtq_phase(const char* phase, std::chrono::steady_clock::time_point& start, int print) {
+    const auto now = std::chrono::steady_clock::now();
+    const double seconds = std::chrono::duration<double>(now - start).count();
+    if (print > 1 || (print > 0 && seconds >= 60.0))
+        outfile->Printf("    CCSDTQ  %-26s %10.2f s\n", phase, seconds);
+    start = now;
+}
+
 void DLPNOCCSDTQ::add_t4_to_doubles_residual(std::vector<Tensor<double, 2>>& R_iajb,
-                                             std::vector<Tensor<double, 2>>& Rn_iajb,
                                              std::vector<std::vector<Tensor<double, 2>>>& R_iajb_buffer) {
     
     const int naocc = i_j_to_ij_.size();
     const size_t n_lmo_pairs = ij_to_i_j_.size();
     const size_t n_lmo_quadruplets = ijkl_to_i_j_k_l_.size();
-
-    // Compute residual from CCSDT
-    DLPNOCCSDT::compute_R_iajb_triples(R_iajb, Rn_iajb, R_iajb_buffer);
 
     // Clean buffers
 #pragma omp parallel for
@@ -4195,75 +4214,28 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
     const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
 
     // Compute residual from CCSDT
+    auto phase_start = std::chrono::steady_clock::now();
     DLPNOCCSDT::compute_R_iajbkc(R_iajbkc);
+    report_ccsdtq_phase("CCSDT triples residual", phase_start, options_.get_int("PRINT"));
     prime_tensor_liveness_tokens(T_iajbkcld_);
     prime_tensor_liveness_tokens(Qma_ij_);
 
-    // Reusable per-thread symbolic ComputeGraph for F_me (Eq. (94), SI Eq. (S17)) and
-    // (ae|mf) (Eq. (95), SI Eq. (S18)) contributions from T_mijk to R_iajbkc.
-    struct QuadT4ToR3FockAndOvVvGraph : DlpnoSymbolicGraph {
-        Tensor<double, 4> T_mijk{"T_mijk", 1, 1, 1, 1};
-        Tensor<double, 1> F_me{"F_me", 1};
-        Tensor<double, 3> K_m{"K_m", 1, 1, 1};
-        Tensor<double, 3> R_ijk{"R_ijk", 1, 1, 1};
-
-        QuadT4ToR3FockAndOvVvGraph() : DlpnoSymbolicGraph("ccsdtq_t4_to_r3_fock_ovvv_tpl") {
-            auto& alpha_mijk = graph.scratch<double, 4>("alpha_mijk", 1, 1, 1, 1);
-            {
-                cg::CaptureGuard const guard(graph);
-                // alpha_mijk(e,a,b,c) = 2 T(e,a,b,c) - T(a,e,b,c) - T(b,a,e,c) - T(c,a,b,e) (Eq. (30))
-                cg::permute("abcd <- abcd", 0.0, &alpha_mijk,  2.0, T_mijk);
-                cg::permute("abcd <- bacd", 1.0, &alpha_mijk, -1.0, T_mijk);
-                cg::permute("abcd <- cbad", 1.0, &alpha_mijk, -1.0, T_mijk);
-                cg::permute("abcd <- dbca", 1.0, &alpha_mijk, -1.0, T_mijk);
-                // Eq. (94) / SI Eq. (S17): R_ijk(a,b,c) += sum_e F_me(e) alpha_mijk(e,a,b,c)
-                cg::einsum("abc <- e ; eabc", 1.0, &R_ijk, 1.0, F_me, alpha_mijk);
-                // Eq. (95) / SI Eq. (S18): R_ijk(a,b,c) += P(a/bc) sum_{f,e} (ae|mf) alpha_mijk(f,e,b,c)
-                cg::einsum("abc <- fea ; febc", 1.0, &R_ijk, 1.0, K_m, alpha_mijk);
-                cg::einsum("abc <- feb ; faec", 1.0, &R_ijk, 1.0, K_m, alpha_mijk);
-                cg::einsum("abc <- fec ; fabe", 1.0, &R_ijk, 1.0, K_m, alpha_mijk);
-            }
-            graph.annotate_dims(T_mijk, {"ntno", "ntno", "ntno", "ntno"});
-            graph.annotate_dims(F_me, {"ntno"});
-            graph.annotate_dims(K_m, {"ntno", "ntno", "ntno"});
-            graph.annotate_dims(R_ijk, {"ntno", "ntno", "ntno"});
-            finalize_symbolic(true);
-        }
-    };
-
-    // Reusable per-thread symbolic ComputeGraph for (me|ni) contribution (Eq. (96), SI Eq. (S19)).
-    struct QuadT4ToR3HoleIntGraph : DlpnoSymbolicGraph {
-        Tensor<double, 4> T_mnjk{"T_mnjk", 1, 1, 1, 1};
-        Tensor<double, 1> K_meni{"K_meni", 1};
-        Tensor<double, 3> R_term{"R_term", 1, 1, 1};
-
-        QuadT4ToR3HoleIntGraph() : DlpnoSymbolicGraph("ccsdtq_t4_to_r3_ooov_tpl") {
-            auto& alpha_mnjk = graph.scratch<double, 4>("alpha_mnjk", 1, 1, 1, 1);
-            {
-                cg::CaptureGuard const guard(graph);
-                // alpha_mnjk(e,a,b,c) = 2 T(e,a,b,c) - T(a,e,b,c) - T(b,a,e,c) - T(c,a,b,e) (Eq. (30))
-                cg::permute("abcd <- abcd", 0.0, &alpha_mnjk,  2.0, T_mnjk);
-                cg::permute("abcd <- bacd", 1.0, &alpha_mnjk, -1.0, T_mnjk);
-                cg::permute("abcd <- cbad", 1.0, &alpha_mnjk, -1.0, T_mnjk);
-                cg::permute("abcd <- dbca", 1.0, &alpha_mnjk, -1.0, T_mnjk);
-                // Eq. (96) / SI Eq. (S19): R_term(a,b,c) = -sum_e (me|ni) alpha_mnjk(e,a,b,c)
-                cg::einsum("abc <- e ; eabc", 0.0, &R_term, -1.0, K_meni, alpha_mnjk);
-            }
-            graph.annotate_dims(T_mnjk, {"ntno", "ntno", "ntno", "ntno"});
-            graph.annotate_dims(K_meni, {"ntno"});
-            graph.annotate_dims(R_term, {"ntno", "ntno", "ntno"});
-            finalize_symbolic(true);
-        }
-    };
-
-#pragma omp parallel
+    // The four QNO -> TNO maps are identical, so occupied permutations and
+    // Eq. (30) commute with projection. Form alpha once per occupied ordering
+    // in QNOs and transform only the free legs of Eqs. (94)--(96).
+    OmpFirstError r3_error;
+#pragma omp parallel num_threads(r3_threads_)
     {
     QuadT4ToTriplesIntGraph df_int_tpl;
     DlpnoQuadProj4Graph proj4_tpl;
-    QuadT4ToR3FockAndOvVvGraph fock_ovvv_tpl;
-    QuadT4ToR3HoleIntGraph ooov_tpl;
+    QuadT4ToR3VectorGraph eabc("ABC <- E ; EABC");
+    QuadT4ToR3ParticleGraph febc("Efa <- eE ; fea", "aBC <- FaE ; FEBC", "abc <- bB ; caB"),
+        faec("Efa <- eE ; fea", "aBC <- FaE ; FBEC", "bac <- bB ; caB"),
+        fabe("Efa <- eE ; fea", "aBC <- FaE ; FBCE", "bca <- bB ; caB");
 #pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
+        if (r3_error.has_error()) continue;
+        try {
         const int ijk = sorted_triplets_[ijk_sorted];
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
 
@@ -4350,11 +4322,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
             auto S_ijk_ext = tensor_gemm<true, false>(
                 X_tno_[ijk], subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_[ijk], ext_paos), "S_ijk_ext");
 
-            // Project each unique active quadruplet q_idx once into the triplet TNO basis.
-            Tensor<double, 4> T_q_tno("T_q_tno", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
-            Tensor<double, 4> T_perm_tno("T_perm_tno", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
-            Tensor<double, 3> R_ooov_term("R_ooov_term", ntno_ijk, ntno_ijk, ntno_ijk);
-
+            Tensor<double, 3> R_term("R_term", ntno_ijk, ntno_ijk, ntno_ijk);
             for (const int q_idx : active_quads) {
                 const auto& q_paos = lmoquadruplet_to_paos_[q_idx];
                 Tensor<double, 2> S_ijk_q =
@@ -4362,7 +4330,20 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
                         ? tensor_gemm<false, false>(S_ijk_ext, X_qno_[q_idx], "S_ijk_q")
                         : tensor_gemm<false, false>(subtensor_cols(S_ijk_ext, index_list(ext_paos, q_paos)),
                                                     X_qno_[q_idx], "S_ijk_q");
-                proj4_tpl.run(T_iajbkcld_[q_idx], S_ijk_q, T_q_tno);
+                const int nq = n_qno_[q_idx];
+                Tensor<double, 4> T_perm("T_perm", nq, nq, nq, nq);
+                Tensor<double, 4> alpha("alpha", nq, nq, nq, nq);
+                const char* last_order = nullptr;
+                auto form_alpha = [&](const char* ord) {
+                    if (ord == last_order) return;
+                    if (ord == quadruple_perm_labels_[0]) {
+                        form_alpha_ijkl_into(T_iajbkcld_[q_idx], alpha);
+                    } else {
+                        cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord), &T_perm, T_iajbkcld_[q_idx]);
+                        form_alpha_ijkl_into(T_perm, alpha);
+                    }
+                    last_order = ord;
+                };
 
                 // Step 1: F_me (Eq. (94), SI Eq. (S17)) and (ae|mf) (Eq. (95), SI Eq. (S18)) when q_idx == mijk.
                 auto it_m = q_to_mijk_list.find(q_idx);
@@ -4370,15 +4351,26 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
                     for (const int m_ijk : it_m->second) {
                         const int m = lmos_ijk[m_ijk];
                         const char* ord = quadruples_perm_order(m, i, j, k);
-                        Tensor<double, 4>* T_mijk_ptr = &T_q_tno;
-                        if (ord != quadruple_perm_labels_[0]) {
-                            cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord), &T_perm_tno, T_q_tno);
-                            T_mijk_ptr = &T_perm_tno;
-                        }
+                        // alpha_mijk(e,a,b,c) = 2 T(e,a,b,c) - T(a,e,b,c) - T(b,a,e,c) - T(c,a,b,e) (Eq. (30))
+                        form_alpha(ord);
                         auto F_me = F_ld(m_ijk, All);
                         auto K_m = K_ledb(m_ijk, All, All, All);
-                        fock_ovvv_tpl.execute_bound("T_mijk", *T_mijk_ptr, "F_me", F_me,
-                                                    "K_m", K_m, "R_ijk", R_iajbkc[ijk]);
+                        // Eq. (94) / SI Eq. (S17): R_ijk(a,b,c) += sum_e F_me(e) alpha_mijk(e,a,b,c)
+                        eabc.execute_bound("S", S_ijk_q, "T", alpha, "K", F_me, "R", R_term);
+                        cg::axpy(1.0, R_term, &R_iajbkc[ijk]);
+                        // Eq. (95) / SI Eq. (S18): R_ijk(a,b,c) += P(a/bc) sum_{f,e} (ae|mf) alpha_mijk(f,e,b,c)
+                        if (reuse_t4_projection(nq, ntno_ijk, 3)) {
+                            Tensor<double, 4> alpha_tno("alpha_mijk", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
+                            proj4_tpl.run(alpha, S_ijk_q, alpha_tno);
+                            cg::einsum("abc <- fea ; febc", 1.0, &R_iajbkc[ijk], 1.0, K_m, alpha_tno);
+                            cg::einsum("abc <- feb ; faec", 1.0, &R_iajbkc[ijk], 1.0, K_m, alpha_tno);
+                            cg::einsum("abc <- fec ; fabe", 1.0, &R_iajbkc[ijk], 1.0, K_m, alpha_tno);
+                        } else {
+                            for (auto* particle : {&febc, &faec, &fabe}) {
+                                particle->execute_bound("S", S_ijk_q, "T", alpha, "K", K_m, "R", R_term);
+                                cg::axpy(1.0, R_term, &R_iajbkc[ijk]);
+                            }
+                        }
                     }
                 }
 
@@ -4390,18 +4382,16 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
                         const int m = lmos_ijk[entry.m_ijk];
                         const int n = lmos_ijk[entry.n_ijk];
                         const char* ord = quadruples_perm_order(m, n, ijk_idx[j_idx], ijk_idx[k_idx]);
-                        Tensor<double, 4>* T_mnjk_ptr = &T_q_tno;
-                        if (ord != quadruple_perm_labels_[0]) {
-                            cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord), &T_perm_tno, T_q_tno);
-                            T_mnjk_ptr = &T_perm_tno;
-                        }
+                        // alpha_mnjk(e,a,b,c) = 2 T(e,a,b,c) - T(a,e,b,c) - T(b,a,e,c) - T(c,a,b,e) (Eq. (30))
+                        form_alpha(ord);
                         auto K_meni = K_menj_list[i_idx](entry.m_ijk, entry.n_ijk, All);
-                        ooov_tpl.execute_bound("T_mnjk", *T_mnjk_ptr, "K_meni", K_meni, "R_term", R_ooov_term);
+                        // Eq. (96) / SI Eq. (S19): R_term(a,b,c) = -sum_e (me|ni) alpha_mnjk(e,a,b,c)
+                        eabc.execute_bound("S", S_ijk_q, "T", alpha, "K", K_meni, "R", R_term);
                         if (entry.perm_idx == 0) {
-                            cg::axpy(1.0, R_ooov_term, &R_iajbkc[ijk]);
+                            cg::axpy(-1.0, R_term, &R_iajbkc[ijk]);
                         } else {
                             cg::permute(cg::PermuteFormatString(std::string("abc <- ") + short_target_labels[entry.perm_idx]),
-                                        1.0, &R_iajbkc[ijk], 1.0, R_ooov_term);
+                                        1.0, &R_iajbkc[ijk], -1.0, R_term);
                         }
                     }
                 }
@@ -4412,8 +4402,15 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
             q_ov_[ijk] = Tensor<double, 3>(q_ov_[ijk].name(), 0, 0, 0);
             q_vv_[ijk] = Tensor<double, 3>(q_vv_[ijk].name(), 0, 0, 0);
         }
+        } catch (const std::exception& e) {
+            r3_error.record("CCSDTQ T4 to R3", e);
+        } catch (...) {
+            r3_error.record_unknown("CCSDTQ T4 to R3");
+        }
     }
     } // end omp parallel
+    r3_error.rethrow_if_failed();
+    report_ccsdtq_phase("T4 -> R3", phase_start, options_.get_int("PRINT"));
 }
 
 // Pair-domain delta L/M of main-text Eqs. (98)--(102) and SI Eqs. (S13),(S15).
@@ -4570,14 +4567,16 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
     // streamed (me|nf) slices, SI Eqs. (S13) and (S15).
     std::vector<Tensor<double, 4>> delta_L_ijk_abm_list;
     std::vector<Tensor<double, 4>> delta_M_ejk_abc_list;
+    auto phase_start = std::chrono::steady_clock::now();
     std::tie(delta_L_ijk_abm_list, delta_M_ejk_abc_list) =
         compute_delta_L_M();
+    report_ccsdtq_phase("Delta L / Delta M", phase_start, options_.get_int("PRINT"));
     prime_tensor_liveness_tokens(delta_L_ijk_abm_list);
     prime_tensor_liveness_tokens(delta_M_ejk_abc_list);
 
     // Deferred kl-batched XPNO hole-hole ladder tasks (Eqs. (83)--(85)):
     // recording sparse (mn_key, mnkl, perm_code, g_val) terms lets each pair
-    // project its needed T_mnkl into XPNO(kl) ONCE and free it immediately.
+    // project each needed T_mnkl once per target tile and reuse its storage.
     struct XpnoLadderTerm {
         int mn_key;
         int mnkl;
@@ -5517,6 +5516,12 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
     } // end ijkl
     } // end omp parallel
 
+    // The deferred ladder owns its G coefficients. Release Eqs. (98)--(102)
+    // before allocating any XPNO targets.
+    delta_L_ijk_abm_list.clear();
+    delta_M_ejk_abc_list.clear();
+    report_ccsdtq_phase("R4 domain contractions", phase_start, options_.get_int("PRINT"));
+
     // => Execute kl-batched XPNO hole-hole ladder pass (Eqs. (83)--(85)) via symbolic ComputeGraphs <= //
     constexpr std::array<const char*, 6> kPairFlushSpecs = {
         "abcd <- abcd", "abcd <- acbd", "abcd <- adbc",
@@ -5525,82 +5530,81 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
         "abcd <- abcd", "bacd <- abcd", "abdc <- abcd", "badc <- abcd"};
     std::array<std::mutex, 256> r4_locks;
 
+    const auto xpno_pairs = xpno_pair_order(xpno_tasks, n_xpno_);
 #pragma omp parallel num_threads(xpno_threads_)
     {
         DlpnoQuadProj4Graph xpno_fwd_tpl;
         DlpnoQuadProj4TransGraph xpno_back_tpl;
 #pragma omp for schedule(dynamic, 1)
-    for (int kl_key = 0; kl_key < static_cast<int>(n_lmo_pairs); ++kl_key) {
+    for (size_t pair = 0; pair < xpno_pairs.size(); ++pair) {
+        const int kl_key = xpno_pairs[pair].second;
         const auto& tasks = xpno_tasks[kl_key];
         if (tasks.empty()) continue;
         const auto& [k_lo, l_lo] = ij_to_i_j_[kl_key];
         const int nxpno = n_xpno_[kl_key];
 
-        // Project each unique mn_key into XPNO(kl_key) ONCE via per-thread symbolic ComputeGraph!
-        std::unordered_map<int, Tensor<double, 4>> T_xpno_local;
         std::unordered_map<int, Tensor<double, 2>> S_xpno_qno_cache;
-        Tensor<double, 4> T_proj_tmp("T_xpno_tmp", nxpno, nxpno, nxpno, nxpno);
-        for (const auto& task : tasks) {
-            for (const auto& term : task.terms) {
-                if (T_xpno_local.find(term.mn_key) != T_xpno_local.end()) continue;
-                const auto& [m_lo, n_lo] = ij_to_i_j_[term.mn_key];
-                auto it_s = S_xpno_qno_cache.find(term.mnkl);
-                if (it_s == S_xpno_qno_cache.end()) {
-                    auto S = tensor_overlap(
-                        X_xpno_[kl_key],
-                        subtensor_rows_and_cols(S_pao_, lmopair_to_paos_ext_[kl_key],
-                                                lmoquadruplet_to_paos_[term.mnkl]),
-                        X_qno_[term.mnkl]);
-                    it_s = S_xpno_qno_cache.emplace(term.mnkl, std::move(S)).first;
-                }
-                auto [it_t, inserted] =
-                    T_xpno_local.emplace(term.mn_key, Tensor<double, 4>("T_xpno", nxpno, nxpno, nxpno, nxpno));
+        auto get_S_xpno = [&](int dom) -> const Tensor<double, 2>& {
+            const auto it = S_xpno_qno_cache.find(dom);
+            if (it != S_xpno_qno_cache.end()) return it->second;
+            auto S = tensor_overlap(X_xpno_[kl_key],
+                                    subtensor_rows_and_cols(S_pao_, lmopair_to_paos_ext_[kl_key],
+                                                            lmoquadruplet_to_paos_[dom]),
+                                    X_qno_[dom]);
+            return S_xpno_qno_cache.emplace(dom, std::move(S)).first->second;
+        };
+
+        // Stream each canonical mn source once per tile. Keep the four distinct
+        // mn/kl orientations through the G_ijmn * T_mnkl sum and apply pair_flush
+        // only after back-projecting each complete target.
+        Tensor<double, 4> T_xpno("T_xpno", nxpno, nxpno, nxpno, nxpno);
+        Tensor<double, 4> T_perm("T_perm", nxpno, nxpno, nxpno, nxpno);
+        const size_t tile = xpno_tile_size(nxpno, memory_, nthread_);
+        for (size_t first = 0; first < tasks.size(); first += tile) {
+            const size_t last = std::min(first + tile, tasks.size());
+            std::vector<Tensor<double, 4>> R_xpno;
+            R_xpno.reserve(last - first);
+            std::map<int, std::vector<std::pair<size_t, const XpnoLadderTerm*>>> by_source;
+            for (size_t t = first; t < last; ++t) {
+                R_xpno.emplace_back("R_xpno", nxpno, nxpno, nxpno, nxpno);
+                R_xpno.back().zero();
+                for (const auto& term : tasks[t].terms)
+                    by_source[term.mn_key].emplace_back(t - first, &term);
+            }
+            for (const auto& [mn, terms] : by_source) {
+                const auto& [m_lo, n_lo] = ij_to_i_j_[mn];
+                const int mnkl = terms.front().second->mnkl;
                 const char* ord = quadruples_perm_order(m_lo, n_lo, k_lo, l_lo);
                 if (ord == quadruple_perm_labels_[0]) {
-                    xpno_fwd_tpl.run(T_iajbkcld_[term.mnkl], it_s->second, it_t->second);
+                    xpno_fwd_tpl.run(T_iajbkcld_[mnkl], get_S_xpno(mnkl), T_xpno);
                 } else {
-                    xpno_fwd_tpl.run(T_iajbkcld_[term.mnkl], it_s->second, T_proj_tmp);
-                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord),
-                                0.0, &it_t->second, 1.0, T_proj_tmp);
+                    xpno_fwd_tpl.run(T_iajbkcld_[mnkl], get_S_xpno(mnkl), T_perm);
+                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord), &T_xpno, T_perm);
                 }
+                for (const auto& [t, term] : terms)
+                    cg::permute(cg::PermuteFormatString(kMnKlPermSpecs[term->perm_code]),
+                                1.0, &R_xpno[t], term->g_val, T_xpno);
             }
-        }
-
-        // For each target task: accumulate G_ijmn * T_mnkl in XPNO(kl_key), back-project
-        // XPNO -> QNO via per-thread symbolic ComputeGraph (zero S^T copy), and apply pair_flush.
-        Tensor<double, 4> R_xpno("R_xpno", nxpno, nxpno, nxpno, nxpno);
-        for (const auto& task : tasks) {
-            const int target = task.target_ijkl;
-            const int nqno_target = n_qno_[target];
-            auto it_s = S_xpno_qno_cache.find(target);
-            if (it_s == S_xpno_qno_cache.end()) {
-                auto S = tensor_overlap(
-                    X_xpno_[kl_key],
-                    subtensor_rows_and_cols(S_pao_, lmopair_to_paos_ext_[kl_key],
-                                            lmoquadruplet_to_paos_[target]),
-                    X_qno_[target]);
-                it_s = S_xpno_qno_cache.emplace(target, std::move(S)).first;
-            }
-            for (size_t t = 0; t < task.terms.size(); ++t) {
-                const auto& term = task.terms[t];
-                const auto& T_x = T_xpno_local.at(term.mn_key);
-                cg::permute(cg::PermuteFormatString(kMnKlPermSpecs[term.perm_code]),
-                            t == 0 ? 0.0 : 1.0, &R_xpno, term.g_val, T_x);
-            }
-            Tensor<double, 4> R_qno_raw("R_qno_raw", nqno_target, nqno_target, nqno_target, nqno_target);
-            xpno_back_tpl.run(R_xpno, it_s->second, R_qno_raw);
-            if (task.ij_idx == 0) {
-                std::lock_guard<std::mutex> lock(r4_locks[static_cast<size_t>(target) & 255]);
-                R_iajbkcld[target] += R_qno_raw;
-            } else {
-                Tensor<double, 4> R_qno_flushed("R_qno_flushed", nqno_target, nqno_target, nqno_target, nqno_target);
-                cg::permute(cg::PermuteFormatString(kPairFlushSpecs[task.ij_idx]), 0.0, &R_qno_flushed, 1.0, R_qno_raw);
-                std::lock_guard<std::mutex> lock(r4_locks[static_cast<size_t>(target) & 255]);
-                R_iajbkcld[target] += R_qno_flushed;
+            for (size_t t = first; t < last; ++t) {
+                const auto& task = tasks[t];
+                const int target = task.target_ijkl;
+                const int nqno_target = n_qno_[target];
+                Tensor<double, 4> R_qno_raw("R_qno_raw", nqno_target, nqno_target, nqno_target, nqno_target);
+                xpno_back_tpl.run(R_xpno[t - first], get_S_xpno(target), R_qno_raw);
+                if (task.ij_idx == 0) {
+                    std::lock_guard<std::mutex> lock(r4_locks[static_cast<size_t>(target) & 255]);
+                    R_iajbkcld[target] += R_qno_raw;
+                } else {
+                    Tensor<double, 4> R_qno_flushed("R_qno_flushed", nqno_target, nqno_target, nqno_target, nqno_target);
+                    cg::permute(cg::PermuteFormatString(kPairFlushSpecs[task.ij_idx]), 0.0, &R_qno_flushed, 1.0, R_qno_raw);
+                    std::lock_guard<std::mutex> lock(r4_locks[static_cast<size_t>(target) & 255]);
+                    R_iajbkcld[target] += R_qno_flushed;
+                }
             }
         }
     }
     } // end omp parallel
+    report_ccsdtq_phase("XPNO ladder", phase_start, options_.get_int("PRINT"));
 }
 
 void DLPNOCCSDTQ::lccsdtq_iterations() {
@@ -5620,7 +5624,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
 
     std::vector<Tensor<double, 1>> R_ia(naocc);
     std::vector<Tensor<double, 2>> Rn_iajb(n_lmo_pairs);
-    std::vector<Tensor<double, 2>> R_iajb(n_lmo_pairs);
+    std::vector<Tensor<double, 2>> R_iajb(n_lmo_pairs), R2_from_T4(n_lmo_pairs);
     std::vector<Tensor<double, 3>> R_iajbkc(n_lmo_triplets);
     std::vector<Tensor<double, 4>> R_iajbkcld(n_lmo_quadruplets);
 
@@ -5631,6 +5635,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
     }
 
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        R2_from_T4[ij] = Tensor<double, 2>("R2 from T4", n_pno_[ij], n_pno_[ij]);
         R_iajb[ij] = Tensor<double, 2>("R_iajb", n_pno_[ij], n_pno_[ij]);
         R_iajb[ij].zero();
         Rn_iajb[ij] = Tensor<double, 2>("Rn_iajb", n_pno_[ij], n_pno_[ij]);
@@ -5920,13 +5925,22 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
 
             // compute doubles amplitude
             timer_on("DLPNO-CCSDTQ : R_iajb");
-            add_t4_to_doubles_residual(R_iajb, Rn_iajb, R_iajb_buffer);
+            // Compute residual from CCSDT on every microiteration. Only the bare
+            // Eq. (93) contribution stays fixed from the T4 update until DIIS.
+            DLPNOCCSDT::compute_R_iajb_triples(R_iajb, Rn_iajb, R_iajb_buffer);
+            if (miter == 0) {
+                auto phase_start = std::chrono::steady_clock::now();
+                for (auto& block : R2_from_T4) block.zero();
+                add_t4_to_doubles_residual(R2_from_T4, R_iajb_buffer);
+                report_ccsdtq_phase("T4 -> R2 (once)", phase_start, options_.get_int("PRINT"));
+            }
 
             // Update doubles amplitude
             r_curr2 = 0.0;
     #pragma omp parallel for schedule(dynamic, 1) reduction(max : r_curr2)
             for (int ij = 0; ij < n_lmo_pairs; ++ij) {
                 const auto& [i, j] = ij_to_i_j_[ij];
+                cg::axpy(1.0, R2_from_T4[ij], &R_iajb[ij]);
                 // Higher-rank feedback relaxes only the strong small-space doubles.
                 if (schur_ && i_j_to_ij_weak_[i][j] != -1) {
                     R_iajb[ij].zero();
@@ -5976,6 +5990,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
 
         } // end miter
 
+        auto phase_start = std::chrono::steady_clock::now();
         // DIIS Extrapolation (strictly in the small CC PNO space; large-space T2 is lifted after DIIS
         // solely for the completed energy).
         // Pulay DIIS: in-core ComputeGraph DIIS directly on T1--T4 when memory permits,
@@ -6041,6 +6056,8 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
             copy_tensors_diis_chunked(T3_chunks, T_iajbkc_);
             if (extrapolate_t4_) copy_tensors_diis_chunked(T4_chunks, T_iajbkcld_);
         }
+
+        report_ccsdtq_phase("DIIS", phase_start, options_.get_int("PRINT"));
 
         // evaluate energy and convergence
         e_prev = e_curr;

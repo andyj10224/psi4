@@ -1158,6 +1158,100 @@ inline size_t quad_projection_workspace(size_t n_old, size_t n_new) {
     return std::max(scratch, checked_mul_size(2, std::max({first, last, checked_mul_size(new2, new2)})));
 }
 
+void report_ccsdtq_phase(const char* phase, std::chrono::steady_clock::time_point& start, int print);
+
+/// Eqs. (83)--(85). Reserve at most one eighth of the job memory for
+/// simultaneous XPNO target tiles, with a minimum of one target per worker.
+/// Preflight also charges projection scratch and the streamed source separately.
+inline size_t xpno_tile_size(size_t nx, size_t memory, size_t threads) {
+    const size_t nx2 = checked_mul_size(nx, nx);
+    const size_t bytes = checked_mul_size(sizeof(double), checked_mul_size(nx2, nx2));
+    return bytes ? std::max<size_t>(1, memory / 8 / threads / bytes) : 1;
+}
+
+/// Dispatch the heaviest canonical pairs first. Only the pair owner modifies its task list.
+template <typename Tasks, typename Ranks>
+auto xpno_pair_order(const Tasks& tasks, const Ranks& ranks) {
+    std::vector<std::pair<size_t, int>> pairs;
+    for (int kl = 0; kl < static_cast<int>(tasks.size()); ++kl) {
+        if (tasks[kl].empty()) continue;
+        const size_t nx = ranks[kl];
+        pairs.emplace_back(checked_mul_size(tasks[kl].size(), nx * nx * nx * nx), kl);
+    }
+    std::sort(pairs.rbegin(), pairs.rend());
+    return pairs;
+}
+
+/// Jiang 2026, Eqs. (94) and (96). With S(a,A) = <TNO a|QNO A>, contract
+/// u(E) = sum_e S(e,E) K(e) before lifting the three free indices to the TNOs.
+/// K is F_me or (me|ni). The spin case fixes the position of E in T4.
+struct QuadT4ToR3VectorGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 4> T{"T", 1, 1, 1, 1};
+    einsums::Tensor<double, 2> S{"S", 1, 1};
+    einsums::Tensor<double, 1> K{"K", 1};
+    einsums::Tensor<double, 3> R{"R", 1, 1, 1};
+
+    explicit QuadT4ToR3VectorGraph(const char* contraction) : DlpnoSymbolicGraph("T4_to_R3_vector") {
+        namespace cg = einsums::compute_graph;
+        auto& u = graph.scratch<double, 1>("u", 1);
+        auto& W_ABC = graph.scratch<double, 3>("W_ABC", 1, 1, 1);
+        auto& W_cAB = graph.scratch<double, 3>("W_cAB", 1, 1, 1);
+        auto& W_bcA = graph.scratch<double, 3>("W_bcA", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("E <- eE ; e", 0.0, &u, 1.0, S, K);
+            cg::einsum(cg::EinsumFormatString(contraction), 0.0, &W_ABC, 1.0, u, T);
+            cg::einsum("cAB <- cC ; ABC", 0.0, &W_cAB, 1.0, S, W_ABC);
+            cg::einsum("bcA <- bB ; cAB", 0.0, &W_bcA, 1.0, S, W_cAB);
+            cg::einsum("abc <- aA ; bcA", 0.0, &R, 1.0, S, W_bcA);
+        }
+        graph.annotate_dims(T, {"nq", "nq", "nq", "nq"});
+        graph.annotate_dims(S, {"nt", "nq"});
+        graph.annotate_dims(K, {"nt"});
+        graph.annotate_dims(R, {"nt", "nt", "nt"});
+        finalize_symbolic();
+    }
+};
+
+/// Eq. (95) only. A small TNO projection can be cheaper when reused for
+/// several particle terms. Use a conservative rank crossover of q/t >= 1 + 1/uses.
+/// Never retain this four-index scratch across sources or use it for Eqs. (94),(96).
+inline bool reuse_t4_projection(size_t q, size_t t, size_t uses) {
+    return t > 0 && q > t && uses * (q - t) >= t;
+}
+
+/// Eq. (95). Transform the two contracted legs of (ae|mf) instead of all four
+/// legs of T4. W(a,B,C) = sum_{EF} K(F,a,E) T(E,F,B,C), then lift B and C.
+/// The output order implements the corresponding term of P(a/bc).
+struct QuadT4ToR3ParticleGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 4> T{"T", 1, 1, 1, 1};
+    einsums::Tensor<double, 2> S{"S", 1, 1};
+    einsums::Tensor<double, 3> K{"K", 1, 1, 1};
+    einsums::Tensor<double, 3> R{"R", 1, 1, 1};
+
+    QuadT4ToR3ParticleGraph(const char* integrals, const char* contraction, const char* output)
+        : DlpnoSymbolicGraph("T4_to_R3_particle") {
+        namespace cg = einsums::compute_graph;
+        auto& K_Efa = graph.scratch<double, 3>("K_Efa", 1, 1, 1);
+        auto& K_FaE = graph.scratch<double, 3>("K_FaE", 1, 1, 1);
+        auto& W_aBC = graph.scratch<double, 3>("W_aBC", 1, 1, 1);
+        auto& W_caB = graph.scratch<double, 3>("W_caB", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum(cg::EinsumFormatString(integrals), 0.0, &K_Efa, 1.0, S, K);
+            cg::einsum("FaE <- fF ; Efa", 0.0, &K_FaE, 1.0, S, K_Efa);
+            cg::einsum(cg::EinsumFormatString(contraction), 0.0, &W_aBC, 1.0, K_FaE, T);
+            cg::einsum("caB <- cC ; aBC", 0.0, &W_caB, 1.0, S, W_aBC);
+            cg::einsum(cg::EinsumFormatString(output), 0.0, &R, 1.0, S, W_caB);
+        }
+        graph.annotate_dims(T, {"nq", "nq", "nq", "nq"});
+        graph.annotate_dims(S, {"nt", "nq"});
+        graph.annotate_dims(K, {"nt", "nt", "nt"});
+        graph.annotate_dims(R, {"nt", "nt", "nt"});
+        finalize_symbolic();
+    }
+};
+
 /// Reusable per-thread symbolic ComputeGraph for 4-index QNO/XPNO overlap projection:
 ///   T_out(a,b,c,d) = sum_{I,J,K,L} S(a,I) S(b,J) S(c,K) S(d,L) T_in(I,J,K,L).
 struct DlpnoQuadProj4Graph {
@@ -3883,6 +3977,7 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     EtnTensorStore qno_ints_etn_ro_;
     bool extrapolate_t4_ro_ = true;
     bool in_core_diis_ro_ = false;
+    int r3_threads_ro_ = 1;  ///< Concurrent target triplets in Eqs. (94)--(96)
     int xpno_threads_ro_ = 1;
     int r4_threads_ro_ = 1;  ///< Concurrent spatial domains in the A--M/R4 build
     double quadruples_damping_ratio_ro_ = 0.0;
@@ -3896,7 +3991,6 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
 
     /// Add spin-integrated T4 contributions to doubles residuals R_iajb[AA/AB/BB] (Eq. (33)/(93)).
     void ro_add_t4_to_doubles_residual(std::array<std::vector<einsums::Tensor<double, 2>>, 3>& R_iajb,
-                                       std::array<std::vector<einsums::Tensor<double, 2>>, 3>& Rn_iajb,
                                        std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>& R_iajb_buffer);
     /// Add spin-integrated T4 contributions to triples residuals R_iajbkc[AAA/AAB/BBA/BBB] (Eq. (35)/(94)-(96)).
     void ro_add_t4_to_triples_residual(std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc);
@@ -4075,6 +4169,7 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     /// Keep CCSDTQ DIIS history in core when memory permits, falling back to OnDisk otherwise.
     bool in_core_diis_ = false;
     /// Maximum OpenMP threads for the kl-batched XPNO hole-hole ladder pass (sized to fit memory).
+    int r3_threads_ = 1;  ///< Concurrent target triplets in Eqs. (94)--(96)
     int xpno_threads_ = 1;
     /// Fraction of the preceding T4 amplitude retained when damping is activated.
     double quadruples_damping_ratio_ = 0.0;
@@ -4110,7 +4205,6 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
 
     /// Add the T4-dependent doubles residual (main-text Eq. (93); SI Eq. (S16)).
     void add_t4_to_doubles_residual(std::vector<einsums::Tensor<double, 2>>& R_iajb,
-                                    std::vector<einsums::Tensor<double, 2>>& Rn_iajb,
                                     std::vector<std::vector<einsums::Tensor<double, 2>>>& R_iajb_buffer);
     /// Add the T4-dependent triples residual (main-text Eqs. (94)--(96); SI Eqs. (S17)--(S19)).
     void add_t4_to_triples_residual(std::vector<einsums::Tensor<double, 3>>& R_iajbkc);

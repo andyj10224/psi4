@@ -450,6 +450,35 @@ four residual ranks and the energy for convergence. The reported
 ``Q CORRECTION ENERGY`` is the difference between CCSDTQ and CCSDT in
 the same orbitals.
 
+During the singles and doubles microiterations, the bare :math:`T_4` term
+in :math:`R_2` (Eq. 93 of [Jiang:2026:2825]_) stays fixed. Both solvers
+rebuild it after each quadruples update and recompute the lower-rank terms
+on every pass. For the :math:`T_4` contribution to :math:`R_3` (Eqs. 94–96),
+the solvers can contract in QNOs before projecting the free indices. For example,
+with :math:`S_{aA}=\langle a_{\mathrm{TNO}}|A_{\mathrm{QNO}}\rangle`,
+
+.. math::
+
+   u_E = \sum_e S_{eE} K_e, \qquad
+   W_{ABC} = \sum_E u_E T_{EABC}, \qquad
+   \Delta R_{abc} = \sum_{ABC} S_{aA}S_{bB}S_{cC} W_{ABC}.
+
+This avoids caching a fourth-power TNO tensor for each neighbor. ROHF
+combines signed vectors only for matching source and target spin blocks
+and virtual orderings. The two-index contraction in Eq. 95 transforms
+both contracted legs of the dressed integral into QNOs first. When
+:math:`u` particle terms share a source and :math:`n_Q/n_T \ge 1 + 1/u`,
+they instead reuse one short-lived projection to the smaller TNO space.
+This choice changes only the contraction order.
+
+With ``EXTRAPOLATE_T4`` enabled, ROHF stores one DIIS entry per ordered
+same-spin virtual tuple. A block with :math:`p` alpha and :math:`4-p` beta
+indices contributes :math:`\binom{n_Q-n_{\mathrm{SOMO}}}{p}\binom{n_Q}{4-p}`
+entries. Multiplication by :math:`\sqrt{p! (4-p)!}` preserves the full
+residual inner product. RHF retains its spatial-orbital DIIS representation.
+Set ``PRINT 2`` to see individual phase timings. At the default print level,
+phases lasting at least one minute report their elapsed time.
+
 An example input file for a DLPNO-CCSDTQ computation is::
 
    memory 2 GB
@@ -1549,7 +1578,9 @@ Practical Advice
   the quadruples iterations. QNO integrals default to memory. Automatic memory
   management can select disk storage for TNO integrals and DIIS history during
   the CCSDT memory check. Later checks can move QNO integrals to disk but cannot
-  change TNO storage. CCSDTQ stores its DIIS history on disk.
+  change TNO storage. CCSDTQ keeps DIIS history in memory when the
+  estimated peak including history fits within 85% of the allocation.
+  Otherwise, it uses bounded disk-backed chunks.
 
 * For iterative :math:`(Q)`, |dlpno__write_quadruples_intermediates| stores the
   :math:`\Gamma_{ijkl}` source and reusable energy intermediates on disk. For
@@ -1561,9 +1592,14 @@ Practical Advice
   :math:`(Q)`. |PSIfour| checks this requirement before allocating the amplitudes.
   A preliminary check uses the extended PAO domains before iterative
   :math:`(Q)`. The default |dlpno__t_cut_xpno| is three times
-  |dlpno__t_cut_qno_full|. After XPNO truncation, the estimate includes the dense
-  XPNO cache and its tensor data. If necessary, automatic memory management
-  recomputes projected blocks on demand and can exclude :math:`T_4` from DIIS.
+  |dlpno__t_cut_qno_full|. For each canonical pair the ladder streams one
+  projected source at a time, accumulating a tile of complete XPNO targets
+  before projecting them back to QNOs. Target tiles share one eighth of the
+  allocation, with at least one target per worker. Smaller tiles can require
+  repeated source projections. The memory check budgets projection scratch
+  separately. Both solvers release the pair-domain L and M corrections
+  before this step. Automatic memory management can reduce the XPNO and triples
+  worker counts independently and can exclude :math:`T_4` from DIIS.
   The calculation stops if the required in-core data and workspace exceed the budget.
 
 * DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ require a |PSIfour| build with the optional
