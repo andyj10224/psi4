@@ -165,6 +165,19 @@ inline size_t checked_add_size(size_t a, size_t b) {
     return a + b;
 }
 
+// Additional double storage for a DIIS vector of independent amplitudes.
+// Einsums DiisAccelerator recycles the oldest (T,R) snapshot. Psi4 disk DIIS
+// packs one (T,R) pair and loads at most two chunks for a residual dot product.
+inline size_t diis_memory_words(size_t words, int max_vecs, bool disk = false) {
+    if (max_vecs < 2 || !words) return 0;
+    const size_t k = max_vecs;
+    const size_t vectors = disk ? checked_add_size(words, std::min(words, DLPNO_DIIS_CHUNK_WORDS))
+                                : checked_mul_size(k, words);
+    // Cached inner products, augmented Pulay matrix, right-hand side and pivots.
+    const size_t solve = checked_add_size(checked_mul_size(k, k + 1) / 2, checked_mul_size(k + 1, k + 3));
+    return checked_add_size(checked_mul_size(2, vectors), solve);
+}
+
 /// RAII guard ensuring a PSIO unit opened for DLPNO scratch is closed cleanly on every exit path.
 struct ScopedPsioFile {
     std::shared_ptr<PSIO> psio;
@@ -3303,6 +3316,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     double e_lccsd_; ///< raw (uncorrected) local CCSD correlation energy
     /// Baseline and temporary-memory estimates retained from DLPNOCCSD::estimate_memory(), in doubles
     size_t ccsd_baseline_memory_doubles_ = 0;
+    size_t brueckner_memory_doubles_ = 0;
+    size_t ro_lambda_workspace_doubles_ = 0;
     size_t ccsd_iteration_workspace_doubles_ = 0;
     size_t ccsd_peak_memory_doubles_ = 0;
 
@@ -3382,6 +3397,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     /// Count retained orbital matrices and refresh the sparse Qij and Qia sizes.
     size_t df_memory();
+    size_t retained_pair_memory() const;
     /// Estimate the peak storage during integral formation and CCSD iterations.
     void estimate_memory();
     void prepare_ccsd_integrals();
@@ -3434,7 +3450,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     /// Clear Lambda quantities that became stale after an orbital update.
     void reset_lambda_state();
     /// Estimate the incremental memory required by the Lambda equations.
-    void estimate_lambda_memory(bool include_singles, int nthreads) const;
+    size_t estimate_lambda_memory(bool include_singles, int nthreads, bool report = true) const;
     /// Compute occupied-occupied and virtual-virtual Lambda density intermediates (Toth Eqs. 53--54).
     void form_goo();
     /// Compute intermediates required by the Lambda equations.
@@ -4019,6 +4035,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     // Persistent resident memory and peak workspace estimates (in doubles) for coupled RO-DLPNO-CCSDTQ iterations
     size_t ro_ccsdt_resident_memory_doubles_ = 0;
     size_t ro_ccsdt_iteration_workspace_doubles_ = 0;
+    size_t ro_ccsdt_residual_workspace_doubles_ = 0;
 
     /// Load disk-backed (Q_{ijk}|m_{ijk} a_{ijk}) integrals into q_ov_ro_[ijk].
     void load_qia_tno_ro(int ijk);

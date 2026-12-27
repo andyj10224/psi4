@@ -78,8 +78,10 @@ namespace cg = einsums::compute_graph;
  * row a and flattened column (b * nvirtual + c).
  */
 
-void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const {
+size_t DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads, bool report) const {
     const bool transpose = schur_ || lambda_includes_triples();
+    // The (T) guess temporarily exchanges the two Schur frames.
+    const auto& rank = n_pno_large_.empty() ? n_pno_ : n_pno_large_;
     const size_t naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
     size_t singles = 0, doubles = 0, beta = 0, F_vv = 0, gamma_delta = 0;
@@ -90,8 +92,8 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     reduction(max : overlap_buffer, alpha_buffer, df_buffer)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        const size_t npno_ij = n_pno_[ij], nlmo_ij = lmopair_to_lmos_[ij].size();
-        const size_t npno_ii = n_pno_[i_j_to_ij_[i][i]], npno_jj = n_pno_[i_j_to_ij_[j][j]];
+        const size_t npno_ij = rank[ij], nlmo_ij = lmopair_to_lmos_[ij].size();
+        const size_t npno_ii = rank[i_j_to_ij_[i][i]], npno_jj = rank[i_j_to_ij_[j][j]];
         if (i == j) singles += npno_ii;
         doubles += npno_ij * npno_ij;
         beta += nlmo_ij * nlmo_ij;
@@ -111,11 +113,11 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
         std::vector<int> paos;
         for (const int n : lmopair_to_lmos_[ij]) {
             if (transpose) {
-                if (i_j_to_ij_strong_[i][j] >= 0) gamma_delta += 2 * npno_ij * n_pno_[i_j_to_ij_[j][n]];
+                if (i_j_to_ij_strong_[i][j] >= 0) gamma_delta += 2 * npno_ij * rank[i_j_to_ij_[j][n]];
             } else {
-                gamma_delta += npno_ij * (n_pno_[i_j_to_ij_[j][n]] + n_pno_[i_j_to_ij_[n][i]]);
+                gamma_delta += npno_ij * (rank[i_j_to_ij_[j][n]] + rank[i_j_to_ij_[n][i]]);
             }
-            if (include_singles && !transpose) F_knia += n_pno_[i_j_to_ij_[n][n]];
+            if (include_singles && !transpose) F_knia += rank[i_j_to_ij_[n][n]];
             if (low_memory_overlap_) paos = merge_lists(paos, lmo_to_paos_[n]);
         }
         // Disk-backed QIA and QAB are unpacked into per-thread matrices.
@@ -132,7 +134,7 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     if (transpose) {
         if (include_singles) response += singles;
         for (const auto& [i, j] : ij_to_i_j_weak_) {
-            const size_t v = n_pno_[i_j_to_ij_[i][j]];
+            const size_t v = rank[i_j_to_ij_[i][j]];
             response += v * v;
         }
     }
@@ -142,10 +144,13 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     // In the exact transpose these become Lambda2, L2, dU, dGamma, dDelta and dFkj.
     const size_t iter = 5 * doubles + naocc * naocc + singles +
                         (include_singles ? singles + (transpose ? doubles : nthreads * singles) : 0);
-    const size_t vectors = 2 * (doubles + (include_singles ? singles : 0));
-    const size_t diis = vectors * options_.get_int("DIIS_MAX_VECS");
     const size_t scratch = nthreads * (alpha_buffer + overlap_buffer + df_buffer);
-    const size_t total = lambda1 + fixed + iter + response + diis + std::max(vectors, scratch);
+    // CCSDT prices the combined Lambda1/2/3 vector in its own preflight.
+    const size_t workspace = lambda1 + fixed + iter + response + scratch;
+    if (!report) return workspace;
+    const size_t diis = lambda_includes_triples() ? 0 :
+        diis_memory_words(doubles + (include_singles ? singles : 0), options_.get_int("DIIS_MAX_VECS"));
+    const size_t total = checked_add_size(workspace, diis);
 
     outfile->Printf("  ==> Lambda DLPNO-CCSD Memory Estimate <==\n\n");
     outfile->Printf("    S(ij,kl) overlaps                 : %s\n", low_memory_overlap_ ? "semi-direct" : "stored");
@@ -154,13 +159,15 @@ void DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads) const
     outfile->Printf("    Fock, beta, gamma and delta       : %8.3f [GiB]\n", fixed * DOUBLES_TO_GIB);
     outfile->Printf("    Amplitudes, residuals and density : %8.3f [GiB]\n", iter * DOUBLES_TO_GIB);
     if (transpose) outfile->Printf("    Pair and singles sources          : %8.3f [GiB]\n", response * DOUBLES_TO_GIB);
-    outfile->Printf("    In-core DIIS history (full)       : %8.3f [GiB]\n", diis * DOUBLES_TO_GIB);
-    outfile->Printf("    Flattened DIIS vectors            : %8.3f [GiB]\n", vectors * DOUBLES_TO_GIB);
+    if (lambda_includes_triples())
+        outfile->Printf("    Combined Lambda DIIS included in the CCSDT estimate.\n");
+    else
+        print_memory_line("Lambda DIIS history and solve", diis);
     outfile->Printf("    Alpha and overlap setup           : %8.3f [GiB]\n", nthreads * (alpha_buffer + overlap_buffer) * DOUBLES_TO_GIB);
     outfile->Printf("    Disk integral buffers             : %8.3f [GiB]\n", nthreads * df_buffer * DOUBLES_TO_GIB);
     outfile->Printf("    Additional Lambda1/2 storage      : %8.3f [GiB]\n", total * DOUBLES_TO_GIB);
-    outfile->Printf("    Includes the larger of DIIS packing and workspace for %d threads.\n", nthreads);
     outfile->Printf("    Excludes resident CCSD data, other temporaries and allocator overhead.\n\n");
+    return total;
 }
 
 void DLPNOCCSD::form_goo() {

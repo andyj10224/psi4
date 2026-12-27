@@ -1079,10 +1079,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
 size_t RO_DLPNOCCSD_T::ro_triples_fixed_memory() const {
     // Count resident matrices by allocation, not by ordered-pair alias.
     // The iterative triples stage still needs CCSD integrals and pair amplitudes.
-    size_t words = qij_memory_ + qia_memory_ + qab_memory_;
-    for (const auto& X : X_tno_ro_) words += X.size();
-    for (const auto& blocks : F_tno_spin_)
-        for (const auto& F : blocks) words += F.size();
+    size_t words = qij_memory_ + qia_memory_ + qab_memory_ + retained_pair_memory();
     for (const auto& blocks : T_ia_spin_)
         for (const auto& t : blocks) words += t.size();
     for (const auto& blocks : T_iajb_spin_)
@@ -1090,11 +1087,6 @@ size_t RO_DLPNOCCSD_T::ro_triples_fixed_memory() const {
     if (schur_) {
         for (const auto& blocks : T_iajb_large_spin_)
             for (const auto& t : blocks) words += t.size();
-        for (const auto& t : X_pno_large_) words += t.size();
-        for (const auto& t : U_ij_) words += t.size();
-        for (const auto& t : K_iajb_large_) words += t.size();
-        for (const auto& t : T_iajb_mp2_small_) words += t.size();
-        for (const auto& t : T_iajb_mp2_large_) words += t.size();
     }
     for (const auto& blocks : lambda_ia_spin_)
         for (const auto& t : blocks) words += t.size();
@@ -1104,9 +1096,8 @@ size_t RO_DLPNOCCSD_T::ro_triples_fixed_memory() const {
         for (const auto& blocks : lambda_iajb_large_spin_)
             for (const auto& t : blocks) words += t.size();
     }
-    for (const auto& t : K_iajb_) words += t.size();
-    for (const auto& t : T_iajb_) words += t.size();
-    for (const auto& t : X_pno_) words += t.size();
+    for (const auto& blocks : T_iajb_srolmp2_spin_)
+        for (const auto& t : blocks) words += t.size();
     words += C_lmo_.size() + C_lmo_previous_.size() + C_pao_.size() + S_pao_.size() +
              F_pao_.size() + F_pao_a_.size() + F_pao_b_.size() +
              F_lmo_.size() + F_lmo_a_.size() + F_lmo_b_.size() + F_lmo_pao_.size() +
@@ -1123,6 +1114,11 @@ size_t RO_DLPNOCCSD_T::ro_triples_fixed_memory() const {
     for (const auto& matrix : counted)
         if (matrix)
             for (int h = 0; h < matrix->nirrep(); ++h) words += matrix->size(h);
+    // The inherited baseline includes CCSD integrals but precedes the TNO build.
+    if (is_post_ccsd_t()) words = std::max(words, ccsd_baseline_memory_doubles_);
+    for (const auto& X : X_tno_ro_) words += X.size();
+    for (const auto& blocks : F_tno_spin_)
+        for (const auto& F : blocks) words += F.size();
     return words;
 }
 
@@ -1173,7 +1169,7 @@ void RO_DLPNOCCSD_T::ro_estimate_memory() {
         outfile->Printf("    Warning: CCSDT and higher require in-core T3. Ignoring WRITE_TRIPLES_AMPLITUDES.\n");
 
     const size_t integral_memory = qij_memory_ + qia_memory_ + qab_memory_;
-    const size_t fixed_memory = std::max(ro_triples_fixed_memory(), is_post_ccsd_t() ? ccsd_baseline_memory_doubles_ : size_t{0})
+    const size_t fixed_memory = ro_triples_fixed_memory()
                                 + 4 * n_tno_ro_.size() * sizeof(std::array<size_t, 3>) / sizeof(double);
     // Preflight must cover a dense fallback in every active spin block.
     const size_t w_memory = cube_elements;
@@ -1192,8 +1188,9 @@ void RO_DLPNOCCSD_T::ro_estimate_memory() {
     // at least one initialization worker here; compute_ro_lccsd_t0 selects
     // the largest concurrency that fits after its resident W/V/T are counted.
     const size_t init_workspace = ro_triples_init_workspace();
-    const size_t workspace_memory = std::max(nthreads * iteration_workspace,
-                                             (toggle_memory_ ? 1 : nthreads) * init_workspace);
+    const size_t workers = std::min(nthreads, n_tno_ro_.size());
+    const size_t workspace_memory = std::max(checked_mul_size(workers, iteration_workspace),
+                                             checked_mul_size(toggle_memory_ ? 1 : workers, init_workspace));
     // The two bare LMO-PAO blocks are local to compute_ro_lccsd_t0().
     const size_t fock_workspace = 2 * static_cast<size_t>(nalpha_ - nfrzc()) * C_pao_.dim(1);
 
@@ -1229,7 +1226,7 @@ void RO_DLPNOCCSD_T::ro_estimate_memory() {
     outfile->Printf("    V and Lambda (upper bound)    : %8.3f [GiB]\n", v_memory * DOUBLES_TO_GIB);
     outfile->Printf("    T amplitudes                  : %8.3f [GiB]\n", t_memory * DOUBLES_TO_GIB);
     outfile->Printf("    Initialization/iteration work : %8.3f [GiB] (%zu iteration threads)\n",
-                    (workspace_memory + fock_workspace) * DOUBLES_TO_GIB, nthreads);
+                    (workspace_memory + fock_workspace) * DOUBLES_TO_GIB, workers);
     outfile->Printf("    All-in-core requirement       : %8.3f [GiB]\n", all_in_core_memory * DOUBLES_TO_GIB);
     outfile->Printf("    Selected resident memory      : %8.3f [GiB]\n", resident_memory * DOUBLES_TO_GIB);
     outfile->Printf("    Automatic memory limit (90%%)  : %8.3f [GiB]\n", 0.9 * memory_ * BYTES_TO_GIB);
@@ -2256,7 +2253,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     nthread_ro_ = Process::environment.get_n_threads();
 #endif
     // The iterative (T) guess temporarily suppresses Lambda. Budget the later Lambda3 solve here.
-    const bool solve_left = options_.get_bool("DLPNO_DO_LAMBDA");
+    const bool solve_left = options_.get_bool("DLPNO_DO_LAMBDA") || onepdm_requested_;
     const size_t n_lmo_triplets = ijk_to_i_j_k_ro_.size();
     const size_t n_lmo_pairs = ij_to_i_j_.size();
     const size_t naocc = nalpha_ - nfrzc();
@@ -2304,19 +2301,39 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
         contraction_workspace_per_thread = std::max(contraction_workspace_per_thread, r3_workspace);
     }
 
-    // Each DIIS entry holds R and T strictly in the small CC PNO frame.
-    triples_iteration_memory += triples_amplitude_memory;
-    // Current T3/R3 blocks, the local cache and one expanded neighbor per worker.
-    contraction_workspace_per_thread += 9 * max_tno3;
-    size_t diis_words = 2 * triples_amplitude_memory;
-    for (size_t i = 0; i < naocc; ++i) diis_words += 4 * static_cast<size_t>(n_pno_[i_j_to_ij_[i][i]]);
+    // The right solve allocates both spins and all three pair blocks even
+    // for frozen pairs. Only strong pairs enter the Pulay vector.
+    size_t singles = 0, doubles = 0, strong_doubles = 0, projected = 0;
+    size_t lambda_words = triples_amplitude_memory;
+    const int nbocc = nbeta_ - nfrzc();
+    for (size_t i = 0; i < naocc; ++i) {
+        const size_t v = n_pno_[i_j_to_ij_[i][i]];
+        singles += 2 * v;
+        lambda_words += (i < static_cast<size_t>(nbocc) ? 2 : 1) * v;
+    }
     for (size_t ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        if (i_j_to_ij_strong_[i][j] == -1) continue;
         const size_t v = n_pno_[ij];
-        diis_words += 6 * v * v;
+        doubles += 3 * v * v;
+        projected += 2 * lmopair_to_lmos_[ij].size() * v;
+        if (i_j_to_ij_strong_[i][j] == -1) continue;
+        strong_doubles += 3 * v * v;
+        // Lambda2 excludes ii for AA/BB and beta holes in the SOMO space.
+        const size_t blocks = (i != j) + (j < nbocc) + (i != j && i < nbocc && j < nbocc);
+        lambda_words += blocks * v * v;
     }
-    const size_t diis_memory = (static_cast<size_t>(options_.get_int("DIIS_MAX_VECS")) + 1) * diis_words;
+    // R1, R2, Rn2, T_n_ij and one private R1/R2 accumulator per worker.
+    const size_t lower_rank = singles + 2 * doubles + projected + nthreads * (singles + doubles);
+    const size_t projected_triples = triples_iteration_memory;
+    triples_iteration_memory += triples_amplitude_memory + lower_rank;
+    // Current T3/R3 blocks, the local cache and one expanded neighbor per worker.
+    contraction_workspace_per_thread += 9 * max_tno3;
+    const int max_vecs = options_.get_int("DIIS_MAX_VECS");
+    const size_t diis_words = singles + strong_doubles + triples_amplitude_memory;
+    const size_t diis_memory = diis_memory_words(diis_words, max_vecs);
+    const size_t disk_workspace = diis_memory_words(diis_words, max_vecs, true);
+    const size_t lambda_history = solve_left ? diis_memory_words(lambda_words, max_vecs) : 0;
+    const size_t lambda_disk = solve_left ? diis_memory_words(lambda_words, max_vecs, true) : 0;
 
     size_t rho_intermediate_memory = 0;
     for (size_t i = 0; i < naocc; ++i) {
@@ -2325,9 +2342,10 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     }
 
     size_t in_core_disk_eligible_df_memory = disk_ints_ro_ ? 0 : disk_eligible_df_memory;
-    const size_t base_memory = std::max(ro_triples_fixed_memory(), ccsd_baseline_memory_doubles_);
+    const size_t base_memory = ro_triples_fixed_memory();
     ccsdt_disk_diis_ = false;
-    const size_t disk_workspace = diis_words + 2 * std::min(diis_words / 2, DLPNO_DIIS_CHUNK_WORDS);
+    const size_t contraction = nthreads * contraction_workspace_per_thread;
+    const size_t right_workspace = std::max(ccsd_iteration_workspace_doubles_, rho_intermediate_memory + contraction);
     lambda_disk_diis_ro_ = false;
 
     const char* title = "RO-DLPNO-CCSDT Memory Requirements";
@@ -2337,17 +2355,15 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
                                      inexpensive_df_memory + k_ovov_cache_memory + in_core_disk_eligible_df_memory;
         const size_t integral_peak = common_memory - triples_amplitude_memory + dense_triples +
             std::max(nthreads * integral_workspace_per_thread, triples_iteration_memory + 2 * max_tno3);
-        const size_t right_iteration_peak = common_memory + triples_iteration_memory + (ccsdt_disk_diis_ ? disk_workspace : diis_memory) +
-                                            rho_intermediate_memory + nthreads * contraction_workspace_per_thread;
-        const size_t lambda_amp_res_memory =
-            solve_left ? dense_triples + 2 * triples_amplitude_memory + 2 * rho_intermediate_memory : 0;
-        const size_t lambda_diis_memory =
-            solve_left ? (lambda_disk_diis_ro_ ? disk_workspace : diis_memory) : 0;
-        const size_t lambda_peak =
-            solve_left
-                ? common_memory + triples_iteration_memory + lambda_amp_res_memory +
-                      lambda_diis_memory + nthreads * contraction_workspace_per_thread
-                : 0;
+        const size_t right_iteration_peak = checked_add_size(common_memory + triples_iteration_memory,
+            ccsdt_disk_diis_ ? std::max(disk_workspace, right_workspace) : checked_add_size(diis_memory, right_workspace));
+        // R3 and the right worker buffers are released before Lambda. Reverse
+        // accumulation uses dense Z3, packed Lambda3/Z3 and T_n_ijk/dT_n_ijk.
+        const size_t lambda_amp_res_memory = dense_triples + 2 * (triples_amplitude_memory +
+            rho_intermediate_memory + projected_triples) + 2 * (singles + doubles) + ro_lambda_workspace_doubles_;
+        const size_t lambda_diis_memory = lambda_disk_diis_ro_ ? lambda_disk : lambda_history;
+        const size_t lambda_peak = solve_left ? checked_add_size(common_memory + lambda_amp_res_memory,
+            lambda_disk_diis_ro_ ? std::max(lambda_disk, contraction) : checked_add_size(lambda_history, contraction)) : 0;
         lambda_peak_words_ro_ = lambda_peak;
         const size_t iteration_peak = std::max(right_iteration_peak, lambda_peak);
         required_memory = std::max(integral_peak, iteration_peak);
@@ -2359,10 +2375,12 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
                         triples_amplitude_memory * DOUBLES_TO_GIB);
         outfile->Printf("    %-52s : %8.3f [GiB]\n", "In-core disk-eligible TNO DF integrals",
                         in_core_disk_eligible_df_memory * DOUBLES_TO_GIB);
+        print_memory_line("Lower-rank projections and residual buffers", lower_rank);
+        print_memory_line("One T1/T2/T3 DIIS vector", diis_words);
         outfile->Printf("    %-52s : %8.3f [GiB]\n", ccsdt_disk_diis_ ? "Disk DIIS workspace" : "ComputeGraph DIIS upper bound",
                         (ccsdt_disk_diis_ ? disk_workspace : diis_memory) * DOUBLES_TO_GIB);
         if (solve_left) {
-            outfile->Printf("    %-52s : %8.3f [GiB]\n", "Lambda3 amplitudes/residual/densities",
+            outfile->Printf("    %-52s : %8.3f [GiB]\n", "Lambda1/2/3 amplitudes, residuals and workspace",
                             lambda_amp_res_memory * DOUBLES_TO_GIB);
             outfile->Printf("    %-52s : %8.3f [GiB]\n",
                             lambda_disk_diis_ro_ ? "Lambda3 DIIS working buffer (on-disk)"
@@ -2378,8 +2396,8 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
         }
         outfile->Printf("    %-52s : %8.3f [GiB]\n\n", "Total memory given", memory_ * BYTES_TO_GIB);
 
-        if (!toggle_memory_ || required_memory * sizeof(double) <= 0.9 * memory_) break;
-        if (solve_left && !lambda_disk_diis_ro_ && lambda_peak * sizeof(double) > 0.9 * memory_) {
+        if (!toggle_memory_ || required_memory <= 0.9 * memory_ / sizeof(double)) break;
+        if (!lambda_disk_diis_ro_ && lambda_disk < lambda_history && lambda_peak > 0.9 * memory_ / sizeof(double)) {
             outfile->Printf("  Total required memory exceeds 90%% of available memory.\n");
             outfile->Printf("    Switching RO Lambda3 DIIS history to disk...\n");
             lambda_disk_diis_ro_ = true;
@@ -2402,14 +2420,14 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
         break;
     }
 
-    if (required_memory * sizeof(double) > 0.9 * memory_)
+    if (required_memory > 0.9 * memory_ / sizeof(double))
         throw PSIEXCEPTION("Too little memory given for the RO-DLPNO-CCSDT algorithm.");
 
     ro_ccsdt_resident_memory_doubles_ = base_memory + triples_amplitude_memory +
                                         inexpensive_df_memory + k_ovov_cache_memory + in_core_disk_eligible_df_memory;
     // The coupled T4 solver prices its persistent DIIS history separately.
-    ro_ccsdt_iteration_workspace_doubles_ = triples_iteration_memory +
-        std::max(diis_words, rho_intermediate_memory + nthreads * contraction_workspace_per_thread);
+    ro_ccsdt_iteration_workspace_doubles_ = triples_iteration_memory;
+    ro_ccsdt_residual_workspace_doubles_ = right_workspace;
 
     if (disk_ints_ro_) {
         outfile->Printf("    Writing the largest RO TNO-basis DF integrals to disk.\n\n");

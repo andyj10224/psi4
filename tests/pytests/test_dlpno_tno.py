@@ -191,7 +191,7 @@ def test_ccsd_storage(reference, first_monomer, tmp_path):
         report = output.read_text().split("DLPNO-CCSD Memory Estimate <==")[-1]
         assert "Jiang 2024 Eq." in report
         memory = {line.split(":")[0].strip(): float(line.split()[-2])
-                  for line in report.splitlines() if line.endswith("[GB]")}
+                  for line in report.splitlines() if line.endswith("[GiB]")}
         assert memory["Estimated peak"] == max(memory["Integral build peak"], memory["Overlap build peak"],
                                                memory["CCSD iteration peak"])
         # In-core ComputeGraph DIIS works directly on registered tensor views without

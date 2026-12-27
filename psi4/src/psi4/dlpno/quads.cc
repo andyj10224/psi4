@@ -3086,26 +3086,7 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
     if (algorithm_ == DLPNOMethod::CCSDTQ) {
         retained_lower_rank_memory_ = ccsdt_resident_memory_doubles_;
     } else {
-        retained_lower_rank_memory_ = checked_add_size(qij_memory_, checked_add_size(qia_memory_, qab_memory_));
-
-        // T1 is retained through print_results() for the diagnostic. K_iajb_,
-        // by contrast, is released before this estimate and is not counted.
-        for (size_t i = 0; i < i_j_to_ij_.size(); ++i) {
-            const int ii = i_j_to_ij_[i][i];
-            retained_lower_rank_memory_ = checked_add_size(
-                retained_lower_rank_memory_, checked_mul_size(1 + (lambda_requested_ ? 1 : 0), n_pno_[ii]));
-        }
-        for (size_t ij = 0; ij < ij_to_i_j_.size(); ++ij) {
-            const size_t npao = lmopair_to_paos_[ij].size();
-            const size_t npno = static_cast<size_t>(n_pno_[ij]);
-            const size_t pair_words = checked_add_size(
-                checked_add_size(checked_mul_size(npao, npno), npno),
-                checked_mul_size(2 + (lambda_requested_ ? 1 : 0), checked_mul_size(npno, npno)));
-            retained_lower_rank_memory_ = checked_add_size(retained_lower_rank_memory_, pair_words);
-            if (schur_ && lambda_requested_) {
-                retained_lower_rank_memory_ = checked_add_size(retained_lower_rank_memory_, lambda_iajb_large_[ij].size());
-            }
-        }
+        retained_lower_rank_memory_ = checked_add_size(df_memory() + qab_memory_, retained_pair_memory());
         for (size_t ijk = 0; ijk < ijk_to_i_j_k_.size(); ++ijk) {
             const size_t npao = lmotriplet_to_paos_[ijk].size();
             const size_t ntno = static_cast<size_t>(n_tno_[ijk]);
@@ -3376,7 +3357,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     const size_t max_xpno2 = max_xpno * max_xpno;
     const size_t max_xpno4 = max_xpno2 * max_xpno2;
 
-    size_t pno_basis_memory = 0;
+    size_t doubles_diis_words = 0;
     size_t singles_words = 0;
     size_t projected_pair_singles_memory = 0;
     size_t doubles_words = 0;
@@ -3387,12 +3368,10 @@ void DLPNOCCSDTQ::estimate_memory() {
     }
     for (size_t ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        const size_t npao = lmopair_to_paos_[ij].size();
         const size_t npno = n_pno_[ij];
         doubles_words += npno * npno;
+        if (!schur_ || i_j_to_ij_weak_[i][j] == -1) doubles_diis_words += npno * npno;
         projected_pair_singles_memory += lmopair_to_lmos_[ij].size() * npno;
-        // Opposite pair orientations share the same transformation and energy vector.
-        if (i <= j) pno_basis_memory += npao * npno + npno;
     }
     for (size_t ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         const size_t ntno = n_tno_[ijk];
@@ -3572,14 +3551,9 @@ void DLPNOCCSDTQ::estimate_memory() {
     const size_t lower_rank_residual_memory =
         singles_words + 3 * doubles_words + triples_words;  // R2, Rn and frozen Eq. (93)
     const size_t thread_accumulation_buffers = nthreads * (singles_words + doubles_words);
-    // The legacy CCSD estimate does not explicitly include PNO transforms,
-    // T1 amplitudes, or the pair-domain T1 projections retained by CCSDTQ.
-    const size_t inherited_supplemental_memory =
-        pno_basis_memory + singles_words + projected_pair_singles_memory;
-    const size_t lower_rank_diis_words = singles_words + doubles_words;
-    if (lower_rank_diis_words > static_cast<size_t>(std::numeric_limits<int>::max())) {
-        throw PSIEXCEPTION("The combined DLPNO-CCSDTQ T1/T2 DIIS item exceeds the Psi4 Vector dimension limit.");
-    }
+    // X_pno and e_pno already belong to the inherited CCSD baseline.
+    const size_t inherited_supplemental_memory = singles_words + projected_pair_singles_memory;
+    const size_t lower_rank_diis_words = singles_words + doubles_diis_words;
     const char* title = "DLPNO-CCSDTQ Memory Requirements";
     size_t in_core_disk_eligible_df_memory = disk_qno_integrals_ ? 0 : disk_eligible_df_memory;
     r3_threads_ = static_cast<int>(nthreads);
@@ -3589,7 +3563,6 @@ void DLPNOCCSDTQ::estimate_memory() {
     while (true) {
         const size_t iteration_vector_words = lower_rank_diis_words + triples_diis_words +
             (extrapolate_t4_ ? quadruples_residual_memory : 0);
-        const size_t largest_diis_item_words = std::min(iteration_vector_words, DLPNO_DIIS_CHUNK_WORDS);
         const size_t common_resident =
             ccsdt_resident_memory_doubles_ + inherited_supplemental_memory +
             qno_basis_memory + quadruples_amplitude_memory + xpno_basis_memory +
@@ -3623,15 +3596,15 @@ void DLPNOCCSDTQ::estimate_memory() {
         // In-core DIIS owns k copies of T and R throughout the next residual build.
         // On disk the caller packs one pair and PyDIIS reads two chunks for each dot.
         const size_t residual_peak = std::max({spin_peak, r4_peak, r3_peak, r2_peak});
-        const size_t history = diis_max_vecs < 2 ? 0 : checked_mul_size(2 * size_t(diis_max_vecs), iteration_vector_words);
+        const size_t history = diis_memory_words(iteration_vector_words, diis_max_vecs);
         const size_t core_peak = checked_add_size(residual_peak, history);
         in_core_diis_ = diis_max_vecs < 2 || core_peak <= 0.85 * memory_ / sizeof(double);
-        const size_t packing = in_core_diis_ ? 0 : checked_mul_size(2, checked_add_size(iteration_vector_words, largest_diis_item_words));
+        const size_t packing = in_core_diis_ ? 0 : diis_memory_words(iteration_vector_words, diis_max_vecs, true);
         const size_t diis_peak = checked_add_size(iteration_resident, in_core_diis_ ? history : packing);
         const size_t iteration_peak = in_core_diis_ ? core_peak : std::max(residual_peak, diis_peak);
         outfile->Printf("\n  ==> %s <==\n\n", title);
         print_memory_line("Retained DLPNO-CCSDT state", ccsdt_resident_memory_doubles_);
-        print_memory_line("Inherited PNO/T1 storage supplement", inherited_supplemental_memory);
+        print_memory_line("Inherited T1 and projected singles", inherited_supplemental_memory);
         print_memory_line("Inherited CCSDT residual workspace", ccsdt_iteration_workspace_doubles_);
         print_memory_line("QNO transforms and orbital energies", qno_basis_memory);
         print_memory_line("T4 amplitudes", quadruples_amplitude_memory);

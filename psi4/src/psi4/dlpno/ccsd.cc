@@ -283,6 +283,19 @@ size_t DLPNOCCSD::df_memory() {
     return words;
 }
 
+// (T) and (Q) can exchange the small and large PNO frames. Count the
+// actual surviving tensors in both frames, including ordered ij and ji.
+size_t DLPNOCCSD::retained_pair_memory() const {
+    size_t words = brueckner_memory_doubles_;
+    for (const auto* blocks : {&T_ia_, &lambda_ia_, &e_pno_, &T_ia_large_, &lambda_ia_large_, &e_pno_large_})
+        for (const auto& block : *blocks) words = checked_add_size(words, block.size());
+    for (const auto* blocks : {&X_pno_, &K_iajb_, &T_iajb_, &Tt_iajb_, &lambda_iajb_, &lambda_iajb_bar_,
+                               &X_pno_large_, &K_iajb_large_, &T_iajb_large_, &Tt_iajb_large_, &lambda_iajb_large_,
+                               &U_ij_, &T_iajb_mp2_small_, &T_iajb_mp2_large_, &R_sc_mp2_, &dR_sc_mp2_, &dT_sc_uv_})
+        for (const auto& block : *blocks) words = checked_add_size(words, block.size());
+    return words;
+}
+
 // A frozen right-hand block can still be a source for the transpose
 // equations (Toth Eqs. 75 and 86-91) and for the higher-rank residuals.
 bool DLPNOCCSD::need_pair_integrals(int i, int j) const {
@@ -377,8 +390,9 @@ void DLPNOCCSD::estimate_memory() {
         }
         // K_ivvv is reshaped on a private copy in R1 and delta.
         contraction = std::max(contraction, v * vv + 4 * vv);
+        // Opposite orientations own separate Einsums tensors.
+        pno += X_pno_[ij].size() + e_pno_[ij].size();
         if (i > j) continue;
-        pno += p * v + v;  // X_pno and e_pno
         eri += ov;  // J_ijmb
         if (ro || strong) {
             fock += ro ? 4 * vv : ov + vv;  // bare and dressed Fab (RO), Fkc_bar and Fab (RHF)
@@ -433,39 +447,29 @@ void DLPNOCCSD::estimate_memory() {
     // two F''_ab, four gamma and four delta adjoints (delta_bar merged),
     // Fbar_kc, dFki, dFbar_ki and the left singles. Allow for a second
     // reshaped K_ivvv and live projections on each worker.
-    const size_t ro_lambda = ro && lambda_requested_
+    const size_t ro_lambda = ro && (lambda_requested_ || options_.get_bool("DLPNO_DO_LAMBDA"))
         ? 13 * doubles + projected + 3 * occupied + 6 * singles + nthreads * contraction : 0;
     const size_t amplitudes = 2 * selector + (ro ? 3 * selector : 0);
     // T1, R1 and per-thread R1 buffers, R2 and Rn2, plus the RO T2 spin blocks.
     const size_t iteration = projected + (2 + nthreads) * spins * singles + 2 * spin_pairs * doubles +
                              (ro ? 3 * (doubles + weak_extra) : 0);
-    // Only strong-pair doubles (always in the small CC PNO frame) enter DIIS.
-    // Include both flattened vectors and the two largest clones used by the DIIS dot product.
     size_t completion = 0;
     if (schur_) {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            const auto& [i, j] = ij_to_i_j_[ij];
             const size_t v = n_pno_[ij], V = X_pno_large_[ij].dim(1);
-            if (i <= j) completion += V * (lmopair_to_paos_[ij].size() + v);
+            completion += X_pno_large_[ij].size() + U_ij_[ij].size();
+            if (!e_pno_large_.empty()) completion += e_pno_large_[ij].size();
             completion += v * v + (2 + spin_pairs) * V * V;
             if (lambda_requested_ && R_sc_mp2_[ij].size() > 0) completion += 2 * V * V;
             if (ro) eri_buffer = std::max(eri_buffer, 3 * V * lmopair_to_ribfs_[ij].size());
         }
     }
-    const size_t diis_vecs = static_cast<size_t>(std::max(0, options_.get_int("DIIS_MAX_VECS")));
+    // Only strong-pair doubles (always in the small CC PNO frame) enter DIIS.
     const size_t diis_size = spins * singles + spin_pairs * strong_doubles;
-    const size_t history = 2 * diis_size * diis_vecs;
-    size_t max_pno2 = 0;
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        const size_t v = static_cast<size_t>(n_pno_[ij]);
-        max_pno2 = std::max(max_pno2, checked_mul_size(v, v));
-    }
-    // In-core ComputeGraph DIIS operates directly on registered tensor views without flat packing buffers;
-    // its solve scratch is bounded by the Pulay B-matrix and one pair working block.
-    const size_t diis_solve_scratch =
-        checked_add_size(checked_mul_size(diis_vecs + 1, diis_vecs + 1), checked_mul_size(2, max_pno2));
+    const int max_vecs = options_.get_int("DIIS_MAX_VECS");
+    const size_t history = diis_memory_words(diis_size, max_vecs);
     const size_t limit = static_cast<size_t>(0.9 * memory_ / sizeof(double));
-    const size_t common = df + pno + eri + amplitudes + completion;
+    const size_t common = df + pno + eri + amplitudes + completion + brueckner_memory_doubles_;
 
     // Honor explicit storage requests. Try semi-direct overlaps before
     // disk, and test each DF block independently since unpacking costs RAM.
@@ -490,8 +494,9 @@ void DLPNOCCSD::estimate_memory() {
         const size_t workspace = std::max(fock_temp, residual_temp) + scratch;
         const size_t integral_peak = common + stored + metric + nthreads * eri_buffer;
         const size_t overlap_peak = common + stored + cached + nthreads * overlap_buffer;
-        const size_t iteration_peak = baseline + iteration + history + ro_lambda +
-                                      std::max(workspace, diis_solve_scratch);
+        // With full triples, Lambda is solved only after CCSDT has converged.
+        const size_t iteration_peak = checked_add_size(baseline + iteration + workspace +
+                                                       (is_post_ccsd_t() ? 0 : ro_lambda), history);
         const size_t peak = std::max({integral_peak, overlap_peak, iteration_peak});
         if (peak >= ccsd_peak_memory_doubles_) continue;
         low_memory_overlap_ = direct;
@@ -502,7 +507,9 @@ void DLPNOCCSD::estimate_memory() {
         build = integral_peak;
         project = overlap_peak;
         solve = iteration_peak;
-        ccsd_baseline_memory_doubles_ = baseline;
+        // The RO spin amplitudes survive into the triples and quadruples stages.
+        ccsd_baseline_memory_doubles_ = baseline + (ro ? 2 * singles + 3 * (doubles + weak_extra) : 0);
+        ro_lambda_workspace_doubles_ = ro_lambda;
         ccsd_iteration_workspace_doubles_ = workspace;
         ccsd_peak_memory_doubles_ = peak;
         if (peak <= limit) break;
@@ -523,11 +530,13 @@ void DLPNOCCSD::estimate_memory() {
     print_memory_line("Stored PNO overlaps (Eq. 65)", overlap);
     print_memory_line("Iterations / dressed DF and Fock (Eqs. 91-101)", dressed + fock);
     print_memory_line("Iterations / amplitudes, projections and residuals", iteration);
-    if (ro_lambda) print_memory_line("RO Lambda / additional storage bound", ro_lambda);
-    print_memory_line("Iterations / DIIS history (maximum)", history);
+    if (ro_lambda && !is_post_ccsd_t()) print_memory_line("RO Lambda / additional storage bound", ro_lambda);
+    const size_t snapshots = max_vecs < 2 ? 0 : checked_mul_size(2 * size_t(max_vecs), diis_size);
+    print_memory_line("Iterations / DIIS history (maximum)", snapshots);
+    print_memory_line("Iterations / ComputeGraph DIIS solve scratch", history - snapshots);
     print_memory_line("Iterations / Fock or residual workspace", ccsd_iteration_workspace_doubles_);
     print_memory_line("  Disk read buffers included in contractions", nthreads * reload);
-    print_memory_line("Iterations / ComputeGraph DIIS solve scratch", diis_solve_scratch);
+    if (brueckner_memory_doubles_) print_memory_line("Outer Brueckner rotations and DIIS", brueckner_memory_doubles_);
     outfile->Printf("\n    Peaks include only the workspace needed at each stage.\n");
     print_memory_line("Integral build peak", build);
     print_memory_line("Overlap build peak", project);
@@ -919,8 +928,8 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
         const auto& [i, j] = ij_to_i_j_[ij];
         const size_t npno_ij = rank[ij];
         amplitude_memory += npno_ij * npno_ij;
+        pno_transform_memory += X[ij].size() + eps[ij].size();
         if (i > j) continue;
-        pno_transform_memory += (lmopair_to_paos_[ij].size() + 1) * npno_ij;
 
         pno_overlap_memory += couplings[ij].capacity() * sizeof(LMP2Coupling) / sizeof(double);
         for (const auto& pair : couplings[ij]) {
@@ -941,14 +950,15 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
     }
     if (schur_) print_memory_line("Frozen SC-LMP2 contributions to R2", frozen);
     const size_t df = df_memory();
-    const size_t history = 2 * amplitude_memory * std::max(0, options_.get_int("DIIS_MAX_VECS"));
-    const size_t total_memory = df + frozen + pno_transform_memory + pno_overlap_memory + 8 * amplitude_memory + history;
+    const size_t history = diis_memory_words(amplitude_memory, options_.get_int("DIIS_MAX_VECS"));
+    const size_t total_memory = checked_add_size(df + frozen + pno_transform_memory + pno_overlap_memory +
+                                                 4 * amplitude_memory + brueckner_memory_doubles_, history);
     print_memory_line("LMO/PAO matrices, metric and occupied DF blocks", df);
     print_memory_line("PNO coefficients and orbital energies", pno_transform_memory);
     print_memory_line("Pair integrals, T, U and residuals", 4 * amplitude_memory);
     print_memory_line("PNO overlaps", pno_overlap_memory);
-    print_memory_line("DIIS history (maximum)", history);
-    print_memory_line("DIIS packing and dot products", 4 * amplitude_memory);
+    print_memory_line("DIIS history and solve", history);
+    if (brueckner_memory_doubles_) print_memory_line("Outer Brueckner rotations and DIIS", brueckner_memory_doubles_);
     print_memory_line("Estimated iteration peak", total_memory);
     print_memory_line("Available memory", memory_ / sizeof(double));
     if (total_memory > 0.9 * memory_ / sizeof(double)) {
@@ -4160,6 +4170,12 @@ double DLPNOCCSD::compute_energy_impl() {
         // that frame; unlike the old kappa_ia_old, it is not an incremental
         // rotation whose meaning changes when the LMOs are relocalized.
         const int nactmo = naocc + nvirt;
+        // kappa_total, R_kappa_old, the two live DIIS tensors and fixed reference
+        // orbitals survive across inner correlation solves.
+        const size_t kappa_words = checked_mul_size(nactmo, nactmo);
+        const size_t rotations = checked_add_size(checked_mul_size(4, kappa_words), checked_mul_size(nbf, nactmo));
+        brueckner_memory_doubles_ = checked_add_size(
+            rotations, diis_memory_words(kappa_words, use_brueckner_diis ? BRUECKNER_DIIS_MAX_VECS : 0));
         SharedMatrix C_brueckner_ref;
         SharedMatrix kappa_total =
             std::make_shared<Matrix>("Accumulated fixed-reference Brueckner kappa", nactmo, nactmo);

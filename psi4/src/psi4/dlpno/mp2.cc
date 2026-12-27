@@ -141,7 +141,6 @@ void DLPNOMP2::lmp2_iterations(const LMP2Overlaps& couplings) {
     outfile->Printf("\n  ==> Local MP2 <==\n\n");
     outfile->Printf("    E_CONVERGENCE = %.2e\n", options_.get_double("E_CONVERGENCE"));
     outfile->Printf("    R_CONVERGENCE = %.2e\n\n", options_.get_double("R_CONVERGENCE"));
-    outfile->Printf("                     Corr. Energy    Delta E     Max R\n");
 
     std::vector<Tensor<double, 2>> R_iajb(n_lmo_pairs);
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -152,11 +151,18 @@ void DLPNOMP2::lmp2_iterations(const LMP2Overlaps& couplings) {
     int iteration = 0, max_iteration = options_.get_int("DLPNO_MAXITER");
     double e_curr = 0.0, e_prev = 0.0, r_curr = 0.0;
     bool e_converged = false, r_converged = false;
-    DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), "dlpno_lmp2_diis");
+    size_t amplitude_words = 0;
+    for (const auto& T : T_iajb_) amplitude_words = checked_add_size(amplitude_words, T.size());
+    const int max_vecs = options_.get_int("DIIS_MAX_VECS");
+    outfile->Printf("    Local MP2 T2 and R2                 : %8.3f [GiB]\n", 2 * amplitude_words * DOUBLES_TO_GIB);
+    outfile->Printf("    Local MP2 DIIS history and solve   : %8.3f [GiB]\n\n",
+                    diis_memory_words(amplitude_words, max_vecs) * DOUBLES_TO_GIB);
+    DlpnoDiisGraph diis(max_vecs, "dlpno_lmp2_diis");
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         diis.add_pair(T_iajb_[ij], R_iajb[ij]);
     }
     diis.finalize();
+    outfile->Printf("                     Corr. Energy    Delta E     Max R\n");
 
     while (!(e_converged && r_converged)) {
         // RMS of residual per LMO pair, for assessing convergence
@@ -428,8 +434,8 @@ void DLPNOMP2::print_integral_sparsity() {
     outfile->Printf("    Coefficient sparsity in combined transforms: %6.2f %% \n", screened_total * 100.0 / triplets);
     outfile->Printf("\n");
     outfile->Printf("    Storing transformed LMO/PAO integrals in sparse format.\n");
-    outfile->Printf("    Required memory: %.3f [GiB] (%.2f %% reduction from dense format)\n", actual_memory,
-                    screened_memory * 100.0 / total_memory);
+    outfile->Printf("    LMO/PAO integral storage: %.3f [GiB] (%.2f %% reduction from dense format)\n", actual_memory,
+                    total_memory ? screened_memory * 100.0 / total_memory : 0.0);
 }
 
 }  // namespace dlpno

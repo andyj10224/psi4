@@ -3624,15 +3624,16 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
         const size_t r4_mem = std::max(pair_ws[worker], domains[worker]);
         const size_t xpno_mem = xpno_ws[xpno_threads_ro_ - 1];
         const size_t r3_mem = triplet_ws[r3_threads_ro_ - 1];
-        const size_t residual_peak = std::max(checked_add_size(iteration, std::max(r3_mem, xpno_mem)),
+        // The CCSDT residual and T4 contractions run in separate phases.
+        const size_t residual_workspace = std::max({ro_ccsdt_residual_workspace_doubles_, r3_mem, xpno_mem});
+        const size_t residual_peak = std::max(checked_add_size(iteration, residual_workspace),
                                               checked_add_size(with_delta, r4_mem));
 
         const size_t vector_words = checked_add_size(lower_words, t4_words);
-        const size_t history = diis_max_vecs < 2 ? 0 : checked_mul_size(2 * size_t(diis_max_vecs), vector_words);
+        const size_t history = diis_memory_words(vector_words, diis_max_vecs);
         const size_t core_peak = checked_add_size(residual_peak, history);
         in_core_diis_ro_ = diis_max_vecs < 2 || core_peak <= 0.85 * memory_ / sizeof(double);
-        const size_t chunk = std::min(DLPNO_DIIS_CHUNK_WORDS, vector_words);
-        const size_t packing = in_core_diis_ro_ ? 0 : checked_mul_size(2, checked_add_size(vector_words, chunk));
+        const size_t packing = in_core_diis_ro_ ? 0 : diis_memory_words(vector_words, diis_max_vecs, true);
         const size_t iter_peak = in_core_diis_ro_ ? core_peak
                                                  : std::max(residual_peak, checked_add_size(iteration, packing));
 
@@ -3645,6 +3646,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
                         orbital_words * sizeof(double) * BYTES_TO_GIB);
         outfile->Printf("    %-48s : %8.3f [GiB]\n", "Inherited RO-CCSDT iteration workspace",
                         ro_ccsdt_iteration_workspace_doubles_ * sizeof(double) * BYTES_TO_GIB);
+        print_memory_line("RO-CCSDT residual workspace", ro_ccsdt_residual_workspace_doubles_);
         outfile->Printf("    %-48s : %8.3f [GiB]\n", "Frozen T4-to-R2 contribution", frozen_r2 * sizeof(double) * BYTES_TO_GIB);
         outfile->Printf("    %-48s : %8.3f [GiB]\n", "Dense (Q) to ordered T4 conversion peak", conversion_peak * sizeof(double) * BYTES_TO_GIB);
         outfile->Printf("    %-48s : %8.3f [GiB]\n",
