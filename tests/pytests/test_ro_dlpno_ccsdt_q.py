@@ -316,7 +316,7 @@ def test_ro_dlpno_ccsdt_q_schur(reference, geom, suffix):
     results = []
     for disk in (False, True):
         psi4.set_options(dict(low_memory_overlap=disk, write_qia_pno=disk, write_qab_pno=disk,
-                              write_triples_amplitudes=disk, dlpno_ccsdt_disk_ints=disk,
+                              write_triples_intermediates=disk, write_triples_amplitudes=disk, dlpno_ccsdt_disk_ints=disk,
                               write_quadruples_intermediates=disk, dlpno_ccsdtq_disk_ints=disk))
         energy, wfn = psi4.energy("dlpno-ccsdt" + suffix, molecule=mol, ref_wfn=ref, return_wfn=True)
         weak = wfn.variable("DLPNO LMP2 WEAK PAIR ENERGY")
@@ -324,7 +324,7 @@ def test_ro_dlpno_ccsdt_q_schur(reference, geom, suffix):
         assert abs(weak) > 1.e-6
         assert abs(correction) > 1.e-8
         results.append((energy, weak, correction))
-    assert results[0] == pytest.approx(results[1], abs=1.e-10)
+    assert results[0] == pytest.approx(results[1], abs=1.e-10, rel=0.0)
 
 
 @pytest.mark.parametrize("method,reference,geometry,expected", [

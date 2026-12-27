@@ -963,16 +963,19 @@ void DLPNOCCSD_T::estimate_triples_memory() {
 
     const int n_lmo_triplets = ijk_to_i_j_k_.size();
 
-    size_t tno_total_memory = 0;
-#pragma omp parallel for reduction(+ : tno_total_memory)
+    size_t tno_total_memory = 0, moment_memory = 0, largest_moment = 0;
+#pragma omp parallel for reduction(+ : tno_total_memory, moment_memory) reduction(max : largest_moment)
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+        const size_t words = RHFSpinSpace<3>::size(n_tno_[ijk]);
+        moment_memory += words;
+        largest_moment = std::max(largest_moment, words);
         tno_total_memory += static_cast<size_t>(n_tno_[ijk]) * n_tno_[ijk] * n_tno_[ijk];
     }
 
     // Depending on which intermediates are written to disk, the RAM usage varies
     size_t W3_memory = tno_total_memory;
-    size_t V3_memory = tno_total_memory;
-    size_t L3_memory = lambda_requested_ ? tno_total_memory : 0;
+    size_t V3_memory = moment_memory;
+    size_t L3_memory = lambda_requested_ ? moment_memory : 0;
     size_t T3_memory = tno_total_memory;
 
     // Write W and V intermediates to disk (this is more efficient than writing amplitudes)
@@ -987,7 +990,12 @@ void DLPNOCCSD_T::estimate_triples_memory() {
 
     // The CCSD baseline already includes the retained DF integrals.
     const size_t baseline = is_post_ccsd_t() ? ccsd_baseline_memory_doubles_ : qij_memory_ + qia_memory_ + qab_memory_;
-    size_t total_memory = baseline + W3_memory + V3_memory + L3_memory + T3_memory;
+    // The packed right projection is private to the energy worker.
+    const size_t workers = std::min(n_lmo_triplets, Process::environment.get_n_threads());
+    const size_t projection_memory = checked_mul_size(workers, largest_moment);
+    print_memory_line("Energy projection workspace", projection_memory);
+    size_t total_memory = baseline + projection_memory + W3_memory + V3_memory + L3_memory + T3_memory;
+    if (write_intermediates_) total_memory += projection_memory;  // one staged V or L per worker
     print_memory_line("Retained lower-rank state (including DF integrals)", baseline);
 
 
@@ -1010,6 +1018,7 @@ void DLPNOCCSD_T::estimate_triples_memory() {
         outfile->Printf("    Attempting to switch to disk IO for W and V intermediates...\n");
 
         total_memory -= (W3_memory + V3_memory + L3_memory);
+        total_memory += projection_memory;
         W3_memory = 0.0, V3_memory = 0.0, L3_memory = 0.0;
         write_intermediates_ = true;
         memory_changed = true;
@@ -1294,6 +1303,23 @@ static Tensor<double, 3> spin_sum(const Tensor<double, 3>& V_ijk, int i, int j, 
         cg::permute("abc <- cab", 1.0, &V_ijk_spin,  2.0, V_ijk);
     }
     return V_ijk_spin;
+}
+
+// The fixed moments have their own lengths. W and T in the RHF residual
+// still use the full TNO cube, including the redundant spin direction.
+void DLPNOCCSD::save_triples_moment(const Tensor<double, 1>& moment) {
+    if (!moment.size()) return;
+#pragma omp critical(dlpno_triples_psio)
+    psio_->write_entry(PSIF_DLPNO_TRIPLES, moment.name(),
+                       reinterpret_cast<char*>(const_cast<double*>(moment.data())), moment.size() * sizeof(double));
+}
+
+Tensor<double, 1> DLPNOCCSD::load_triples_moment(const std::string& name, size_t words) {
+    Tensor<double, 1> moment(name, words);
+    if (!words) return moment;
+#pragma omp critical(dlpno_triples_psio)
+    psio_->read_entry(PSIF_DLPNO_TRIPLES, name, reinterpret_cast<char*>(moment.data()), words * sizeof(double));
+    return moment;
 }
 
 void DLPNOCCSD_T::save_triples_tensor(const Tensor<double, 3>& tensor, const std::string& label, int ijk) {
@@ -1829,14 +1855,23 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
 
         // Step 4: Save Tensors (if doing full (T))
 
-        if (save_memory && !write_intermediates_) {
-            W_iajbkc_[ijk] = std::move(W_ijk);
-            V_iajbkc_[ijk] = std::move(V_ijk);
-            if (lambda_requested_) L_iajbkc_[ijk] = std::move(L_ijk);
-        } else if (save_memory && write_intermediates_) {
-            save_triples_tensor(W_ijk, "W", ijk);
-            save_triples_tensor(V_ijk, "V", ijk);
-            if (lambda_requested_) save_triples_tensor(L_ijk, "L", ijk);
+        if (save_memory) {
+            if (write_intermediates_) save_triples_tensor(W_ijk, "W", ijk);
+            else W_iajbkc_[ijk] = std::move(W_ijk);
+
+            // Jiang Eq. 53 and its asymmetric counterpart annihilate the
+            // symmetric direction, even for a repeated occupied index.
+            const size_t words = RHFSpinSpace<3>::size(ntno_ijk);
+            Tensor<double, 1> V("V " + std::to_string(ijk), words);
+            RHFSpinSpace<3>::transform<false>(V_ijk, V.data());
+            if (write_intermediates_) save_triples_moment(V);
+            else V_iajbkc_[ijk] = std::move(V);
+            if (lambda_requested_) {
+                Tensor<double, 1> L("L " + std::to_string(ijk), words);
+                RHFSpinSpace<3>::transform<false>(L_ijk, L.data());
+                if (write_intermediates_) save_triples_moment(L);
+                else L_iajbkc_[ijk] = std::move(L);
+            }
         }
 
         if (save_memory && !write_amplitudes_) {
@@ -1872,7 +1907,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
     return std::make_pair(E_T0, E_T_L0);
 }
 
-double DLPNOCCSD_T::compute_t_iteration_energy() {
+std::pair<double, double> DLPNOCCSD_T::compute_t_iteration_energy() {
     // Jiang Eq. 53. V_ijk already contains the spin sum.
     // E_{(T)} = prefactor * T_{ijk}^{abc} * (8 V_{ijk}^{abc} - 4 V_{ijk}^{bac} - 4 V_{ijk}^{acb}
     //                                       - 4 V_{ijk}^{cba} + 2 V_{ijk}^{bca} + 2 V_{ijk}^{cab})
@@ -1880,36 +1915,6 @@ double DLPNOCCSD_T::compute_t_iteration_energy() {
 
     const int n_lmo_triplets = ijk_to_i_j_k_.size();
 
-    double E_T = 0.0;
-
-#pragma omp parallel for schedule(dynamic) reduction(+ : E_T)
-    for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-        const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
-
-        const int ntno_ijk = n_tno_[ijk];
-
-        double prefactor = 1.0;
-        if (i == j && j == k) {
-            prefactor /= 6.0;
-        } else if (i == j || j == k || i == k) {
-            prefactor /= 2.0;
-        }
-
-        Tensor<double, 3> V_disk, T_disk;
-        const Tensor<double, 3>& V_ijk = write_intermediates_ ? (V_disk = load_triples_tensor("V", ijk, ntno_ijk)) : V_iajbkc_[ijk];
-        const Tensor<double, 3>& T_ijk = write_amplitudes_ ? (T_disk = load_triples_tensor("T", ijk, ntno_ijk)) : T_iajbkc_[ijk];
-
-        const double e_triplet = prefactor * cg::dot(V_ijk, T_ijk);
-        e_ijk_[ijk] = e_triplet;
-        E_T += e_triplet;
-    }
-
-    timer_off("Compute (T) Energy");
-
-    return E_T;
-}
-
-double DLPNOCCSD_T::compute_t_l_iteration_energy() {
     // Iterative asymmetric-triples energy of Toth et al. The spin-adapted
     // permutation functional is identical to the ordinary Jiang Eq. 53
     // contraction, but the right energy moment V is replaced by the left
@@ -1917,13 +1922,9 @@ double DLPNOCCSD_T::compute_t_l_iteration_energy() {
     // E_(T)_L = sum_ijk p_ijk <T_ijk, 8 L_ijk - 4 L_kji - 4 L_ikj
     //                                      - 4 L_jik + 2 L_jki + 2 L_kij>.
 
-    timer_on("Compute (T)_L Energy");
+    double E_T = 0.0, E_T_L = 0.0;
 
-    const int n_lmo_triplets = ijk_to_i_j_k_.size();
-
-    double E_T_L = 0.0;
-
-#pragma omp parallel for schedule(dynamic) reduction(+ : E_T_L)
+#pragma omp parallel for schedule(dynamic) reduction(+ : E_T, E_T_L)
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
 
@@ -1936,17 +1937,30 @@ double DLPNOCCSD_T::compute_t_l_iteration_energy() {
             prefactor /= 2.0;
         }
 
-        Tensor<double, 3> L_disk, T_disk;
-        const Tensor<double, 3>& L_ijk = write_intermediates_ ? (L_disk = load_triples_tensor("L", ijk, ntno_ijk)) : L_iajbkc_[ijk];
-        const Tensor<double, 3>& T_ijk = write_amplitudes_ ? (T_disk = load_triples_tensor("T", ijk, ntno_ijk)) : T_iajbkc_[ijk];
-
-        e_ijk_[ijk] = prefactor * cg::dot(L_ijk, T_ijk);
-        E_T_L += e_ijk_[ijk];
+        // B^T T is needed only for the two energy contractions. The raw
+        // amplitudes in the colored sweep and its RMS test remain unchanged.
+        Tensor<double, 3> T_disk;
+        auto& T_ijk = write_amplitudes_ ? (T_disk = load_triples_tensor("T", ijk, ntno_ijk)) : T_iajbkc_[ijk];
+        const size_t words = RHFSpinSpace<3>::size(ntno_ijk);
+        Tensor<double, 1> T("B^T T3", words);
+        RHFSpinSpace<3>::transform<false>(T_ijk, T.data());
+        {
+            Tensor<double, 1> V_disk;
+            const auto& V = write_intermediates_ ? (V_disk = load_triples_moment("V " + std::to_string(ijk), words))
+                                                 : V_iajbkc_[ijk];
+            e_ijk_[ijk] = words ? prefactor * cg::dot(V, T) : 0.0;
+            E_T += e_ijk_[ijk];
+        }
+        if (lambda_requested_) {
+            Tensor<double, 1> L_disk;
+            const auto& L = write_intermediates_ ? (L_disk = load_triples_moment("L " + std::to_string(ijk), words))
+                                                 : L_iajbkc_[ijk];
+            e_ijk_[ijk] = words ? prefactor * cg::dot(L, T) : 0.0;
+            E_T_L += e_ijk_[ijk];
+        }
     }
-
-    timer_off("Compute (T)_L Energy");
-
-    return E_T_L;
+    timer_off("Compute (T) Energy");
+    return {E_T, E_T_L};
 }
 
 std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
@@ -2232,8 +2246,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
         e_prev = e_curr;
         e_ijk_old = e_ijk_;
         // Compute LCCSD(T) energy
-        e_t = compute_t_iteration_energy();
-        if (lambda_requested_) e_t_lambda = compute_t_l_iteration_energy();
+        std::tie(e_t, e_t_lambda) = compute_t_iteration_energy();
         e_curr = lambda_requested_ ? e_t_lambda : e_t;
 
         double r_curr =
@@ -2830,7 +2843,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
         lambda3_words += RHFSpinSpace<3>::size(ntno, i == j ? 0 : j == k ? 1 : -1);
 
         // W and V remain resident after the initial (T) calculation unless disk-backed.
-        if (!write_intermediates_) perturbative_triples_memory += 2 * ntno3;
+        if (!write_intermediates_) perturbative_triples_memory += ntno3 + RHFSpinSpace<3>::size(ntno);
 
         // q_io/q_jo/q_ko and q_iv/q_jv/q_kv are always retained in core. q_ov and q_vv
         // are the two tensors controlled by DLPNO_CCSDT_DISK_INTS.

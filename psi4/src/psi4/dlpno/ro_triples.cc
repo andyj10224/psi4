@@ -122,7 +122,7 @@ void RO_DLPNOCCSD_T::ro_print_header() {
 
 void RO_DLPNOCCSD_T::save_ro_triples_tensor(const Tensor<double, 3>& tensor, const std::string& name) {
     const size_t bytes = tensor.size() * sizeof(double);
-#pragma omp critical(ro_triples_psio)
+#pragma omp critical(dlpno_triples_psio)
     psio_->write_entry(PSIF_DLPNO_TRIPLES, name,
                        reinterpret_cast<char*>(const_cast<double*>(tensor.data())), bytes);
 }
@@ -130,7 +130,7 @@ void RO_DLPNOCCSD_T::save_ro_triples_tensor(const Tensor<double, 3>& tensor, con
 Tensor<double, 3> RO_DLPNOCCSD_T::load_ro_triples_tensor(const std::string& name, int n) {
     Tensor<double, 3> tensor(name, n, n, n);
     const size_t bytes = tensor.size() * sizeof(double);
-#pragma omp critical(ro_triples_psio)
+#pragma omp critical(dlpno_triples_psio)
     psio_->read_entry(PSIF_DLPNO_TRIPLES, name, reinterpret_cast<char*>(tensor.data()), bytes);
     return tensor;
 }
@@ -467,6 +467,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
     for (int ts = 0; ts < 4; ++ts) {
         e_ijk_spin_[ts].assign(ntriplets, 0.0);
         if (save_memory) {
+            moment_words_[ts].resize(ntriplets);
             W_iajbkc_spin_[ts].clear();
             W_iajbkc_spin_[ts].resize(ntriplets);
             V_iajbkc_spin_[ts].clear();
@@ -510,6 +511,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
         size_t resident = ro_triples_fixed_memory() + tno_cache_words +
                           2 * static_cast<size_t>(naocc) * C_pao_.dim(1);
         if (save_memory) {
+            resident += 4 * ntriplets * sizeof(std::array<size_t, 3>) / sizeof(double);
             const size_t resident_blocks = (!write_intermediates_ro_ ? 2 + lambda_requested_ : 0) + (!write_amplitudes_ro_ ? 1 : 0);
             for (int ijk = 0; ijk < ntriplets; ++ijk) {
                 const size_t n = n_tno_ro_[ijk];
@@ -1016,14 +1018,23 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
             if (lambda_requested_) e_ijk_lambda_[ijk] += prefactor * cg::dot(L_ijk, T_ijk);
 
             if (!save_memory) continue;
-            if (write_intermediates_ro_) {
-                save_ro_triples_tensor(W_ijk, W_ijk.name());
-                if (lambda_requested_) save_ro_triples_tensor(L_ijk, L_ijk.name());
-                save_ro_triples_tensor(V_ijk, V_ijk.name());
-            } else {
-                W_iajbkc_spin_[ts][ijk] = std::move(W_ijk);
-                V_iajbkc_spin_[ts][ijk] = std::move(V_ijk);
-                if (lambda_requested_) L_iajbkc_spin_[ts][ijk] = std::move(L_ijk);
+            // Jiang Eqs. (109)-(110) and the asymmetric left moment. Verify
+            // W, V and L separately after SOMO masking, before releasing the cubes.
+            const ROTriplesSpace space(ts, ntno, nsomo);
+            const std::array<Tensor<double, 3>*, 3> moments = {&W_ijk, &V_ijk, &L_ijk};
+            for (int m = 0; m < 2 + lambda_requested_; ++m) {
+                auto& X = *moments[m];
+                Tensor<double, 1> packed(X.name(), space.size());
+                space.transform<false, true>(X, packed);
+                if (!moment_reproduced(X, space.expand(packed))) {
+                    const std::string name = X.name();
+                    packed = Tensor<double, 1>(std::move(X), name, -1);
+                }
+                moment_words_[ts][ijk][m] = packed.size();
+                if (write_intermediates_ro_) save_triples_moment(packed);
+                else if (m == 0) W_iajbkc_spin_[ts][ijk] = std::move(packed);
+                else if (m == 1) V_iajbkc_spin_[ts][ijk] = std::move(packed);
+                else L_iajbkc_spin_[ts][ijk] = std::move(packed);
             }
             if (write_amplitudes_ro_) {
                 save_ro_triples_tensor(T_ijk, T_ijk.name());
@@ -1037,6 +1048,21 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
 
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
     if (save_memory) {
+        size_t words = 0, dense = 0, total = 0;
+        for (int ts = 0; ts < 4; ++ts) {
+            for (int ijk = 0; ijk < ntriplets; ++ijk) {
+                if (!active_ijk_spin_[ts][ijk]) continue;
+                const size_t n = n_tno_ro_[ijk];
+                for (int m = 0; m < 2 + lambda_requested_; ++m) {
+                    const size_t count = moment_words_[ts][ijk][m];
+                    words += count;
+                    dense += count == n * n * n;
+                    ++total;
+                }
+            }
+        }
+        outfile->Printf("    RO triples moments (%s): %.3f [GiB], %zu of %zu blocks retained dense.\n",
+                         write_intermediates_ro_ ? "disk" : "memory", words * sizeof(double) * BYTES_TO_GIB, dense, total);
         outfile->Printf("    RO iterative triples initialization completed in %.2f s\n\n", elapsed);
     } else {
         outfile->Printf("    RO semicanonical (T0) completed in %.2f s\n\n", elapsed);
@@ -1114,7 +1140,8 @@ size_t RO_DLPNOCCSD_T::ro_triples_init_workspace(bool correct_tno) const {
         // Three K_ovvv, permutation parents, W/V/T, one BLAS work cube,
         // packed local pairs, and all cached projected spin pairs. The
         // bound also covers pair-projection and singles/Fia work arrays.
-        const size_t moments = (lambda_requested_ ? 12 : 10) * n * n * n +
+        // Also allow a packed moment and its dense exchange check.
+        const size_t moments = (lambda_requested_ ? 14 : 12) * n * n * n +
                                (lambda_requested_ ? 2 : 1) * (13 * l + 36) * n * n +
                                3 * p * p + 6 * p * n + 12 * l * n;
         // The optional correction keeps the raw fitting blocks through the spin loop.
@@ -1146,7 +1173,9 @@ void RO_DLPNOCCSD_T::ro_estimate_memory() {
         outfile->Printf("    Warning: CCSDT and higher require in-core T3. Ignoring WRITE_TRIPLES_AMPLITUDES.\n");
 
     const size_t integral_memory = qij_memory_ + qia_memory_ + qab_memory_;
-    const size_t fixed_memory = std::max(ro_triples_fixed_memory(), is_post_ccsd_t() ? ccsd_baseline_memory_doubles_ : size_t{0});
+    const size_t fixed_memory = std::max(ro_triples_fixed_memory(), is_post_ccsd_t() ? ccsd_baseline_memory_doubles_ : size_t{0})
+                                + 4 * n_tno_ro_.size() * sizeof(std::array<size_t, 3>) / sizeof(double);
+    // Preflight must cover a dense fallback in every active spin block.
     const size_t w_memory = cube_elements;
     const size_t v_memory = (1 + lambda_requested_) * cube_elements;
     const size_t t_memory = cube_elements;
@@ -1196,8 +1225,8 @@ void RO_DLPNOCCSD_T::ro_estimate_memory() {
     outfile->Printf("    Integral storage              : %8.3f [GiB]\n", integral_memory * DOUBLES_TO_GIB);
     outfile->Printf("    Resident orbitals/amplitudes   : %8.3f [GiB]\n",
                     (fixed_memory - integral_memory) * DOUBLES_TO_GIB);
-    outfile->Printf("    W generation                  : %8.3f [GiB]\n", w_memory * DOUBLES_TO_GIB);
-    outfile->Printf("    V and optional Lambda moment  : %8.3f [GiB]\n", v_memory * DOUBLES_TO_GIB);
+    outfile->Printf("    W (dense upper bound)         : %8.3f [GiB]\n", w_memory * DOUBLES_TO_GIB);
+    outfile->Printf("    V and Lambda (upper bound)    : %8.3f [GiB]\n", v_memory * DOUBLES_TO_GIB);
     outfile->Printf("    T amplitudes                  : %8.3f [GiB]\n", t_memory * DOUBLES_TO_GIB);
     outfile->Printf("    Initialization/iteration work : %8.3f [GiB] (%zu iteration threads)\n",
                     (workspace_memory + fock_workspace) * DOUBLES_TO_GIB, nthreads);
@@ -1229,29 +1258,37 @@ double RO_DLPNOCCSD_T::compute_ro_t_iteration_energy() {
             const int ts = static_cast<int>(spin);
             if (!active_ijk_spin_[ts][ijk]) continue;
 
-            Tensor<double, 3> W_disk, V_disk, L_disk, T_disk;
+            Tensor<double, 3> T_disk;
+            auto& T_ijk = write_amplitudes_ro_ ? (T_disk = load_ro_triples_tensor(ro_t_amplitude_name(spin, ijk), ntno))
+                                               : T_iajbkc_spin_[ts][ijk];
+            // E_ijk = p_ijk (<W,T> + <V,T>), E_ijk^L = p_ijk <L,T>.
+            // Project T once for all three moments. Its full residual is unchanged.
+            const ROTriplesSpace space(ts, ntno, nalpha_ - nbeta_);
+            Tensor<double, 1> T;
+            const auto& lengths = moment_words_[ts][ijk];
+            if (lengths[0] != T_ijk.size() || lengths[1] != T_ijk.size() ||
+                (lambda_requested_ && lengths[2] != T_ijk.size())) {
+                T = Tensor<double, 1>("B^T T3", space.size());
+                space.transform<false, true>(T_ijk, T);
+            }
+            const TensorView<double, 1> T_dense(T_ijk.data(), einsums::Dim<1>{T_ijk.size()});
             const std::string label = std::string(triple_spin_label(spin)) + " " + std::to_string(ijk);
-            const Tensor<double, 3>& W_ijk = write_intermediates_ro_
-                                                 ? (W_disk = load_ro_triples_tensor("RO W " + label, ntno))
-                                                 : W_iajbkc_spin_[ts][ijk];
-            const Tensor<double, 3>& V_ijk = write_intermediates_ro_
-                                                 ? (V_disk = load_ro_triples_tensor("RO V " + label, ntno))
-                                                 : V_iajbkc_spin_[ts][ijk];
-            const Tensor<double, 3>& T_ijk = write_amplitudes_ro_
-                                                 ? (T_disk = load_ro_triples_tensor(ro_t_amplitude_name(spin, ijk), ntno))
-                                                 : T_iajbkc_spin_[ts][ijk];
-            const double prefactor =
-                (spin == TripleSpinCase::AAA || spin == TripleSpinCase::BBB) ? 1.0 / 6.0 : 1.0 / 2.0;
-            e_ijk_spin_[ts][ijk] =
-                prefactor * (cg::dot(W_ijk, T_ijk) + cg::dot(V_ijk, T_ijk));
+            constexpr std::array<const char*, 3> names = {"RO W ", "RO V ", "RO L "};
+            std::array<double, 3> energy{};
+            for (int m = 0; m < 2 + lambda_requested_; ++m) {
+                const size_t words = lengths[m];
+                if (!words) continue;
+                Tensor<double, 1> disk;
+                const auto& X = write_intermediates_ro_ ? (disk = load_triples_moment(names[m] + label, words))
+                              : m == 0 ? W_iajbkc_spin_[ts][ijk]
+                              : m == 1 ? V_iajbkc_spin_[ts][ijk] : L_iajbkc_spin_[ts][ijk];
+                energy[m] = words == T_ijk.size() ? cg::dot(X, T_dense) : cg::dot(X, T);
+            }
+            const double prefactor = space.same ? 1.0 / 6.0 : 1.0 / 2.0;
+            e_ijk_spin_[ts][ijk] = prefactor * (energy[0] + energy[1]);
             e_ijk_ro_[ijk] += e_ijk_spin_[ts][ijk];
             E_T += e_ijk_spin_[ts][ijk];
-            if (lambda_requested_) {
-                const Tensor<double, 3>& L_ijk = write_intermediates_ro_
-                                                     ? (L_disk = load_ro_triples_tensor("RO L " + label, ntno))
-                                                     : L_iajbkc_spin_[ts][ijk];
-                e_ijk_lambda_[ijk] += prefactor * cg::dot(L_ijk, T_ijk);
-            }
+            if (lambda_requested_) e_ijk_lambda_[ijk] += prefactor * energy[2];
         }
     }
     timer_off("RO Compute (T) Energy");
@@ -1339,13 +1376,17 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
         const int ts = static_cast<int>(spin);
         const auto spins = get_spin_triple(spin);
 
-        Tensor<double, 3> W_disk;
-        const std::string label = std::string(triple_spin_label(spin)) + " " + std::to_string(ijk);
-        const Tensor<double, 3>& W_ijk =
-            write_intermediates_ro_ ? (W_disk = load_ro_triples_tensor("RO W " + label, ntno))
-                                    : W_iajbkc_spin_[ts][ijk];
-
-        R_ijk = Tensor<double, 3>(W_ijk);
+        const ROTriplesSpace space(ts, ntno, nalpha_ - nbeta_);
+        const std::string label = std::string("RO W ") + triple_spin_label(spin) + " " + std::to_string(ijk);
+        Tensor<double, 1> disk;
+        const auto& W = write_intermediates_ro_ ? (disk = load_triples_moment(label, moment_words_[ts][ijk][0]))
+                                                : W_iajbkc_spin_[ts][ijk];
+        if (W.size() == space.size()) {
+            R_ijk = space.expand(W);
+        } else {
+            R_ijk = Tensor<double, 3>("RO W", ntno, ntno, ntno);
+            std::copy_n(W.data(), W.size(), R_ijk.data());
+        }
         R_ijk.set_name("RO triples residual");
 
         // R_ijk^{abc} = W_ijk^{abc} - (F_ii + F_jj + F_kk) t_ijk^{abc}
@@ -1861,6 +1902,8 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
         for (int ts = 0; ts < 4; ++ts) {
             W_iajbkc_spin_[ts].clear();
             V_iajbkc_spin_[ts].clear();
+            L_iajbkc_spin_[ts].clear();
+            moment_words_[ts].clear();
         }
     }
 

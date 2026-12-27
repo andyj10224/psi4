@@ -504,9 +504,38 @@ All other patterns vanish. The solver also stores :math:`R_4` in this
 basis. The XPNO ladder adds each contribution after the corresponding
 pair permutation, so only one residual block per worker needs expansion
 for the Jacobi update. Both disk and in-core DIIS use the same coordinates.
-These reductions apply to the full coupled-cluster iterations. The
-perturbative moments and their convergence tests retain their original
-representation.
+The perturbative solvers separately compress their fixed moments. The
+mutable :math:`T_3` and :math:`T_4` iterates, their neighbor projections
+and all RMS convergence tests retain their dense definitions.
+
+For :math:`(T)` and :math:`(T)_\Lambda`, let :math:`B` have orthonormal
+columns spanning the retained virtual permutations. The RHF spin sum
+in Eq. 53 removes the fully symmetric component from each energy moment.
+Thus :math:`\langle \bar V,T_3\rangle =
+\langle B^T\bar V,B^T T_3\rangle`, with the same identity for the
+left moment. The solver forms :math:`B^T T_3` once per triplet for both
+energies. The RHF residual still uses the original :math:`W`.
+ROHF checks the equal-spin exchange relations of :math:`W,V,L`
+independently after SOMO masking. The energy projection sums all signed
+images of the current iterate. The residual expands only its own
+:math:`W` block.
+
+For :math:`(Q)` and :math:`(Q)_\Lambda`, ROHF stores the antisymmetrized
+:math:`\Gamma_4` of Eq. 19 in the ordered spin basis described above.
+RHF first tries the equivalent virtual columns of repeated occupied
+labels. An equal pair needs :math:`n_Q(n_Q+1)/2` entries per pair of
+remaining virtual labels. Otherwise the solver tests the RHF quadruples
+spin basis. Eq. 62 uses the full source, so agreement of the energy
+alone cannot justify dropping a direction.
+
+For ROHF triples and RHF quadruples the solver checks reconstruction
+against the original moment at construction. It retains a dense block
+if the largest absolute difference exceeds 64 times double-precision
+machine epsilon times the largest absolute element, or if the comparison
+is nonfinite. Memory preflight allows for all such blocks to remain dense.
+The output reports actual storage and the number of dense blocks. The
+disk path appends each immutable :math:`\Gamma_4` once, separately from
+the fixed offsets of the current :math:`T_4` amplitudes.
 
 Set ``PRINT 2`` to see individual phase timings. At the default print level,
 phases lasting at least one minute report their elapsed time.
@@ -1037,7 +1066,7 @@ for TNO construction are cached within a bounded part of the memory budget.
 With ``DLPNO_TOGGLE_MEMORY true``, triples memory estimates include resident
 orbital/amplitude data and initialization workspace; initialization may use
 fewer threads when its larger per-worker buffers would exceed the budget.
-Automatic disk selection moves W and V to disk first. Only standalone
+Automatic disk selection moves W, V and the optional left moment to disk first. Only standalone
 perturbative triples may then move T to disk. Each active spin triplet keeps a single amplitude record.
 Triplets skipped by ``T_CUT_ITER`` retain their last amplitudes.
 The ``DLPNO-ROCCSD: Compute R2``, ``RO TNO Transform``, ``RO LCCSD(T0)``, and

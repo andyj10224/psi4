@@ -1110,7 +1110,7 @@ void RO_DLPNOCCSDT_Q::ro_q_estimate_memory(bool q0_only) {
     size_t qno_basis_memory = quadruplet_domain_words_;
     size_t max_energy_record = 0;
     size_t energy_intermediate_memory = 0;
-    size_t quadruples_tensor_memory = 0;
+    size_t t4_memory = 0, gamma_memory = 0;
     size_t gamma_workspace_per_thread = 0;
     size_t in_core_workspace = 0, disk_workspace = 0;
 
@@ -1165,7 +1165,9 @@ void RO_DLPNOCCSDT_Q::ro_q_estimate_memory(bool q0_only) {
     for (size_t sq = 0; sq < n_spin_quads; ++sq) {
         const size_t nq = static_cast<size_t>(n_qno_ro_[spin_quadruplets_[sq].domain]);
         const size_t nq2 = checked_mul_size(nq, nq);
-        quadruples_tensor_memory = checked_add_size(quadruples_tensor_memory, checked_mul_size(2, checked_mul_size(nq2, nq2)));
+        const ROQuadSpace space(spin_quadruplets_[sq].spin, nq, nalpha_ - nbeta_);
+        t4_memory = checked_add_size(t4_memory, checked_mul_size(nq2, nq2));
+        gamma_memory = checked_add_size(gamma_memory, space.size());
     }
 
     if (q0_only) {
@@ -1182,17 +1184,20 @@ void RO_DLPNOCCSDT_Q::ro_q_estimate_memory(bool q0_only) {
         // No extra dense R4 is needed. Check actual ranks and scratch after XPNO construction.
         preflight_ccsdtq(i_j_k_l_to_ijkl_ro_, lmoquadruplet_to_paos_ro_,
                           checked_add_size(retained_lower_rank_memory_, qno_basis_memory),
-                          quadruples_tensor_memory / 2, 0, max_nqno, nthreads);
+                          t4_memory, 0, max_nqno, nthreads);
     }
 
+    const size_t quadruples_tensor_memory = checked_add_size(t4_memory, gamma_memory);
     const char* title = "RO-DLPNO-CCSDT(Q) Memory Requirements";
     size_t required_memory = 0;
     while (true) {
         // CCSDTQ consumes T4 directly. Only Gamma and the energy intermediates can be evicted.
-        const size_t resident_t4 = algorithm_ == DLPNOMethod::CCSDTQ ? quadruples_tensor_memory / 2 : 0;
+        const size_t resident_t4 = algorithm_ == DLPNOMethod::CCSDTQ ? t4_memory : 0;
         const size_t packing = write_quadruples_intermediates_ro_ ? max_energy_record : 0;
-        const size_t disk_eligible =
-            write_quadruples_intermediates_ro_ ? resident_t4 : checked_add_size(energy_intermediate_memory, quadruples_tensor_memory);
+        const size_t directory = (2 * n_spin_quads + 1) * sizeof(size_t) / sizeof(double);
+        const size_t disk_eligible = write_quadruples_intermediates_ro_
+                                         ? checked_add_size(resident_t4, directory)
+                                         : checked_add_size(energy_intermediate_memory, quadruples_tensor_memory);
         const size_t resident =
             checked_add_size(retained_lower_rank_memory_, checked_add_size(qno_basis_memory, disk_eligible));
         const size_t build_peak = checked_add_size(resident, checked_mul_size(nthreads, checked_add_size(gamma_workspace_per_thread, packing)));
@@ -1206,7 +1211,9 @@ void RO_DLPNOCCSDT_Q::ro_q_estimate_memory(bool q0_only) {
                         qno_basis_memory * sizeof(double) * BYTES_TO_GIB);
         outfile->Printf("    %-48s : %8.3f [GiB]\n", "Reusable per-domain energy intermediates",
                         (write_quadruples_intermediates_ro_ ? 0 : energy_intermediate_memory) * sizeof(double) * BYTES_TO_GIB);
-        outfile->Printf("    %-48s : %8.3f [GiB]\n", "In-core spin-resolved Gamma and T4 tensors",
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", write_quadruples_intermediates_ro_ ? "Ordered Gamma (disk)" : "Ordered Gamma (memory)",
+                        gamma_memory * sizeof(double) * BYTES_TO_GIB);
+        outfile->Printf("    %-48s : %8.3f [GiB]\n", "In-core ordered Gamma and dense T4 tensors",
                         (write_quadruples_intermediates_ro_ ? resident_t4 : quadruples_tensor_memory) * sizeof(double) * BYTES_TO_GIB);
         outfile->Printf("    %-48s : %8.3f [GiB]\n", "Estimated Gamma/(Q0) build peak",
                         build_peak * sizeof(double) * BYTES_TO_GIB);
@@ -2439,10 +2446,13 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
             enforce_qno_t4(T4, qs, nqno, nsomo);
 
             if (store_amplitudes) {
-                if (write_quadruples_intermediates_ro_)
-                    save_ro_quadruples_tensor(G, "Gamma", sq);
-                else
-                    gamma_sq_ro_[sq] = std::move(G);
+                // Jiang et al. (2025), Eq. (19). After the 4, 3+1 or 2+2
+                // antisymmetrizer and SOMO mask, Gamma has the CCSDTQ spin metric.
+                const ROQuadSpace space(qs, nqno, nsomo);
+                Tensor<double, 1> gamma("Gamma", space.size());
+                space.project(G, gamma);
+                if (write_quadruples_intermediates_ro_) save_gamma_record(sq, gamma);
+                else gamma_sq_ro_[sq] = std::move(gamma);
                 if (write_t4_to_disk()) {
                     save_ro_quadruples_tensor(T4, "T4", sq);
                     local_T4.push_back(std::move(T4));
@@ -2616,7 +2626,11 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                 X_qno_ro_[q_dom], "S_dom_ext");
         }
 
-        R_sq = write_quadruples_intermediates_ro_ ? load_ro_quadruples_tensor("Gamma", sq) : gamma_sq_ro_[sq];
+        // Restore only the current source for Eq. (62). Leave the full
+        // spin-dependent Fock action, neighbor T4 and RMS denominator intact.
+        const ROQuadSpace space(qs, nqno, nsomo);
+        if (write_quadruples_intermediates_ro_) R_sq = space.expand(load_gamma_record(sq));
+        else R_sq = space.expand(gamma_sq_ro_[sq]);
 
         // Full spin-dependent virtual Fock action in the shared spin-averaged SOMO-augmented QNO basis:
         //   R_{ijkl}^{abcd} += sum_e (F_{ae}^{s0} T^{ebcd} + F_{be}^{s1} T^{aecd}

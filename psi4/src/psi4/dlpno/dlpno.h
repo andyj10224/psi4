@@ -2411,6 +2411,21 @@ enum class DoubleSpinCase { AA = 0, AB = 1, BB = 2 };
  */
 enum class TripleSpinCase { AAA = 0, AAB = 1, BBA = 2, BBB = 3 };
 
+// A spin mask alone does not establish permutation symmetry. Only discard
+// roundoff from a change of coordinates, never a component of the raw residual.
+template <size_t Rank>
+bool moment_reproduced(const einsums::Tensor<double, Rank>& X, const einsums::Tensor<double, Rank>& image) {
+    assert(X.size() == image.size());
+    double scale = 0.0, error = 0.0;
+    for (size_t i = 0; i < X.size(); ++i) {
+        const double delta = std::abs(X.data()[i] - image.data()[i]);
+        if (!std::isfinite(delta)) return false;
+        scale = std::max(scale, std::abs(X.data()[i]));
+        error = std::max(error, delta);
+    }
+    return error <= 64 * std::numeric_limits<double>::epsilon() * scale;
+}
+
 /// Independent spatial-orbital components for Pulay DIIS. Matthews and Stanton,
 /// JCP 142, 064108 (2015), Eqs. (27),(28), and Jiang (2026), Eqs. (30),(31).
 /// On a permutation orbit the spin sum followed by its pseudoinverse removes
@@ -2613,7 +2628,7 @@ struct ROTriplesSpace {
         return same ? checked_mul_size(pairs, nab - 2) / 3 : checked_mul_size(pairs, nc);
     }
 
-    template <bool expand, typename Coefficients>
+    template <bool expand, bool project = false, typename Coefficients>
     void transform(einsums::Tensor<double, 3>& X, Coefficients& packed) const {
         assert(packed.size() == size());
         const double weight = std::sqrt(same ? 6.0 : 2.0);
@@ -2625,7 +2640,17 @@ struct ROTriplesSpace {
             for (int b = a + 1; b < nab; ++b)
                 for (int c = same ? b + 1 : 0; c < nc; ++c, ++pos) {
                     auto& abc = t[einsums::indices_to_sentinel(s, a, b, c)];
-                    if constexpr (!expand) {
+                    // For (T), apply B^T to the raw iterate. Sampling a single
+                    // orientation is sufficient only after explicit antisymmetrization.
+                    if constexpr (project) {
+                        double value = abc - t[einsums::indices_to_sentinel(s, b, a, c)];
+                        if (same) {
+                            value += t[einsums::indices_to_sentinel(s, b, c, a)] + t[einsums::indices_to_sentinel(s, c, a, b)]
+                                   - t[einsums::indices_to_sentinel(s, a, c, b)] - t[einsums::indices_to_sentinel(s, c, b, a)];
+                        }
+                        packed.data()[pos] = value / weight;
+                        continue;
+                    } else if constexpr (!expand) {
                         packed.data()[pos] = weight * abc;
                         continue;
                     }
@@ -3143,7 +3168,14 @@ class PSI_API DLPNOCCSD : public DLPNO {
     void preflight_ccsdtq(const std::unordered_map<size_t, int>& quadruplets, const SparseMap& paos,
                           size_t resident, size_t t4, size_t extra_r4, size_t max_nqno, size_t nthreads);
 
-    // One fixed extent per PSIO label. ROHF shares the energy integrals across spin quadruplets.
+    void save_triples_moment(const einsums::Tensor<double, 1>& moment);
+    einsums::Tensor<double, 1> load_triples_moment(const std::string& name, size_t words);
+
+    // Fixed T4 and energy records. ROHF shares the energy integrals across spin quadruplets.
+    // Gamma is written once, with a variable number of independent components per domain.
+    std::vector<size_t> gamma_offsets_, gamma_index_;
+    void save_gamma_record(size_t q, const einsums::Tensor<double, 1>& gamma);
+    einsums::Tensor<double, 1> load_gamma_record(size_t q);
     std::vector<size_t> quad_tensor_offsets_, quad_energy_offsets_;
     void initialize_quadruples_records(const std::vector<int>& tensor_ranks, const std::vector<int>& n_qno,
                                        const SparseMap& lmos, size_t pair_blocks);
@@ -3613,9 +3645,9 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     /// triplet natural orbitals (TNOs)
     std::vector<einsums::Tensor<double, 3>> W_iajbkc_; ///< W3 intermediate for each lmo triplet (Jiang Eq. 109)
     /// V3 intermediate for each LMO triplet (Jiang Eq. 110), spin summed per Jiang Eq. 53.
-    std::vector<einsums::Tensor<double, 3>> V_iajbkc_;
-    /// Spin-summed left triples moment used by the asymmetric correction of Toth et al.; [ijk](a, b, c).
-    std::vector<einsums::Tensor<double, 3>> L_iajbkc_;
+    std::vector<einsums::Tensor<double, 1>> V_iajbkc_;
+    /// Spin-summed left triples moment used by the asymmetric correction of Toth et al., in the same coordinates as V3.
+    std::vector<einsums::Tensor<double, 1>> L_iajbkc_;
     std::vector<einsums::Tensor<double, 3>> T_iajbkc_; ///< Triples amplitude for each lmo triplet
     std::vector<einsums::Tensor<double, 2>> X_tno_; ///< global PAO -> canonical TNO transforms
     std::vector<einsums::Tensor<double, 1>> e_tno_; ///< TNO orbital energies
@@ -3652,10 +3684,8 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     /// Save/load rank-three triples tensors through PSIO.
     void save_triples_tensor(const einsums::Tensor<double, 3>& tensor, const std::string& label, int ijk);
     einsums::Tensor<double, 3> load_triples_tensor(const std::string& label, int ijk, int n);
-    /// compute (T) iteration energy (Jiang Eq. 53)
-    double compute_t_iteration_energy();
-    /// Contract the converged right triples amplitudes with the left triples moment for (T)_L.
-    double compute_t_l_iteration_energy();
+    /// Contract both moments against the same right amplitudes for (T) (Jiang Eq. 53) and (T)_L.
+    std::pair<double, double> compute_t_iteration_energy();
 
     /// Form right and left triples moments and their semicanonical (T0)/(T0)_L energies.
     std::pair<double, double> compute_lccsd_t0(bool save_memory = false, bool correct_tno = false);
@@ -3693,8 +3723,10 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     std::array<std::vector<bool>, 4> active_ijk_spin_;
 
     // Triples intermediates and amplitudes over AAA, AAB, BBA, and BBB.
-    std::array<std::vector<einsums::Tensor<double, 3>>, 4> W_iajbkc_spin_;
-    std::array<std::vector<einsums::Tensor<double, 3>>, 4> V_iajbkc_spin_, L_iajbkc_spin_;
+    std::array<std::vector<einsums::Tensor<double, 1>>, 4> W_iajbkc_spin_;
+    std::array<std::vector<einsums::Tensor<double, 1>>, 4> V_iajbkc_spin_, L_iajbkc_spin_;
+    // Stored lengths of W, V and L. A failed exchange check retains the full cube.
+    std::array<std::vector<std::array<size_t, 3>>, 4> moment_words_;
     std::vector<double> e_ijk_lambda_;
     double de_screened_lambda_ = 0.0, de_tno_lambda_ = 0.0;
     std::array<std::vector<einsums::Tensor<double, 3>>, 4> T_iajbkc_spin_;
@@ -4105,7 +4137,7 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     std::array<double, 5> e_spin_ro_{};        ///< Final (Q0)/(Q) energy breakdown by spin case
 
     // Persistent iterative-(Q) tensors (in-core or backed by PSIF_DLPNO_QUADS)
-    std::vector<einsums::Tensor<double, 4>> gamma_sq_ro_;
+    std::vector<einsums::Tensor<double, 1>> gamma_sq_ro_;
     std::vector<einsums::Tensor<double, 4>> T_sq_ro_;
     std::vector<ROQuadrupletEnergyIntermediates> quadruplet_energy_intermediates_ro_;
     bool write_quadruples_intermediates_ro_ = false;
@@ -4273,7 +4305,7 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
 
     /// Quadruples natural orbitals (QNOs), formed from the six-pair density of Eq. (41).
     std::vector<einsums::Tensor<double, 4>> T_iajbkcld_; ///< T4 amplitudes, canonical Eqs. (20), (23)-(24)
-    std::vector<einsums::Tensor<double, 4>> gamma_ijkl_; ///< T4 source term, canonical Eq. (19), DLPNO Algorithm 2
+    std::vector<einsums::Tensor<double, 1>> gamma_ijkl_; ///< T4 source term, canonical Eq. (19), DLPNO Algorithm 2
     /// Reusable inputs to the [Q] and (Q) energy contractions, grouped by quadruplet
     /// so their lifetime and optional disk backing can be managed as one unit.
     std::vector<QuadrupletEnergyIntermediates> quadruplet_energy_intermediates_;

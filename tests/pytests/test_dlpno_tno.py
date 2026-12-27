@@ -132,6 +132,18 @@ def test_ro_asymmetric_tno(tno_run):
     assert energy - bare == pytest.approx(delta, abs=1.e-10)
 
 
+@pytest.mark.parametrize("reference,geometry", [("rhf", WATER), ("rohf", OH)])
+def test_iterative_triples_moment_storage(reference, geometry, tno_run):
+    """Keep the raw iterate fixed in memory while moving just the energy and residual moments."""
+    results = []
+    for disk in (False, True):
+        psi4.set_options(dict(dlpno_toggle_memory=False, write_triples_intermediates=disk,
+                              write_triples_amplitudes=False, t0_approximation=False))
+        _, wfn = tno_run("dlpno-ccsd(at)", 1.e-8, False)
+        results.append((wfn.variable("(T) CORRECTION ENERGY"), wfn.variable("A-(T) CORRECTION ENERGY")))
+    assert results[0] == pytest.approx(results[1], abs=1.e-11, rel=0.0)
+
+
 @pytest.mark.parametrize("reference,geometry,triples,delta", [
     ("rhf", WATER, -0.00336995708592, -1.94583076207e-4),
     ("rohf", OH, -0.00223382877086, -7.56610482341e-5),

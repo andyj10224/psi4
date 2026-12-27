@@ -186,9 +186,36 @@ void DLPNOCCSD::initialize_quadruples_records(const std::vector<int>& tensor_ran
     }
     checked_mul_size(quad_tensor_offsets_.back(), sizeof(double));
     checked_mul_size(quad_energy_offsets_.back(), sizeof(double));
-    initialize_record(*psio_, "Gamma", quad_tensor_offsets_.back());
+    // Gamma must be the last PSIO entry. Append in build order after reserving
+    // both fixed extents, including the T4 blocks updated by the colored sweep.
+    gamma_offsets_.assign(1, 0);
+    gamma_offsets_.reserve(tensor_ranks.size() + 1);
+    gamma_index_.resize(tensor_ranks.size());
     if (algorithm_ != DLPNOMethod::CCSDTQ) initialize_record(*psio_, "T4", quad_tensor_offsets_.back());
     initialize_record(*psio_, "Energy Intermediates", quad_energy_offsets_.back());
+}
+
+void DLPNOCCSD::save_gamma_record(size_t q, const Tensor<double, 1>& gamma) {
+    // Commit the offset and its payload under the same lock. Empty spin
+    // sectors have equal endpoints and require no PSIO entry.
+#pragma omp critical(dlpno_quads_psio)
+    {
+        gamma_index_[q] = gamma_offsets_.size() - 1;
+        const size_t start = gamma_offsets_.back();
+        gamma_offsets_.push_back(start + gamma.size());
+        if (gamma.size()) {
+            psio_address end;
+            psio_->write(PSIF_DLPNO_QUADS, "Gamma", reinterpret_cast<char*>(const_cast<double*>(gamma.data())),
+                         gamma.size() * sizeof(double), psio_get_address(PSIO_ZERO, start * sizeof(double)), &end);
+        }
+    }
+}
+
+Tensor<double, 1> DLPNOCCSD::load_gamma_record(size_t q) {
+    const size_t index = gamma_index_[q];
+    Tensor<double, 1> gamma("Gamma", gamma_offsets_[index + 1] - gamma_offsets_[index]);
+    if (gamma.size()) load_quads_record("Gamma", gamma_offsets_, index, gamma.data());
+    return gamma;
 }
 
 void DLPNOCCSD::save_quads_record(const std::string& name, const std::vector<size_t>& offsets, int q,
@@ -630,6 +657,69 @@ struct QuadResidualPrepGraph {
 
 inline int quad_equality_mask(int i, int j, int k, int l) {
     return ((i == j) ? 4 : 0) | ((j == k) ? 2 : 0) | ((k == l) ? 1 : 0);
+}
+
+// Jiang et al. (2025), Eq. (19), Algorithm 2. When two occupied
+// columns coincide, exchanging their virtual indices leaves Gamma invariant.
+// Only masks 1, 2, 4 and 5 can occur for nonzero repeated-occupied blocks.
+template <bool expand, typename Coefficients>
+void gamma_columns(int mask, Tensor<double, 4>& G, Coefficients& gamma) {
+    const int n = G.dim(0);
+    const auto& s = G.strides();
+    auto* g = G.data();
+    size_t pos = 0;
+    for (int a = 0; a < n; ++a)
+        for (int b = mask & 4 ? a : 0; b < n; ++b)
+            for (int c = mask & 2 ? b : 0; c < n; ++c)
+                for (int d = mask & 1 ? c : 0; d < n; ++d, ++pos) {
+                    auto& abcd = g[einsums::indices_to_sentinel(s, a, b, c, d)];
+                    if constexpr (expand) {
+                        abcd = gamma.data()[pos];
+                        if (mask & 4) g[einsums::indices_to_sentinel(s, b, a, c, d)] = abcd;
+                        if (mask & 2) g[einsums::indices_to_sentinel(s, a, c, b, d)] = abcd;
+                        if (mask & 1) g[einsums::indices_to_sentinel(s, a, b, d, c)] = abcd;
+                        if (mask == 5) g[einsums::indices_to_sentinel(s, b, a, d, c)] = abcd;
+                    } else {
+                        gamma.data()[pos] = abcd;
+                    }
+                }
+    assert(pos == gamma.size());
+}
+
+// Eq. (62) uses the entire source, including directions invisible to the
+// energy contractions of Eqs. (25), (27)-(30). Check reconstruction once.
+// The length identifies the representation, reserving the spin length for B^T.
+Tensor<double, 1> pack_gamma(Tensor<double, 4>& G, int mask) {
+    const size_t n = G.dim(0);
+    const size_t spin = RHFSpinSpace<4>::size(n);
+    Tensor<double, 4> image("Gamma check", n, n, n, n);
+    if (mask == 1 || mask == 2 || mask == 4 || mask == 5) {
+        const size_t pairs = n * (n + 1) / 2;
+        const size_t words = pairs * (mask == 5 ? pairs : n * n);
+        if (words != spin && words < G.size()) {
+            Tensor<double, 1> gamma("Gamma", words);
+            gamma_columns<false>(mask, G, gamma);
+            gamma_columns<true>(mask, image, gamma);
+            if (moment_reproduced(G, image)) return gamma;
+        }
+    }
+    Tensor<double, 1> gamma("Gamma", spin);
+    RHFSpinSpace<4>::transform<false>(G, gamma.data());
+    RHFSpinSpace<4>::transform<true>(image, gamma.data());
+    if (moment_reproduced(G, image)) return gamma;
+    return Tensor<double, 1>(std::move(G), "Gamma", -1);
+}
+
+Tensor<double, 4> expand_gamma(const Tensor<double, 1>& gamma, int n, int mask) {
+    Tensor<double, 4> G("Gamma", n, n, n, n);
+    if (gamma.size() == G.size()) {
+        std::copy_n(gamma.data(), G.size(), G.data());
+    } else if (gamma.size() == RHFSpinSpace<4>::size(n)) {
+        RHFSpinSpace<4>::transform<true>(G, gamma.data());
+    } else {
+        gamma_columns<true>(mask, G, gamma);
+    }
+    return G;
 }
 
 inline std::array<int, 4> rep_ijkl_for_mask(int mask) {
@@ -1694,6 +1784,8 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
         df_workspace = checked_add_size(df_workspace, checked_mul_size(2, checked_mul_size(naux, naux)));
         df_workspace = checked_add_size(df_workspace, checked_mul_size(npao, npao));
 
+        // Budget dense storage for every fallback. The post-energy exchange
+        // check holds at most Gamma, T4, a packed candidate and one dense image.
         // The accumulated Gamma remains live throughout Eq. (19), including the disk path.
         const size_t gamma_terms_12_workspace =
             checked_add_size(checked_mul_size(10, checked_mul_size(nlmo, nqno3)), checked_mul_size(3, nqno4));
@@ -1791,8 +1883,10 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
         // CCSDTQ consumes T4 directly. Only Gamma and the energy intermediates can be evicted.
         const size_t resident_t4 = algorithm_ == DLPNOMethod::CCSDTQ ? quadruples_tensor_memory / 2 : 0;
         const size_t packing = write_quadruples_intermediates_ ? max_energy_record : 0;
-        const size_t disk_eligible_resident =
-            write_quadruples_intermediates_ ? resident_t4 : checked_add_size(energy_intermediate_memory, quadruples_tensor_memory);
+        const size_t directory = (2 * n_qno_.size() + 1) * sizeof(size_t) / sizeof(double);
+        const size_t disk_eligible_resident = write_quadruples_intermediates_
+                                                  ? checked_add_size(resident_t4, directory)
+                                                  : checked_add_size(energy_intermediate_memory, quadruples_tensor_memory);
         const size_t resident_memory =
             checked_add_size(retained_lower_rank_memory_, checked_add_size(qno_basis_memory, disk_eligible_resident));
         const size_t build_peak = checked_add_size(resident_memory, checked_mul_size(nthreads, checked_add_size(gamma_workspace_per_thread, packing)));
@@ -1807,7 +1901,7 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
         print_memory_line("QNO transforms and orbital energies", qno_basis_memory);
         print_memory_line("Reusable Algorithm 1 energy intermediates",
                           write_quadruples_intermediates_ ? 0 : energy_intermediate_memory);
-        print_memory_line("In-core Gamma and T4 tensors",
+        print_memory_line("In-core Gamma and T4 (upper bound)",
                           write_quadruples_intermediates_ ? resident_t4 : quadruples_tensor_memory);
         print_memory_line("Algorithm 2 workspace per thread (" + std::to_string(nthreads) + ")",
                           checked_add_size(gamma_workspace_per_thread, packing));
@@ -2187,11 +2281,12 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
             e_ijkl_[ijkl] = e_q;
             E_Q0 += e_q;
             if (store_amplitudes) {
+                auto gamma = pack_gamma(gamma_ijkl, mask);
                 if (write_quadruples_intermediates_) {
-                    save_quadruples_tensor(gamma_ijkl, "Gamma", ijkl);
+                    save_gamma_record(ijkl, gamma);
                     save_quadruplet_energy_intermediates(energy_intermediates, ijkl);
                 } else {
-                    gamma_ijkl_[ijkl] = std::move(gamma_ijkl);
+                    gamma_ijkl_[ijkl] = std::move(gamma);
                     quadruplet_energy_intermediates_[ijkl] = std::move(energy_intermediates);
                 }
                 if (write_t4_to_disk())
@@ -2221,6 +2316,20 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
         }
     } // end [Q0] parallel region
     gamma_err.rethrow_if_failed();
+    if (store_amplitudes) {
+        size_t words = 0, dense = 0;
+        for (size_t ijkl = 0; ijkl < n_qno_.size(); ++ijkl) {
+            const size_t n = n_qno_[ijkl];
+            const size_t index = write_quadruples_intermediates_ ? gamma_index_[ijkl] : 0;
+            const size_t count = write_quadruples_intermediates_ ? gamma_offsets_[index + 1] - gamma_offsets_[index]
+                                                                  : gamma_ijkl_[ijkl].size();
+            words += count;
+            dense += count == n * n * n * n;
+        }
+        outfile->Printf("    Gamma (%s): %.3f [GiB], %zu of %d blocks retained dense.\n",
+                         write_quadruples_intermediates_ ? "disk" : "memory", words * sizeof(double) * BYTES_TO_GIB,
+                         dense, n_lmo_quadruplets);
+    }
 
     const double time_elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - time_start).count();
     outfile->Printf("    Computation of T4 amplitudes complete!!! Time Elapsed: %.2f seconds\n\n", time_elapsed);
@@ -2554,7 +2663,9 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
 
         // Phase A: Load Gamma and apply diagonal orbital-energy action; scope D_ijkl so it dies
         // before neighbor projection begins.
-        R_ijkl = write_quadruples_intermediates_ ? load_quadruples_tensor("Gamma", ijkl) : gamma_ijkl_[ijkl];
+        const int mask = quad_equality_mask(i, j, k, l);
+        if (write_quadruples_intermediates_) R_ijkl = expand_gamma(load_gamma_record(ijkl), nqno_ijkl, mask);
+        else R_ijkl = expand_gamma(gamma_ijkl_[ijkl], nqno_ijkl, mask);
         {
             const size_t nq_s = static_cast<size_t>(nqno_ijkl);
             RuntimeTensor<double> D_ijkl("D_ijkl", {nq_s, nq_s, nq_s, nq_s});
