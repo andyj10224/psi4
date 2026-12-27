@@ -2304,7 +2304,8 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     // The right solve allocates both spins and all three pair blocks even
     // for frozen pairs. Only strong pairs enter the Pulay vector.
     size_t singles = 0, doubles = 0, strong_doubles = 0, projected = 0;
-    size_t lambda_words = triples_amplitude_memory;
+    const size_t secant_words = 4 * ijk_to_i_j_k_ro_.size() * sizeof(JacobiSecant) / sizeof(double);
+    size_t lambda_words = lambda_diis_max_rank_ >= 3 ? triples_amplitude_memory : 0;
     const int nbocc = nbeta_ - nfrzc();
     for (size_t i = 0; i < naocc; ++i) {
         const size_t v = n_pno_[i_j_to_ij_[i][i]];
@@ -2329,7 +2330,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     // Current T3/R3 blocks, the local cache and one expanded neighbor per worker.
     contraction_workspace_per_thread += 9 * max_tno3;
     const int max_vecs = options_.get_int("DIIS_MAX_VECS");
-    const size_t diis_words = singles + strong_doubles + triples_amplitude_memory;
+    const size_t diis_words = singles + strong_doubles + (diis_max_rank_ >= 3 ? triples_amplitude_memory : 0);
     const size_t diis_memory = diis_memory_words(diis_words, max_vecs);
     const size_t disk_workspace = diis_memory_words(diis_words, max_vecs, true);
     const size_t lambda_history = solve_left ? diis_memory_words(lambda_words, max_vecs) : 0;
@@ -2355,14 +2356,16 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
                                      inexpensive_df_memory + k_ovov_cache_memory + in_core_disk_eligible_df_memory;
         const size_t integral_peak = common_memory - triples_amplitude_memory + dense_triples +
             std::max(nthreads * integral_workspace_per_thread, triples_iteration_memory + 2 * max_tno3);
-        const size_t right_iteration_peak = checked_add_size(common_memory + triples_iteration_memory,
+        const size_t right_iteration_peak = checked_add_size(common_memory + triples_iteration_memory + singles +
+            (dynamic_damping_ ? secant_words : 0),
             ccsdt_disk_diis_ ? std::max(disk_workspace, right_workspace) : checked_add_size(diis_memory, right_workspace));
         // R3 and the right worker buffers are released before Lambda. Reverse
         // accumulation uses dense Z3, packed Lambda3/Z3 and T_n_ijk/dT_n_ijk.
         const size_t lambda_amp_res_memory = dense_triples + 2 * (triples_amplitude_memory +
             rho_intermediate_memory + projected_triples) + 2 * (singles + doubles) + ro_lambda_workspace_doubles_;
         const size_t lambda_diis_memory = lambda_disk_diis_ro_ ? lambda_disk : lambda_history;
-        const size_t lambda_peak = solve_left ? checked_add_size(common_memory + lambda_amp_res_memory,
+        const size_t lambda_peak = solve_left ? checked_add_size(common_memory + lambda_amp_res_memory +
+            (lambda_dynamic_damping_ ? secant_words : 0),
             lambda_disk_diis_ro_ ? std::max(lambda_disk, contraction) : checked_add_size(lambda_history, contraction)) : 0;
         lambda_peak_words_ro_ = lambda_peak;
         const size_t iteration_peak = std::max(right_iteration_peak, lambda_peak);
@@ -2376,7 +2379,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
         outfile->Printf("    %-52s : %8.3f [GiB]\n", "In-core disk-eligible TNO DF integrals",
                         in_core_disk_eligible_df_memory * DOUBLES_TO_GIB);
         print_memory_line("Lower-rank projections and residual buffers", lower_rank);
-        print_memory_line("One T1/T2/T3 DIIS vector", diis_words);
+        print_memory_line("One DIIS vector (dense doubles bound)", diis_words);
         outfile->Printf("    %-52s : %8.3f [GiB]\n", ccsdt_disk_diis_ ? "Disk DIIS workspace" : "ComputeGraph DIIS upper bound",
                         (ccsdt_disk_diis_ ? disk_workspace : diis_memory) * DOUBLES_TO_GIB);
         if (solve_left) {
@@ -2669,8 +2672,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_ia(std::array<std::vector<Tensor<double, 
     const int n_lmo_triplets = ijk_to_i_j_k_ro_.size();
     for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens(T3_packed_[ts]);
 
-    // Start from the full non-Brillouin ROHF CCSD singles residual.
-    RO_DLPNOCCSD::compute_R_ia(R_ia, R_ia_buffer);
 
     for (const SpinCase sigma : kSpins) {
         const int s = static_cast<int>(sigma);
@@ -2743,6 +2744,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_ia(std::array<std::vector<Tensor<double, 
         const int s = static_cast<int>(sigma);
 #pragma omp parallel for
         for (int i = 0; i < naocc; ++i) {
+            R_ia[s][i].zero();
             for (int thread = 0; thread < nthread_ro_; ++thread) {
                 cg::axpy(1.0, R_ia_buffer[s][thread][i], &R_ia[s][i]);
             }
@@ -5182,7 +5184,7 @@ void RO_DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 1>*>& amplitud
                     2.0 * BYTES_TO_GIB * sizeof(double) * words);
 }
 
-double RO_DLPNOCCSDT::update_lambda3(double step) {
+double RO_DLPNOCCSDT::update_lambda3(double step, std::vector<JacobiSecant>* history) {
     double max_rms = 0.0;
     const std::array<const Tensor<double, 2>*, 2> F = {&F_lmo_a_, &F_lmo_b_};
     const int nsomo = nalpha_ - nbeta_;
@@ -5213,8 +5215,12 @@ double RO_DLPNOCCSDT::update_lambda3(double step) {
                 const int a_end = n - (s ? 0 : nsomo);
                 const int b_end = n - (t ? 0 : nsomo);
                 const int c_end = n - (u ? 0 : nsomo);
+                // Matthews (2020), Sec. 2.3, using a signed Lambda3 coordinate in place of Eq. (31).
+                const double block_step = history
+                    ? std::min(step, 1.0 - (*history)[4UL * ijk + ts].higher(L, Z, Fijk, Fa, Fb, Fc))
+                    : step;
                 const double f_occ_third = Fijk / 3.0;
-                const double inv_step = 1.0 / step;
+                const double inv_step = 1.0 / block_step;
                 RuntimeTensor<double> ea("e0", {static_cast<size_t>(n)});
                 RuntimeTensor<double> eb("e1", {static_cast<size_t>(n)});
                 RuntimeTensor<double> ec("e2", {static_cast<size_t>(n)});
@@ -5246,7 +5252,7 @@ double RO_DLPNOCCSDT::update_lambda3(double step) {
                         for (int b = 0; b < b_end; ++b)
                             for (int c = 0; c < c_end; ++c) {
                                 const double D = Fa(a, a) + Fb(b, b) + Fc(c, c) - Fijk;
-                                if (std::abs(D) > 1.e-14) L(a, b, c) -= step * Z(a, b, c) / D;
+                                if (std::abs(D) > 1.e-14) L(a, b, c) -= block_step * Z(a, b, c) / D;
                             }
                 }
                 space.transform<false>(L, lambda_iajbkc_[ts][ijk]);
@@ -5370,7 +5376,15 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
 
     int iteration = 1;
     const int max_iteration = options_.get_int("DLPNO_MAXITER");
-    const int n_microiterations = ccsdt_microiterations_;
+    // Eric Fowler (Georgia Tech) suggested 3:1 T1/T2. Generalize the
+    // staggering of Matthews & Stanton (2015), Figs. 3-4, with the full
+    // step last per Matthews, Mol. Phys. (2020), Sec. 2.4. One DIIS per cycle.
+    std::vector<JacobiSecant> history(dynamic_damping_ ? 4UL * n_lmo_triplets : 0);
+    // Jiang Eq. (80) contains bare integrals and T3 only. Refresh this
+    // source after DIIS and every T3 update (Matthews & Stanton 2015, Figs. 3-4).
+    auto R1_from_T3 = R_ia_spin;
+    const int singles_per_triple = t1_per_t2_ * ccsdt_microiterations_;
+    const int n_microiterations = singles_per_triple;
     double e_curr = 0.0, e_prev = 0.0, e_weak = 0.0;
     double r_curr1 = 1.0, r_curr2 = 1.0, r_curr3 = 1.0;
     bool e_converged = false, r_converged = false;
@@ -5406,13 +5420,16 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
             if (i_j_to_ij_strong_[i][j] == -1) continue;
-            diis.add_pair(T_iajb_spin_[ds][ij], R_iajb_spin[ds][ij]);
+            add_spin_doubles(diis, static_cast<DoubleSpinCase>(ds), ij, T_iajb_spin_[ds], R_iajb_spin[ds]);
         }
     }
-    for (int ts = 0; ts < 4; ++ts) {
-        for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-            if (!active_ijk_spin_[ts][ijk]) continue;
-            diis.add_pair(T3_packed_[ts][ijk], R3_packed_[ts][ijk]);
+    // Matthews, Mol. Phys. (2020), Sec. 2.4: lower-rank DIIS leaves the full equations intact.
+    if (diis_max_rank_ >= 3) {
+        for (int ts = 0; ts < 4; ++ts) {
+            for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+                if (!active_ijk_spin_[ts][ijk]) continue;
+                diis.add_pair(T3_packed_[ts][ijk], R3_packed_[ts][ijk]);
+            }
         }
     }
     ScopedPsioFile diis_file;
@@ -5438,10 +5455,16 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
         std::vector<double>(n_lmo_triplets, kInfRms), std::vector<double>(n_lmo_triplets, kInfRms),
         std::vector<double>(n_lmo_triplets, kInfRms), std::vector<double>(n_lmo_triplets, kInfRms)};
 
-    while (!(e_converged && r_converged)) {
+    const bool check_extrapolate = nested_triples_ || dynamic_damping_ || diis_max_rank_ < 3;
+    while (true) {
+        // One complete, undamped residual evaluation at the accepted state.
+        // Do not advance the Jacobi, damping or Pulay history during this check.
+        const bool verify = e_converged && r_converged;
+        if (verify && !check_extrapolate) break;
         const auto time_start = std::chrono::steady_clock::now();
 
-        for (int miter = 0; miter < n_microiterations; ++miter) {
+        for (int miter = verify ? n_microiterations - 1 : 0; miter < n_microiterations; ++miter) {
+            const bool update_t3 = verify || (nested_triples_ ? miter + 1 == n_microiterations : miter == 0);
             // Project T1 into pair domains and triplet domains
             form_projected_singles();
 
@@ -5451,9 +5474,9 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             t1_ints_spin();
             t1_fock_spin(F_lmo_pao_spin);
 
-            // (1) Triples residual and Jacobi update (on miter == 0)
+            // (1) Triples residual and Jacobi update
             timer_on("RO-DLPNO-CCSDT : R_iajbkc");
-            if (miter == 0) {
+            if (update_t3) {
                 ro_ccsdt_compute_R_iajbkc(R_iajbkc_spin);
 
                 r_curr3 = 0.0;
@@ -5478,13 +5501,20 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
                         auto R3 = space.expand(R3_packed_[ts][ijk]);
                         auto T3 = ro_triples_block(ts, ijk);
                         const double rms = tensor_rms(R3);
-                        const double alpha = (std::fabs(rms) > std::fabs(R_iajbkc_rms[ts][ijk])) ? damping_ratio_ro_ : 0.0;
-                        const double inv_scale = 1.0 / (1.0 - alpha);
+                        if (verify) {
+                            r_curr3 = std::max(r_curr3, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
+                            continue;
+                        }
                         const double F_ijk = (*F_lmo_spin[s0])(i, i) + (*F_lmo_spin[s1])(j, j) + (*F_lmo_spin[s2])(k, k);
                         const double f_occ_third = F_ijk / 3.0;
                         const auto& Fa = F_tno_spin_[s0][ijk];
                         const auto& Fb = F_tno_spin_[s1][ijk];
                         const auto& Fc = F_tno_spin_[s2][ijk];
+                        double alpha = (std::fabs(rms) > std::fabs(R_iajbkc_rms[ts][ijk])) ? damping_ratio_ro_ : 0.0;
+                        // Matthews (2020), Secs. 2.3-2.4: signed block probe at the highest rank only.
+                        if (dynamic_damping_)
+                            alpha = std::max(alpha, history[4UL * ijk + ts].higher(T3, R3, F_ijk, Fa, Fb, Fc));
+                        const double inv_scale = 1.0 / (1.0 - alpha);
                         const int a_end = (spins[0] == SpinCase::Alpha) ? ntno_alpha : ntno;
                         const int b_end = (spins[1] == SpinCase::Alpha) ? ntno_alpha : ntno;
                         const int c_end = (spins[2] == SpinCase::Alpha) ? ntno_alpha : ntno;
@@ -5540,53 +5570,62 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             if (!std::isfinite(r_curr3)) throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSDT R_iajbkc residual or update.");
 
             // (2) Doubles residual and Jacobi update (strong pairs only)
-            timer_on("RO-DLPNO-CCSDT : R_iajb");
-            ro_ccsdt_compute_R_iajb(R_iajb_spin, Rn_iajb_spin, R_iajb_buffer);
+            if ((miter + 1) % t1_per_t2_ == 0) {
+                timer_on("RO-DLPNO-CCSDT : R_iajb");
+                ro_ccsdt_compute_R_iajb(R_iajb_spin, Rn_iajb_spin, R_iajb_buffer);
 
-            r_curr2 = 0.0;
+                r_curr2 = 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(max : r_curr2)
-            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-                const auto& [i, j] = ij_to_i_j_[ij];
-                if (i_j_to_ij_strong_[i][j] == -1) continue;
-                const int alpha_virtual_end = n_pno_[ij] - nsomo;
+                for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                    const auto& [i, j] = ij_to_i_j_[ij];
+                    if (i_j_to_ij_strong_[i][j] == -1) continue;
+                    const int alpha_virtual_end = n_pno_[ij] - nsomo;
 
-                for (const DoubleSpinCase ds_enum : double_spins) {
-                    const int ds = static_cast<int>(ds_enum);
-                    const auto spin_pair = get_spin_pair(ds_enum);
-                    const SpinCase sigma1 = spin_pair.first;
-                    const SpinCase sigma2 = spin_pair.second;
-                    const int s1 = static_cast<int>(sigma1), s2 = static_cast<int>(sigma2);
-                    if (sigma1 == SpinCase::Beta && i >= nbocc) continue;
-                    if (sigma2 == SpinCase::Beta && j >= nbocc) continue;
+                    for (const DoubleSpinCase ds_enum : double_spins) {
+                        const int ds = static_cast<int>(ds_enum);
+                        const auto spin_pair = get_spin_pair(ds_enum);
+                        const SpinCase sigma1 = spin_pair.first;
+                        const SpinCase sigma2 = spin_pair.second;
+                        const int s1 = static_cast<int>(sigma1), s2 = static_cast<int>(sigma2);
+                        if (sigma1 == SpinCase::Beta && i >= nbocc) continue;
+                        if (sigma2 == SpinCase::Beta && j >= nbocc) continue;
 
-                    const double rms = tensor_rms(R_iajb_spin[ds][ij]);
-                    const double alpha = (std::fabs(rms) > std::fabs(R_iajb_rms[ds][ij])) ? damping_ratio_ro_ : 0.0;
-                    const int a_end = (sigma1 == SpinCase::Alpha) ? alpha_virtual_end : n_pno_[ij];
-                    const int b_end = (sigma2 == SpinCase::Alpha) ? alpha_virtual_end : n_pno_[ij];
+                        const double rms = tensor_rms(R_iajb_spin[ds][ij]);
+                        if (verify) {
+                            r_curr2 = std::max(r_curr2, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
+                            continue;
+                        }
+                        const double alpha = (std::fabs(rms) > std::fabs(R_iajb_rms[ds][ij])) ? damping_ratio_ro_ : 0.0;
+                        const int a_end = (sigma1 == SpinCase::Alpha) ? alpha_virtual_end : n_pno_[ij];
+                        const int b_end = (sigma2 == SpinCase::Alpha) ? alpha_virtual_end : n_pno_[ij];
 
-                    for (int a = 0; a < a_end; ++a) {
-                        for (int b = 0; b < b_end; ++b) {
-                            const double denom = F_pno_spin_[s1][ij](a, a) + F_pno_spin_[s2][ij](b, b) -
-                                                 (*F_lmo_spin[s1])(i, i) - (*F_lmo_spin[s2])(j, j);
-                            if (std::fabs(denom) > 1.0e-14) {
-                                T_iajb_spin_[ds][ij](a, b) -= (1.0 - alpha) * R_iajb_spin[ds][ij](a, b) / denom;
+                        for (int a = 0; a < a_end; ++a) {
+                            for (int b = 0; b < b_end; ++b) {
+                                const double denom = F_pno_spin_[s1][ij](a, a) + F_pno_spin_[s2][ij](b, b) -
+                                                     (*F_lmo_spin[s1])(i, i) - (*F_lmo_spin[s2])(j, j);
+                                if (std::fabs(denom) > 1.0e-14) {
+                                    T_iajb_spin_[ds][ij](a, b) -= (1.0 - alpha) * R_iajb_spin[ds][ij](a, b) / denom;
+                                }
                             }
                         }
+                        R_iajb_rms[ds][ij] = rms;
+                        r_curr2 = std::max(r_curr2, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
                     }
-                    R_iajb_rms[ds][ij] = rms;
-                    r_curr2 = std::max(r_curr2, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
                 }
+                for (const DoubleSpinCase ds_enum : double_spins) {
+                    double_spin_enforcer(T_iajb_spin_[static_cast<int>(ds_enum)], ds_enum);
+                }
+                restore_srolmp2_weak_amplitudes();
+                timer_off("RO-DLPNO-CCSDT : R_iajb");
+                if (!std::isfinite(r_curr2)) throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSDT R_iajb residual or update.");
             }
-            for (const DoubleSpinCase ds_enum : double_spins) {
-                double_spin_enforcer(T_iajb_spin_[static_cast<int>(ds_enum)], ds_enum);
-            }
-            restore_srolmp2_weak_amplitudes();
-            timer_off("RO-DLPNO-CCSDT : R_iajb");
-            if (!std::isfinite(r_curr2)) throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSDT R_iajb residual or update.");
 
             // (3) Singles residual and Jacobi update
             timer_on("RO-DLPNO-CCSDT : R_ia");
-            ro_ccsdt_compute_R_ia(R_ia_spin, R_ia_buffer);
+            RO_DLPNOCCSD::compute_R_ia(R_ia_spin, R_ia_buffer);
+            if (miter == 0 || update_t3) ro_ccsdt_compute_R_ia(R1_from_T3, R_ia_buffer);
+            for (int s = 0; s < 2; ++s)
+                for (int i = 0; i < naocc; ++i) cg::axpy(1.0, R1_from_T3[s][i], &R_ia_spin[s][i]);
 
             r_curr1 = 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(max : r_curr1)
@@ -5598,6 +5637,10 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
                     if (sigma == SpinCase::Beta && i >= nbocc) continue;
 
                     const double rms = tensor_rms(R_ia_spin[s][i]);
+                    if (verify) {
+                        r_curr1 = std::max(r_curr1, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
+                        continue;
+                    }
                     const double alpha = (std::fabs(rms) > std::fabs(R_ia_rms[s][i])) ? damping_ratio_ro_ : 0.0;
                     const int a_end = (sigma == SpinCase::Alpha) ? alpha_virtual_end : n_pno_[ii];
                     for (int a = 0; a < a_end; ++a) {
@@ -5615,10 +5658,21 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             if (!std::isfinite(r_curr1)) throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSDT R_ia residual or update.");
         }
 
+        if (verify) {
+            const double residual = std::max({r_curr1, r_curr2, r_curr3});
+            const double tolerance = options_.get_double("R_CONVERGENCE");
+            outfile->Printf("    RO-DLPNO-CCSDT final-state maximum RMS = %.3e\n", residual);
+            if (residual < tolerance) break;
+            if (iteration > max_iteration)
+                throw ConvergenceError<int>("RO-DLPNO-CCSDT", max_iteration, tolerance, residual, __FILE__, __LINE__);
+            r_converged = false;
+            continue;
+        }
+
         // ComputeGraph Pulay DIIS directly in-place over T1 (Alpha/Beta), strong-pair small-space
         // T2 (AA/AB/BB), and active T3 (AAA/AAB/BBA/BBB).
         if (disk_diis)
-            ccsdt_diis_step(diis, *disk_diis, iteration);
+            ccsdt_diis_step(diis, disk_diis, iteration);
         else
             diis.step();
 

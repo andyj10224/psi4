@@ -1464,8 +1464,136 @@ struct DlpnoDiisGraph {
         err_views_.emplace_back(einsums::TensorView<double, 1>(R.data(), dim));
     }
 
+    // Dense contractions, independent Pulay coordinates. The ij and ji blocks
+    // share one PNO frame. AB(ji) is independent of AB(ij), unlike AA and BB.
+    using Pair = einsums::Tensor<double, 2>;
+    struct Doubles {
+        Pair *T, *R, *Tji, *Rji;
+        size_t n, allowed;
+        bool same_spin, mixed_spin, dense = false;
+
+        size_t words() const {
+            if (mixed_spin || (!same_spin && T != Tji)) return allowed * n;
+            if (same_spin) return allowed ? allowed * (allowed - 1) / 2 : 0;
+            return n * (n + 1) / 2;
+        }
+
+        // Never impose a symmetry on a nonconforming amplitude or residual.
+        bool symmetric(const double* X, const double* Y) const {
+            for (size_t a = 0; a < n; ++a) {
+                for (size_t b = 0; b < n; ++b) {
+                    const double x = X[a * n + b];
+                    if (!std::isfinite(x)) return false;
+                    if (a >= allowed || (same_spin && b >= allowed)) {
+                        if (x != 0.0) return false;
+                    }
+                    if (mixed_spin) continue;
+                    if (!(std::abs(x - Y[b * n + a]) <= 1.e-14)) return false;
+                    if (same_spin && std::abs(x + X[b * n + a]) > 1.e-14) return false;
+                }
+            }
+            return true;
+        }
+
+        // sqrt(multiplicity) on BOTH sides preserves the dense Pulay Gram
+        // matrix, including relative weights against singles and higher ranks.
+        // Gather forward, scatter backward so no second T2/R2 bank is needed.
+        void transform(double* X, double* Y, bool expand) const {
+            if (mixed_spin || dense) return;
+            const double root2 = std::sqrt(2.0);
+            if (!same_spin && X != Y) {
+                for (size_t ab = 0; ab < n * n; ++ab) X[ab] *= expand ? 1.0 / root2 : root2;
+            } else if (!expand) {
+                size_t p = 0;
+                for (size_t a = 0; a < allowed; ++a)
+                    for (size_t b = a + same_spin; b < allowed; ++b)
+                        X[p++] = X[a * n + b] * (same_spin ? 2.0 : a == b ? 1.0 : root2);
+            } else {
+                size_t p = words();
+                for (size_t a = allowed; a-- > 0;)
+                    for (size_t b = allowed; b-- > a + same_spin;)
+                        X[a * n + b] = X[--p] / (same_spin ? 2.0 : a == b ? 1.0 : root2);
+                for (size_t a = 0; a < allowed; ++a) {
+                    if (same_spin) X[a * n + a] = 0.0;
+                    std::fill(X + a * n + allowed, X + (a + 1) * n, 0.0);
+                    for (size_t b = 0; b < a; ++b)
+                        X[a * n + b] = same_spin ? -X[b * n + a] : X[b * n + a];
+                }
+            }
+            if (expand && X != Y)
+                for (size_t a = 0; a < n; ++a)
+                    for (size_t b = 0; b < n; ++b) Y[b * n + a] = X[a * n + b];
+        }
+    };
+    std::vector<Doubles> doubles_;
+    size_t doubles_begin_ = 0;
+    bool registered_ = false;
+
+    void add_doubles(Pair& T, Pair& R, Pair& Tji, Pair& Rji, bool same_spin = false,
+                     bool mixed_spin = false, int excluded = 0) {
+        if (!enabled()) return;
+        if (!T.size() || !Tji.size()) {
+            add_pair(T, R);
+            if (&T != &Tji) add_pair(Tji, Rji);
+            return;
+        }
+        const size_t n = T.dim(0);
+        if (T.stride(1) != 1 || T.size() != Tji.size() || excluded < 0 || n < static_cast<size_t>(excluded)) {
+            add_pair(T, R);
+            if (&T != &Tji) add_pair(Tji, Rji);
+            return;
+        }
+        doubles_.push_back({&T, &R, &Tji, &Rji, n, same_spin && &T == &Tji ? 0 : n - excluded,
+                            same_spin, mixed_spin});
+    }
+
+    bool pack_doubles() {
+        if (doubles_.empty()) return false;
+        bool changed = false;
+#pragma omp parallel for reduction(|| : changed) schedule(dynamic, 16) if(doubles_.size() > 128)
+        for (size_t k = 0; k < doubles_.size(); ++k) {
+            auto& ij = doubles_[k];
+            if (!ij.dense && (!ij.symmetric(ij.T->data(), ij.Tji->data()) ||
+                              !ij.symmetric(ij.R->data(), ij.Rji->data()))) {
+                ij.dense = true;
+                changed = true;
+            }
+        }
+        // A changed coordinate space invalidates both disk and graph histories.
+        const bool restart = registered_ && changed;
+        if (!registered_ || changed) {
+            if (!registered_) doubles_begin_ = amp_views_.size();
+            graph_.reset();
+            acc_.reset();
+            finalized_ = false;
+            amp_views_.erase(amp_views_.begin() + doubles_begin_, amp_views_.end());
+            err_views_.erase(err_views_.begin() + doubles_begin_, err_views_.end());
+            for (auto& ij : doubles_) {
+                if (!ij.dense) {
+                    add_prefix(*ij.T, *ij.R, ij.words());
+                } else {
+                    add_pair(*ij.T, *ij.R);
+                    if (ij.T != ij.Tji) add_pair(*ij.Tji, *ij.Rji);
+                }
+            }
+            registered_ = true;
+        }
+        transform_doubles(false);
+        return restart;
+    }
+
+    void transform_doubles(bool expand) {
+        if (doubles_.empty()) return;
+#pragma omp parallel for schedule(dynamic, 16) if(doubles_.size() > 128)
+        for (size_t k = 0; k < doubles_.size(); ++k) {
+            const auto& ij = doubles_[k];
+            ij.transform(ij.T->data(), ij.Tji->data(), expand);
+            ij.transform(ij.R->data(), ij.Rji->data(), expand);
+        }
+    }
+
     void finalize() {
-        if (finalized_) return;
+        if (finalized_ || (!doubles_.empty() && !registered_)) return;
         finalized_ = true;
         if (!enabled() || amp_views_.empty()) return;
         namespace cg = einsums::compute_graph;
@@ -1481,8 +1609,10 @@ struct DlpnoDiisGraph {
     }
 
     void step() {
+        pack_doubles();
         if (!finalized_) finalize();
         if (graph_) graph_->execute();
+        transform_doubles(true);
     }
 
     void reset() {
@@ -1491,6 +1621,78 @@ struct DlpnoDiisGraph {
 
     size_t subspace_size() const {
         return acc_ ? acc_->history_size() : 0;
+    }
+};
+
+// D. A. Matthews, Mol. Phys. (2020), doi:10.1080/00268976.2020.1757774,
+// Eqs. (20)-(26). Compare signed *undamped* Jacobi outputs. DLPNO experiment:
+// use a pair energy projection, or one fixed coordinate per higher-rank block,
+// in place of the full chained partial energies in Eqs. (27)-(31). Keep at
+// least 20% of the raw step unless the user explicitly requested more damping.
+struct JacobiSecant {
+    double input = std::numeric_limits<double>::quiet_NaN(), output = 0.0;
+    size_t pivot = std::numeric_limits<size_t>::max();
+
+    double damping(double x, double y) {
+        const double dx = x - input, dy = y - output;
+        const double noise = 64 * std::numeric_limits<double>::epsilon() * std::max({1.0, std::abs(x), std::abs(input)});
+        input = x;
+        output = y;
+        if (!std::isfinite(dx) || !std::isfinite(dy) || std::abs(dx) <= noise) return 0.0;
+        const double m = dy / dx;
+        return m < 0.0 && std::isfinite(m) ? std::min(0.8, m / (m - 1.0)) : 0.0;
+    }
+
+    template <size_t Rank>
+    static double energy(const einsums::Tensor<double, Rank>& F, size_t a) {
+        if constexpr (Rank == 1) return F(a);
+        else return F(a, a);
+    }
+
+    // A = sum_ab K_ab T_ab. For same-spin pairs the antisymmetric T
+    // automatically selects the antisymmetric part of K.
+    template <size_t Rank>
+    double pair(const DlpnoDiisGraph::Pair& T, const DlpnoDiisGraph::Pair& R, const DlpnoDiisGraph::Pair& K,
+                const einsums::Tensor<double, Rank>& Fa, const einsums::Tensor<double, Rank>& Fb,
+                double Fij, double shift = 0.0) {
+        double x = 0.0, delta = 0.0;
+        for (size_t a = 0; a < T.dim(0); ++a)
+            for (size_t b = 0; b < T.dim(1); ++b) {
+                const double gap = energy(Fa, a) + energy(Fb, b) - Fij;
+                const double D = gap >= 0.0 ? gap + shift : gap - shift;
+                x += K(a, b) * T(a, b);
+                if (std::abs(D) > 1.e-14) delta -= K(a, b) * R(a, b) / D;
+            }
+        return damping(x, x + delta);
+    }
+
+    // Fix the largest initial residual component for the whole solve. Changing
+    // the projection between samples would introduce spurious sign changes.
+    void select(const double* R, size_t n) {
+        if (pivot < n) return;
+        double largest = 0.0;
+        for (size_t i = 0; i < n; ++i)
+            if (std::abs(R[i]) > largest) {
+                largest = std::abs(R[i]);
+                pivot = i;
+            }
+    }
+
+    template <size_t Rank, typename... Energies>
+    double higher(const einsums::Tensor<double, Rank>& T, const einsums::Tensor<double, Rank>& R,
+                  double occupied, const Energies&... F) {
+        static_assert(sizeof...(F) == Rank);
+        select(R.data(), R.size());
+        if (pivot >= R.size()) return 0.0;
+        double D = -occupied;
+        size_t axis = 0;
+        for (const auto* f : {&F...}) {
+            D += energy(*f, (pivot / R.stride(axis)) % R.dim(axis));
+            ++axis;
+        }
+        if (std::abs(D) <= 1.e-14) return 0.0;
+        const double x = T.data()[pivot];
+        return damping(x, x - R.data()[pivot] / D);
     }
 };
 
@@ -2718,6 +2920,9 @@ class DLPNO : public Wavefunction {
                algorithm_ == DLPNOMethod::CCSDTQ;
     }
     int ccsdt_microiterations_, ccsdtq_microiterations_;
+    int t1_per_t2_, t3_per_t4_, lambda1_per_lambda2_, lambda2_per_lambda3_;
+    int diis_max_rank_, lambda_diis_max_rank_;
+    bool nested_triples_, nested_quads_, dynamic_damping_, lambda_dynamic_damping_;
     double ccsdt_damping_, ccsdtq_damping_;
     /// Using Brueckner orbitals?
     bool brueckner_orbs_;
@@ -3166,7 +3371,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
                      std::vector<einsums::Tensor<double, 2>>& X_tno, std::vector<einsums::Tensor<double, 1>>& e_tno);
     // Share the same active spin blocks and weak-pair exclusions as in-core ComputeGraph DIIS.
     bool ccsdt_disk_diis_ = false;
-    void ccsdt_diis_step(DlpnoDiisGraph& diis, DIISManager& disk, int iteration) const;
+    void add_spin_doubles(DlpnoDiisGraph& diis, DoubleSpinCase spin, int ij,
+                          std::vector<einsums::Tensor<double, 2>>& T, std::vector<einsums::Tensor<double, 2>>& R) const;
+    void ccsdt_diis_step(DlpnoDiisGraph& diis, std::unique_ptr<DIISManager>& disk, int iteration) const;
     // Called when final TNO dimensions are known, before allocating the iterative (T) guess.
     virtual void estimate_ccsdt_memory() {}
     void set_quadruples_energies(double q0, double screened, double correlation, double total);
@@ -3480,9 +3687,6 @@ class PSI_API DLPNOCCSD : public DLPNO {
                           std::vector<einsums::Tensor<double, 2>>* L3_iajb_cache = nullptr);
     void solve_mp2_adjoint(const std::vector<einsums::Tensor<double, 2>>& dL_dT);
     virtual void solve_lambda(bool include_singles);
-    void lambda_diis(DIISManager& diis, int iteration,
-                     const std::vector<std::pair<double*, size_t>>& amp_blocks,
-                     const std::vector<std::pair<const double*, size_t>>& res_blocks);
     /// Form local blocks of the unrelaxed correlated one-particle density matrix (Toth Eqs. A2--A5).
     void compute_opdm();
     /// Assemble and publish the spin-summed AO one-particle density for OEProp.
@@ -3846,7 +4050,7 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     void project_triples_amplitudes();
     void initialize_lambda3(std::vector<einsums::Tensor<double, 1>*>& amplitudes,
                             std::vector<const einsums::Tensor<double, 1>*>& residuals);
-    double update_lambda3(double step);
+    double update_lambda3(double step, std::vector<JacobiSecant>* history = nullptr);
     std::vector<einsums::Tensor<double, 3>> Z_iajbkc_;  ///< Temporary scatter target for the adjoint
     std::vector<einsums::Tensor<double, 1>> lambda_iajbkc_, Z3_packed_;
     std::vector<einsums::Tensor<double, 1>> Z_ia_;
@@ -3989,7 +4193,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     void project_triples_amplitudes();
     void initialize_lambda3(std::vector<einsums::Tensor<double, 1>*>& amplitudes,
                             std::vector<const einsums::Tensor<double, 1>*>& residuals);
-    double update_lambda3(double step);
+    double update_lambda3(double step, std::vector<JacobiSecant>* history = nullptr);
     std::array<std::vector<einsums::Tensor<double, 3>>, 4> Z_iajbkc_;  ///< Temporary scatter target for the adjoint
     std::array<std::vector<einsums::Tensor<double, 1>>, 4> lambda_iajbkc_, Z3_packed_;
     std::array<std::vector<einsums::Tensor<double, 1>>, 2> Z_ia_;

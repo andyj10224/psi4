@@ -1608,6 +1608,64 @@ These presets apply to DLPNO-CCSD and DLPNO-CCSD(T). DLPNO-CCSDT and higher meth
 |dlpno__pno_convergence|. Their defaults are given in
 :ref:`the post-CCSD(T) defaults table <table:dlpno_post_ccsdt_defaults>`.
 
+Iteration controls and Pulay storage
+-------------------------------------
+
+RHF and spin-adapted ROHF use dense doubles for contractions. In-core
+and disk Pulay histories automatically use independent doubles coordinates.
+Both solution and error carry the square root of the multiplicity, preserving
+the relative weight of all ranks. RHF uses one orientation per distinct
+pair and the upper triangle of a diagonal pair. AA and BB use distinct
+occupied pairs and strict virtual triangles. Each allowed AB rectangle
+is independent. The same checks run separately for the left equations.
+Blocks violating symmetry stay dense. A layout change restarts the history.
+The memory estimates allow for dense fallback.
+
+CCSD defaults to simultaneous singles and doubles. With no new ratios,
+CCSDT and CCSDTQ retain the high-rank step first and three SD passes.
+Specifying a right-hand ratio requests the full step last in the affected
+higher-rank stages, following `Matthews and Stanton (2015)
+<https://doi.org/10.1063/1.4936241>`_ and `Matthews (2020), Sec. 2.4
+<https://doi.org/10.1080/00268976.2020.1757774>`_. Eric Fowler (Georgia Tech)
+suggested three singles updates per doubles update in discussion with
+Andy Jiang. For example, to test nested updates and SD-only DIIS::
+
+   set {
+       dlpno_t1_per_t2 3
+       dlpno_t2_per_t3 3
+       dlpno_t3_per_t4 2
+       dlpno_diis_max_rank 2
+   }
+
+Counts include the parent step. This example gives 3 singles per doubles
+update, 9 singles and 3 doubles per CCSDT cycle, and 18 singles, 6 doubles,
+2 triples and 1 quadruples per CCSDTQ cycle. Only the complete cycle enters
+DIIS. The last singles dressing also feeds the doubles residual. Each
+changed singles vector requires fresh dressing. The bare triples
+contribution to singles (Jiang Eq. 80) and quadruples contribution to
+doubles (Eq. 93) are refreshed after extrapolation and parent updates.
+
+* |dlpno__dlpno_t2_per_t3| overrides both legacy stage counts. Otherwise
+  each stage uses its own CCSDT or CCSDTQ microiteration count and existing
+  aliases. |dlpno__dlpno_t1_per_t2| and |dlpno__dlpno_t3_per_t4| default to one.
+* |dlpno__dlpno_lambda1_per_lambda2| and |dlpno__dlpno_lambda2_per_lambda3|
+  inherit the corresponding right ratios. The left solver seeds its triples
+  sources and checks all ranks on the first pass. Spin-integrated and
+  transposed residuals can still require a joint adjoint build on a
+  singles-only update. Lambda2-only Brueckner solves skip singles.
+* |dlpno__dlpno_diis_max_rank| (2 to 4) and |dlpno__dlpno_lambda_diis_max_rank|
+  (2 or 3) default to 4 and 3. They limit extrapolation only.
+  Setting |dlpno__extrapolate_t4| to false still excludes quadruples.
+* |dlpno__dlpno_dynamic_damping| and |dlpno__dlpno_lambda_dynamic_damping|
+  are experimental and default to false. Only the highest iterative rank
+  receives dynamic damping. For negative signed secant slope :math:`m`,
+  the fraction retained is :math:`m/(m-1)` (Matthews 2020, Eqs. 20–26),
+  capped here at 0.8. The larger of this fraction and the existing damping
+  applies. This local approximation monitors a pair energy projection or
+  the initially largest residual coordinate in each higher-rank block.
+  It omits the chained partial-energy monitor of Eqs. 27–31.
+  Residual equations and convergence thresholds are unchanged.
+
 Practical Advice
 ----------------
 

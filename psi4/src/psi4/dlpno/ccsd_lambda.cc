@@ -2255,28 +2255,6 @@ void DLPNOCCSD::solve_mp2_adjoint(const std::vector<Tensor<double, 2>>& dL_dT) {
     }
 }
 
-// Use bounded vector chunks for the joint Lambda1, Lambda2, Lambda3 history.
-void DLPNOCCSD::lambda_diis(DIISManager& diis, int iteration,
-                            const std::vector<std::pair<double*, size_t>>& amp_blocks,
-                            const std::vector<std::pair<const double*, size_t>>& res_blocks) {
-    std::vector<std::pair<const double*, size_t>> amp_read_blocks;
-    amp_read_blocks.reserve(amp_blocks.size());
-    for (const auto& [ptr, n] : amp_blocks) {
-        amp_read_blocks.emplace_back(ptr, n);
-    }
-
-    auto values = flatten_diis_blocks(amp_read_blocks, "Lambda DIIS");
-    auto errors = flatten_diis_blocks(res_blocks, "Lambda residual DIIS");
-    if (iteration == 1) {
-        diis.set_error_vector_size_from_list(errors);
-        diis.set_vector_size_from_list(values);
-    }
-    diis.add_entry_from_lists(errors, values);
-    errors.clear();
-    diis.extrapolate_from_list(values);
-    copy_diis_blocks(values, amp_blocks);
-}
-
 void DLPNOCCSD::solve_lambda(bool include_singles) {
 
     // Solve dL_CCSD/dT = 0 for the left amplitudes after the right-hand CCSD
@@ -2424,37 +2402,56 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     std::vector<einsums::Tensor<double, 1>*> lambda3_amps;
     std::vector<const einsums::Tensor<double, 1>*> lambda3_res;
     if (cc) cc->initialize_lambda3(lambda3_amps, lambda3_res);
+    // Restricted DIIS (Matthews, Mol. Phys. 2020, Sec. 2.4). Only the
+    // registration lists change. Lambda3 and its residual remain live.
+    if (lambda_diis_max_rank_ < 3) {
+        lambda3_amps.clear();
+        lambda3_res.clear();
+    }
     int iteration = 1;
     const int max_iteration = options_.get_int("DLPNO_MAXITER");
     const double damping = options_.get_double("DLPNO_LAMBDA_DAMPING");
-    const int n_microiterations = triples ? std::max(1, ccsdt_microiterations_) : 1;
+    // Left subiterations after Matthews, Mol. Phys. (2020), Sec. 2.4.
+    // Seed the adjoint sources and check all ranks on the same first iterate.
+    // Extend Eric Fowler's singles ratio to Lambda only when singles are active.
+    const int singles_per_double = include_singles ? lambda1_per_lambda2_ : 1;
+    const int n_microiterations = singles_per_double * (triples ? lambda2_per_lambda3_ : 1);
+    std::vector<JacobiSecant> history(lambda_dynamic_damping_ ? (cc ? cc->lambda_iajbkc_.size() : n_lmo_pairs) : 0);
     double e_curr = 0.0, e_prev = 0.0;
     bool e_converged = false, l_converged = false;
     bool lambda_disk_diis = false;
     if (cc) lambda_disk_diis = cc->lambda_disk_diis_;
 
     std::unique_ptr<DIISManager> disk_diis;
-    std::unique_ptr<DlpnoDiisGraph> cg_diis;
-    if (lambda_disk_diis) {
+    // Use bounded vector chunks for the joint Lambda1, Lambda2, Lambda3 history.
+    // Check the adjoint symmetries independently of the right-hand solution.
+    DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), "dlpno_lambda_diis");
+    if (lambda_disk_diis && diis.enabled()) {
         disk_diis = std::make_unique<DIISManager>(
             options_.get_int("DIIS_MAX_VECS"), "LCCSD DIIS", DIISManager::RemovalPolicy::LargestError,
             DIISManager::StoragePolicy::OnDisk);
-    } else {
-        cg_diis = std::make_unique<DlpnoDiisGraph>(options_.get_int("DIIS_MAX_VECS"), "dlpno_lambda_diis");
-        if (include_singles) {
-            for (int i = 0; i < naocc; ++i) cg_diis->add_pair(lambda_ia_[i], L_ia[i]);
-        }
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) cg_diis->add_pair(*lambda2[ij], L_iajb[ij]);
-        for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
-            if (lambda3_amps[idx] && lambda3_res[idx]) cg_diis->add_pair(*lambda3_amps[idx], *lambda3_res[idx]);
-        }
-        cg_diis->finalize();
+    }
+    if (include_singles) {
+        for (int i = 0; i < naocc; ++i) diis.add_pair(lambda_ia_[i], L_ia[i]);
+    }
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const int ji = ij_to_ji_[ij];
+        if (ji < 0)
+            diis.add_pair(*lambda2[ij], L_iajb[ij]);
+        else if (ij <= ji)
+            diis.add_doubles(*lambda2[ij], L_iajb[ij], *lambda2[ji], L_iajb[ji]);
+    }
+    for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
+        if (lambda3_amps[idx] && lambda3_res[idx]) diis.add_pair(*lambda3_amps[idx], *lambda3_res[idx]);
     }
 
     std::vector<Tensor<double, 1>> L3_ia_cache;
     std::vector<Tensor<double, 2>> L3_iajb_cache;
 
-    while (!(e_converged && l_converged)) {
+    while (true) {
+        // Lambda-CCSDT already checks the full input before the first update.
+        const bool verify = e_converged && l_converged;
+        if (verify && singles_per_double == 1 && !lambda_dynamic_damping_) break;
         // RMS of residual per single LMO, for assessing convergence
         std::vector<double> L_ia_rms(naocc, 0.0);
         // RMS of residual per LMO pair, for assessing convergence
@@ -2463,12 +2460,13 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         const auto time_start = std::chrono::steady_clock::now();
         bool triples_converged = false;
 
-        for (int miter = 0; miter < n_microiterations; ++miter) {
+        for (int miter = verify ? n_microiterations - 1 : 0; miter < n_microiterations; ++miter) {
+            const bool update_lambda2 = (miter + 1) % singles_per_double == 0;
             if (transpose) {
                 schur_cc_adjoint(L_ia, L_iajb, miter == 0,
                                  (triples && n_microiterations > 1) ? &L3_ia_cache : nullptr,
                                  (triples && n_microiterations > 1) ? &L3_iajb_cache : nullptr);
-            } else {
+            } else if (update_lambda2) {
                 // Density intermediates entering both residuals (Toth Eqs. 53--54).
                 form_goo();
                 // Lambda-doubles residual (Toth Eqs. 75 and 86--91).
@@ -2477,7 +2475,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 
             // Add A_ww^T Lambda_w. The real symmetric Fock matrix and the two
             // transposed overlaps give the same action as the PNO-LMP2 residual.
-            if (schur_ && !triples) {
+            if (update_lambda2 && schur_ && !triples) {
 #pragma omp parallel for schedule(dynamic, 1)
                 for (int w = 0; w < static_cast<int>(ij_to_i_j_weak_.size()); ++w) {
                     const auto& [i, j] = ij_to_i_j_weak_[w];
@@ -2538,7 +2536,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                         break;
                     }
                     if (iteration > max_iteration) throw PSIEXCEPTION("Maximum DLPNO-CCSDT Lambda iterations exceeded.");
-                    cc->update_lambda3(1.0 - damping);
+                    cc->update_lambda3(1.0 - damping, lambda_dynamic_damping_ ? &history : nullptr);
                 } else {
                     for (int i = 0; i < naocc; ++i) {
                         if (L_ia[i].size() > 0) cg::axpy(1.0, dE_ia[i], &L_ia[i]);
@@ -2549,23 +2547,31 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                     }
                 }
             }
-            // Track the largest pair RMS as the Lambda2 convergence metric.
+            if (update_lambda2) {
+                // Track the largest pair RMS as the Lambda2 convergence metric.
 #pragma omp parallel for schedule(dynamic, 1)
-            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-                L_iajb_rms[ij] = tensor_rms(L_iajb[ij]);
-            }
+                for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                    L_iajb_rms[ij] = tensor_rms(L_iajb[ij]);
+                }
 
-            // Jacobi update of Lambda2 with the diagonal semicanonical PNO
-            // denominator; damping is applied before DIIS extrapolation.
+                // Jacobi update of Lambda2 with the diagonal semicanonical PNO
+                // denominator; damping is applied before DIIS extrapolation.
 #pragma omp parallel for schedule(dynamic, 1)
-            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-                const auto& [i, j] = ij_to_i_j_[ij];
+                for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                    if (verify) continue;
+                    const auto& [i, j] = ij_to_i_j_[ij];
 
-                for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
-                    for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
-                        const double D = e_pno_[ij](a_ij) + e_pno_[ij](b_ij) - F_lmo_(i, i) - F_lmo_(j, j);
-                        if (std::abs(D) > 1.0e-14) {
-                            (*lambda2[ij])(a_ij, b_ij) -= (1.0 - damping) * L_iajb[ij](a_ij, b_ij) / D;
+                    // Matthews (2020), Sec. 2.3, using the pair pseudoenergy for Lambda-CCSD.
+                    double pair_damping = damping;
+                    if (!cc && lambda_dynamic_damping_)
+                        pair_damping = std::max(damping, history[ij].pair(*lambda2[ij], L_iajb[ij], K_iajb_[ij],
+                            e_pno_[ij], e_pno_[ij], F_lmo_(i, i) + F_lmo_(j, j)));
+                    for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
+                        for (int b_ij = 0; b_ij < n_pno_[ij]; ++b_ij) {
+                            const double D = e_pno_[ij](a_ij) + e_pno_[ij](b_ij) - F_lmo_(i, i) - F_lmo_(j, j);
+                            if (std::abs(D) > 1.0e-14) {
+                                (*lambda2[ij])(a_ij, b_ij) -= (1.0 - pair_damping) * L_iajb[ij](a_ij, b_ij) / D;
+                            }
                         }
                     }
                 }
@@ -2591,6 +2597,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                     L_ia_rms[i] = tensor_rms(L_ia[i]);
                 }
 
+                if (verify) break;
                 // Jacobi update of Lambda1 with its diagonal PNO denominator.
 #pragma omp parallel for schedule(dynamic, 1)
                 for (int i = 0; i < naocc; ++i) {
@@ -2606,37 +2613,21 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
             }
         }
         if (triples_converged) break;
+        if (verify) {
+            const double residual = std::max(*std::max_element(L_ia_rms.begin(), L_ia_rms.end()),
+                                             *std::max_element(L_iajb_rms.begin(), L_iajb_rms.end()));
+            outfile->Printf("    Lambda-CCSD final-state maximum RMS = %.3e\n", residual);
+            if (residual < options_.get_double("R_CONVERGENCE")) break;
+            if (iteration > max_iteration) throw PSIEXCEPTION("Maximum DLPNO-CCSD Lambda iterations exceeded.");
+            l_converged = false;
+            continue;
+        }
 
         // Pulay DIIS: in-core ComputeGraph DIIS when memory permits, chunked OnDisk DIIS fallback otherwise.
-        if (cg_diis) {
-            cg_diis->step();
-        } else {
-            std::vector<std::pair<double*, size_t>> amp_blocks;
-            std::vector<std::pair<const double*, size_t>> res_blocks;
-            const size_t est = (include_singles ? naocc : 0) + n_lmo_pairs + lambda3_amps.size();
-            amp_blocks.reserve(est);
-            res_blocks.reserve(est);
-            if (include_singles) {
-                for (int i = 0; i < naocc; ++i) {
-                    const size_t n = lambda_ia_[i].size();
-                    amp_blocks.emplace_back(n > 0 ? lambda_ia_[i].data() : nullptr, n);
-                    res_blocks.emplace_back(n > 0 ? L_ia[i].data() : nullptr, n);
-                }
-            }
-            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-                const size_t n = lambda2[ij]->size();
-                amp_blocks.emplace_back(n > 0 ? lambda2[ij]->data() : nullptr, n);
-                res_blocks.emplace_back(n > 0 ? L_iajb[ij].data() : nullptr, n);
-            }
-            for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
-                auto* t = lambda3_amps[idx];
-                const auto* r = lambda3_res[idx];
-                const size_t n = t ? t->size() : 0;
-                amp_blocks.emplace_back(n > 0 ? t->data() : nullptr, n);
-                res_blocks.emplace_back(n > 0 ? r->data() : nullptr, n);
-            }
-            lambda_diis(*disk_diis, iteration, amp_blocks, res_blocks);
-        }
+        if (disk_diis)
+            ccsdt_diis_step(diis, disk_diis, iteration);
+        else
+            diis.step();
         if (triples) {
             ++iteration;
             e_prev = e_curr;
@@ -2697,7 +2688,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         outfile->Printf("    Weak Lambda response through dipole pairs  = %16.9e\n", dipole_response);
         // Re-evaluate the weak CC source at the final extrapolate, without
         // A_ww^T Lambda_w. Release the CC intermediates before MP2 DIIS.
-        if (cg_diis) cg_diis->reset();
+        diis.reset();
         if (disk_diis) disk_diis->reset_subspace();
         schur_cc_adjoint(L_ia, L_iajb);
         clear_lambda_intermediates();
@@ -2874,42 +2865,52 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
     std::vector<einsums::Tensor<double, 1>*> lambda3_amps;
     std::vector<const einsums::Tensor<double, 1>*> lambda3_res;
     if (cc) cc->initialize_lambda3(lambda3_amps, lambda3_res);
+    // Restricted DIIS (Matthews, Mol. Phys. 2020, Sec. 2.4). Only the
+    // registration lists change. Lambda3 and its residual remain live.
+    if (lambda_diis_max_rank_ < 3) {
+        lambda3_amps.clear();
+        lambda3_res.clear();
+    }
     const int maxiter = options_.get_int("DLPNO_MAXITER");
     const double step = 1.0 - options_.get_double("DLPNO_LAMBDA_DAMPING");
-    const int n_microiterations = triples ? std::max(1, ccsdt_microiterations_) : 1;
+    // Left subiterations after Matthews, Mol. Phys. (2020), Sec. 2.4.
+    // Seed the adjoint sources and check all ranks on the same first iterate.
+    // Extend Eric Fowler's singles ratio to Lambda only when singles are active.
+    const int singles_per_double = include_singles ? lambda1_per_lambda2_ : 1;
+    const int n_microiterations = singles_per_double * (triples ? lambda2_per_lambda3_ : 1);
+    std::vector<JacobiSecant> history(lambda_dynamic_damping_ ? (cc ? 4 * cc->lambda_iajbkc_[0].size() : 3UL * npair) : 0);
     bool lambda_disk_diis = false;
     if (cc) lambda_disk_diis = cc->lambda_disk_diis_ro_;
     std::unique_ptr<DIISManager> disk_diis;
-    std::unique_ptr<DlpnoDiisGraph> cg_diis;
-    if (lambda_disk_diis) {
+    // Use bounded vector chunks for the joint Lambda1, Lambda2, Lambda3 history.
+    // Check the adjoint symmetries independently of the right-hand solution.
+    DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), "dlpno_ro_lambda_diis");
+    if (lambda_disk_diis && diis.enabled()) {
         disk_diis = std::make_unique<DIISManager>(
             options_.get_int("DIIS_MAX_VECS"), "RO Lambda DIIS",
             DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::OnDisk);
-    } else {
-        cg_diis = std::make_unique<DlpnoDiisGraph>(options_.get_int("DIIS_MAX_VECS"), "dlpno_ro_lambda_diis");
-        if (include_singles) {
-            for (const auto s : spins) {
-                const int is = static_cast<int>(s);
-                for (int i = 0; i < naocc; ++i) {
-                    if (s == beta && i >= nbocc) continue;
-                    cg_diis->add_pair(lambda_ia_spin_[is][i], L_ia[is][i]);
-                }
+    }
+    if (include_singles) {
+        for (const auto s : spins) {
+            const int is = static_cast<int>(s);
+            for (int i = 0; i < naocc; ++i) {
+                if (s == beta && i >= nbocc) continue;
+                diis.add_pair(lambda_ia_spin_[is][i], L_ia[is][i]);
             }
         }
-        for (const auto st : pairs) {
-            const int ds = static_cast<int>(st);
-            const auto [s, t] = get_spin_pair(st);
-            for (int ij = 0; ij < npair; ++ij) {
-                const auto [i, j] = ij_to_i_j_[ij];
-                if ((s == beta && i >= nbocc) || (t == beta && j >= nbocc) || (s == t && i == j)) continue;
-                if (i_j_to_ij_strong_[i][j] == -1) continue;
-                cg_diis->add_pair(lambda_iajb_spin_[ds][ij], L_iajb[ds][ij]);
-            }
+    }
+    for (const auto st : pairs) {
+        const int ds = static_cast<int>(st);
+        const auto [s, t] = get_spin_pair(st);
+        for (int ij = 0; ij < npair; ++ij) {
+            const auto [i, j] = ij_to_i_j_[ij];
+            if ((s == beta && i >= nbocc) || (t == beta && j >= nbocc) || (s == t && i == j)) continue;
+            if (i_j_to_ij_strong_[i][j] == -1) continue;
+            add_spin_doubles(diis, st, ij, lambda_iajb_spin_[ds], L_iajb[ds]);
         }
-        for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
-            if (lambda3_amps[idx] && lambda3_res[idx]) cg_diis->add_pair(*lambda3_amps[idx], *lambda3_res[idx]);
-        }
-        cg_diis->finalize();
+    }
+    for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
+        if (lambda3_amps[idx] && lambda3_res[idx]) diis.add_pair(*lambda3_amps[idx], *lambda3_res[idx]);
     }
     // With the right amplitudes fixed, the two Qma*T2*Qab_t1 contractions are independent of Lambda.
     // Cache only the active ordered spin pairs, within the estimated headroom and 2% of available RAM.
@@ -2942,6 +2943,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
         const auto start = std::chrono::steady_clock::now();
         bool stop_iter = false;
         for (int miter = 0; miter < n_microiterations; ++miter) {
+            const bool update_lambda2 = (miter + 1) % singles_per_double == 0;
         for (int s = 0; s < 2; ++s) {
             dFki[s].zero();
             for (int i = 0; i < naocc; ++i) {
@@ -3748,67 +3750,43 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                             lambda_ia_spin_[s][i](a) -= step * L_ia[s][i](a) / D;
                     }
                 }
-        for (const auto st : pairs) {
-            const int ds = static_cast<int>(st);
-            const auto [sigma, tau] = get_spin_pair(st);
-            const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
+        if (update_lambda2) {
+            for (const auto st : pairs) {
+                const int ds = static_cast<int>(st);
+                const auto [sigma, tau] = get_spin_pair(st);
+                const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
 #pragma omp parallel for schedule(dynamic, 1)
-            for (int ij = 0; ij < npair; ++ij) {
-                const auto [i, j] = ij_to_i_j_[ij];
-                if (dE_iajb[ds][ij].size() == 0 || i_j_to_ij_strong_[i][j] == -1) continue;
-                for (int a = 0; a < n_pno_[ij] - (s ? 0 : nsomo); ++a)
-                    for (int b = 0; b < n_pno_[ij] - (t ? 0 : nsomo); ++b) {
-                        const double D = F_pno_spin_[s][ij](a, a) + F_pno_spin_[t][ij](b, b) -
-                                         (*F_lmo[s])(i, i) - (*F_lmo[t])(j, j);
-                        if (std::abs(D) > 1.0e-14)
-                            lambda_iajb_spin_[ds][ij](a, b) -= step * L_iajb[ds][ij](a, b) / D;
-                    }
+                for (int ij = 0; ij < npair; ++ij) {
+                    const auto [i, j] = ij_to_i_j_[ij];
+                    if (dE_iajb[ds][ij].size() == 0 || i_j_to_ij_strong_[i][j] == -1) continue;
+                    // Matthews (2020), Sec. 2.3, using the spin-pair pseudoenergy for Lambda-CCSD.
+                    double pair_step = step;
+                    if (!cc && lambda_dynamic_damping_)
+                        pair_step = std::min(step, 1.0 - history[3UL * ij + ds].pair(
+                            lambda_iajb_spin_[ds][ij], L_iajb[ds][ij], K_iajb_[ij], F_pno_spin_[s][ij],
+                            F_pno_spin_[t][ij], (*F_lmo[s])(i, i) + (*F_lmo[t])(j, j)));
+                    for (int a = 0; a < n_pno_[ij] - (s ? 0 : nsomo); ++a)
+                        for (int b = 0; b < n_pno_[ij] - (t ? 0 : nsomo); ++b) {
+                            const double D = F_pno_spin_[s][ij](a, a) + F_pno_spin_[t][ij](b, b) -
+                                             (*F_lmo[s])(i, i) - (*F_lmo[t])(j, j);
+                            if (std::abs(D) > 1.0e-14)
+                                lambda_iajb_spin_[ds][ij](a, b) -= pair_step * L_iajb[ds][ij](a, b) / D;
+                        }
+                }
             }
         }
-        if (cc && miter == 0) cc->update_lambda3(step);
+        if (cc && miter == 0) cc->update_lambda3(step, lambda_dynamic_damping_ ? &history : nullptr);
         }  // end miter
         if (stop_iter) break;
 
-        if (cg_diis) {
-            cg_diis->step();
-        } else {
-            std::vector<std::pair<double*, size_t>> amp_blocks;
-            std::vector<std::pair<const double*, size_t>> res_blocks;
-            for (const auto s : spins) {
-                const int is = static_cast<int>(s);
-                if (!include_singles) break;
-                for (int i = 0; i < naocc; ++i) {
-                    if (s == beta && i >= nbocc) continue;
-                    const size_t n = lambda_ia_spin_[is][i].size();
-                    amp_blocks.emplace_back(n > 0 ? lambda_ia_spin_[is][i].data() : nullptr, n);
-                    res_blocks.emplace_back(n > 0 ? L_ia[is][i].data() : nullptr, n);
-                }
-            }
-            for (const auto st : pairs) {
-                const int ds = static_cast<int>(st);
-                const auto [s, t] = get_spin_pair(st);
-                for (int ij = 0; ij < npair; ++ij) {
-                    const auto [i, j] = ij_to_i_j_[ij];
-                    if ((s == beta && i >= nbocc) || (t == beta && j >= nbocc) || (s == t && i == j)) continue;
-                    if (i_j_to_ij_strong_[i][j] == -1) continue;
-                    const size_t n = lambda_iajb_spin_[ds][ij].size();
-                    amp_blocks.emplace_back(n > 0 ? lambda_iajb_spin_[ds][ij].data() : nullptr, n);
-                    res_blocks.emplace_back(n > 0 ? L_iajb[ds][ij].data() : nullptr, n);
-                }
-            }
-            for (size_t idx = 0; idx < lambda3_amps.size(); ++idx) {
-                auto* t = lambda3_amps[idx];
-                const auto* r = lambda3_res[idx];
-                const size_t n = t ? t->size() : 0;
-                amp_blocks.emplace_back(n > 0 ? t->data() : nullptr, n);
-                res_blocks.emplace_back(n > 0 ? r->data() : nullptr, n);
-            }
-            lambda_diis(*disk_diis, iter, amp_blocks, res_blocks);
-        }
+        if (disk_diis)
+            ccsdt_diis_step(diis, disk_diis, iter);
+        else
+            diis.step();
     }
     if (!lambda_solved_) throw PSIEXCEPTION("Maximum RO-DLPNO-CCSD Lambda iterations exceeded.");
 
-    if (cg_diis) cg_diis->reset();
+    diis.reset();
     if (disk_diis) disk_diis->reset_subspace();
     // Schur Level I. Frozen weak pairs and the external MP2 complement
     // use their spin-resolved first-order left amplitudes. Lift into the

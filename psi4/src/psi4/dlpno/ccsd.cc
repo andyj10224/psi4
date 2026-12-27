@@ -467,7 +467,11 @@ void DLPNOCCSD::estimate_memory() {
     // Only strong-pair doubles (always in the small CC PNO frame) enter DIIS.
     const size_t diis_size = spins * singles + spin_pairs * strong_doubles;
     const int max_vecs = options_.get_int("DIIS_MAX_VECS");
-    const size_t history = diis_memory_words(diis_size, max_vecs);
+    // Allow for every doubles block falling back to dense DIIS. The secants
+    // are per ordered pair/spin, and the left and right solves do not overlap.
+    const size_t secants = dynamic_damping_ || (lambda_requested_ && lambda_dynamic_damping_)
+        ? spin_pairs * n_lmo_pairs * sizeof(JacobiSecant) / sizeof(double) : 0;
+    const size_t history = checked_add_size(diis_memory_words(diis_size, max_vecs), secants);
     const size_t limit = static_cast<size_t>(0.9 * memory_ / sizeof(double));
     const size_t common = df + pno + eri + amplitudes + completion + brueckner_memory_doubles_;
 
@@ -533,7 +537,8 @@ void DLPNOCCSD::estimate_memory() {
     if (ro_lambda && !is_post_ccsd_t()) print_memory_line("RO Lambda / additional storage bound", ro_lambda);
     const size_t snapshots = max_vecs < 2 ? 0 : checked_mul_size(2 * size_t(max_vecs), diis_size);
     print_memory_line("Iterations / DIIS history (maximum)", snapshots);
-    print_memory_line("Iterations / ComputeGraph DIIS solve scratch", history - snapshots);
+    print_memory_line("Iterations / ComputeGraph DIIS solve scratch", history - snapshots - secants);
+    if (secants) print_memory_line("Iterations / dynamic damping", secants);
     print_memory_line("Iterations / Fock or residual workspace", ccsd_iteration_workspace_doubles_);
     print_memory_line("  Disk read buffers included in contractions", nthreads * reload);
     if (brueckner_memory_doubles_) print_memory_line("Outer Brueckner rotations and DIIS", brueckner_memory_doubles_);
@@ -3637,6 +3642,7 @@ void DLPNOCCSD::lccsd_iterations() {
     int stagnant_iters = 0;
     int diis_cooldown = 0;
 
+    std::vector<JacobiSecant> history(dynamic_damping_ ? n_lmo_pairs : 0);
     DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), "dlpno_lccsd_diis");
     for (int i = 0; i < naocc; ++i) {
         diis.add_pair(T_ia_[i], R_ia[i]);
@@ -3645,7 +3651,11 @@ void DLPNOCCSD::lccsd_iterations() {
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto [i, j] = ij_to_i_j_[ij];
         if (i_j_to_ij_strong_[i][j] == -1) continue;
-        diis.add_pair(T_iajb_[ij], R_iajb[ij]);
+        const int ji = ij_to_ji_[ij];
+        if (ji < 0 || i_j_to_ij_strong_[j][i] == -1)
+            diis.add_pair(T_iajb_[ij], R_iajb[ij]);
+        else if (i <= j)
+            diis.add_doubles(T_iajb_[ij], R_iajb[ij], T_iajb_[ji], R_iajb[ji]);
     }
     diis.finalize();
 
@@ -3658,7 +3668,9 @@ void DLPNOCCSD::lccsd_iterations() {
     T_n_ij_.resize(n_lmo_pairs);
 
     // Orbital updates and convergence checks must use converged CC amplitudes.
-    while (!(e_converged && r_converged)) {
+    while (true) {
+        const bool verify = e_converged && r_converged;
+        if (verify && t1_per_t2_ == 1 && !dynamic_damping_) break;
         // RMS of residual per single LMO, for assessing convergence
         std::vector<double> R_ia_rms(naocc, 0.0);
         // RMS of residual per LMO pair, for assessing convergence
@@ -3667,101 +3679,120 @@ void DLPNOCCSD::lccsd_iterations() {
         const auto time_start = CCSDTimings::Clock::now();
         times.start = time_start;
 
-        project_t1();
-        times.record(times.project);
-
-        // Step 2: T1-dress integrals and Fock matrices
-        t1_ints();
-        times.record(times.df);
-        t1_fock();
-        times.record(times.fock);
-
-        // Step 3: Compute R1 residual
-        compute_R_ia(R_ia, R_ia_buffer);
-
-        // Get rms of R_ia
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int i = 0; i < naocc; ++i) {
-            R_ia_rms[i] = tensor_rms(R_ia[i]);
-        }
-
-        times.record(times.r1);
-
-        // Step 4: Compute R2 residual
-        compute_R_iajb(R_iajb, Rn_iajb, &times);
-
-        // Get rms of R_iajb
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            R_iajb_rms[ij] = tensor_rms(R_iajb[ij]);
-        }
-
-        times.record(times.r2);
-
-        const double r_curr1 = R_ia_rms.empty() ? 0.0 : *std::max_element(R_ia_rms.begin(), R_ia_rms.end());
-        const double r_curr2 = R_iajb_rms.empty() ? 0.0 : *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
-        const double max_rms = std::max(r_curr1, r_curr2);
-        if (!std::isfinite(max_rms)) {
-            throw PSIEXCEPTION("Nonfinite LCCSD residual.");
-        }
-
-        // Guard strongly correlated / stretched-bond iterations against LMP2-guess
-        // overshoot, small denominators, and DIIS subspace stagnation without altering
-        // well-behaved solves (level_shift stays 0.0 unless instability is detected;
-        // converged fixed points R = 0 are exact and unaffected by level_shift).
-        if (diis_cooldown == 0 && diis.subspace_size() >= 3) {
-            const bool stagnant = (diis.subspace_size() >= 6 && stagnant_iters >= 6 && max_rms > 10.0 * r_conv);
-            const bool overshoot = (max_rms > 3.0 * best_rms && max_rms > 1.0e-4) ||
-                                   (iteration > 2 && e_curr > 0.0 && best_rms < 1.0e-2);
-            if (stagnant || overshoot) {
-                level_shift = std::min(3.0, std::max(0.5, level_shift + 0.5));
-                outfile->Printf("  Resetting LCCSD DIIS subspace (%s, Max RMS = %10.3e); applying level shift %.2f Eh.\n",
-                                stagnant ? "stagnation" : "overshoot", max_rms, level_shift);
-                diis.reset();
-                stagnant_iters = 0;
-                best_rms = max_rms;
-                diis_cooldown = 2;
-            }
-        }
-
-        double eff_t1_damping = t1_damping;
-        double eff_t2_damping = t2_damping;
+        // Eric Fowler (Georgia Tech), discussion with Andy Jiang: try three T1 updates
+        // per T2. Full step last (Matthews, Mol. Phys. 2020, Sec. 2.4). Share the
+        // final dressing across R1 and R2 and advance DIIS only on the joint step.
+        double r_curr1 = 0.0, r_curr2 = 0.0, max_rms = 0.0;
+        double eff_t1_damping = t1_damping, eff_t2_damping = t2_damping;
         bool skip_diis = false;
-        if (diis_cooldown > 0) {
-            eff_t1_damping = std::max(eff_t1_damping, 0.3);
-            eff_t2_damping = std::max(eff_t2_damping, 0.3);
-            skip_diis = true;
-            --diis_cooldown;
-        } else if ((iteration == 1 && max_rms > 1.2e-2) || (iteration > 1 && e_curr > 0.0)) {
-            level_shift = std::min(3.0, std::max(0.5, level_shift));
-            eff_t1_damping = std::max(eff_t1_damping, 0.3);
-            eff_t2_damping = std::max(eff_t2_damping, 0.3);
-            skip_diis = true;
-        } else if (iteration > 1 && max_rms > 1.5 * prev_max_rms && max_rms > 1.0e-3) {
-            eff_t1_damping = std::max(eff_t1_damping, 0.3);
-            eff_t2_damping = std::max(eff_t2_damping, 0.3);
-        }
+        for (int single = verify ? t1_per_t2_ - 1 : 0; single < t1_per_t2_; ++single) {
+            project_t1();
+            times.record(times.project);
 
-        if (max_rms < 0.95 * best_rms) {
-            best_rms = max_rms;
-            stagnant_iters = 0;
-        } else if (!skip_diis) {
-            ++stagnant_iters;
-        }
-        prev_max_rms = max_rms;
+            // Step 2: T1-dress integrals and Fock matrices
+            t1_ints();
+            times.record(times.df);
+            t1_fock();
+            times.record(times.fock);
 
-        // Update Singles Amplitude (Jiang Eq. 103)
-#pragma omp parallel for
-        for (int i = 0; i < naocc; ++i) {
-            const int ii = i_j_to_ij_[i][i];
-            for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
-                const double raw_denom = e_pno_[ii](a_ii) - F_lmo_(i, i);
-                const double denom = (raw_denom >= 0.0) ? (raw_denom + level_shift) : (raw_denom - level_shift);
-                if (std::fabs(denom) > 1.0e-14) {
-                    T_ia_[i](a_ii) -= (1.0 - eff_t1_damping) * R_ia[i](a_ii) / denom;
+            // Step 3: Compute R1 residual
+            compute_R_ia(R_ia, R_ia_buffer);
+
+            // Get rms of R_ia
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int i = 0; i < naocc; ++i) {
+                R_ia_rms[i] = tensor_rms(R_ia[i]);
+            }
+
+            times.record(times.r1);
+
+            if (single + 1 == t1_per_t2_) {
+                // Step 4: Compute R2 residual
+                compute_R_iajb(R_iajb, Rn_iajb, &times);
+
+                // Get rms of R_iajb
+#pragma omp parallel for schedule(dynamic, 1)
+                for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                    R_iajb_rms[ij] = tensor_rms(R_iajb[ij]);
                 }
-            } // end a_ii
-        } // end i
+
+                times.record(times.r2);
+
+                r_curr1 = R_ia_rms.empty() ? 0.0 : *std::max_element(R_ia_rms.begin(), R_ia_rms.end());
+                r_curr2 = R_iajb_rms.empty() ? 0.0 : *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+                max_rms = std::max(r_curr1, r_curr2);
+                if (!std::isfinite(max_rms)) {
+                    throw PSIEXCEPTION("Nonfinite LCCSD residual.");
+                }
+
+                if (verify) break;
+
+                // Guard strongly correlated / stretched-bond iterations against LMP2-guess
+                // overshoot, small denominators, and DIIS subspace stagnation without altering
+                // well-behaved solves (level_shift stays 0.0 unless instability is detected;
+                // converged fixed points R = 0 are exact and unaffected by level_shift).
+                if (diis_cooldown == 0 && diis.subspace_size() >= 3) {
+                    const bool stagnant = (diis.subspace_size() >= 6 && stagnant_iters >= 6 && max_rms > 10.0 * r_conv);
+                    const bool overshoot = (max_rms > 3.0 * best_rms && max_rms > 1.0e-4) ||
+                                           (iteration > 2 && e_curr > 0.0 && best_rms < 1.0e-2);
+                    if (stagnant || overshoot) {
+                        level_shift = std::min(3.0, std::max(0.5, level_shift + 0.5));
+                        outfile->Printf("  Resetting LCCSD DIIS subspace (%s, Max RMS = %10.3e); applying level shift %.2f Eh.\n",
+                                        stagnant ? "stagnation" : "overshoot", max_rms, level_shift);
+                        diis.reset();
+                        std::fill(history.begin(), history.end(), JacobiSecant{});
+                        stagnant_iters = 0;
+                        best_rms = max_rms;
+                        diis_cooldown = 2;
+                    }
+                }
+
+                if (diis_cooldown > 0) {
+                    eff_t1_damping = std::max(eff_t1_damping, 0.3);
+                    eff_t2_damping = std::max(eff_t2_damping, 0.3);
+                    skip_diis = true;
+                    --diis_cooldown;
+                } else if ((iteration == 1 && max_rms > 1.2e-2) || (iteration > 1 && e_curr > 0.0)) {
+                    level_shift = std::min(3.0, std::max(0.5, level_shift));
+                    eff_t1_damping = std::max(eff_t1_damping, 0.3);
+                    eff_t2_damping = std::max(eff_t2_damping, 0.3);
+                    skip_diis = true;
+                } else if (iteration > 1 && max_rms > 1.5 * prev_max_rms && max_rms > 1.0e-3) {
+                    eff_t1_damping = std::max(eff_t1_damping, 0.3);
+                    eff_t2_damping = std::max(eff_t2_damping, 0.3);
+                }
+
+                if (max_rms < 0.95 * best_rms) {
+                    best_rms = max_rms;
+                    stagnant_iters = 0;
+                } else if (!skip_diis) {
+                    ++stagnant_iters;
+                }
+                prev_max_rms = max_rms;
+            }
+
+            // Update Singles Amplitude (Jiang Eq. 103)
+#pragma omp parallel for
+            for (int i = 0; i < naocc; ++i) {
+                const int ii = i_j_to_ij_[i][i];
+                for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
+                    const double raw_denom = e_pno_[ii](a_ii) - F_lmo_(i, i);
+                    const double denom = (raw_denom >= 0.0) ? (raw_denom + level_shift) : (raw_denom - level_shift);
+                    if (std::fabs(denom) > 1.0e-14) {
+                        T_ia_[i](a_ii) -= (1.0 - eff_t1_damping) * R_ia[i](a_ii) / denom;
+                    }
+                } // end a_ii
+            } // end i
+        }
+
+        if (verify) {
+            outfile->Printf("    DLPNO-CCSD final-state maximum RMS = %.3e\n", max_rms);
+            if (max_rms < r_conv) break;
+            if (iteration > max_iteration)
+                throw ConvergenceError<int>("DLPNO-CCSD", max_iteration, r_conv, max_rms, __FILE__, __LINE__);
+            r_converged = false;
+            continue;
+        }
 
         // Update Doubles Amplitude (Jiang Eq. 106). Eq. 104 uses F_aa for singles.
         // Use DenominatorFusion ComputeGraph when unshifted & undamped with positive denominators.
@@ -3772,7 +3803,12 @@ void DLPNOCCSD::lccsd_iterations() {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
             const int npno_ij = n_pno_[ij];
-            if (level_shift == 0.0 && eff_t2_damping == 0.0) {
+            // Matthews (2020), Eqs. (20)-(26), adapted to the pair energy.
+            double pair_damping = eff_t2_damping;
+            if (dynamic_damping_ && i_j_to_ij_strong_[i][j] != -1)
+                pair_damping = std::max(pair_damping, history[ij].pair(T_iajb_[ij], R_iajb[ij], K_iajb_[ij],
+                    e_pno_[ij], e_pno_[ij], F_lmo_(i, i) + F_lmo_(j, j), level_shift));
+            if (level_shift == 0.0 && pair_damping == 0.0) {
                 const double occ_half = 0.5 * (F_lmo_(i, i) + F_lmo_(j, j));
                 einsums::RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(npno_ij)});
                 double min_e = std::numeric_limits<double>::max();
@@ -3792,7 +3828,7 @@ void DLPNOCCSD::lccsd_iterations() {
                         e_pno_[ij](a_ij) + e_pno_[ij](b_ij) - F_lmo_(i, i) - F_lmo_(j, j);
                     const double denom = (raw_denom >= 0.0) ? (raw_denom + level_shift) : (raw_denom - level_shift);
                     if (std::fabs(denom) > 1.0e-14) {
-                        T_iajb_[ij](a_ij, b_ij) -= (1.0 - eff_t2_damping) * R_iajb[ij](a_ij, b_ij) / denom;
+                        T_iajb_[ij](a_ij, b_ij) -= (1.0 - pair_damping) * R_iajb[ij](a_ij, b_ij) / denom;
                     }
                 }
             }
@@ -7059,6 +7095,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
     int stagnant_iters = 0;
     int diis_cooldown = 0;
 
+    std::vector<JacobiSecant> history(dynamic_damping_ ? 3UL * n_lmo_pairs : 0);
     DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), "dlpno_ro_lccsd_diis");
     for (int s = 0; s < 2; ++s) {
         for (int i = 0; i < naocc; ++i) {
@@ -7069,12 +7106,14 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto [i, j] = ij_to_i_j_[ij];
             if (i_j_to_ij_strong_[i][j] == -1) continue;
-            diis.add_pair(T_iajb_spin_[ds][ij], R_iajb_spin[ds][ij]);
+            add_spin_doubles(diis, static_cast<DoubleSpinCase>(ds), ij, T_iajb_spin_[ds], R_iajb_spin[ds]);
         }
     }
     diis.finalize();
 
-    while (!(e_converged && r_converged)) {
+    while (true) {
+        const bool verify = e_converged && r_converged;
+        if (verify && t1_per_t2_ == 1 && !dynamic_damping_) break;
         // RMS of residual per single LMO, for assesing convergence
         std::vector<double> R_ia_rms(naocc, 0.0);
         // RMS of residual per LMO pair, for assessing convergence
@@ -7083,109 +7122,129 @@ void RO_DLPNOCCSD::lccsd_iterations() {
         const auto time_start = CCSDTimings::Clock::now();
         times.start = time_start;
 
-        // Project T1 and form the similarity-transformed Hamiltonian.
-        form_projected_singles();
-        times.record(times.project);
-        t1_ints_spin();
-        times.record(times.df);
-        t1_fock_spin(F_lmo_pao_spin);
-        times.record(times.fock);
-
-        // Compute singles residual.
-        compute_R_ia(R_ia_spin, R_ia_buffer);
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int i = 0; i < naocc; ++i) {
-            for (const SpinCase sigma : singles_spin_cases) {
-                const int s = static_cast<int>(sigma);
-                R_ia_rms[i] = std::max(R_ia_rms[i], tensor_rms(R_ia_spin[s][i]));
-            }
-        }
-
-        times.record(times.r1);
-
-        // Compute doubles residual.
-        compute_R_iajb(R_iajb_spin, Rn_iajb_spin, &times);
-
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
-                const int ds = static_cast<int>(double_sigma);
-                R_iajb_rms[ij] = std::max(R_iajb_rms[ij], tensor_rms(R_iajb_spin[ds][ij]));
-            } // end double_sigma
-        } // end for
-
-        times.record(times.r2);
-
-        const double r_curr1 = R_ia_rms.empty() ? 0.0 : *std::max_element(R_ia_rms.begin(), R_ia_rms.end());
-        const double r_curr2 = R_iajb_rms.empty() ? 0.0 : *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
-        const double max_rms = std::max(r_curr1, r_curr2);
-        if (!std::isfinite(max_rms)) {
-            throw PSIEXCEPTION("Nonfinite RO-LCCSD residual.");
-        }
-
-        // Guard strongly correlated / stretched-bond iterations against SROLMP2-guess
-        // overshoot, small denominators, and DIIS subspace stagnation without altering
-        // well-behaved solves (level_shift stays 0.0 unless instability is detected;
-        // converged fixed points R = 0 are exact and unaffected by level_shift).
-        if (diis_cooldown == 0 && diis.subspace_size() >= 3) {
-            const bool stagnant = (diis.subspace_size() >= 6 && stagnant_iters >= 6 && max_rms > 10.0 * r_conv);
-            const bool overshoot = (max_rms > 3.0 * best_rms && max_rms > 1.0e-4) ||
-                                   (iteration > 2 && e_curr > 0.0 && best_rms < 1.0e-2);
-            if (stagnant || overshoot) {
-                level_shift = std::min(3.0, std::max(0.5, level_shift + 0.5));
-                outfile->Printf("  Resetting RO-LCCSD DIIS subspace (%s, Max RMS = %10.3e); applying level shift %.2f Eh.\n",
-                                stagnant ? "stagnation" : "overshoot", max_rms, level_shift);
-                diis.reset();
-                stagnant_iters = 0;
-                best_rms = max_rms;
-                diis_cooldown = 2;
-            }
-        }
-
-        double eff_t1_damping = t1_damping;
-        double eff_t2_damping = t2_damping;
+        // Eric Fowler (Georgia Tech), discussion with Andy Jiang: try three T1 updates
+        // per T2. Full step last (Matthews, Mol. Phys. 2020, Sec. 2.4). Share the
+        // final dressing across R1 and R2 and advance DIIS only on the joint step.
+        double r_curr1 = 0.0, r_curr2 = 0.0, max_rms = 0.0;
+        double eff_t1_damping = t1_damping, eff_t2_damping = t2_damping;
         bool skip_diis = false;
-        if (diis_cooldown > 0) {
-            eff_t1_damping = std::max(eff_t1_damping, 0.3);
-            eff_t2_damping = std::max(eff_t2_damping, 0.3);
-            skip_diis = true;
-            --diis_cooldown;
-        } else if ((iteration == 1 && max_rms > 1.2e-2) || (iteration > 1 && e_curr > 0.0)) {
-            level_shift = std::min(3.0, std::max(0.5, level_shift));
-            eff_t1_damping = std::max(eff_t1_damping, 0.3);
-            eff_t2_damping = std::max(eff_t2_damping, 0.3);
-            skip_diis = true;
-        } else if (iteration > 1 && max_rms > 1.5 * prev_max_rms && max_rms > 1.0e-3) {
-            eff_t1_damping = std::max(eff_t1_damping, 0.3);
-            eff_t2_damping = std::max(eff_t2_damping, 0.3);
-        }
+        for (int single = verify ? t1_per_t2_ - 1 : 0; single < t1_per_t2_; ++single) {
+            // Project T1 and form the similarity-transformed Hamiltonian.
+            form_projected_singles();
+            times.record(times.project);
+            t1_ints_spin();
+            times.record(times.df);
+            t1_fock_spin(F_lmo_pao_spin);
+            times.record(times.fock);
 
-        if (max_rms < 0.95 * best_rms) {
-            best_rms = max_rms;
-            stagnant_iters = 0;
-        } else if (!skip_diis) {
-            ++stagnant_iters;
-        }
-        prev_max_rms = max_rms;
-
-        // Spin-resolved singles Jacobi update.
-        for (const SpinCase sigma : singles_spin_cases) {
-            const int s = static_cast<int>(sigma);
+            // Compute singles residual.
+            compute_R_ia(R_ia_spin, R_ia_buffer);
 #pragma omp parallel for schedule(dynamic, 1)
             for (int i = 0; i < naocc; ++i) {
-                if (sigma == SpinCase::Beta && i >= nbocc) continue;
-                const int ii = i_j_to_ij_[i][i];
-                const int alpha_virtual_end = n_pno_[ii] - nsomo;
-                for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
-                    if (sigma == SpinCase::Alpha && a_ii >= alpha_virtual_end) continue;
-                    const double raw_denom = F_pno_spin_[s][ii](a_ii, a_ii) - (*F_lmo_spin[s])(i, i);
-                    const double denom = (raw_denom >= 0.0) ? (raw_denom + level_shift) : (raw_denom - level_shift);
-                    if (std::fabs(denom) > 1.0e-14) {
-                        T_ia_spin_[s][i](a_ii) -= (1.0 - eff_t1_damping) * R_ia_spin[s][i](a_ii) / denom;
-                    }
+                R_ia_rms[i] = 0.0;
+                for (const SpinCase sigma : singles_spin_cases) {
+                    const int s = static_cast<int>(sigma);
+                    R_ia_rms[i] = std::max(R_ia_rms[i], tensor_rms(R_ia_spin[s][i]));
                 }
             }
-            spin_enforcer(T_ia_spin_[s], sigma);
+
+            times.record(times.r1);
+
+            if (single + 1 == t1_per_t2_) {
+                // Compute doubles residual.
+                compute_R_iajb(R_iajb_spin, Rn_iajb_spin, &times);
+
+#pragma omp parallel for schedule(dynamic, 1)
+                for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                    for (const DoubleSpinCase double_sigma : doubles_spin_cases) {
+                        const int ds = static_cast<int>(double_sigma);
+                        R_iajb_rms[ij] = std::max(R_iajb_rms[ij], tensor_rms(R_iajb_spin[ds][ij]));
+                    } // end double_sigma
+                } // end for
+
+                times.record(times.r2);
+
+                r_curr1 = R_ia_rms.empty() ? 0.0 : *std::max_element(R_ia_rms.begin(), R_ia_rms.end());
+                r_curr2 = R_iajb_rms.empty() ? 0.0 : *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
+                max_rms = std::max(r_curr1, r_curr2);
+                if (!std::isfinite(max_rms)) {
+                    throw PSIEXCEPTION("Nonfinite RO-LCCSD residual.");
+                }
+
+                if (verify) break;
+
+                // Guard strongly correlated / stretched-bond iterations against SROLMP2-guess
+                // overshoot, small denominators, and DIIS subspace stagnation without altering
+                // well-behaved solves (level_shift stays 0.0 unless instability is detected;
+                // converged fixed points R = 0 are exact and unaffected by level_shift).
+                if (diis_cooldown == 0 && diis.subspace_size() >= 3) {
+                    const bool stagnant = (diis.subspace_size() >= 6 && stagnant_iters >= 6 && max_rms > 10.0 * r_conv);
+                    const bool overshoot = (max_rms > 3.0 * best_rms && max_rms > 1.0e-4) ||
+                                           (iteration > 2 && e_curr > 0.0 && best_rms < 1.0e-2);
+                    if (stagnant || overshoot) {
+                        level_shift = std::min(3.0, std::max(0.5, level_shift + 0.5));
+                        outfile->Printf("  Resetting RO-LCCSD DIIS subspace (%s, Max RMS = %10.3e); applying level shift %.2f Eh.\n",
+                                        stagnant ? "stagnation" : "overshoot", max_rms, level_shift);
+                        diis.reset();
+                        std::fill(history.begin(), history.end(), JacobiSecant{});
+                        stagnant_iters = 0;
+                        best_rms = max_rms;
+                        diis_cooldown = 2;
+                    }
+                }
+
+                if (diis_cooldown > 0) {
+                    eff_t1_damping = std::max(eff_t1_damping, 0.3);
+                    eff_t2_damping = std::max(eff_t2_damping, 0.3);
+                    skip_diis = true;
+                    --diis_cooldown;
+                } else if ((iteration == 1 && max_rms > 1.2e-2) || (iteration > 1 && e_curr > 0.0)) {
+                    level_shift = std::min(3.0, std::max(0.5, level_shift));
+                    eff_t1_damping = std::max(eff_t1_damping, 0.3);
+                    eff_t2_damping = std::max(eff_t2_damping, 0.3);
+                    skip_diis = true;
+                } else if (iteration > 1 && max_rms > 1.5 * prev_max_rms && max_rms > 1.0e-3) {
+                    eff_t1_damping = std::max(eff_t1_damping, 0.3);
+                    eff_t2_damping = std::max(eff_t2_damping, 0.3);
+                }
+
+                if (max_rms < 0.95 * best_rms) {
+                    best_rms = max_rms;
+                    stagnant_iters = 0;
+                } else if (!skip_diis) {
+                    ++stagnant_iters;
+                }
+                prev_max_rms = max_rms;
+            }
+
+            // Spin-resolved singles Jacobi update.
+            for (const SpinCase sigma : singles_spin_cases) {
+                const int s = static_cast<int>(sigma);
+#pragma omp parallel for schedule(dynamic, 1)
+                for (int i = 0; i < naocc; ++i) {
+                    if (sigma == SpinCase::Beta && i >= nbocc) continue;
+                    const int ii = i_j_to_ij_[i][i];
+                    const int alpha_virtual_end = n_pno_[ii] - nsomo;
+                    for (int a_ii = 0; a_ii < n_pno_[ii]; ++a_ii) {
+                        if (sigma == SpinCase::Alpha && a_ii >= alpha_virtual_end) continue;
+                        const double raw_denom = F_pno_spin_[s][ii](a_ii, a_ii) - (*F_lmo_spin[s])(i, i);
+                        const double denom = (raw_denom >= 0.0) ? (raw_denom + level_shift) : (raw_denom - level_shift);
+                        if (std::fabs(denom) > 1.0e-14) {
+                            T_ia_spin_[s][i](a_ii) -= (1.0 - eff_t1_damping) * R_ia_spin[s][i](a_ii) / denom;
+                        }
+                    }
+                }
+                spin_enforcer(T_ia_spin_[s], sigma);
+            }
+        }
+
+        if (verify) {
+            outfile->Printf("    RO-DLPNO-CCSD final-state maximum RMS = %.3e\n", max_rms);
+            if (max_rms < r_conv) break;
+            if (iteration > max_iteration)
+                throw ConvergenceError<int>("RO-DLPNO-CCSD", max_iteration, r_conv, max_rms, __FILE__, __LINE__);
+            r_converged = false;
+            continue;
         }
 
         // Update doubles amplitude
@@ -7202,6 +7261,12 @@ void RO_DLPNOCCSD::lccsd_iterations() {
                 if (sigma2 == SpinCase::Beta && j >= nbocc) continue;
 
                 auto& T_ij = T_iajb_spin_[ds][ij];
+                // Matthews (2020), Eqs. (20)-(26), adapted to the spin-pair energy.
+                double pair_damping = eff_t2_damping;
+                if (dynamic_damping_ && i_j_to_ij_strong_[i][j] != -1)
+                    pair_damping = std::max(pair_damping, history[3UL * ij + ds].pair(
+                        T_ij, R_iajb_spin[ds][ij], K_iajb_[ij], F_pno_spin_[s1][ij], F_pno_spin_[s2][ij],
+                        (*F_lmo_spin[s1])(i, i) + (*F_lmo_spin[s2])(j, j), level_shift));
                 const int alpha_virtual_end = n_pno_[ij] - nsomo;
 
                 for (int a_ij = 0; a_ij < n_pno_[ij]; ++a_ij) {
@@ -7213,7 +7278,7 @@ void RO_DLPNOCCSD::lccsd_iterations() {
                                                  (*F_lmo_spin[s1])(i, i) - (*F_lmo_spin[s2])(j, j);
                         const double denom = (raw_denom >= 0.0) ? (raw_denom + level_shift) : (raw_denom - level_shift);
                         if (std::fabs(denom) > 1.0e-14) {
-                            T_ij(a_ij, b_ij) -= (1.0 - eff_t2_damping) * R_iajb_spin[ds][ij](a_ij, b_ij) / denom;
+                            T_ij(a_ij, b_ij) -= (1.0 - pair_damping) * R_iajb_spin[ds][ij](a_ij, b_ij) / denom;
                         }
                     } // end b_ij
                 } // end a_ij

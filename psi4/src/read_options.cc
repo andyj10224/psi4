@@ -2798,6 +2798,24 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             coefficients as Molden files under dlpno_info. Only retained spaces
             are written. Supports orbital basis shells through G. -*/
         options.add_bool("DLPNO_WRITE_ORBITALS", false);
+        /*- Singles updates per doubles update !expert -*/
+        options.add_int("DLPNO_T1_PER_T2", 1);
+        /*- Doubles updates per triples update, overriding legacy microiterations !expert -*/
+        options.add_int("DLPNO_T2_PER_T3", 3);
+        /*- Triples updates per quadruples update !expert -*/
+        options.add_int("DLPNO_T3_PER_T4", 1);
+        /*- Lambda singles per doubles update, inheriting the right ratio when unset !expert -*/
+        options.add_int("DLPNO_LAMBDA1_PER_LAMBDA2", 1);
+        /*- Lambda doubles per triples update, inheriting the right ratio when unset !expert -*/
+        options.add_int("DLPNO_LAMBDA2_PER_LAMBDA3", 3);
+        /*- Highest excitation rank in DLPNO amplitude DIIS (2 to 4) !expert -*/
+        options.add_int("DLPNO_DIIS_MAX_RANK", 4);
+        /*- Highest excitation rank in DLPNO Lambda DIIS (2 or 3) !expert -*/
+        options.add_int("DLPNO_LAMBDA_DIIS_MAX_RANK", 3);
+        /*- Experimental signed block secant damping of the highest iterative rank !expert -*/
+        options.add_bool("DLPNO_DYNAMIC_DAMPING", false);
+        /*- Experimental signed block secant damping of the highest Lambda rank !expert -*/
+        options.add_bool("DLPNO_LAMBDA_DYNAMIC_DAMPING", false);
         /*- How much to damp T1 updates in DLPNO-CCSD -*/
         options.add_double("DLPNO_T1_DAMPING", 0.0);
         /*- How much to damp T2 updates in DLPNO-CCSD -*/

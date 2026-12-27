@@ -6,6 +6,8 @@ A reader should be able to follow the equations in the paper alongside the code.
 1. Use C++ lambdas sparingly, only when they substantially improve readability.
 2. Preserve all explicit mathematical expressions, equation numbers, and relevant explanatory comments,
    including equations written in comments. Move them with the corresponding code.
+   Cite borrowed algorithms at each point of use. Identify the author and paper, section or
+   equation where verified, credit suggestions from discussions, and label local adaptations.
 3. Keep related mathematical contributions together whenever practical.
 4. Avoid splitting a calculation into many small, single-use helper functions.
 5. Introduce abstractions only when they provide meaningful reuse or substantially simplify the implementation.

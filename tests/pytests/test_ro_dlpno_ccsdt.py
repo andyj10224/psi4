@@ -217,7 +217,7 @@ def test_ro_dlpno_ccsdt_openmp_determinism():
     ("rohf", "0 2\nO\nH 1 0.97", -75.461775661715, -0.099450649126),
     ("rohf", "0 3\nN\nH 1 1.03", -55.011700443301, -0.072803888586),
 ])
-@pytest.mark.parametrize("microiterations", [1, 3])
+@pytest.mark.parametrize("microiterations", [1, 3, "nested"])
 def test_dlpno_ccsdt_lambda(ref, geom, total, pseudo, microiterations):
     """Full-space left solutions checked against PySCF RCCSDT/UCCSDT Lagrangian derivatives."""
     psi4.core.clean()
@@ -225,7 +225,13 @@ def test_dlpno_ccsdt_lambda(ref, geom, total, pseudo, microiterations):
     mol = psi4.geometry(geom + "\nsymmetry c1")
     psi4.set_options(dict(ZERO_CUTOFFS, reference=ref, basis="6-31g", scf_type="direct", freeze_core=True,
                           dlpno_do_lambda=True, dlpno_ccsdt_disk_ints=ref == "rohf", low_memory_overlap=True,
-                          dlpno_ccsdt_microiterations=microiterations, dlpno_maxiter=80))
+                          dlpno_maxiter=80))
+    if microiterations == "nested":
+        psi4.set_options(dict(dlpno_t1_per_t2=3, dlpno_t2_per_t3=3, dlpno_diis_max_rank=2,
+                              dlpno_lambda1_per_lambda2=2, dlpno_lambda2_per_lambda3=3,
+                              dlpno_lambda_diis_max_rank=2, dlpno_lambda_dynamic_damping=True))
+    else:
+        psi4.set_options(dict(dlpno_ccsdt_microiterations=microiterations))
     energy, wfn = psi4.energy("dlpno-ccsdt", molecule=mol, return_wfn=True)
     assert energy == pytest.approx(total, abs=1.e-9, rel=0.0)
     assert wfn.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY") == pytest.approx(pseudo, abs=1.e-9, rel=0.0)

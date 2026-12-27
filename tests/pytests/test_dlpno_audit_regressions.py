@@ -44,6 +44,14 @@ symmetry c1
         {"triples_damping_ratio": 1.0},
         {"triples_damping_ratio": -0.1},
         {"quadruples_damping_ratio": 1.0},
+        {"dlpno_t1_per_t2": 0},
+        {"dlpno_t2_per_t3": -1},
+        {"dlpno_t3_per_t4": 0},
+        {"dlpno_t1_per_t2": 100000, "dlpno_t2_per_t3": 100000},
+        {"dlpno_lambda1_per_lambda2": 0},
+        {"dlpno_lambda2_per_lambda3": 0},
+        {"dlpno_diis_max_rank": 5},
+        {"dlpno_lambda_diis_max_rank": 1},
         {"dlpno_t1_damping": 1.0},
         {"dlpno_t2_damping": -0.05},
         {"dlpno_lambda_damping": 1.0},
@@ -304,3 +312,20 @@ def test_metric_solve_cholesky_einsums_parity():
 
     assert compare_values(res["CHOLESKY"], res["CHOLESKY_EINSUMS"], 10, "CHOLESKY vs CHOLESKY_EINSUMS")
     assert compare_values(res["CHOLESKY"], res["SPECTRAL"], 10, "CHOLESKY vs SPECTRAL")
+
+
+@pytest.mark.parametrize("reference,geometry", [("rhf", BH), ("rohf", OH)])
+@pytest.mark.parametrize("method", ["dlpno-ccsd", "dlpno-ccsdtq"])
+def test_dlpno_nested_pulay(reference, geometry, method):
+    '''Check energy parity with nested, damped SD-only DIIS.'''
+    energies = []
+    for controls in ({}, dict(dlpno_t1_per_t2=3, dlpno_t2_per_t3=3, dlpno_t3_per_t4=2,
+                              dlpno_diis_max_rank=2, dlpno_dynamic_damping=True)):
+        psi4.core.clean()
+        psi4.core.clean_options()
+        mol = psi4.geometry(geometry)
+        psi4.set_options(dict(reference=reference, basis="6-31g", df_basis_mp2="cc-pvdz-ri",
+                              df_basis_cc="cc-pvdz-ri", scf_type="df", freeze_core=True, dlpno_maxiter=100,
+                              e_convergence=1.e-10, d_convergence=1.e-10, r_convergence=1.e-9, **controls))
+        energies.append(psi4.energy(method, molecule=mol))
+    assert energies[1] == pytest.approx(energies[0], abs=1.e-9, rel=0.0)

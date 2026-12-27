@@ -182,7 +182,9 @@ void DLPNO::common_init() {
             throw PSIEXCEPTION(std::string("DLPNO: ") + damp_opt + " must be finite and in [0.0, 1.0).");
         }
     }
-    for (const char* micro_opt : {"DLPNO_TRIPLES_MICROITERATIONS", "DLPNO_QUADS_MICROITERATIONS",
+    for (const char* micro_opt : {"DLPNO_T1_PER_T2", "DLPNO_T2_PER_T3", "DLPNO_T3_PER_T4",
+                                  "DLPNO_LAMBDA1_PER_LAMBDA2", "DLPNO_LAMBDA2_PER_LAMBDA3",
+                                  "DLPNO_TRIPLES_MICROITERATIONS", "DLPNO_QUADS_MICROITERATIONS",
                                   "DLPNO_CCSDT_MICROITERATIONS", "DLPNO_CCSDTQ_MICROITERATIONS"}) {
         if (options_.get_int(micro_opt) <= 0) {
             throw PSIEXCEPTION(std::string("DLPNO: ") + micro_opt + " must be a positive integer (>= 1).");
@@ -193,6 +195,40 @@ void DLPNO::common_init() {
         ? options_.get_int("DLPNO_CCSDT_MICROITERATIONS") : options_.get_int("DLPNO_TRIPLES_MICROITERATIONS");
     ccsdtq_microiterations_ = options_["DLPNO_CCSDTQ_MICROITERATIONS"].has_changed()
         ? options_.get_int("DLPNO_CCSDTQ_MICROITERATIONS") : options_.get_int("DLPNO_QUADS_MICROITERATIONS");
+    // Total updates, including the parent step. Matthews, Mol. Phys. (2020),
+    // Sec. 2.4 counts *additional* subiterations. Keep the two legacy stages independent.
+    t1_per_t2_ = options_.get_int("DLPNO_T1_PER_T2");
+    t3_per_t4_ = options_.get_int("DLPNO_T3_PER_T4");
+    nested_triples_ = options_["DLPNO_T1_PER_T2"].has_changed() || options_["DLPNO_T2_PER_T3"].has_changed();
+    nested_quads_ = nested_triples_ || options_["DLPNO_T3_PER_T4"].has_changed();
+    if (options_["DLPNO_T2_PER_T3"].has_changed()) {
+        const int count = options_.get_int("DLPNO_T2_PER_T3");
+        for (const auto key : {"DLPNO_CCSDT_MICROITERATIONS", "DLPNO_TRIPLES_MICROITERATIONS",
+                               "DLPNO_CCSDTQ_MICROITERATIONS", "DLPNO_QUADS_MICROITERATIONS"})
+            if (options_[key].has_changed() && options_.get_int(key) != count)
+                outfile->Printf("    DLPNO_T2_PER_T3 overrides %s.\n", key);
+        ccsdt_microiterations_ = ccsdtq_microiterations_ = count;
+    }
+    lambda1_per_lambda2_ = options_["DLPNO_LAMBDA1_PER_LAMBDA2"].has_changed()
+        ? options_.get_int("DLPNO_LAMBDA1_PER_LAMBDA2") : t1_per_t2_;
+    lambda2_per_lambda3_ = options_["DLPNO_LAMBDA2_PER_LAMBDA3"].has_changed()
+        ? options_.get_int("DLPNO_LAMBDA2_PER_LAMBDA3") : ccsdt_microiterations_;
+    constexpr int limit = std::numeric_limits<int>::max();
+    if (ccsdt_microiterations_ > limit / t1_per_t2_ ||
+        ccsdtq_microiterations_ > limit / t1_per_t2_ / t3_per_t4_ ||
+        lambda2_per_lambda3_ > limit / lambda1_per_lambda2_)
+        throw PSIEXCEPTION("DLPNO_T1_PER_T2, DLPNO_T2_PER_T3, DLPNO_T3_PER_T4 or Lambda ratios overflow int.");
+    diis_max_rank_ = options_.get_int("DLPNO_DIIS_MAX_RANK");
+    lambda_diis_max_rank_ = options_.get_int("DLPNO_LAMBDA_DIIS_MAX_RANK");
+    if (diis_max_rank_ < 2 || diis_max_rank_ > 4 || lambda_diis_max_rank_ < 2 || lambda_diis_max_rank_ > 3)
+        throw PSIEXCEPTION("DLPNO_DIIS_MAX_RANK must be 2 to 4 and DLPNO_LAMBDA_DIIS_MAX_RANK must be 2 or 3.");
+    dynamic_damping_ = options_.get_bool("DLPNO_DYNAMIC_DAMPING");
+    lambda_dynamic_damping_ = options_.get_bool("DLPNO_LAMBDA_DYNAMIC_DAMPING");
+    if (nested_quads_ || options_["DLPNO_LAMBDA1_PER_LAMBDA2"].has_changed() ||
+        options_["DLPNO_LAMBDA2_PER_LAMBDA3"].has_changed())
+        outfile->Printf("    Updates per parent: T1/T2 %d, T2/T3 (T,Q stages) %d,%d, T3/T4 %d, L1/L2 %d, L2/L3 %d\n",
+                        t1_per_t2_, ccsdt_microiterations_, ccsdtq_microiterations_, t3_per_t4_,
+                        lambda1_per_lambda2_, lambda2_per_lambda3_);
     ccsdt_damping_ = options_["DLPNO_CCSDT_DAMPING"].has_changed()
         ? options_.get_double("DLPNO_CCSDT_DAMPING") : options_.get_double("TRIPLES_DAMPING_RATIO");
     ccsdtq_damping_ = options_["DLPNO_CCSDTQ_DAMPING"].has_changed()
@@ -603,7 +639,34 @@ void DLPNO::build_qro_reference() {
     outfile->Printf("    elements and their singles contributions are retained.\n\n");
 }
 
-void DLPNOCCSD::ccsdt_diis_step(DlpnoDiisGraph& diis, DIISManager& disk, int iteration) const {
+// AB and BA are related by simultaneous exchange of holes and particles.
+// BA is already absent. Only the two same-spin lists have redundant ij,ji blocks.
+void DLPNOCCSD::add_spin_doubles(DlpnoDiisGraph& diis, DoubleSpinCase spin, int ij,
+                                  std::vector<einsums::Tensor<double, 2>>& T,
+                                  std::vector<einsums::Tensor<double, 2>>& R) const {
+    const auto [i, j] = ij_to_i_j_[ij];
+    const int ji = ij_to_ji_[ij];
+    const int nsomo = nalpha_ - nbeta_, nbocc = nbeta_ - nfrzc();
+    if (spin == DoubleSpinCase::AB) {
+        diis.add_doubles(T[ij], R[ij], T[ij], R[ij], false, true, j < nbocc ? nsomo : n_pno_[ij]);
+    } else if (ji < 0 || i_j_to_ij_strong_[j][i] == -1) {
+        diis.add_pair(T[ij], R[ij]);
+    } else if (i <= j) {
+        const int excluded = spin == DoubleSpinCase::AA ? nsomo : j < nbocc ? 0 : n_pno_[ij];
+        diis.add_doubles(T[ij], R[ij], T[ji], R[ji], true, false, excluded);
+    }
+}
+
+void DLPNOCCSD::ccsdt_diis_step(DlpnoDiisGraph& diis, std::unique_ptr<DIISManager>& disk, int iteration) const {
+    if (diis.pack_doubles()) {
+        // Longer fallback vectors need fresh PSIO keys, even after resetting the history.
+        size_t words = 0;
+        for (const auto& T : diis.amp_views_) words = checked_add_size(words, T.size());
+        disk.reset();  // Release any owned PSIO file before the new manager opens it.
+        disk = std::make_unique<DIISManager>(diis.max_vecs_, diis.name_ + std::to_string(words),
+                                             DIISManager::RemovalPolicy::LargestError, DIISManager::StoragePolicy::OnDisk);
+        iteration = 1;
+    }
     std::vector<std::pair<const double*, size_t>> amplitudes, residuals;
     std::vector<std::pair<double*, size_t>> updated;
     for (auto& T : diis.amp_views_) {
@@ -615,13 +678,14 @@ void DLPNOCCSD::ccsdt_diis_step(DlpnoDiisGraph& diis, DIISManager& disk, int ite
     auto T = flatten_diis_blocks(amplitudes, "CCSDT amplitudes");
     auto R = flatten_diis_blocks(residuals, "CCSDT residuals");
     if (iteration == 1) {
-        disk.set_error_vector_size_from_list(R);
-        disk.set_vector_size_from_list(T);
+        disk->set_error_vector_size_from_list(R);
+        disk->set_vector_size_from_list(T);
     }
-    disk.add_entry_from_lists(R, T);
+    disk->add_entry_from_lists(R, T);
     R.clear();
-    disk.extrapolate_from_list(T);
+    disk->extrapolate_from_list(T);
     copy_diis_blocks(T, updated);
+    diis.transform_doubles(true);
 }
 
 std::vector<SharedVector> DLPNO::flatten_diis_blocks(
