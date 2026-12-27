@@ -123,7 +123,7 @@ size_t DLPNOCCSD::qno_workspace(const SparseMap& paos, const SparseMap& lmos, co
 // Check full-quadruples storage before the iterative (Q) guess. Build the actual extended
 // PAO domains here and reuse them for Eq. (82). The final check uses the truncated XPNO ranks.
 void DLPNOCCSD::preflight_ccsdtq(const std::unordered_map<size_t, int>& quadruplets, const SparseMap& paos,
-                                 size_t resident, size_t t4, size_t max_nqno, size_t nthreads) {
+                                 size_t resident, size_t t4, size_t extra_r4, size_t max_nqno, size_t nthreads) {
     const int naocc = nalpha_ - nfrzc();
     const int n_pairs = static_cast<int>(ij_to_i_j_.size());
     lmopair_to_paos_ext_.assign(n_pairs, {});
@@ -163,7 +163,7 @@ void DLPNOCCSD::preflight_ccsdtq(const std::unordered_map<size_t, int>& quadrupl
     const size_t scratch = checked_mul_size(std::min(active_pairs, nthreads), workspace);
     const size_t build = checked_add_size(density, checked_add_size(transforms, scratch));
     // R4 is allocated only after constructing the XPNOs.
-    const size_t peak = checked_add_size(checked_add_size(resident, t4), std::max(t4, build));
+    const size_t peak = checked_add_size(checked_add_size(resident, t4), std::max(extra_r4, build));
     outfile->Printf("    Estimated CCSDTQ preflight peak: %8.3f [GiB] (available %8.3f [GiB])\n",
                     peak * sizeof(double) * BYTES_TO_GIB, memory_ * BYTES_TO_GIB);
     check_quadruples_memory(peak, "the DLPNO-CCSDTQ preflight");
@@ -1781,7 +1781,7 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
     if (algorithm_ == DLPNOMethod::CCSDTQ) {
         preflight_ccsdtq(i_j_k_l_to_ijkl_, lmoquadruplet_to_paos_,
                           checked_add_size(retained_lower_rank_memory_, qno_basis_memory),
-                          quadruples_tensor_memory / 2, max_nqno, nthreads);
+                          quadruples_tensor_memory / 2, quadruples_tensor_memory / 2, max_nqno, nthreads);
     }
 
     const char* title = "DLPNO-CCSDT(Q) Memory Requirements";

@@ -1163,10 +1163,14 @@ void report_ccsdtq_phase(const char* phase, std::chrono::steady_clock::time_poin
 /// Eqs. (83)--(85). Reserve at most one eighth of the job memory for
 /// simultaneous XPNO target tiles, with a minimum of one target per worker.
 /// Preflight also charges projection scratch and the streamed source separately.
+inline size_t xpno_tile_capacity(size_t target_words, size_t memory, size_t threads) {
+    const size_t bytes = checked_mul_size(sizeof(double), target_words);
+    return bytes ? std::max<size_t>(1, memory / 8 / threads / bytes) : 1;
+}
+
 inline size_t xpno_tile_size(size_t nx, size_t memory, size_t threads) {
     const size_t nx2 = checked_mul_size(nx, nx);
-    const size_t bytes = checked_mul_size(sizeof(double), checked_mul_size(nx2, nx2));
-    return bytes ? std::max<size_t>(1, memory / 8 / threads / bytes) : 1;
+    return xpno_tile_capacity(checked_mul_size(nx2, nx2), memory, threads);
 }
 
 /// Dispatch the heaviest canonical pairs first. Only the pair owner modifies its task list.
@@ -2930,7 +2934,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     SparseMap lmopair_to_paos_ext_;
     std::vector<std::vector<std::tuple<int, int, int>>> active_mnkl_;
     void preflight_ccsdtq(const std::unordered_map<size_t, int>& quadruplets, const SparseMap& paos,
-                          size_t resident, size_t t4, size_t max_nqno, size_t nthreads);
+                          size_t resident, size_t t4, size_t extra_r4, size_t max_nqno, size_t nthreads);
 
     // One fixed extent per PSIO label. ROHF shares the energy integrals across spin quadruplets.
     std::vector<size_t> quad_tensor_offsets_, quad_energy_offsets_;
@@ -3975,6 +3979,7 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     bool disk_qno_integrals_ro_ = false;
     // Einsums 2.0 .etn binary store for lock-free parallel disk-backed RO QNO DF integrals.
     EtnTensorStore qno_ints_etn_ro_;
+    std::vector<einsums::Tensor<double, 1>> T4_packed_;  ///< Weighted ordered virtual tuples during full CCSDTQ
     bool extrapolate_t4_ro_ = true;
     bool in_core_diis_ro_ = false;
     int r3_threads_ro_ = 1;  ///< Concurrent target triplets in Eqs. (94)--(96)
@@ -3995,7 +4000,7 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     /// Add spin-integrated T4 contributions to triples residuals R_iajbkc[AAA/AAB/BBA/BBB] (Eq. (35)/(94)-(96)).
     void ro_add_t4_to_triples_residual(std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc);
     /// Form spin-integrated quadruples residuals R_sq for all active oriented spin quadruplets (Eqs. (37)-(50)).
-    void ro_compute_quadruples_residual(std::vector<einsums::Tensor<double, 4>>& R_sq);
+    void ro_compute_quadruples_residual(std::vector<einsums::Tensor<double, 1>>& R_sq);
 
     void ro_ccsdtq_print_header();
     void ro_ccsdtq_estimate_memory();

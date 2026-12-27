@@ -192,6 +192,8 @@ def test_ro_dlpno_ccsdtq_mixed_bccdt_orbitals():
     [
         ("in-core-1t", False, True, 1, 3, 10),
         ("disk-1t", True, True, 1, 3, 10),
+        # The ordered R4 and T4 layout must also work without a T4 DIIS history.
+        ("disk-noextrap-2t", True, False, 2, 3, 9),
         ("noextrap-1t", False, False, 1, 3, 9),
         ("omp-2t", False, True, 2, 3, 10),
         # Rebuild Eq. (93) every pass to check the three-pass frozen T4 contribution.

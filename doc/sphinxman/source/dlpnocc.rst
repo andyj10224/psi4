@@ -471,11 +471,22 @@ both contracted legs of the dressed integral into QNOs first. When
 they instead reuse one short-lived projection to the smaller TNO space.
 This choice changes only the contraction order.
 
-With ``EXTRAPOLATE_T4`` enabled, ROHF stores one DIIS entry per ordered
-same-spin virtual tuple. A block with :math:`p` alpha and :math:`4-p` beta
-indices contributes :math:`\binom{n_Q-n_{\mathrm{SOMO}}}{p}\binom{n_Q}{4-p}`
-entries. Multiplication by :math:`\sqrt{p! (4-p)!}` preserves the full
-residual inner product. RHF retains its spatial-orbital DIIS representation.
+After iterative :math:`(Q)`, ROHF DLPNO-CCSDTQ stores both :math:`T_4` and
+:math:`R_4` as ordered same-spin virtual tuples. Each block with :math:`p`
+alpha and :math:`4-p` beta indices requires
+:math:`\binom{n_Q-n_{\mathrm{SOMO}}}{p}\binom{n_Q}{4-p}` entries per tensor.
+Multiplication by :math:`\sqrt{p! (4-p)!}` preserves the dense inner product
+for residual norms and DIIS. The RMS denominator remains :math:`n_Q^2`.
+The Jacobi update operates directly on these entries. ``EXTRAPOLATE_T4``
+controls their inclusion in DIIS independently of how they are stored.
+
+In Eqs. 93, 94 and 96, signed permutations contribute directly to the
+lower-rank contractions. Eq. 95 and the dense quadruples contractions
+expand individual blocks as needed. In Eqs. 83–85, transforming one
+virtual pair at a time keeps the XPNO targets packed. The SOMO restriction
+applies in QNOs on return from the common XPNO space.
+RHF retains its spatial-orbital representation.
+
 Set ``PRINT 2`` to see individual phase timings. At the default print level,
 phases lasting at least one minute report their elapsed time.
 
