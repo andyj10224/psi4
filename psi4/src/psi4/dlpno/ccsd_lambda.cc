@@ -2414,8 +2414,8 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     }
 
     auto* cc = triples ? static_cast<DLPNOCCSDT*>(this) : nullptr;
-    std::vector<einsums::Tensor<double, 3>*> lambda3_amps;
-    std::vector<const einsums::Tensor<double, 3>*> lambda3_res;
+    std::vector<einsums::Tensor<double, 1>*> lambda3_amps;
+    std::vector<const einsums::Tensor<double, 1>*> lambda3_res;
     if (cc) cc->initialize_lambda3(lambda3_amps, lambda3_res);
     int iteration = 1;
     const int max_iteration = options_.get_int("DLPNO_MAXITER");
@@ -2524,6 +2524,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                         cc->Z_ia_.clear();
                         cc->Z_iajb_.clear();
                         cc->Z_iajbkc_.clear();
+                        cc->Z3_packed_.clear();
                         cc->dT_n_ijk_.clear();
                         cc->rho_dbck_cont_lambda_.clear();
                         triples_converged = true;
@@ -2863,8 +2864,8 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
     }
 
     auto* cc = triples ? static_cast<RO_DLPNOCCSDT*>(this) : nullptr;
-    std::vector<einsums::Tensor<double, 3>*> lambda3_amps;
-    std::vector<const einsums::Tensor<double, 3>*> lambda3_res;
+    std::vector<einsums::Tensor<double, 1>*> lambda3_amps;
+    std::vector<const einsums::Tensor<double, 1>*> lambda3_res;
     if (cc) cc->initialize_lambda3(lambda3_amps, lambda3_res);
     const int maxiter = options_.get_int("DLPNO_MAXITER");
     const double step = 1.0 - options_.get_double("DLPNO_LAMBDA_DAMPING");
@@ -3713,6 +3714,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     for (auto& v : cc->Z_ia_) v.clear();
                     for (auto& v : cc->Z_iajb_) v.clear();
                     for (auto& v : cc->Z_iajbkc_) v.clear();
+                    for (auto& v : cc->Z3_packed_) v.clear();
                     for (auto& v : cc->dT_n_ijk_) v.clear();
                     for (auto& row : cc->rho_dbck_cont_lambda_ro_)
                         for (auto& v : row) v.clear();

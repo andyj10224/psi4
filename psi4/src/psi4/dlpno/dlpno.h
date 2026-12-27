@@ -42,6 +42,8 @@
 #include "psi4/psifiles.h"
 
 #include <algorithm>
+#include <cassert>
+#include <numeric>
 #include <cstddef>
 #include <exception>
 #include <cstdint>
@@ -1439,6 +1441,16 @@ struct DlpnoDiisGraph {
         err_views_.emplace_back(err);
     }
 
+    // Only the orthonormal prefix is live during Pulay extrapolation.
+    template <size_t Rank, size_t ErrorRank>
+    void add_prefix(einsums::Tensor<double, Rank>& T, einsums::Tensor<double, ErrorRank>& R, size_t words) {
+        if (!words) return;
+        assert(words <= T.size() && words <= R.size());
+        const einsums::Dim<1> dim{words};
+        amp_views_.emplace_back(einsums::TensorView<double, 1>(T.data(), dim));
+        err_views_.emplace_back(einsums::TensorView<double, 1>(R.data(), dim));
+    }
+
     void finalize() {
         if (finalized_) return;
         finalized_ = true;
@@ -2399,6 +2411,145 @@ enum class DoubleSpinCase { AA = 0, AB = 1, BB = 2 };
  */
 enum class TripleSpinCase { AAA = 0, AAB = 1, BBA = 2, BBB = 3 };
 
+/// Independent spatial-orbital components for Pulay DIIS. Matthews and Stanton,
+/// JCP 142, 064108 (2015), Eqs. (27),(28), and Jiang (2026), Eqs. (30),(31).
+/// On a permutation orbit the spin sum followed by its pseudoinverse removes
+/// the symmetric representation and, for rank four, the standard representation.
+/// Their combined projector has coefficients 1/6 (S3) or (3 fix(p) - 2)/24 (S4).
+/// Sum over all slot permutations even when some virtual labels coincide.
+template <size_t Rank>
+struct RHFSpinSpace {
+    using Tuple = std::array<int, Rank>;
+    static constexpr int order = Rank == 3 ? 6 : 24;
+    std::array<Tuple, order> labels{};
+    std::array<std::array<double, order>, order> basis{};
+    int count = 0, rank = 0;
+
+    RHFSpinSpace(Tuple pattern, int equal) {
+        do {
+            labels[count++] = pattern;
+        } while (std::next_permutation(pattern.begin(), pattern.end()));
+
+        // Orthonormalize the projected unit vectors once per equality pattern.
+        // For the unique-triplet dual also apply (1 + P_ab)/2 or (1 + P_bc)/2.
+        for (int j = 0; j < count; ++j) {
+            std::array<double, order> v{};
+            const int images = equal < 0 ? 1 : 2;
+            for (int image = 0; image < images; ++image) {
+                auto source = labels[j];
+                if (image) std::swap(source[equal], source[equal + 1]);
+                Tuple p{};
+                std::iota(p.begin(), p.end(), 0);
+                do {
+                    Tuple target{};
+                    size_t fixed = 0;
+                    for (size_t i = 0; i < Rank; ++i) {
+                        target[i] = source[p[i]];
+                        fixed += p[i] == static_cast<int>(i);
+                    }
+                    const int k = std::lower_bound(labels.begin(), labels.begin() + count, target) - labels.begin();
+                    v[k] += (fixed == Rank) - (Rank == 3 ? 1.0 / 6.0 : (3.0 * fixed - 2.0) / 24.0);
+                } while (std::next_permutation(p.begin(), p.end()));
+            }
+            for (int r = 0; r < rank; ++r) {
+                const double dot = std::inner_product(v.begin(), v.begin() + count, basis[r].begin(), 0.0);
+                for (int i = 0; i < count; ++i) v[i] -= dot * basis[r][i];
+            }
+            const double norm = std::sqrt(std::inner_product(v.begin(), v.begin() + count, v.begin(), 0.0));
+            if (norm < 1.e-12) continue;
+            for (int i = 0; i < count; ++i) basis[rank][i] = v[i] / norm;
+            ++rank;
+        }
+    }
+
+    static size_t size(size_t n, int equal = -1) {
+        const size_t pairs = n < 2 ? 0 : checked_mul_size(n, n - 1) / 2;
+        const size_t triples = n < 3 ? 0 : checked_mul_size(pairs, n - 2) / 3;
+        if constexpr (Rank == 3) {
+            return equal < 0 ? checked_add_size(checked_mul_size(5, triples), checked_mul_size(4, pairs))
+                             : checked_mul_size(2, checked_add_size(triples, pairs));
+        }
+        const size_t quads = n < 4 ? 0 : checked_mul_size(triples, n - 3) / 4;
+        return checked_add_size(checked_mul_size(14, quads),
+                                checked_add_size(checked_mul_size(15, triples), checked_mul_size(2, pairs)));
+    }
+
+    // Gather a single permutation orbit and apply B^T or B locally.
+    template <bool expand, typename Scalar>
+    void transform_orbit(const Tuple& values, einsums::Tensor<double, Rank>& X, Scalar* packed, size_t& pos) const {
+        const auto& strides = X.strides();
+        auto* dense = X.data();
+        std::array<double, order> v{};
+        std::array<size_t, order> offsets;
+        for (int i = 0; i < count; ++i) {
+            size_t offset = 0;
+            for (size_t k = 0; k < Rank; ++k) offset += strides[k] * values[labels[i][k]];
+            offsets[i] = offset;
+            if (!expand) v[i] = dense[offset];
+        }
+        for (int r = 0; r < rank; ++r, ++pos) {
+            const auto& b = basis[r];
+            if constexpr (expand) {
+                for (int i = 0; i < count; ++i) v[i] += b[i] * packed[pos];
+            } else {
+                const double dot = std::inner_product(v.begin(), v.begin() + count, b.begin(), 0.0);
+                packed[pos] = dot;
+            }
+        }
+        if (expand)
+            for (int i = 0; i < count; ++i) dense[offsets[i]] = v[i];
+    }
+
+    // Pack B^T X, or reconstruct B x. The XPNO ladder adds B^T delta R4
+    // directly to the domain contribution by linearity (Jiang 2026, Eqs. 83-85).
+    template <bool expand, typename Scalar>
+    static void transform(einsums::Tensor<double, Rank>& X, Scalar* packed, int equal = -1) {
+        const int n = X.dim(0);
+        if (expand) X.zero();
+        size_t pos = 0;
+        if constexpr (Rank == 3) {
+            static const RHFSpinSpace abc[] = {{{0, 1, 2}, -1}, {{0, 1, 2}, 0}, {{0, 1, 2}, 1}};
+            static const RHFSpinSpace aab[] = {{{0, 0, 1}, -1}, {{0, 0, 1}, 0}, {{0, 0, 1}, 1}};
+            for (int a = 0; a < n; ++a)
+                for (int b = a + 1; b < n; ++b) {
+                    aab[equal + 1].template transform_orbit<expand>({a, b, 0}, X, packed, pos);
+                    aab[equal + 1].template transform_orbit<expand>({b, a, 0}, X, packed, pos);
+                    for (int c = b + 1; c < n; ++c)
+                        abc[equal + 1].template transform_orbit<expand>({a, b, c}, X, packed, pos);
+                }
+        } else {
+            static const RHFSpinSpace abcd({0, 1, 2, 3}, -1), aabc({0, 0, 1, 2}, -1), aabb({0, 0, 1, 1}, -1);
+            for (int a = 0; a < n; ++a)
+                for (int b = a + 1; b < n; ++b) {
+                    aabb.template transform_orbit<expand>({a, b, 0, 0}, X, packed, pos);
+                    for (int c = b + 1; c < n; ++c) {
+                        aabc.template transform_orbit<expand>({a, b, c, 0}, X, packed, pos);
+                        aabc.template transform_orbit<expand>({b, a, c, 0}, X, packed, pos);
+                        aabc.template transform_orbit<expand>({c, a, b, 0}, X, packed, pos);
+                        for (int d = c + 1; d < n; ++d)
+                            abcd.template transform_orbit<expand>({a, b, c, d}, X, packed, pos);
+                    }
+                }
+        }
+        assert(pos == size(n, equal));
+    }
+
+    // During DIIS use the prefix of the existing tensor. Its address stays
+    // fixed and only one temporary coordinate vector per worker is needed.
+    static void in_place(einsums::Tensor<double, Rank>& X, bool expand, int equal = -1) {
+        const size_t words = size(X.dim(0), equal);
+        if (words == 0) return;
+        std::vector<double> work(words);
+        if (expand) {
+            std::copy_n(X.data(), words, work.data());
+            transform<true>(X, work.data(), equal);
+        } else {
+            transform<false>(X, work.data(), equal);
+            std::copy_n(work.data(), words, X.data());
+        }
+    }
+};
+
 /**
  * @brief Converts a pair of SpinCases to a DoubleSpinCase
  */
@@ -2441,6 +2592,62 @@ constexpr std::array<SpinCase, 3> get_spin_triple(TripleSpinCase triple_spin_cas
         return {SpinCase::Beta, SpinCase::Beta, SpinCase::Beta};
     }
 }
+
+/// Spin-integrated triples, Jiang (2025), Eqs. (37)-(50), (99)-(110).
+/// Store sqrt(6) T_abc for AAA/BBB or sqrt(2) T_abc for AAB/BBA.
+/// Only alpha slots exclude the trailing SOMOs. The same metric applies to Lambda3.
+struct ROTriplesSpace {
+    int n, nab, nc;
+    bool same;
+
+    ROTriplesSpace(int ts, int rank, int nsomo) : n(rank) {
+        const auto spins = get_spin_triple(static_cast<TripleSpinCase>(ts));
+        nab = n - (spins[0] == SpinCase::Alpha ? nsomo : 0);
+        nc = n - (spins[2] == SpinCase::Alpha ? nsomo : 0);
+        same = spins[0] == spins[2];
+    }
+
+    size_t size() const {
+        if (nab < 2 || nc < 1) return 0;
+        const size_t pairs = checked_mul_size(nab, nab - 1) / 2;
+        return same ? checked_mul_size(pairs, nab - 2) / 3 : checked_mul_size(pairs, nc);
+    }
+
+    template <bool expand, typename Coefficients>
+    void transform(einsums::Tensor<double, 3>& X, Coefficients& packed) const {
+        assert(packed.size() == size());
+        const double weight = std::sqrt(same ? 6.0 : 2.0);
+        if (expand) X.zero();
+        const auto& s = X.strides();
+        auto* t = X.data();
+        size_t pos = 0;
+        for (int a = 0; a < nab; ++a)
+            for (int b = a + 1; b < nab; ++b)
+                for (int c = same ? b + 1 : 0; c < nc; ++c, ++pos) {
+                    auto& abc = t[einsums::indices_to_sentinel(s, a, b, c)];
+                    if constexpr (!expand) {
+                        packed.data()[pos] = weight * abc;
+                        continue;
+                    }
+                    const double v = packed.data()[pos] / weight;
+                    abc = v;
+                    t[einsums::indices_to_sentinel(s, b, a, c)] = -v;
+                    if (same) {
+                        t[einsums::indices_to_sentinel(s, b, c, a)] = v;
+                        t[einsums::indices_to_sentinel(s, c, a, b)] = v;
+                        t[einsums::indices_to_sentinel(s, a, c, b)] = -v;
+                        t[einsums::indices_to_sentinel(s, c, b, a)] = -v;
+                    }
+                }
+        assert(pos == size());
+    }
+
+    einsums::Tensor<double, 3> expand(const einsums::Tensor<double, 1>& packed) const {
+        einsums::Tensor<double, 3> X("RO triples", n, n, n);
+        transform<true>(X, packed);
+        return X;
+    }
+};
 
 /// Identifies the point at which an optional post-CCSD correction is evaluated.
 enum class DLPNOCCSDPhase { SinglePoint, FinalBrueckner };
@@ -3589,10 +3796,11 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     double compute_full_triples_energy();
     friend class DLPNOCCSD;
     void project_triples_amplitudes();
-    void initialize_lambda3(std::vector<einsums::Tensor<double, 3>*>& amplitudes,
-                            std::vector<const einsums::Tensor<double, 3>*>& residuals);
+    void initialize_lambda3(std::vector<einsums::Tensor<double, 1>*>& amplitudes,
+                            std::vector<const einsums::Tensor<double, 1>*>& residuals);
     double update_lambda3(double step);
-    std::vector<einsums::Tensor<double, 3>> lambda_iajbkc_, Z_iajbkc_;
+    std::vector<einsums::Tensor<double, 3>> Z_iajbkc_;  ///< Temporary scatter target for the adjoint
+    std::vector<einsums::Tensor<double, 1>> lambda_iajbkc_, Z3_packed_;
     std::vector<einsums::Tensor<double, 1>> Z_ia_;
     std::vector<einsums::Tensor<double, 2>> Z_iajb_;
     std::vector<einsums::Tensor<double, 2>> dT_n_ijk_;
@@ -3668,7 +3876,7 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
                                 std::vector<std::vector<einsums::Tensor<double, 2>>>& R_iajb_buffer);
     /// Form the triples residual: canonical Eqs. (37)-(50), DLPNO Eqs. (99)-(110), Algorithms 3-4
     void compute_R_iajbkc(std::vector<einsums::Tensor<double, 3>>& R_iajbkc,
-                          const std::vector<einsums::Tensor<double, 3>>* lambda_iajbkc = nullptr);
+                          const std::vector<einsums::Tensor<double, 1>>* lambda_iajbkc = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
     /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
     /// Inputs are dual coefficients (include multiplicities), Z is a separate, preallocated output.
@@ -3677,7 +3885,7 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     /// (2026, DOI 10.1021/acs.jctc.6c00758), extended here to CCSDT.
     void compute_lambda3(const std::vector<einsums::Tensor<double, 1>>& lambda_ia,
                          const std::vector<einsums::Tensor<double, 2>>& lambda_iajb,
-                         const std::vector<einsums::Tensor<double, 3>>& lambda_iajbkc,
+                         const std::vector<einsums::Tensor<double, 1>>& lambda_iajbkc,
                          std::vector<einsums::Tensor<double, 3>>& Z_iajbkc);
     /// Forward T3 -> R2, or the adjoint of T3 -> (R1,R2) when Z_iajbkc is supplied.
     void contract_triples_doubles(std::vector<std::vector<einsums::Tensor<double, 2>>>* R_iajb_buffer,
@@ -3731,10 +3939,11 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     void antisymmetrize_same_spin_doubles(std::vector<einsums::Tensor<double, 2>>& X_iajb) const;
     friend class RO_DLPNOCCSD;
     void project_triples_amplitudes();
-    void initialize_lambda3(std::vector<einsums::Tensor<double, 3>*>& amplitudes,
-                            std::vector<const einsums::Tensor<double, 3>*>& residuals);
+    void initialize_lambda3(std::vector<einsums::Tensor<double, 1>*>& amplitudes,
+                            std::vector<const einsums::Tensor<double, 1>*>& residuals);
     double update_lambda3(double step);
-    std::array<std::vector<einsums::Tensor<double, 3>>, 4> lambda_iajbkc_, Z_iajbkc_;
+    std::array<std::vector<einsums::Tensor<double, 3>>, 4> Z_iajbkc_;  ///< Temporary scatter target for the adjoint
+    std::array<std::vector<einsums::Tensor<double, 1>>, 4> lambda_iajbkc_, Z3_packed_;
     std::array<std::vector<einsums::Tensor<double, 1>>, 2> Z_ia_;
     std::array<std::vector<einsums::Tensor<double, 2>>, 3> Z_iajb_;
     std::array<std::vector<einsums::Tensor<double, 2>>, 2> dT_n_ijk_;
@@ -3757,7 +3966,8 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
 
     // Spin-resolved projected singles amplitudes T_n_ijk[sigma][ijk](l_ijk, a_ijk)
     std::array<std::vector<einsums::Tensor<double, 2>>, 2> T_n_ijk_spin_;
-    std::array<std::vector<einsums::Tensor<double, 3>>, 4> L_iajbkc_q_spin_;  ///< Physical Lambda3 for (Q)_L
+    std::array<std::vector<einsums::Tensor<double, 1>>, 4> T3_packed_, R3_packed_;
+    einsums::Tensor<double, 3> ro_triples_block(int ts, int ijk, bool left = false) const;
 
     // Write large (Q_{ijk}|m_{ijk} a_{ijk}) and (Q_{ijk}|a_{ijk} b_{ijk}) TNO integrals to disk?
     bool disk_ints_ro_ = false;
@@ -3803,7 +4013,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
                                  std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>& R_iajb_buffer);
     /// Form spin-integrated T3 residuals R_iajbkc[AAA/AAB/BBA/BBB] for all active triplets.
     void ro_ccsdt_compute_R_iajbkc(std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc,
-                                   const std::array<std::vector<einsums::Tensor<double, 3>>, 4>* lambda_iajbkc = nullptr);
+                                   const std::array<std::vector<einsums::Tensor<double, 1>>, 4>* lambda_iajbkc = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
     /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
     /// Inputs are dual coefficients (include multiplicities), Z is a separate, preallocated output.
@@ -3814,7 +4024,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     /// occupied triplets carry 1/6 and 1/2, respectively, for full virtual cubes.
     void compute_lambda3(const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& lambda_ia,
                          const std::array<std::vector<einsums::Tensor<double, 2>>, 3>& lambda_iajb,
-                         const std::array<std::vector<einsums::Tensor<double, 3>>, 4>& lambda_iajbkc,
+                         const std::array<std::vector<einsums::Tensor<double, 1>>, 4>& lambda_iajbkc,
                          std::array<std::vector<einsums::Tensor<double, 3>>, 4>& Z_iajbkc);
     /// Forward T3 -> R2, or the adjoint of T3 -> (R1,R2) when Z_iajbkc is supplied.
     void contract_triples_doubles(std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>* R_iajb_buffer,
@@ -4214,7 +4424,7 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     /// Add the T4-dependent triples residual (main-text Eqs. (94)--(96); SI Eqs. (S17)--(S19)).
     void add_t4_to_triples_residual(std::vector<einsums::Tensor<double, 3>>& R_iajbkc);
     /// Form the local quadruples residual (main-text Eq. (50); SI Eqs. (S20)--(S34)).
-    void compute_quadruples_residual(std::vector<einsums::Tensor<double, 4>>& R_iajbkcld);
+    void compute_quadruples_residual(std::vector<einsums::Tensor<double, 1>>& R_iajbkcld);
 
     /// Print full-quadruples thresholds, iteration controls, and requested storage policy.
     void print_header();

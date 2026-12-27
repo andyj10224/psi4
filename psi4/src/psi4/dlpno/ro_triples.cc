@@ -2219,7 +2219,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     const size_t naocc = nalpha_ - nfrzc();
     const size_t nthreads = static_cast<size_t>(nthread_ro_);
 
-    size_t triples_amplitude_memory = 0;
+    size_t triples_amplitude_memory = 0, dense_triples = 0, max_tno3 = 0;
     size_t inexpensive_df_memory = 0;
     size_t k_ovov_cache_memory = 0;
     size_t disk_eligible_df_memory = 0;
@@ -2237,17 +2237,17 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
         const size_t ntno4 = ntno3 * ntno;
         const size_t nlmo2 = nlmo * nlmo;
 
-        size_t active_spins = 0;
+        max_tno3 = std::max(max_tno3, ntno3);
         for (int ts = 0; ts < 4; ++ts) {
-            if (active_ijk_spin_[ts][ijk]) ++active_spins;
+            if (!active_ijk_spin_[ts][ijk]) continue;
+            dense_triples += ntno3;
+            triples_amplitude_memory += ROTriplesSpace(ts, ntno, nalpha_ - nbeta_).size();
         }
-
-        triples_amplitude_memory += active_spins * ntno3;
         inexpensive_df_memory += 3 * naux * (nlmo + ntno);
         k_ovov_cache_memory += 3 * ntno2;
         disk_eligible_df_memory += naux * nlmo * ntno + naux * ntno2;
-        // T_n_ijk (2 spins) and R3 tensors (T_iajbkc_spin_ is already native Einsums)
-        triples_iteration_memory += 2 * nlmo * ntno + active_spins * ntno3;
+        // T_n_ijk (two spins). R3 uses the same ordered coordinates as T3.
+        triples_iteration_memory += 2 * nlmo * ntno;
 
         const size_t integral_workspace =
             3 * naux * nlmo + 3 * naux * npao + naux * nlmo * ntno + naux * ntno2 +
@@ -2262,6 +2262,9 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     }
 
     // Each DIIS entry holds R and T strictly in the small CC PNO frame.
+    triples_iteration_memory += triples_amplitude_memory;
+    // Current T3/R3 blocks, the local cache and one expanded neighbor per worker.
+    contraction_workspace_per_thread += 9 * max_tno3;
     size_t diis_words = 2 * triples_amplitude_memory;
     for (size_t i = 0; i < naocc; ++i) diis_words += 4 * static_cast<size_t>(n_pno_[i_j_to_ij_[i][i]]);
     for (size_t ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -2289,13 +2292,14 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     while (true) {
         const size_t common_memory = base_memory + triples_amplitude_memory +
                                      inexpensive_df_memory + k_ovov_cache_memory + in_core_disk_eligible_df_memory;
-        const size_t integral_peak = common_memory + nthreads * integral_workspace_per_thread;
+        const size_t integral_peak = common_memory - triples_amplitude_memory + dense_triples +
+            std::max(nthreads * integral_workspace_per_thread, triples_iteration_memory + 2 * max_tno3);
         const size_t right_iteration_peak = common_memory + triples_iteration_memory + (ccsdt_disk_diis_ ? disk_workspace : diis_memory) +
                                             rho_intermediate_memory + nthreads * contraction_workspace_per_thread;
         const size_t lambda_amp_res_memory =
-            solve_left ? 2 * triples_amplitude_memory + 2 * rho_intermediate_memory : 0;
+            solve_left ? dense_triples + 2 * triples_amplitude_memory + 2 * rho_intermediate_memory : 0;
         const size_t lambda_diis_memory =
-            solve_left ? (lambda_disk_diis_ro_ ? 2 * triples_amplitude_memory : diis_memory) : 0;
+            solve_left ? (lambda_disk_diis_ro_ ? disk_workspace : diis_memory) : 0;
         const size_t lambda_peak =
             solve_left
                 ? common_memory + triples_iteration_memory + lambda_amp_res_memory +
@@ -2308,7 +2312,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
         outfile->Printf("\n  ==> %s <==\n\n", title);
         outfile->Printf("    %-52s : %8.3f [GiB]\n", "Inherited RO-DLPNO-CCSD/TNO resident memory",
                         base_memory * DOUBLES_TO_GIB);
-        outfile->Printf("    %-52s : %8.3f [GiB]\n", "Spin-resolved T3 amplitudes (AAA/AAB/BBA/BBB)",
+        outfile->Printf("    %-52s : %8.3f [GiB]\n", "Ordered T3 amplitudes (AAA/AAB/BBA/BBB)",
                         triples_amplitude_memory * DOUBLES_TO_GIB);
         outfile->Printf("    %-52s : %8.3f [GiB]\n", "In-core disk-eligible TNO DF integrals",
                         in_core_disk_eligible_df_memory * DOUBLES_TO_GIB);
@@ -2569,21 +2573,31 @@ void RO_DLPNOCCSDT::load_qab_tno_ro(int ijk) {
     tno_ints_etn_ro_.read("qvv_" + std::to_string(ijk), q_vv_ro_[ijk]);
 }
 
+// Jiang (2025), Eqs. (99)-(110). Expand only the source of the current
+// contraction. For (Q)_L restore the physical Lambda3 from its unique-triplet
+// dual: the energy expression already contains the 1/3! or 1/2! prefactor.
+Tensor<double, 3> RO_DLPNOCCSDT::ro_triples_block(int ts, int ijk, bool left) const {
+    const ROTriplesSpace space(ts, n_tno_ro_[ijk], nalpha_ - nbeta_);
+    auto X = space.expand(left ? lambda_iajbkc_[ts][ijk] : T3_packed_[ts][ijk]);
+    if (left) X *= space.same ? 6.0 : 2.0;
+    return X;
+}
+
 Tensor<double, 3> RO_DLPNOCCSDT::transform_ro_t3_neighbor(TripleSpinCase spin, int lmn,
                                                           const Tensor<double, 2>& S_target_lmn, int dim_target,
                                                           int p, int q, int r, bool left) const {
     const int ts = static_cast<int>(spin);
-    const auto& amplitudes = left ? L_iajbkc_q_spin_ : T_iajbkc_spin_;
+    const auto T_lmn = ro_triples_block(ts, lmn, left);
     const int dim_src = n_tno_ro_[lmn];
     // For AAA/BBB, stored order is i < j < k (all 6 permutations carry sign +1 under
     // simultaneous occupied/virtual permutation). For AAB/BBA, stored order is i < j
     // with arbitrary k, so only swapping axes 0 and 1 is possible when p > q.
     if (spin == TripleSpinCase::AAA || spin == TripleSpinCase::BBB) {
         return DLPNOCCSDT::transform_3d_tno_permuted(
-            amplitudes[ts][lmn], S_target_lmn, dim_src, dim_target, p, q, r);
+            T_lmn, S_target_lmn, dim_src, dim_target, p, q, r);
     }
     return DLPNOCCSDT::transform_3d_tno_permuted(
-        amplitudes[ts][lmn], S_target_lmn, dim_src, dim_target,
+        T_lmn, S_target_lmn, dim_src, dim_target,
         (p > q) ? 1 : 0, (p > q) ? 0 : 1, 2);
 }
 
@@ -2592,7 +2606,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_ia(std::array<std::vector<Tensor<double, 
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int n_lmo_triplets = ijk_to_i_j_k_ro_.size();
-    for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens(T_iajbkc_spin_[ts]);
+    for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens(T3_packed_[ts]);
 
     // Start from the full non-Brillouin ROHF CCSD singles residual.
     RO_DLPNOCCSD::compute_R_ia(R_ia, R_ia_buffer);
@@ -2647,7 +2661,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_ia(std::array<std::vector<Tensor<double, 
             if (!active_ijk_spin_[ts][ijk]) continue;
 
             const auto spins = get_spin_triple(spin);
-            const auto& T3_ijk = T_iajbkc_spin_[ts][ijk];
+            const auto T3_ijk = ro_triples_block(ts, ijk);
 
             cg::einsum("a <- abc ; bc", 0.0, &R_ia_cont[0], 1.0, T3_ijk, K_cache[2]);
             cg::einsum("b <- abc ; ac", 0.0, &R_ia_cont[1], 1.0, T3_ijk, K_cache[1]);
@@ -2678,7 +2692,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_ia(std::array<std::vector<Tensor<double, 
 
 void RO_DLPNOCCSDT::compute_lambda3(const std::array<std::vector<Tensor<double, 1>>, 2>& lambda_ia,
                                     const std::array<std::vector<Tensor<double, 2>>, 3>& lambda_iajb,
-                                    const std::array<std::vector<Tensor<double, 3>>, 4>& lambda_iajbkc,
+                                    const std::array<std::vector<Tensor<double, 1>>, 4>& lambda_iajbkc,
                                     std::array<std::vector<Tensor<double, 3>>, 4>& Z_iajbkc) {
     // Transpose the residual masks before projecting to the triplet domain.
     std::array<std::vector<Tensor<double, 1>>, 2> L_ia;
@@ -2759,7 +2773,7 @@ void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
-    for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens(T_iajbkc_spin_[ts]);
+    for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens(T3_packed_[ts]);
     prime_tensor_liveness_tokens(q_io_ro_);
     prime_tensor_liveness_tokens(q_jo_ro_);
     prime_tensor_liveness_tokens(q_ko_ro_);
@@ -2976,7 +2990,9 @@ void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<
                 const int ts = static_cast<int>(spin);
                 if (!active_ijk_spin_[ts][ijk]) continue;
                 const auto spins = get_spin_triple(spin);
+                const auto T3 = ro_triples_block(ts, ijk);
                 Tensor<double, 3>& Z = (*Z_iajbkc)[ts][ijk];
+                Z = Tensor<double, 3>("RO Z3", ntno_ijk, ntno_ijk, ntno_ijk);
                 for (int p = 0; p < 3; ++p) {
                     const int o = occ[p], s = static_cast<int>(spins[p]);
                     const int oo = i_j_to_ij_[o][o];
@@ -3012,7 +3028,6 @@ void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<
                             ::memcpy(&L_mab(m, 0, 0), L_ab.data(), static_cast<size_t>(ntno_ijk) * ntno_ijk * sizeof(double));
                             continue;
                         }
-                        const auto& T3 = T_iajbkc_spin_[ts][ijk];
                         // P(ab) L = 2 L for AA/BB. AB has two different T1 dressings.
                         const double factor = sp == sq ? 2.0 : 1.0;
                         cg::einsum(cg::EinsumFormatString(abc + " <- ab ; c"), 1.0, &Z, 1.0, L_ab, F_pc_spin[sr][r]);
@@ -3036,7 +3051,7 @@ void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<
                     }
                     auto g_qmr = build_g_qmr_t1(q, r, sq);
                     cg::einsum(cg::EinsumFormatString(abc + " <- mab ; mc"), 1.0, &Z, -1.0, L_mab, g_qmr);
-                    cg::einsum(cg::EinsumFormatString("mc <- mab ; " + abc), &D_mc, L_mab, T_iajbkc_spin_[ts][ijk]);
+                    cg::einsum(cg::EinsumFormatString("mc <- mab ; " + abc), &D_mc, L_mab, T3);
                     if (q < r) {
                         cg::gemm<false, true>(-1.0, D_mc, K_cache[2 - p], 1.0, &dT_n_ijk_[sq][ijk]);
                     } else {
@@ -3068,7 +3083,7 @@ void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<
             const int s = (spin == TripleSpinCase::AAA) ? 0 : 1;
             const int ds = (spin == TripleSpinCase::AAA) ? static_cast<int>(DoubleSpinCase::AA)
                                                          : static_cast<int>(DoubleSpinCase::BB);
-            const auto& T3 = T_iajbkc_spin_[ts][ijk];
+            const auto& T3 = ro_triples_block(ts, ijk);
 
             // Pre-contract T3 with q_iv, q_jv, q_kv once for the three OVVV pair terms.
             // Indices of T_q[p](Q, x, y) match the surviving (p, q) ordering with sign +1:
@@ -3138,7 +3153,7 @@ void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<
             const int sb = 1 - s;
             const int ds_ss = (s == 0) ? static_cast<int>(DoubleSpinCase::AA) : static_cast<int>(DoubleSpinCase::BB);
             const bool transpose_ab = (spin == TripleSpinCase::BBA);
-            const auto& T3 = T_iajbkc_spin_[ts][ijk];
+            const auto& T3 = ro_triples_block(ts, ijk);
 
             // Pre-contract T3 with q_iv, q_jv, q_kv once
             cg::einsum("Qbc <- abc ; Qa", &T_q[0], T3, *q_pv[0]);
@@ -3244,7 +3259,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
-    for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens(T_iajbkc_spin_[ts]);
+    for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens(T3_packed_[ts]);
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int k = 0; k < naocc; ++k) {
@@ -3357,7 +3372,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
                 } else {
                     for (const auto& ch : channels) {
                         const int ts = static_cast<int>(ch.spin);
-                        ro_project_3d_permuted_into(T_iajbkc_spin_[ts][ch.idx], get_S_kk_lmn(ch.idx),
+                        ro_project_3d_permuted_into(ro_triples_block(ts, ch.idx), get_S_kk_lmn(ch.idx),
                                                     n_tno_ro_[ch.idx], npno_k,
                                                     ro_triples_perm_order(ch.spin, ch.o0, ch.o1, ch.o2), T_buf);
                         cg::einsum(cg::EinsumFormatString(ch.fwd_spec), 1.0, &rho_cont[ch.s1][ch.s2][k], ch.alpha, g_de, T_buf);
@@ -3401,12 +3416,12 @@ ROTriplesStripedLocks& ro_triples_striped_locks() {
 #endif
 
 void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<double, 3>>, 4>& R_iajbkc,
-                                              const std::array<std::vector<Tensor<double, 3>>, 4>* lambda_iajbkc) {
+                                              const std::array<std::vector<Tensor<double, 1>>, 4>* lambda_iajbkc) {
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
     const int n_lmo_triplets = ijk_to_i_j_k_ro_.size();
-    for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens(T_iajbkc_spin_[ts]);
+    for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens(T3_packed_[ts]);
     if (lambda_iajbkc) {
         for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens((*lambda_iajbkc)[ts]);
     }
@@ -3531,7 +3546,10 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<doub
         bool any_active = false;
         for (int ts = 0; ts < 4; ++ts) {
             if (active_ijk_spin_[ts][ijk]) {
-                if (!lambda_iajbkc) R_iajbkc[ts][ijk].zero();
+                if (!lambda_iajbkc) {
+                    R_iajbkc[ts][ijk] = Tensor<double, 3>("R3", ntno_ijk, ntno_ijk, ntno_ijk);
+                    R_iajbkc[ts][ijk].zero();
+                }
                 any_active = true;
             }
         }
@@ -4162,11 +4180,11 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<doub
         std::array<std::unordered_map<int, Tensor<double, 3>>, 4> T_tno_proj_cache;
         auto get_proj_t3_canon = [&](TripleSpinCase spin, int nbr) -> const Tensor<double, 3>& {
             const int ts_c = static_cast<int>(spin);
-            if (nbr == ijk) return T_iajbkc_spin_[ts_c][ijk];
             auto it = T_tno_proj_cache[ts_c].find(nbr);
             if (it != T_tno_proj_cache[ts_c].end()) return it->second;
+            if (nbr == ijk) return T_tno_proj_cache[ts_c].emplace(nbr, ro_triples_block(ts_c, nbr)).first->second;
             Tensor<double, 3> proj("RO T_proj_canon", ntno_ijk, ntno_ijk, ntno_ijk);
-            ro_project_3d_into(T_iajbkc_spin_[ts_c][nbr], get_S_tno(nbr), n_tno_ro_[nbr], ntno_ijk, 1.0, 0.0,
+            ro_project_3d_into(ro_triples_block(ts_c, nbr), get_S_tno(nbr), n_tno_ro_[nbr], ntno_ijk, 1.0, 0.0,
                                TensorView<double, 3>(proj.data(), tno3_dim));
             return T_tno_proj_cache[ts_c].emplace(nbr, std::move(proj)).first->second;
         };
@@ -4302,7 +4320,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<doub
                 const auto other = mixed ? (s == 0 ? TripleSpinCase::BBA : TripleSpinCase::AAB)
                                          : (s == 0 ? TripleSpinCase::AAB : TripleSpinCase::BBA);
                 const int ts_other = static_cast<int>(other);
-                Tensor<double, 3> L_ijk((*lambda_iajbkc)[ts][ijk]);
+                auto L_ijk = ROTriplesSpace(ts, ntno_ijk, nsomo).expand((*lambda_iajbkc)[ts][ijk]);
                 triples_spin_enforcer(L_ijk, spin, i, j, k);
                 antisymmetrize_ro_t3(L_ijk, spin);
 
@@ -4311,7 +4329,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<doub
                 // Split particle (disjoint dT_pq slices) and hole (disjoint dT_pl slices) into
                 // separate compute graphs so no two write targets alias the same dT memory.
                 const double mult = mixed ? 2.0 : 3.0;
-                const auto& T3 = T_iajbkc_spin_[ts][ijk];
+                const auto& T3 = get_proj_t3_canon(spin, ijk);
                 Tensor<double, 4> D_bcde_ss("D_bcde_ss", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
                 Tensor<double, 4> D_bcde_ab;
                 if (mixed) D_bcde_ab = Tensor<double, 4>("D_bcde_ab", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
@@ -4698,7 +4716,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<doub
             const int s = (spin == TripleSpinCase::AAA) ? 0 : 1;
             const int sb = 1 - s;
             const TripleSpinCase spin_ssb = (s == 0) ? TripleSpinCase::AAB : TripleSpinCase::BBA;
-            const auto& T3_ijk = T_iajbkc_spin_[ts][ijk];
+            const auto& T3_ijk = get_proj_t3_canon(spin, ijk);
             auto& R_cur = R_iajbkc[ts][ijk];
 
             // (1) W3 = P(a/bc) P(k/ij) t_{ij}^{ad} rho_{dk}^{bc} - P(i/jk) P(c/ab) t_{il}^{ab} rho_{ljck}
@@ -4818,6 +4836,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<doub
 
             antisymmetrize_ro_t3(R_cur, spin);
             triples_spin_enforcer(R_cur, spin, i, j, k);
+            ROTriplesSpace(ts, ntno_ijk, nsomo).transform<false>(R_cur, R3_packed_[ts][ijk]);
+            R_cur = Tensor<double, 3>();
         }
 
         // --- Template 2: Mixed-spin AAB (ts=1, s=0, sb=1) and BBA (ts=2, s=1, sb=0) ---
@@ -4829,7 +4849,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<doub
             const int sb = 1 - s;
             const TripleSpinCase spin_sss = (s == 0) ? TripleSpinCase::AAA : TripleSpinCase::BBB;
             const TripleSpinCase spin_sbsbs = (s == 0) ? TripleSpinCase::BBA : TripleSpinCase::AAB;
-            const auto& T3_ijk = T_iajbkc_spin_[ts][ijk];
+            const auto& T3_ijk = get_proj_t3_canon(spin, ijk);
             auto& R_cur = R_iajbkc[ts][ijk];
 
             // (1) W3: rho_dbck terms (3 spin channels, verified against spin-orbital oracle)
@@ -5003,6 +5023,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<doub
 
             antisymmetrize_ro_t3(R_cur, spin);
             triples_spin_enforcer(R_cur, spin, i, j, k);
+            ROTriplesSpace(ts, ntno_ijk, nsomo).transform<false>(R_cur, R3_packed_[ts][ijk]);
+            R_cur = Tensor<double, 3>();
         }
 
         if (disk_ints_ro_) {
@@ -5053,8 +5075,8 @@ void RO_DLPNOCCSDT::project_triples_amplitudes() {
 // Use the same right iterate and denominators for all three left equations.
 // Lambda3 is stored as the dual of each unique occupied triplet, so its
 // multiplicity is already absorbed in the unknown and its residual.
-void RO_DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 3>*>& amplitudes,
-                                       std::vector<const Tensor<double, 3>*>& residuals) {
+void RO_DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 1>*>& amplitudes,
+                                       std::vector<const Tensor<double, 1>*>& residuals) {
     project_triples_amplitudes();
     const int ntriplets = ijk_to_i_j_k_ro_.size();
     size_t words = 0;
@@ -5067,16 +5089,17 @@ void RO_DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 3>*>& amplitud
         lambda_iajbkc_[ts].resize(ntriplets);
         Z_iajbkc_[ts].clear();
         Z_iajbkc_[ts].resize(ntriplets);
+        Z3_packed_[ts].resize(ntriplets);
         for (int ijk = 0; ijk < ntriplets; ++ijk) {
             const int n = n_tno_ro_[ijk];
             if (!active_ijk_spin_[ts][ijk]) continue;
-            words += static_cast<size_t>(n) * n * n;
-            lambda_iajbkc_[ts][ijk] = Tensor<double, 3>("RO Lambda3", n, n, n);
-            lambda_iajbkc_[ts][ijk].zero();
-            Z_iajbkc_[ts][ijk] = Tensor<double, 3>("RO Z3", n, n, n);
-            Z_iajbkc_[ts][ijk].zero();
+            const size_t count = ROTriplesSpace(ts, n, nalpha_ - nbeta_).size();
+            words += count;
+            lambda_iajbkc_[ts][ijk] = Tensor<double, 1>("Lambda3", count);
+            if (count) lambda_iajbkc_[ts][ijk].zero();
+            Z3_packed_[ts][ijk] = Tensor<double, 1>("Z3", count);
             amplitudes.push_back(&lambda_iajbkc_[ts][ijk]);
-            residuals.push_back(&Z_iajbkc_[ts][ijk]);
+            residuals.push_back(&Z3_packed_[ts][ijk]);
         }
     }
     const int naocc = nalpha_ - nfrzc();
@@ -5095,7 +5118,7 @@ void RO_DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 3>*>& amplitud
     ro_ccsdt_rho_dbck_contribution(rho_dbck_cont_lambda_ro_, nullptr);
     outfile->Printf("    Lambda3 + residual (%s DIIS): %8.3f [GiB]\n",
                     lambda_disk_diis_ro_ ? "on-disk" : "in-core",
-                    2.0e-9 * sizeof(double) * words);
+                    2.0 * BYTES_TO_GIB * sizeof(double) * words);
 }
 
 double RO_DLPNOCCSDT::update_lambda3(double step) {
@@ -5124,7 +5147,8 @@ double RO_DLPNOCCSDT::update_lambda3(double step) {
                 const auto& Fa = F_tno_spin_[s][ijk];
                 const auto& Fb = F_tno_spin_[t][ijk];
                 const auto& Fc = F_tno_spin_[u][ijk];
-                auto& L = lambda_iajbkc_[ts][ijk];
+                const ROTriplesSpace space(ts, n, nsomo);
+                auto L = space.expand(lambda_iajbkc_[ts][ijk]);
                 const int a_end = n - (s ? 0 : nsomo);
                 const int b_end = n - (t ? 0 : nsomo);
                 const int c_end = n - (u ? 0 : nsomo);
@@ -5164,6 +5188,9 @@ double RO_DLPNOCCSDT::update_lambda3(double step) {
                                 if (std::abs(D) > 1.e-14) L(a, b, c) -= step * Z(a, b, c) / D;
                             }
                 }
+                space.transform<false>(L, lambda_iajbkc_[ts][ijk]);
+                space.transform<false>(Z, Z3_packed_[ts][ijk]);
+                Z = Tensor<double, 3>();
             }
         }
     }
@@ -5238,11 +5265,11 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
     for (const TripleSpinCase spin : kTripleSpins) {
         const int ts = static_cast<int>(spin);
         R_iajbkc_spin[ts].resize(n_lmo_triplets);
+        T3_packed_[ts].resize(n_lmo_triplets);
+        R3_packed_[ts].resize(n_lmo_triplets);
         for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
             if (!active_ijk_spin_[ts][ijk]) continue;
             const int ntno = n_tno_ro_[ijk];
-            R_iajbkc_spin[ts][ijk] = Tensor<double, 3>("RO R3", ntno, ntno, ntno);
-            R_iajbkc_spin[ts][ijk].zero();
             if (T_iajbkc_spin_[ts][ijk].size() == 0) {
                 T_iajbkc_spin_[ts][ijk] = Tensor<double, 3>(ro_t_amplitude_name(spin, ijk), ntno, ntno, ntno);
                 T_iajbkc_spin_[ts][ijk].zero();
@@ -5300,6 +5327,13 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
             antisymmetrize_ro_t3(T_iajbkc_spin_[ts][ijk], spin);
             triples_spin_enforcer(T_iajbkc_spin_[ts][ijk], spin, i, j, k);
+            // Convert the (T) guess one block at a time. Both Pulay backends
+            // share the resulting T3/R3 layout throughout the CCSDT iterations.
+            const ROTriplesSpace space(ts, n_tno_ro_[ijk], nsomo);
+            T3_packed_[ts][ijk] = Tensor<double, 1>("T3", space.size());
+            R3_packed_[ts][ijk] = Tensor<double, 1>("R3", space.size());
+            space.transform<false>(T_iajbkc_spin_[ts][ijk], T3_packed_[ts][ijk]);
+            T_iajbkc_spin_[ts][ijk] = Tensor<double, 3>();
         }
     }
 
@@ -5317,7 +5351,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
     for (int ts = 0; ts < 4; ++ts) {
         for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
             if (!active_ijk_spin_[ts][ijk]) continue;
-            diis.add_pair(T_iajbkc_spin_[ts][ijk], R_iajbkc_spin[ts][ijk]);
+            diis.add_pair(T3_packed_[ts][ijk], R3_packed_[ts][ijk]);
         }
     }
     ScopedPsioFile diis_file;
@@ -5379,8 +5413,9 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
                         const int s0 = static_cast<int>(spins[0]);
                         const int s1 = static_cast<int>(spins[1]);
                         const int s2 = static_cast<int>(spins[2]);
-                        auto& R3 = R_iajbkc_spin[ts][ijk];
-                        auto& T3 = T_iajbkc_spin_[ts][ijk];
+                        const ROTriplesSpace space(ts, ntno, nsomo);
+                        auto R3 = space.expand(R3_packed_[ts][ijk]);
+                        auto T3 = ro_triples_block(ts, ijk);
                         const double rms = tensor_rms(R3);
                         const double alpha = (std::fabs(rms) > std::fabs(R_iajbkc_rms[ts][ijk])) ? damping_ratio_ro_ : 0.0;
                         const double inv_scale = 1.0 / (1.0 - alpha);
@@ -5433,6 +5468,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
                             }
                         }
                         triples_spin_enforcer(T3, spin, i, j, k);
+                        space.transform<false>(T3, T3_packed_[ts][ijk]);
                         R_iajbkc_rms[ts][ijk] = rms;
                         r_curr3 = std::max(r_curr3, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
                     }
@@ -5538,15 +5574,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
         if (schur_) {
             for (int ds = 0; ds < 3; ++ds) lift_doubles(T_iajb_spin_[ds], T_iajb_large_spin_[ds], ds);
         }
-        for (const TripleSpinCase spin : kTripleSpins) {
-            const int ts = static_cast<int>(spin);
-            for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-                if (!active_ijk_spin_[ts][ijk]) continue;
-                const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
-                antisymmetrize_ro_t3(T_iajbkc_spin_[ts][ijk], spin);
-                triples_spin_enforcer(T_iajbkc_spin_[ts][ijk], spin, i, j, k);
-            }
-        }
+        // The ordered triples representation enforces the spin masks after DIIS.
 
         // Evaluate ROHF correlation energy (exact match to RO_DLPNOCCSD::lccsd_iterations())
         e_prev = e_curr;
@@ -5611,6 +5639,7 @@ double RO_DLPNOCCSDT::compute_ro_full_triples_energy() {
     require_converged_brueckner_reference(3, "RO-CCSDT");
     timer_on("RO-DLPNO-CCSDT");
 
+    for (auto& T : T3_packed_) T.clear();
     damping_ratio_ro_ = ccsdt_damping_;
     ro_ccsdt_print_header();
 
@@ -5633,6 +5662,7 @@ double RO_DLPNOCCSDT::compute_ro_full_triples_energy() {
 
         timer_on("RO-DLPNO-CCSDT : RO-LCCSDT iterations");
         ro_lccsdt_iterations();
+        for (auto& R : R3_packed_) R.clear();
         timer_off("RO-DLPNO-CCSDT : RO-LCCSDT iterations");
         if (lambda_requested_ && brueckner_reference_rank_ < 3) {
             if (brueckner_orbs_ && !options_.get_bool("DLPNO_BRUECKNER_LAMBDA1")) {

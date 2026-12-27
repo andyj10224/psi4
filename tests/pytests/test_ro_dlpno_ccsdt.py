@@ -217,17 +217,18 @@ def test_ro_dlpno_ccsdt_openmp_determinism():
     ("rohf", "0 2\nO\nH 1 0.97", -75.461775661715, -0.099450649126),
     ("rohf", "0 3\nN\nH 1 1.03", -55.011700443301, -0.072803888586),
 ])
-def test_dlpno_ccsdt_lambda(ref, geom, total, pseudo):
+@pytest.mark.parametrize("microiterations", [1, 3])
+def test_dlpno_ccsdt_lambda(ref, geom, total, pseudo, microiterations):
     """Full-space left solutions checked against PySCF RCCSDT/UCCSDT Lagrangian derivatives."""
     psi4.core.clean()
     psi4.core.clean_options()
     mol = psi4.geometry(geom + "\nsymmetry c1")
     psi4.set_options(dict(ZERO_CUTOFFS, reference=ref, basis="6-31g", scf_type="direct", freeze_core=True,
                           dlpno_do_lambda=True, dlpno_ccsdt_disk_ints=ref == "rohf", low_memory_overlap=True,
-                          dlpno_maxiter=80))
+                          dlpno_ccsdt_microiterations=microiterations, dlpno_maxiter=80))
     energy, wfn = psi4.energy("dlpno-ccsdt", molecule=mol, return_wfn=True)
-    assert energy == pytest.approx(total, abs=1.e-9)
-    assert wfn.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY") == pytest.approx(pseudo, abs=1.e-9)
+    assert energy == pytest.approx(total, abs=1.e-9, rel=0.0)
+    assert wfn.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY") == pytest.approx(pseudo, abs=1.e-9, rel=0.0)
     for rank in (1, 2, 3):
         assert wfn.variable(f"DLPNO LAMBDA{rank} MAX RMS") < 1.e-10
     assert not wfn.has_variable("A-(T) CORRECTION ENERGY")

@@ -2799,7 +2799,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
     const size_t nthreads = static_cast<size_t>(nthread_);
 
     size_t tno_basis_memory = 0;
-    size_t triples_amplitude_memory = 0;
+    size_t triples_amplitude_memory = 0, triples_diis_words = 0, lambda3_words = 0;
     size_t perturbative_triples_memory = 0;
     size_t inexpensive_df_memory = 0;
     size_t k_ovov_cache_memory = 0;
@@ -2825,6 +2825,9 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
         // X_tno, e_tno, and the triples amplitude produced by the preceding (T) calculation.
         tno_basis_memory += npao * ntno + ntno;
         triples_amplitude_memory += ntno3;
+        triples_diis_words += RHFSpinSpace<3>::size(ntno);
+        const auto [i, j, k] = ijk_to_i_j_k_[ijk];
+        lambda3_words += RHFSpinSpace<3>::size(ntno, i == j ? 0 : j == k ? 1 : -1);
 
         // W and V remain resident after the initial (T) calculation unless disk-backed.
         if (!write_intermediates_) perturbative_triples_memory += 2 * ntno3;
@@ -2887,7 +2890,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
     // form one item and T3 is split into bounded chunks. Include one caller-owned
     // solution/error pair and the two largest cloned items used by a dot product.
     const size_t lower_rank_diis_words = singles_words + doubles_words;
-    const size_t iteration_vector_words = lower_rank_diis_words + triples_amplitude_memory;
+    const size_t iteration_vector_words = lower_rank_diis_words + triples_diis_words;
     const size_t largest_diis_item_words = std::min(iteration_vector_words, DLPNO_DIIS_CHUNK_WORDS);
     const size_t diis_memory =
         2 * (static_cast<size_t>(options_.get_int("DIIS_MAX_VECS")) + 1) * iteration_vector_words +
@@ -2934,12 +2937,12 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
                                              nthreads * contraction_workspace_per_thread;
         const size_t lambda_amp_res_memory =
             solve_left
-                ? 2 * triples_amplitude_memory + 2 * lower_rank_diis_words + 2 * rho_intermediate_memory
+                ? triples_amplitude_memory + 2 * lambda3_words + 2 * lower_rank_diis_words + 2 * rho_intermediate_memory
                 : 0;
         const size_t lambda_diis_memory =
             solve_left
                 ? (lambda_disk_diis_
-                       ? 2 * triples_amplitude_memory + 2 * largest_diis_item_words
+                       ? 2 * (lower_rank_diis_words + lambda3_words + largest_diis_item_words)
                        : diis_memory)
                 : 0;
         const size_t lambda_peak =
@@ -3544,7 +3547,7 @@ void TriplesAdjoint::singles(const Matrix& Tn, const Cube& Qvv_bare, const std::
 
 void DLPNOCCSDT::compute_lambda3(const std::vector<Tensor<double, 1>>& lambda_ia,
                                  const std::vector<Tensor<double, 2>>& lambda_iajb,
-                                 const std::vector<Tensor<double, 3>>& lambda_iajbkc,
+                                 const std::vector<Tensor<double, 1>>& lambda_iajbkc,
                                  std::vector<Tensor<double, 3>>& Z_iajbkc) {
     // Eq. (90) is self-adjoint. Apply it once per pair before the TNO projections.
     std::vector<Tensor<double, 2>> L_iajb(ij_to_i_j_.size());
@@ -3985,7 +3988,7 @@ void DLPNOCCSDT::contract_triples_doubles(std::vector<std::vector<Tensor<double,
             cg::permute("abc <- bac", 1.0, &Z, -2.0, L_ijk);
             cg::permute("abc <- bca", 1.0, &Z,  1.0, L_ijk);
             cg::permute("abc <- cab", 1.0, &Z,  1.0, L_ijk);
-            cg::axpby(1.0, Z, 0.0, &(*Z_iajbkc)[ijk]);
+            (*Z_iajbkc)[ijk] = std::move(Z);
         }
         if (disk_ints_) {
             q_ov_[ijk] = Tensor<double, 3>(q_ov_[ijk].name(), 0, 0, 0);
@@ -4070,7 +4073,7 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
 }
 
 void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
-                                  const std::vector<Tensor<double, 3>>* lambda_iajbkc) {
+                                  const std::vector<Tensor<double, 1>>* lambda_iajbkc) {
     const size_t naocc = i_j_to_ij_.size();
     const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
     prime_tensor_liveness_tokens(T_iajbkc_);
@@ -4842,18 +4845,9 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 std::array<const Tensor<double, 2>*, 3>{&q_iv_t1_list[0], &q_iv_t1_list[1], &q_iv_t1_list[2]},
                 std::array<const Tensor<double, 4>*, 2>{&T_lm}, std::array<const Tensor<double, 4>*, 2>{&K_ldme});
 
-            Tensor<double, 3> L_ijk = (*lambda_iajbkc)[ijk];
-            if (i == j || j == k) {
-                Tensor<double, 3> L_sym("L_sym", ntno_ijk, ntno_ijk, ntno_ijk);
-                cg::permute("abc <- abc", 0.0, &L_sym, 0.5, L_ijk);
-                if (i == j) {
-                    cg::permute("abc <- bac", 1.0, &L_sym, 0.5, L_ijk);
-                } else {
-                    cg::permute("abc <- acb", 1.0, &L_sym, 0.5, L_ijk);
-                }
-                L_ijk = std::move(L_sym);
-            }
-            L_ijk = triples_spin_desummation(triples_spin_summation(L_ijk));
+            // Eq. (27) and the repeated-column symmetry are built into B.
+            Tensor<double, 3> L_ijk("Lambda3", ntno_ijk, ntno_ijk, ntno_ijk);
+            RHFSpinSpace<3>::transform<true>(L_ijk, (*lambda_iajbkc)[ijk].data(), i == j ? 0 : j == k ? 1 : -1);
 
             Tensor<double, 2> D_jk("D_jk", nlmo_ijk, ntno_ijk);
             Tensor<double, 3> D_edc("D_edc", ntno_ijk, ntno_ijk, ntno_ijk);
@@ -5132,8 +5126,8 @@ void DLPNOCCSDT::project_triples_amplitudes() {
 // Use the same right iterate and denominators for all three left equations.
 // Lambda3 is stored as the dual of each unique occupied triplet, so its
 // multiplicity is already absorbed in the unknown and its residual.
-void DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 3>*>& amplitudes,
-                                    std::vector<const Tensor<double, 3>*>& residuals) {
+void DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 1>*>& amplitudes,
+                                    std::vector<const Tensor<double, 1>*>& residuals) {
     project_triples_amplitudes();
     const int ntriplets = ijk_to_i_j_k_.size();
     size_t words = 0;
@@ -5143,15 +5137,17 @@ void DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 3>*>& amplitudes,
     lambda_iajbkc_.resize(ntriplets);
     Z_iajbkc_.clear();
     Z_iajbkc_.resize(ntriplets);
+    Z3_packed_.resize(ntriplets);
     for (int ijk = 0; ijk < ntriplets; ++ijk) {
         const int n = n_tno_[ijk];
-        words += static_cast<size_t>(n) * n * n;
-        lambda_iajbkc_[ijk] = Tensor<double, 3>("lambda_ijk", n, n, n);
-        lambda_iajbkc_[ijk].zero();
-        Z_iajbkc_[ijk] = Tensor<double, 3>("Z_ijk", n, n, n);
-        Z_iajbkc_[ijk].zero();
+        const auto [i, j, k] = ijk_to_i_j_k_[ijk];
+        const size_t count = RHFSpinSpace<3>::size(n, i == j ? 0 : j == k ? 1 : -1);
+        words += count;
+        lambda_iajbkc_[ijk] = Tensor<double, 1>("Lambda3", count);
+        if (count) lambda_iajbkc_[ijk].zero();
+        Z3_packed_[ijk] = Tensor<double, 1>("Z3", count);
         amplitudes.push_back(&lambda_iajbkc_[ijk]);
-        residuals.push_back(&Z_iajbkc_[ijk]);
+        residuals.push_back(&Z3_packed_[ijk]);
     }
     const size_t naocc = i_j_to_ij_.size();
     rho_dbck_cont_lambda_.clear();
@@ -5165,7 +5161,7 @@ void DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 3>*>& amplitudes,
     rho_dbck_contribution(rho_dbck_cont_lambda_, nullptr);
     outfile->Printf("    Lambda3 + residual (%s DIIS): %8.3f [GiB]\n",
                     lambda_disk_diis_ ? "on-disk" : "in-core",
-                    2.0e-9 * sizeof(double) * words);
+                    2.0 * BYTES_TO_GIB * sizeof(double) * words);
 }
 
 double DLPNOCCSDT::update_lambda3(double step) {
@@ -5194,17 +5190,23 @@ double DLPNOCCSDT::update_lambda3(double step) {
                 min_e = std::min(min_e, d);
                 e_shift(a) = d * inv_step;
             }
+            const int equal = i == j ? 0 : j == k ? 1 : -1;
+            Tensor<double, 3> L("Lambda3", n, n, n);
+            RHFSpinSpace<3>::transform<true>(L, lambda_iajbkc_[ijk].data(), equal);
             if (3.0 * min_e > 1.0e-12) {
-                upd_tpl.run(Z, e_shift, lambda_iajbkc_[ijk]);
+                upd_tpl.run(Z, e_shift, L);
             } else {
                 for (int a = 0; a < n; ++a)
                     for (int b = 0; b < n; ++b)
                         for (int c = 0; c < n; ++c) {
                             const double D = e(a) + e(b) + e(c) - Fijk;
                             if (std::abs(D) > 1.0e-14)
-                                lambda_iajbkc_[ijk](a, b, c) -= step * Z(a, b, c) / D;
+                                L(a, b, c) -= step * Z(a, b, c) / D;
                         }
             }
+            RHFSpinSpace<3>::transform<false>(L, lambda_iajbkc_[ijk].data(), equal);
+            RHFSpinSpace<3>::transform<false>(Z, Z3_packed_[ijk].data(), equal);
+            Z = Tensor<double, 3>();
         }
     }
     return max_rms;
@@ -5299,7 +5301,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
         diis.add_pair(T_iajb_[ij], R_iajb[ij]);
     }
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-        diis.add_pair(T_iajbkc_[ijk], R_iajbkc[ijk]);
+        diis.add_prefix(T_iajbkc_[ijk], R_iajbkc[ijk], RHFSpinSpace<3>::size(n_tno_[ijk]));
     }
     ScopedPsioFile diis_file;
     std::unique_ptr<DIISManager> disk_diis;
@@ -5454,10 +5456,19 @@ void DLPNOCCSDT::lccsdt_iterations() {
         // ComputeGraph Pulay DIIS Extrapolation directly in-place on T1/T2/T3
         // (strictly in the small CC PNO space; large-space T2 is lifted after DIIS
         // solely for the completed energy and subsequent perturbative (Q) stage).
+        // Matthews and Stanton Eq. (27). Keep the five nonsymmetric components
+        // for distinct virtuals and two for a repeated virtual. Never alter the TNO domains.
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+            RHFSpinSpace<3>::in_place(T_iajbkc_[ijk], false);
+            RHFSpinSpace<3>::in_place(R_iajbkc[ijk], false);
+        }
         if (disk_diis)
             ccsdt_diis_step(diis, *disk_diis, iteration);
         else
             diis.step();
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) RHFSpinSpace<3>::in_place(T_iajbkc_[ijk], true);
         if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
 
         // Evaluate the canonical CCSDT energy of Eq. (51) in the local representation;

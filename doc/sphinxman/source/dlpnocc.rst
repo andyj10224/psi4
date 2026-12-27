@@ -485,7 +485,28 @@ lower-rank contractions. Eq. 95 and the dense quadruples contractions
 expand individual blocks as needed. In Eqs. 83–85, transforming one
 virtual pair at a time keeps the XPNO targets packed. The SOMO restriction
 applies in QNOs on return from the common XPNO space.
-RHF retains its spatial-orbital representation.
+
+In ROHF CCSDT and CCSDTQ the same convention applies to the triples.
+For :math:`p` alpha slots, each active block stores
+:math:`\binom{n_T-n_{\rm SOMO}}{p}\binom{n_T}{3-p}` entries, weighted
+by :math:`\sqrt{p!(3-p)!}`. The solver converts the iterative :math:`(T)`
+guess one block at a time. Both :math:`T_3` and :math:`R_3` remain packed
+between contractions. The :math:`(Q)` and :math:`(Q)_\Lambda` energy
+contractions expand the requested right or left source before projection.
+
+RHF keeps dense spatial amplitudes for contractions. To preserve the
+Pulay metric, DIIS uses an orthonormal basis for the range of the
+spin projector in each virtual permutation orbit. For triples this leaves
+five components for :math:`abc` and two for :math:`aab`. For quadruples
+it leaves fourteen for :math:`abcd`, five for :math:`aabc` and two for
+:math:`aabb`, with distinct letters denoting distinct orbitals.
+All other patterns vanish. The solver also stores :math:`R_4` in this
+basis. The XPNO ladder adds each contribution after the corresponding
+pair permutation, so only one residual block per worker needs expansion
+for the Jacobi update. Both disk and in-core DIIS use the same coordinates.
+These reductions apply to the full coupled-cluster iterations. The
+perturbative moments and their convergence tests retain their original
+representation.
 
 Set ``PRINT 2`` to see individual phase timings. At the default print level,
 phases lasting at least one minute report their elapsed time.
@@ -1171,7 +1192,13 @@ RHF uses ordered pairs with weight 1/2 and the same redundant-triples
 projection as the right equations. ROHF uses the spatial AAA, AAB, BBA
 and BBB blocks with the right-hand SOMO restrictions. The stored unique
 triplet duals absorb weights 1/6 for AAA and BBB or 1/2 for AAB and BBA.
-The common DIIS history is packed in bounded chunks. Its storage still
+For both references, :math:`\Lambda_3` and its DIIS residual use the
+same metric as the right-hand triples. In RHF a repeated occupied index
+additionally restricts the dual to the symmetric subspace of the two
+corresponding virtual slots. The adjoint accumulates contributions from
+neighboring domains into dense residuals before packing them. The peak
+memory estimate includes these temporary blocks.
+Disk DIIS divides the combined vector into bounded chunks. Its storage still
 grows with the total number of retained triples elements. The separately
 printed Lambda3 estimate excludes thread-local workspaces, DIIS packing
 and the resident right-hand solution. Domain selection, discarded spaces

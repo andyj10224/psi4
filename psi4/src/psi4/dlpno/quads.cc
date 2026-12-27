@@ -1632,7 +1632,7 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
     size_t qno_basis_memory = quadruplet_domain_words_;
     size_t max_energy_record = 0;
     size_t energy_intermediate_memory = 0;
-    size_t quadruples_tensor_memory = 0;
+    size_t quadruples_tensor_memory = 0, packed_r4 = 0;
     size_t gamma_workspace_per_thread = 0;
     size_t in_core_workspace = 0, disk_workspace = 0;
 
@@ -1683,6 +1683,7 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
         max_energy_record = std::max(max_energy_record, energy_intermediates);
         energy_intermediate_memory = checked_add_size(energy_intermediate_memory, energy_intermediates);
         quadruples_tensor_memory = checked_add_size(quadruples_tensor_memory, checked_mul_size(2, nqno4));  // Gamma and T4
+        packed_r4 = checked_add_size(packed_r4, RHFSpinSpace<4>::size(nqno));
 
         // Conservative peak for one Algorithm 2 task. The four Gamma families are constructed
         // and released sequentially, so use their maximum lexical lifetime rather than their sum.
@@ -1781,7 +1782,7 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
     if (algorithm_ == DLPNOMethod::CCSDTQ) {
         preflight_ccsdtq(i_j_k_l_to_ijkl_, lmoquadruplet_to_paos_,
                           checked_add_size(retained_lower_rank_memory_, qno_basis_memory),
-                          quadruples_tensor_memory / 2, quadruples_tensor_memory / 2, max_nqno, nthreads);
+                          quadruples_tensor_memory / 2, packed_r4, max_nqno, nthreads);
     }
 
     const char* title = "DLPNO-CCSDT(Q) Memory Requirements";
@@ -2932,7 +2933,7 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
     }
 
     if (lambda_requested_) {
-        // Prepare spin-desummed left triples L_iajbkc_q_ directly from native Tensor<double, 3> lambda_iajbkc_.
+        // Recover the column-symmetric dual before spin desummation for (Q)_L.
         const int n_lmo_triplets = ijk_to_i_j_k_.size();
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
@@ -2943,7 +2944,9 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
             // Sum its equivalent orientations before undoing the spin trace:
             // L3 = S3^+ (1 + delta_ij P_ab + delta_jk P_bc) Lambda3 / 2.
             auto& L3 = L_iajbkc_q_[ijk];
-            L3 = triples_spin_desummation(lambda_iajbkc_[ijk]);
+            Tensor<double, 3> dual("Lambda3", n, n, n);
+            RHFSpinSpace<3>::transform<true>(dual, lambda_iajbkc_[ijk].data(), i == j ? 0 : j == k ? 1 : -1);
+            L3 = triples_spin_desummation(dual);
             L3 *= 0.5;
             if (i == j || j == k) {
                 Tensor<double, 3> L_perm("L_perm", n, n, n);
@@ -3266,7 +3269,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     size_t singles_words = 0;
     size_t projected_pair_singles_memory = 0;
     size_t doubles_words = 0;
-    size_t triples_words = 0;
+    size_t triples_words = 0, triples_diis_words = 0;
     for (size_t i = 0; i < naocc; ++i) {
         const int ii = i_j_to_ij_[i][i];
         singles_words += static_cast<size_t>(n_pno_[ii]);
@@ -3283,6 +3286,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     for (size_t ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         const size_t ntno = n_tno_[ijk];
         triples_words += ntno * ntno * ntno;
+        triples_diis_words += RHFSpinSpace<3>::size(ntno);
     }
 
     size_t qno_basis_memory = 0;
@@ -3358,7 +3362,8 @@ void DLPNOCCSDTQ::estimate_memory() {
                                            quad_projection_workspace(max_nqno, nxpno));
         const size_t pair_bank_words = checked_add_size(checked_mul_size(tile + 2, nxpno4),
             checked_add_size(projection, 2 * max_nqno * max_nqno * max_nqno * max_nqno));
-        if (tile) xpno_ws[kl] = checked_add_size(pair_bank_words, checked_mul_size(xpno_targets[kl], nxpno * max_nqno));
+        if (tile) xpno_ws[kl] = checked_add_size(pair_bank_words, checked_add_size(
+            RHFSpinSpace<4>::size(max_nqno), checked_mul_size(xpno_targets[kl], nxpno * max_nqno)));
     }
 
     // One worker owns each canonical pair. Sum the heaviest simultaneous tiles.
@@ -3399,7 +3404,7 @@ void DLPNOCCSDTQ::estimate_memory() {
 
         qno_basis_memory += npao * nqno + nqno;
         quadruples_amplitude_memory += nqno4;
-        quadruples_residual_memory += nqno4;
+        quadruples_residual_memory += RHFSpinSpace<4>::size(nqno);
         projected_quadruplet_singles_memory += nlmo * nqno;
         always_in_core_df_memory += 4 * naux * (nlmo + nqno);
         disk_eligible_df_memory += naux * nlmo * nqno + naux * nqno2;
@@ -3471,11 +3476,9 @@ void DLPNOCCSDTQ::estimate_memory() {
     size_t required_memory;
     const int diis_max_vecs = options_.get_int("DIIS_MAX_VECS");
     while (true) {
-        const size_t iteration_vector_words = lower_rank_diis_words + triples_words +
-            (extrapolate_t4_ ? quadruples_amplitude_memory : 0);
-        const size_t largest_diis_item_words =
-            std::max({lower_rank_diis_words, std::min(triples_words, DLPNO_DIIS_CHUNK_WORDS),
-                      extrapolate_t4_ ? std::min(quadruples_amplitude_memory, DLPNO_DIIS_CHUNK_WORDS) : size_t{0}});
+        const size_t iteration_vector_words = lower_rank_diis_words + triples_diis_words +
+            (extrapolate_t4_ ? quadruples_residual_memory : 0);
+        const size_t largest_diis_item_words = std::min(iteration_vector_words, DLPNO_DIIS_CHUNK_WORDS);
         const size_t common_resident =
             ccsdt_resident_memory_doubles_ + inherited_supplemental_memory +
             qno_basis_memory + quadruples_amplitude_memory + xpno_basis_memory +
@@ -4551,7 +4554,7 @@ static Tensor<double, 4> form_Z_mij(const Tensor<double, 4>& T_mij) {
     return Z_mij;
 }
 
-void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_iajbkcld) {
+void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_iajbkcld) {
 
     const int naocc = i_j_to_ij_.size();
     const size_t n_lmo_pairs = ij_to_i_j_.size();
@@ -5511,7 +5514,8 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
             q_vv_ijkl_[ijkl] = Tensor<double, 3>(q_vv_ijkl_[ijkl].name(), 0, 0, 0);
         }
 
-        cg::axpby(1.0, R_ijkl, 0.0, &R_iajbkcld[ijkl]);
+        // Jiang (2026), Eqs. (37)-(50). Project A-M before releasing the domain scratch.
+        RHFSpinSpace<4>::transform<false>(R_ijkl, R_iajbkcld[ijkl].data());
 
     } // end ijkl
     } // end omp parallel
@@ -5591,15 +5595,19 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 4>>& R_
                 const int nqno_target = n_qno_[target];
                 Tensor<double, 4> R_qno_raw("R_qno_raw", nqno_target, nqno_target, nqno_target, nqno_target);
                 xpno_back_tpl.run(R_xpno[t - first], get_S_xpno(target), R_qno_raw);
+                // Apply the occupied-pair permutation before projecting its virtual
+                // image (Eqs. 83-85). Only the final packed addition needs the lock.
+                if (!R_iajbkcld[target].size()) continue;
+                Tensor<double, 1> delta("XPNO contribution", R_iajbkcld[target].size());
                 if (task.ij_idx == 0) {
-                    std::lock_guard<std::mutex> lock(r4_locks[static_cast<size_t>(target) & 255]);
-                    R_iajbkcld[target] += R_qno_raw;
+                    RHFSpinSpace<4>::transform<false>(R_qno_raw, delta.data());
                 } else {
                     Tensor<double, 4> R_qno_flushed("R_qno_flushed", nqno_target, nqno_target, nqno_target, nqno_target);
                     cg::permute(cg::PermuteFormatString(kPairFlushSpecs[task.ij_idx]), 0.0, &R_qno_flushed, 1.0, R_qno_raw);
-                    std::lock_guard<std::mutex> lock(r4_locks[static_cast<size_t>(target) & 255]);
-                    R_iajbkcld[target] += R_qno_flushed;
+                    RHFSpinSpace<4>::transform<false>(R_qno_flushed, delta.data());
                 }
+                std::lock_guard<std::mutex> lock(r4_locks[static_cast<size_t>(target) & 255]);
+                cg::axpy(1.0, delta, &R_iajbkcld[target]);
             }
         }
     }
@@ -5626,7 +5634,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
     std::vector<Tensor<double, 2>> Rn_iajb(n_lmo_pairs);
     std::vector<Tensor<double, 2>> R_iajb(n_lmo_pairs), R2_from_T4(n_lmo_pairs);
     std::vector<Tensor<double, 3>> R_iajbkc(n_lmo_triplets);
-    std::vector<Tensor<double, 4>> R_iajbkcld(n_lmo_quadruplets);
+    std::vector<Tensor<double, 1>> R_iajbkcld(n_lmo_quadruplets);
 
     for (int i = 0; i < naocc; ++i) {
         int ii = i_j_to_ij_[i][i];
@@ -5649,7 +5657,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
 
     for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
         int ijkl = sorted_quadruplets_[ijkl_sorted];
-        R_iajbkcld[ijkl] = Tensor<double, 4>("R_iajbkcld", n_qno_[ijkl], n_qno_[ijkl], n_qno_[ijkl], n_qno_[ijkl]);
+        R_iajbkcld[ijkl] = Tensor<double, 1>("R_iajbkcld", RHFSpinSpace<4>::size(n_qno_[ijkl]));
     }
 
     std::vector<std::vector<Tensor<double, 1>>> R_ia_buffer(nthreads);
@@ -5689,20 +5697,21 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
     
     ScopedPsioFile diis_file;
     std::unique_ptr<DIISManager> disk_diis;
-    std::unique_ptr<DlpnoDiisGraph> cg_diis;
+    DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), "dlpno_lccsdtq_diis");
+    for (int i = 0; i < naocc; ++i) diis.add_pair(T_ia_[i], R_ia[i]);
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        if (schur_ && i_j_to_ij_weak_[i][j] != -1) continue;
+        diis.add_pair(T_iajb_[ij], R_iajb[ij]);
+    }
+    for (int ijk = 0; ijk < n_lmo_triplets; ++ijk)
+        diis.add_prefix(T_iajbkc_[ijk], R_iajbkc[ijk], RHFSpinSpace<3>::size(n_tno_[ijk]));
+    if (extrapolate_t4_) {
+        for (int ijkl = 0; ijkl < n_lmo_quadruplets; ++ijkl)
+            diis.add_prefix(T_iajbkcld_[ijkl], R_iajbkcld[ijkl], R_iajbkcld[ijkl].size());
+    }
     if (in_core_diis_) {
-        cg_diis = std::make_unique<DlpnoDiisGraph>(options_.get_int("DIIS_MAX_VECS"), "dlpno_lccsdtq_diis");
-        for (int i = 0; i < naocc; ++i) cg_diis->add_pair(T_ia_[i], R_ia[i]);
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            const auto& [i, j] = ij_to_i_j_[ij];
-            if (schur_ && i_j_to_ij_weak_[i][j] != -1) continue;
-            cg_diis->add_pair(T_iajb_[ij], R_iajb[ij]);
-        }
-        for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) cg_diis->add_pair(T_iajbkc_[ijk], R_iajbkc[ijk]);
-        if (extrapolate_t4_) {
-            for (int ijkl = 0; ijkl < n_lmo_quadruplets; ++ijkl) cg_diis->add_pair(T_iajbkcld_[ijkl], R_iajbkcld[ijkl]);
-        }
-        cg_diis->finalize();
+        diis.finalize();
     } else {
         if (!psio_->open_check(PSIF_LIBDIIS)) diis_file.open(psio_, PSIF_LIBDIIS, PSIO_OPEN_NEW, false);
         disk_diis = std::make_unique<DIISManager>(
@@ -5796,12 +5805,6 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
             if (miter == 0) {
                 compute_quadruples_residual(R_iajbkcld);
 
-            #pragma omp parallel for schedule(dynamic, 1)
-                for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
-                    const int ijkl = sorted_quadruplets_[ijkl_sorted];
-                    quadruples_spin_project_inplace(R_iajbkcld[ijkl]);
-                }
-
                 // Update quadruples amplitude via per-thread symbolic DlpnoQuadUpdateGraph (DenominatorFusion).
                 // Pass compute_norm = false since ||R||^2 is evaluated above prior to damping.
                 r_curr4 = 0.0;
@@ -5815,6 +5818,11 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                         const int nqno = n_qno_[ijkl];
 
                         const double nqno_sq = static_cast<double>(nqno) * nqno;
+                        // Eq. (28) of Matthews and Stanton. B preserves the Frobenius
+                        // norm. Reconstruct only this worker's block for the Jacobi graph.
+                        if (!R_iajbkcld[ijkl].size()) continue;
+                        Tensor<double, 4> R4("R4", nqno, nqno, nqno, nqno);
+                        RHFSpinSpace<4>::transform<true>(R4, R_iajbkcld[ijkl].data());
                         const double residual_rms = std::sqrt(cg::dot(R_iajbkcld[ijkl], R_iajbkcld[ijkl])) / nqno_sq;
                         const double alpha = (fabs(residual_rms) > fabs(R_iajbkcld_rms[ijkl]))
                                                  ? quadruples_damping_ratio_
@@ -5832,7 +5840,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                             e_shift(a) = ea * inv_scale;
                         }
                         if (finite_e && 4.0 * min_e > 1.0e-12) {
-                            q4_upd_tpl.run(R_iajbkcld[ijkl], e_shift, T_iajbkcld_[ijkl]);
+                            q4_upd_tpl.run(R4, e_shift, T_iajbkcld_[ijkl]);
                         } else {
                             for (int a = 0; a < nqno; ++a) {
                                 const double da = e_qno_[ijkl](a) - f_occ_sum;
@@ -5844,7 +5852,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                                             const double denom = dabc + e_qno_[ijkl](d);
                                             if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
                                                 T_iajbkcld_[ijkl](a, b, c, d) -=
-                                                    (1.0 - alpha) * R_iajbkcld[ijkl](a, b, c, d) / denom;
+                                                    (1.0 - alpha) * R4(a, b, c, d) / denom;
                                             }
                                         }
                                     }
@@ -5995,67 +6003,28 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
         // solely for the completed energy).
         // Pulay DIIS: in-core ComputeGraph DIIS directly on T1--T4 when memory permits,
         // chunked OnDisk DIIS fallback otherwise.
-        if (cg_diis) {
-            cg_diis->step();
-            if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
-        } else {
-            std::vector<std::pair<const double*, size_t>> T_lower_in, R_lower_in;
-            std::vector<std::pair<double*, size_t>> T_lower_out;
-            T_lower_in.reserve(T_ia_.size() + T_iajb_.size());
-            R_lower_in.reserve(R_ia.size() + R_iajb.size());
-            T_lower_out.reserve(T_ia_.size() + T_iajb_.size());
-            for (int i = 0; i < naocc; ++i) {
-                T_lower_in.emplace_back(T_ia_[i].data(), T_ia_[i].size());
-                R_lower_in.emplace_back(R_ia[i].data(), R_ia[i].size());
-                T_lower_out.emplace_back(T_ia_[i].data(), T_ia_[i].size());
-            }
-            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-                const auto& [i, j] = ij_to_i_j_[ij];
-                if (schur_ && i_j_to_ij_weak_[i][j] != -1) continue;
-                T_lower_in.emplace_back(T_iajb_[ij].data(), T_iajb_[ij].size());
-                R_lower_in.emplace_back(R_iajb[ij].data(), R_iajb[ij].size());
-                T_lower_out.emplace_back(T_iajb_[ij].data(), T_iajb_[ij].size());
-            }
-
-            auto T_lower_chunks = flatten_diis_blocks(T_lower_in, "LCCSDTQ T12 DIIS");
-            auto R_lower_chunks = flatten_diis_blocks(R_lower_in, "LCCSDTQ R12 DIIS");
-            auto T3_chunks = flatten_tensors_diis_chunked(T_iajbkc_, "LCCSDTQ T3 DIIS");
-            auto R3_chunks = flatten_tensors_diis_chunked(R_iajbkc, "LCCSDTQ R3 DIIS");
-            std::vector<SharedVector> T4_chunks;
-            std::vector<SharedVector> R4_chunks;
-            if (extrapolate_t4_) {
-                T4_chunks = flatten_tensors_diis_chunked(T_iajbkcld_, "LCCSDTQ T4 DIIS");
-                R4_chunks = flatten_tensors_diis_chunked(R_iajbkcld, "LCCSDTQ R4 DIIS");
-            }
-
-            std::vector<SharedVector> T_diis_items;
-            T_diis_items.reserve(T_lower_chunks.size() + T3_chunks.size() + T4_chunks.size());
-            T_diis_items.insert(T_diis_items.end(), T_lower_chunks.begin(), T_lower_chunks.end());
-            T_diis_items.insert(T_diis_items.end(), T3_chunks.begin(), T3_chunks.end());
-            T_diis_items.insert(T_diis_items.end(), T4_chunks.begin(), T4_chunks.end());
-            std::vector<SharedVector> R_diis_items;
-            R_diis_items.reserve(R_lower_chunks.size() + R3_chunks.size() + R4_chunks.size());
-            R_diis_items.insert(R_diis_items.end(), R_lower_chunks.begin(), R_lower_chunks.end());
-            R_diis_items.insert(R_diis_items.end(), R3_chunks.begin(), R3_chunks.end());
-            R_diis_items.insert(R_diis_items.end(), R4_chunks.begin(), R4_chunks.end());
-
-            if (iteration == 1) {
-                disk_diis->set_error_vector_size_from_list(R_diis_items);
-                disk_diis->set_vector_size_from_list(T_diis_items);
-            }
-
-            disk_diis->add_entry_from_lists(R_diis_items, T_diis_items);
-            R_diis_items.clear();
-            R4_chunks.clear();
-            R3_chunks.clear();
-            R_lower_chunks.clear();
-            disk_diis->extrapolate_from_list(T_diis_items);
-
-            copy_diis_blocks(T_lower_chunks, T_lower_out);
-            if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
-            copy_tensors_diis_chunked(T3_chunks, T_iajbkc_);
-            if (extrapolate_t4_) copy_tensors_diis_chunked(T4_chunks, T_iajbkcld_);
+        // Matthews and Stanton Eq. (27). Keep the five nonsymmetric components
+        // for distinct virtuals and two for a repeated virtual. Never alter the TNO domains.
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+            RHFSpinSpace<3>::in_place(T_iajbkc_[ijk], false);
+            RHFSpinSpace<3>::in_place(R_iajbkc[ijk], false);
         }
+        if (extrapolate_t4_) {
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int ijkl = 0; ijkl < n_lmo_quadruplets; ++ijkl) RHFSpinSpace<4>::in_place(T_iajbkcld_[ijkl], false);
+        }
+        if (disk_diis)
+            ccsdt_diis_step(diis, *disk_diis, iteration);
+        else
+            diis.step();
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) RHFSpinSpace<3>::in_place(T_iajbkc_[ijk], true);
+        if (extrapolate_t4_) {
+#pragma omp parallel for schedule(dynamic, 1)
+            for (int ijkl = 0; ijkl < n_lmo_quadruplets; ++ijkl) RHFSpinSpace<4>::in_place(T_iajbkcld_[ijkl], true);
+        }
+        if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
 
         report_ccsdtq_phase("DIIS", phase_start, options_.get_int("PRINT"));
 
