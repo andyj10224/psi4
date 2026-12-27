@@ -319,8 +319,9 @@ def test_metric_solve_cholesky_einsums_parity():
 def test_dlpno_nested_pulay(reference, geometry, method):
     '''Check energy parity with nested, damped SD-only DIIS.'''
     energies = []
-    for controls in ({}, dict(dlpno_t1_per_t2=3, dlpno_t2_per_t3=3, dlpno_t3_per_t4=2,
-                              dlpno_diis_max_rank=2, dlpno_dynamic_damping=True)):
+    for controls in ({}, {"dlpno_dynamic_damping": True},
+                     dict(dlpno_t1_per_t2=3, dlpno_t2_per_t3=3, dlpno_t3_per_t4=2,
+                          dlpno_diis_max_rank=2, dlpno_dynamic_damping=True)):
         psi4.core.clean()
         psi4.core.clean_options()
         mol = psi4.geometry(geometry)
@@ -328,4 +329,5 @@ def test_dlpno_nested_pulay(reference, geometry, method):
                               df_basis_cc="cc-pvdz-ri", scf_type="df", freeze_core=True, dlpno_maxiter=100,
                               e_convergence=1.e-10, d_convergence=1.e-10, r_convergence=1.e-9, **controls))
         energies.append(psi4.energy(method, molecule=mol))
-    assert energies[1] == pytest.approx(energies[0], abs=1.e-9, rel=0.0)
+    for energy in energies[1:]:
+        assert energy == pytest.approx(energies[0], abs=1.e-9, rel=0.0)

@@ -142,7 +142,7 @@ size_t DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads, boo
     const size_t fixed = beta + gamma_delta + F_vv + naocc * naocc;
     // Lambda2, barred Lambda2, both residual blocks, rho^VV and rho^OO.
     // In the exact transpose these become Lambda2, L2, dU, dGamma, dDelta and dFkj.
-    const size_t iter = 5 * doubles + naocc * naocc + singles +
+    const size_t iter = 5 * doubles + naocc * naocc + singles + (include_singles ? singles : 0) +
                         (include_singles ? singles + (transpose ? doubles : nthreads * singles) : 0);
     const size_t scratch = nthreads * (alpha_buffer + overlap_buffer + df_buffer);
     // CCSDT prices the combined Lambda1/2/3 vector in its own preflight.
@@ -2255,6 +2255,19 @@ void DLPNOCCSD::solve_mp2_adjoint(const std::vector<Tensor<double, 2>>& dL_dT) {
     }
 }
 
+// Matthews, Mol. Phys. (2020), Eq. (31). U3 is affine in Lambda3 at
+// fixed Lambda2 and T. Keep the accepted unsymmetrized numerator for
+// subiterations and return its change for the current lower-rank step.
+template <size_t Rank>
+static void accept_lambda3_source(double step, std::vector<Tensor<double, Rank>>& trial,
+                                  std::vector<Tensor<double, Rank>>& source) {
+    for (size_t p = 0; p < source.size(); ++p) {
+        if (!source[p].size()) continue;
+        cg::axpby(-step, source[p], step, &trial[p]);
+        cg::axpy(1.0, trial[p], &source[p]);
+    }
+}
+
 void DLPNOCCSD::solve_lambda(bool include_singles) {
 
     // Solve dL_CCSD/dT = 0 for the left amplitudes after the right-hand CCSD
@@ -2319,6 +2332,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 
     // Differentiate the T1 T1 term of Jiang Eq. 102 in the large pair frame.
     // Only the energy derivative changes. Keep Eq. 95 in the small CC frame.
+    const auto Fia = include_singles ? projected_fock(F_lmo_pao_) : std::vector<Tensor<double, 1>>{};
     std::vector<Tensor<double, 1>> dE_ia;
     if (transpose && include_singles) {
         const auto& X = schur_ ? X_pno_large_ : X_pno_;
@@ -2327,10 +2341,8 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 #pragma omp parallel for schedule(dynamic, 1)
         for (int i = 0; i < naocc; ++i) {
             const int ii = i_j_to_ij_[i][i];
-            dE_ia[i] = Tensor<double, 1>("dE_ia", n_pno_[ii]);
-            const auto F = subtensor_rows_and_cols(F_lmo_pao_, {i}, lmopair_to_paos_[ii]);
-            const auto F_pno = tensor_gemm<false, false>(F, X_pno_[ii]);
-            for (int a = 0; a < n_pno_[ii]; ++a) dE_ia[i](a) = 2.0 * F_pno(0, a);
+            dE_ia[i] = Fia[i];
+            cg::scale(2.0, &dE_ia[i]);
             for (const int j : lmopair_to_lmos_[ii]) {
                 const int ij = i_j_to_ij_[i][j], jj = i_j_to_ij_[j][j];
                 if (K[ij].size() == 0) continue;
@@ -2416,7 +2428,9 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     // Extend Eric Fowler's singles ratio to Lambda only when singles are active.
     const int singles_per_double = include_singles ? lambda1_per_lambda2_ : 1;
     const int n_microiterations = singles_per_double * (triples ? lambda2_per_lambda3_ : 1);
-    std::vector<JacobiSecant> history(lambda_dynamic_damping_ ? (cc ? cc->lambda_iajbkc_.size() : n_lmo_pairs) : 0);
+    const bool cache_triples = triples && (n_microiterations > 1 || lambda_dynamic_damping_);
+    JacobiSecant triples_history;
+    std::vector<JacobiSecant> history(lambda_dynamic_damping_ && !cc ? n_lmo_pairs : 0);
     double e_curr = 0.0, e_prev = 0.0;
     bool e_converged = false, l_converged = false;
     bool lambda_disk_diis = false;
@@ -2464,8 +2478,8 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
             const bool update_lambda2 = (miter + 1) % singles_per_double == 0;
             if (transpose) {
                 schur_cc_adjoint(L_ia, L_iajb, miter == 0,
-                                 (triples && n_microiterations > 1) ? &L3_ia_cache : nullptr,
-                                 (triples && n_microiterations > 1) ? &L3_iajb_cache : nullptr);
+                                 cache_triples ? &L3_ia_cache : nullptr,
+                                 cache_triples ? &L3_iajb_cache : nullptr);
             } else if (update_lambda2) {
                 // Density intermediates entering both residuals (Toth Eqs. 53--54).
                 form_goo();
@@ -2501,7 +2515,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                     // All three residuals must refer to the same pre-DIIS iterate.
                     double rms1 = 0.0, rms2 = 0.0;
                     const double rms3 = cc->update_lambda3(0.0);
-                    e_curr = singles_fock_energy(lambda_ia_);
+                    e_curr = singles_fock_energy(lambda_ia_, Fia);
                     for (int i = 0; i < naocc; ++i) {
                         if (L_ia[i].size() > 0) cg::axpy(1.0, dE_ia[i], &L_ia[i]);
                         const double rms = tensor_rms(L_ia[i]);
@@ -2536,7 +2550,36 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                         break;
                     }
                     if (iteration > max_iteration) throw PSIEXCEPTION("Maximum DLPNO-CCSDT Lambda iterations exceeded.");
-                    cc->update_lambda3(1.0 - damping, lambda_dynamic_damping_ ? &history : nullptr);
+                    if (!lambda_dynamic_damping_) {
+                        cc->update_lambda3(1.0 - damping);
+                    } else {
+                        // Matthews (2020), Eqs. (15)-(16), (20)-(26), (31). Keep
+                        // Lambda2 V T3 in U3, and reverse only the Delta Lambda3 seed.
+                        const double input = partial_energy(L3_ia_cache, L3_iajb_cache, Fia, true);
+                        decltype(cc->lambda_iajbkc_) increment(cc->lambda_iajbkc_.size());
+                        cc->update_lambda3(1.0, &increment);
+                        cc->Z_ia_ = L3_ia_cache;
+                        cc->Z_iajb_ = L3_iajb_cache;
+                        cc->compute_R_iajbkc(cc->Z_iajbkc_, &increment);
+                        const double output = partial_energy(cc->Z_ia_, cc->Z_iajb_, Fia, true);
+                        const double step = 1.0 - std::max(damping, triples_history.damping(input, output));
+                        for (size_t ijk = 0; ijk < increment.size(); ++ijk) {
+                            if (increment[ijk].size()) cg::axpy(step, increment[ijk], &cc->lambda_iajbkc_[ijk]);
+                            cc->Z_iajbkc_[ijk] = Tensor<double, 3>();
+                        }
+                        accept_lambda3_source(step, cc->Z_ia_, L3_ia_cache);
+                        accept_lambda3_source(step, cc->Z_iajb_, L3_iajb_cache);
+                        for (int i = 0; i < naocc; ++i)
+                            if (L_ia[i].size()) cg::axpy(1.0, cc->Z_ia_[i], &L_ia[i]);
+                        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                            const auto [i, j] = ij_to_i_j_[ij];
+                            if (i_j_to_ij_strong_[i][j] < 0) continue;
+                            cg::axpy(1.0, cc->Z_iajb_[ij], &L_iajb[ij]);
+                            cg::permute("ba <- ab", 1.0, &L_iajb[ij], 1.0, cc->Z_iajb_[ij_to_ji_[ij]]);
+                        }
+                        cc->Z_ia_.clear();
+                        cc->Z_iajb_.clear();
+                    }
                 } else {
                     for (int i = 0; i < naocc; ++i) {
                         if (L_ia[i].size() > 0) cg::axpy(1.0, dE_ia[i], &L_ia[i]);
@@ -2637,7 +2680,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         // Rebuild the spin-adapted Lambda2 combination (Toth Eq. 55) and use
         // its conventional pseudoenergy as an inexpensive iteration diagnostic;
         // this value is not reported as a physical correlation energy.
-        e_curr = include_singles ? singles_fock_energy(lambda_ia_) : 0.0;
+        e_curr = include_singles ? singles_fock_energy(lambda_ia_, Fia) : 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : e_curr)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             if (!transpose) {
@@ -2772,6 +2815,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
     std::array<std::vector<Tensor<double, 2>>, 3> L_iajb;
     std::array<std::vector<Tensor<double, 2>>, 3> dE_iajb;
 
+    std::array<std::vector<Tensor<double, 1>>, 2> Fia;
     for (const auto s : spins) {
         const int is = static_cast<int>(s);
         dFki[is] = Tensor<double, 2>("RO dFki", naocc, naocc);
@@ -2791,15 +2835,12 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 dDelta[is][it][ij].zero();
             }
         }
-        dE_ia[is].resize(naocc);
+        dE_ia[is] = projected_fock(F_lmo_pao[is]);
+        if (triples && lambda_dynamic_damping_) Fia[is] = dE_ia[is];
         L_ia[is].resize(naocc);
         lambda_ia_spin_[is].resize(naocc);
         for (int i = 0; i < naocc; ++i) {
             const int ii = i_j_to_ij_[i][i];
-            dE_ia[is][i] = Tensor<double, 1>("RO dE_ia", n_pno_[ii]);
-            const auto Fia = subtensor_rows_and_cols(F_lmo_pao[is], {i}, lmopair_to_paos_[ii]);
-            const auto Fia_pno = tensor_gemm<false, false>(Fia, X_pno_[ii]);
-            for (int a = 0; a < n_pno_[ii]; ++a) dE_ia[is][i](a) = Fia_pno(0, a);
             L_ia[is][i] = Tensor<double, 1>("RO L_ia", n_pno_[ii]);
             L_ia[is][i].zero();
             lambda_ia_spin_[is][i] = Tensor<double, 1>("RO lambda_ia", n_pno_[ii]);
@@ -2878,7 +2919,9 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
     // Extend Eric Fowler's singles ratio to Lambda only when singles are active.
     const int singles_per_double = include_singles ? lambda1_per_lambda2_ : 1;
     const int n_microiterations = singles_per_double * (triples ? lambda2_per_lambda3_ : 1);
-    std::vector<JacobiSecant> history(lambda_dynamic_damping_ ? (cc ? 4 * cc->lambda_iajbkc_[0].size() : 3UL * npair) : 0);
+    const bool cache_triples = triples && (n_microiterations > 1 || lambda_dynamic_damping_);
+    JacobiSecant triples_history;
+    std::vector<JacobiSecant> history(lambda_dynamic_damping_ && !cc ? 3UL * npair : 0);
     bool lambda_disk_diis = false;
     if (cc) lambda_disk_diis = cc->lambda_disk_diis_ro_;
     std::unique_ptr<DIISManager> disk_diis;
@@ -3592,7 +3635,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
             if (miter == 0) {
                 std::array<std::vector<Tensor<double, 1>>, 2> L_ia_before;
                 std::array<std::vector<Tensor<double, 2>>, 3> L_iajb_before;
-                if (n_microiterations > 1) {
+                if (cache_triples) {
                     for (int s = 0; s < 2; ++s) {
                         L_ia_before[s].resize(naocc);
                         for (int i = 0; i < naocc; ++i)
@@ -3622,11 +3665,11 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 }
                 cc->Z_ia_ = std::move(L_ia);
                 cc->Z_iajb_ = std::move(L_iajb);
-                cc->compute_lambda3(lambda_ia_spin_, L2, cc->lambda_iajbkc_, cc->Z_iajbkc_);
+                cc->compute_lambda3(F_lmo_pao, lambda_ia_spin_, L2, cc->lambda_iajbkc_, cc->Z_iajbkc_);
                 L_ia = std::move(cc->Z_ia_);
                 L_iajb = std::move(cc->Z_iajb_);
                 rms3 = cc->update_lambda3(0.0);
-                if (n_microiterations > 1) {
+                if (cache_triples) {
                     for (int s = 0; s < 2; ++s) {
                         L3_ia_cache[s].clear();
                         L3_ia_cache[s].resize(naocc);
@@ -3737,6 +3780,49 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 break;
             }
             previous = energy;
+            if (cc && !lambda_dynamic_damping_) {
+                cc->update_lambda3(step);
+            } else if (cc) {
+                // Spin-integrated Matthews (2020), Eqs. (15)-(16), (20)-(26), (31).
+                // Only Delta Lambda3 changes the trial U3 at fixed T and Lambda2.
+                const double input = partial_energy(L3_ia_cache, L3_iajb_cache, Fia, true);
+                decltype(cc->lambda_iajbkc_) increment;
+                for (int ts = 0; ts < 4; ++ts) increment[ts].resize(cc->lambda_iajbkc_[ts].size());
+                cc->update_lambda3(1.0, &increment);
+                cc->Z_ia_ = L3_ia_cache;
+                cc->Z_iajb_ = L3_iajb_cache;
+                cc->ro_ccsdt_compute_R_iajbkc(F_lmo_pao, cc->Z_iajbkc_, &increment);
+                const double output = partial_energy(cc->Z_ia_, cc->Z_iajb_, Fia, true);
+                const double accepted = std::min(step, 1.0 - triples_history.damping(input, output));
+                for (int ts = 0; ts < 4; ++ts) {
+                    for (size_t ijk = 0; ijk < increment[ts].size(); ++ijk) {
+                        const auto& dL = increment[ts][ijk];
+                        if (dL.size()) cg::axpy(accepted, dL, &cc->lambda_iajbkc_[ts][ijk]);
+                        cc->Z_iajbkc_[ts][ijk] = Tensor<double, 3>();
+                    }
+                }
+                for (int s = 0; s < 2; ++s) {
+                    accept_lambda3_source(accepted, cc->Z_ia_[s], L3_ia_cache[s]);
+                    spin_enforcer(cc->Z_ia_[s], spins[s]);
+                    for (int i = 0; i < naocc; ++i)
+                        if (L_ia[s][i].size()) cg::axpy(1.0, cc->Z_ia_[s][i], &L_ia[s][i]);
+                    cc->Z_ia_[s].clear();
+                }
+                for (const auto st : pairs) {
+                    const int ds = static_cast<int>(st);
+                    auto& delta = cc->Z_iajb_[ds];
+                    accept_lambda3_source(accepted, delta, L3_iajb_cache[ds]);
+                    double_spin_enforcer(delta, st);
+                    // Restore (1-Pij)(1-Pab) from the normalized AA/BB projector.
+                    if (st != DoubleSpinCase::AB) cc->antisymmetrize_same_spin_doubles(delta);
+                    for (int ij = 0; ij < npair; ++ij) {
+                        const auto [i, j] = ij_to_i_j_[ij];
+                        if (i_j_to_ij_strong_[i][j] < 0 || !delta[ij].size()) continue;
+                        cg::axpy(st == DoubleSpinCase::AB ? 1.0 : 4.0, delta[ij], &L_iajb[ds][ij]);
+                    }
+                    delta.clear();
+                }
+            }
         }
 
         // Use precisely the RO right-hand denominators and allowed SOMO ranges.
@@ -3775,7 +3861,6 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 }
             }
         }
-        if (cc && miter == 0) cc->update_lambda3(step, lambda_dynamic_damping_ ? &history : nullptr);
         }  // end miter
         if (stop_iter) break;
 

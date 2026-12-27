@@ -2304,7 +2304,6 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     // The right solve allocates both spins and all three pair blocks even
     // for frozen pairs. Only strong pairs enter the Pulay vector.
     size_t singles = 0, doubles = 0, strong_doubles = 0, projected = 0;
-    const size_t secant_words = 4 * ijk_to_i_j_k_ro_.size() * sizeof(JacobiSecant) / sizeof(double);
     size_t lambda_words = lambda_diis_max_rank_ >= 3 ? triples_amplitude_memory : 0;
     const int nbocc = nbeta_ - nfrzc();
     for (size_t i = 0; i < naocc; ++i) {
@@ -2357,7 +2356,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
         const size_t integral_peak = common_memory - triples_amplitude_memory + dense_triples +
             std::max(nthreads * integral_workspace_per_thread, triples_iteration_memory + 2 * max_tno3);
         const size_t right_iteration_peak = checked_add_size(common_memory + triples_iteration_memory + singles +
-            (dynamic_damping_ ? secant_words : 0),
+            (dynamic_damping_ ? singles : 0),
             ccsdt_disk_diis_ ? std::max(disk_workspace, right_workspace) : checked_add_size(diis_memory, right_workspace));
         // R3 and the right worker buffers are released before Lambda. Reverse
         // accumulation uses dense Z3, packed Lambda3/Z3 and T_n_ijk/dT_n_ijk.
@@ -2365,7 +2364,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
             rho_intermediate_memory + projected_triples) + 2 * (singles + doubles) + ro_lambda_workspace_doubles_;
         const size_t lambda_diis_memory = lambda_disk_diis_ro_ ? lambda_disk : lambda_history;
         const size_t lambda_peak = solve_left ? checked_add_size(common_memory + lambda_amp_res_memory +
-            (lambda_dynamic_damping_ ? secant_words : 0),
+            (lambda_dynamic_damping_ ? triples_amplitude_memory + 2 * singles : 0),
             lambda_disk_diis_ro_ ? std::max(lambda_disk, contraction) : checked_add_size(lambda_history, contraction)) : 0;
         lambda_peak_words_ro_ = lambda_peak;
         const size_t iteration_peak = std::max(right_iteration_peak, lambda_peak);
@@ -2753,7 +2752,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_ia(std::array<std::vector<Tensor<double, 
     }
 }
 
-void RO_DLPNOCCSDT::compute_lambda3(const std::array<std::vector<Tensor<double, 1>>, 2>& lambda_ia,
+void RO_DLPNOCCSDT::compute_lambda3(const std::array<Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                                    const std::array<std::vector<Tensor<double, 1>>, 2>& lambda_ia,
                                     const std::array<std::vector<Tensor<double, 2>>, 3>& lambda_iajb,
                                     const std::array<std::vector<Tensor<double, 1>>, 4>& lambda_iajbkc,
                                     std::array<std::vector<Tensor<double, 3>>, 4>& Z_iajbkc) {
@@ -2778,8 +2778,8 @@ void RO_DLPNOCCSDT::compute_lambda3(const std::array<std::vector<Tensor<double, 
         if (spin != DoubleSpinCase::AB)
             antisymmetrize_same_spin_doubles(L_iajb[ds]);
     }
-    contract_triples_doubles(nullptr, L_ia, L_iajb, &Z_iajbkc);
-    ro_ccsdt_compute_R_iajbkc(Z_iajbkc, &lambda_iajbkc);
+    contract_triples_doubles(F_lmo_pao_spin, nullptr, L_ia, L_iajb, &Z_iajbkc);
+    ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, Z_iajbkc, &lambda_iajbkc);
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_ro_.size()); ++ijk) {
@@ -2793,13 +2793,21 @@ void RO_DLPNOCCSDT::compute_lambda3(const std::array<std::vector<Tensor<double, 
     }
 }
 
-void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajb(std::array<std::vector<Tensor<double, 2>>, 3>& R_iajb,
+void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajb(const std::array<Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                                            std::array<std::vector<Tensor<double, 2>>, 3>& R_iajb,
                                             std::array<std::vector<Tensor<double, 2>>, 3>& Rn_iajb,
-                                            std::array<std::vector<std::vector<Tensor<double, 2>>>, 3>& R_iajb_buffer) {
+                                            std::array<std::vector<std::vector<Tensor<double, 2>>>, 3>& R_iajb_buffer, bool source_only) {
     const int n_lmo_pairs = ij_to_i_j_.size();
 
     // Start from the full non-Brillouin ROHF CCSD doubles residual.
-    RO_DLPNOCCSD::compute_R_iajb(R_iajb, Rn_iajb);
+    // Matthews (2020), Eqs. (27),(30): isolate the linear T3 contribution
+    // at fixed T1. Never subtract two nearly equal full CCSDT residuals.
+    if (source_only) {
+        for (auto& spin : R_iajb)
+            for (auto& R : spin) R.zero();
+    } else {
+        RO_DLPNOCCSD::compute_R_iajb(R_iajb, Rn_iajb);
+    }
 
     constexpr std::array<DoubleSpinCase, 3> double_spins = {DoubleSpinCase::AA, DoubleSpinCase::AB, DoubleSpinCase::BB};
     for (const DoubleSpinCase ds_enum : double_spins) {
@@ -2810,7 +2818,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajb(std::array<std::vector<Tensor<double
         }
     }
 
-    contract_triples_doubles(&R_iajb_buffer, {}, {}, nullptr);
+    contract_triples_doubles(F_lmo_pao_spin, &R_iajb_buffer, {}, {}, nullptr);
     for (const DoubleSpinCase ds_enum : double_spins) {
         const int ds = static_cast<int>(ds_enum);
 #pragma omp parallel for schedule(dynamic, 1)
@@ -2828,7 +2836,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajb(std::array<std::vector<Tensor<double
     }
 }
 
-void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<Tensor<double, 2>>>, 3>* R_iajb_buffer,
+void RO_DLPNOCCSDT::contract_triples_doubles(const std::array<Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                                             std::array<std::vector<std::vector<Tensor<double, 2>>>, 3>* R_iajb_buffer,
                                              const std::array<std::vector<Tensor<double, 1>>, 2>& lambda_ia,
                                              const std::array<std::vector<Tensor<double, 2>>, 3>& lambda_iajb,
                                              std::array<std::vector<Tensor<double, 3>>, 4>* Z_iajbkc) {
@@ -2847,9 +2856,6 @@ void RO_DLPNOCCSDT::contract_triples_doubles(std::array<std::vector<std::vector<
     prime_tensor_liveness_tokens(q_vv_ro_);
     for (int s = 0; s < 2; ++s) prime_tensor_liveness_tokens(T_n_ijk_spin_[s]);
 
-    const std::array<Tensor<double, 2>, 2> F_lmo_pao_spin = {
-        tensor_overlap(C_lmo_, F_reference_a_, C_pao_, "F_lmo_pao_a"),
-        tensor_overlap(C_lmo_, F_reference_b_, C_pao_, "F_lmo_pao_b")};
 
     // Spin-integrated T3 -> R2 contribution (analogue of closed-shell Jiang Eqs. (33)-(34)/(87)-(90)):
     //   Same-spin (AA / BB):
@@ -3478,7 +3484,8 @@ ROTriplesStripedLocks& ro_triples_striped_locks() {
 }  // namespace
 #endif
 
-void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<double, 3>>, 4>& R_iajbkc,
+void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                                              std::array<std::vector<Tensor<double, 3>>, 4>& R_iajbkc,
                                               const std::array<std::vector<Tensor<double, 1>>, 4>* lambda_iajbkc) {
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
@@ -3499,9 +3506,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(std::array<std::vector<Tensor<doub
     for (int s = 0; s < 2; ++s) prime_tensor_liveness_tokens(T_n_ijk_spin_[s]);
 
     const std::array<const Tensor<double, 2>*, 2> F_lmo_spin = {&F_lmo_a_, &F_lmo_b_};
-    const std::array<Tensor<double, 2>, 2> F_lmo_pao_spin = {
-        tensor_overlap(C_lmo_, F_reference_a_, C_pao_, "RO F_lmo_pao_a"),
-        tensor_overlap(C_lmo_, F_reference_b_, C_pao_, "RO F_lmo_pao_b")};
 
     // Precompute factorized cross-domain T3 contribution to rho_dbck[s1][s2][k].
     // During Lambda iterations T2 and T3 are stationary, so reuse rho_dbck_cont_lambda_ro_
@@ -5184,7 +5188,7 @@ void RO_DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 1>*>& amplitud
                     2.0 * BYTES_TO_GIB * sizeof(double) * words);
 }
 
-double RO_DLPNOCCSDT::update_lambda3(double step, std::vector<JacobiSecant>* history) {
+double RO_DLPNOCCSDT::update_lambda3(double step, std::array<std::vector<Tensor<double, 1>>, 4>* increment) {
     double max_rms = 0.0;
     const std::array<const Tensor<double, 2>*, 2> F = {&F_lmo_a_, &F_lmo_b_};
     const int nsomo = nalpha_ - nbeta_;
@@ -5195,6 +5199,9 @@ double RO_DLPNOCCSDT::update_lambda3(double step, std::vector<JacobiSecant>* his
         for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_ro_.size()); ++ijk) {
             const auto [i, j, k] = ijk_to_i_j_k_ro_[ijk];
             const int n = n_tno_ro_[ijk];
+            if (increment)
+                for (auto& dT : dT_n_ijk_)
+                    if (dT[ijk].size()) dT[ijk].zero();
             for (const auto spin : kTripleSpins) {
                 const int ts = static_cast<int>(spin);
                 auto& Z = Z_iajbkc_[ts][ijk];
@@ -5211,16 +5218,13 @@ double RO_DLPNOCCSDT::update_lambda3(double step, std::vector<JacobiSecant>* his
                 const auto& Fb = F_tno_spin_[t][ijk];
                 const auto& Fc = F_tno_spin_[u][ijk];
                 const ROTriplesSpace space(ts, n, nsomo);
-                auto L = space.expand(lambda_iajbkc_[ts][ijk]);
+                auto L = increment ? Tensor<double, 3>("dLambda3", n, n, n) : space.expand(lambda_iajbkc_[ts][ijk]);
+                if (increment) L.zero();
                 const int a_end = n - (s ? 0 : nsomo);
                 const int b_end = n - (t ? 0 : nsomo);
                 const int c_end = n - (u ? 0 : nsomo);
-                // Matthews (2020), Sec. 2.3, using a signed Lambda3 coordinate in place of Eq. (31).
-                const double block_step = history
-                    ? std::min(step, 1.0 - (*history)[4UL * ijk + ts].higher(L, Z, Fijk, Fa, Fb, Fc))
-                    : step;
                 const double f_occ_third = Fijk / 3.0;
-                const double inv_step = 1.0 / block_step;
+                const double inv_step = 1.0 / step;
                 RuntimeTensor<double> ea("e0", {static_cast<size_t>(n)});
                 RuntimeTensor<double> eb("e1", {static_cast<size_t>(n)});
                 RuntimeTensor<double> ec("e2", {static_cast<size_t>(n)});
@@ -5252,12 +5256,15 @@ double RO_DLPNOCCSDT::update_lambda3(double step, std::vector<JacobiSecant>* his
                         for (int b = 0; b < b_end; ++b)
                             for (int c = 0; c < c_end; ++c) {
                                 const double D = Fa(a, a) + Fb(b, b) + Fc(c, c) - Fijk;
-                                if (std::abs(D) > 1.e-14) L(a, b, c) -= block_step * Z(a, b, c) / D;
+                                if (std::abs(D) > 1.e-14) L(a, b, c) -= step * Z(a, b, c) / D;
                             }
                 }
-                space.transform<false>(L, lambda_iajbkc_[ts][ijk]);
+                auto& result = increment ? (*increment)[ts][ijk] : lambda_iajbkc_[ts][ijk];
+                if (increment) result = Tensor<double, 1>("dLambda3", lambda_iajbkc_[ts][ijk].size());
+                space.transform<false>(L, result);
                 space.transform<false>(Z, Z3_packed_[ts][ijk]);
-                Z = Tensor<double, 3>();
+                if (increment) Z.zero();
+                else Z = Tensor<double, 3>();
             }
         }
     }
@@ -5282,25 +5289,9 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
     // Bare f_{ia}^sigma in diagonal PNO spaces for the ROHF correlation energy (non-Brillouin)
     std::array<std::vector<Tensor<double, 1>>, 2> Fia_energy_spin;
     for (const SpinCase sigma : kSpins) {
-        Fia_energy_spin[static_cast<int>(sigma)].resize(naocc);
-    }
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int i = 0; i < naocc; ++i) {
-        const int ii = i_j_to_ij_[i][i];
-        const int npno_ii = n_pno_[ii];
-        for (const SpinCase sigma : kSpins) {
-            const int s = static_cast<int>(sigma);
-            auto Fia_t = tensor_gemm<false, false>(
-                subtensor_rows_and_cols(F_lmo_pao_spin[s], std::vector<int>(1, i), lmopair_to_paos_[ii]),
-                X_pno_[ii], "RO Fia_energy");
-            Tensor<double, 1> Fia_vec("RO Fia_energy", npno_ii);
-            ::memcpy(Fia_vec.data(), Fia_t.data(), static_cast<size_t>(npno_ii) * sizeof(double));
-            if (sigma == SpinCase::Alpha && nsomo > 0) {
-                for (int a = npno_ii - nsomo; a < npno_ii; ++a) Fia_vec(a) = 0.0;
-            }
-            if (sigma == SpinCase::Beta && i >= nbocc) Fia_vec.zero();
-            Fia_energy_spin[s][i] = std::move(Fia_vec);
-        }
+        const int s = static_cast<int>(sigma);
+        Fia_energy_spin[s] = projected_fock(F_lmo_pao_spin[s]);
+        spin_enforcer(Fia_energy_spin[s], sigma);
     }
 
     // Allocate residuals and thread buffers
@@ -5379,7 +5370,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
     // Eric Fowler (Georgia Tech) suggested 3:1 T1/T2. Generalize the
     // staggering of Matthews & Stanton (2015), Figs. 3-4, with the full
     // step last per Matthews, Mol. Phys. (2020), Sec. 2.4. One DIIS per cycle.
-    std::vector<JacobiSecant> history(dynamic_damping_ ? 4UL * n_lmo_triplets : 0);
+    JacobiSecant history;
     // Jiang Eq. (80) contains bare integrals and T3 only. Refresh this
     // source after DIIS and every T3 update (Matthews & Stanton 2015, Figs. 3-4).
     auto R1_from_T3 = R_ia_spin;
@@ -5464,11 +5455,12 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
         const auto time_start = std::chrono::steady_clock::now();
 
         for (int miter = verify ? n_microiterations - 1 : 0; miter < n_microiterations; ++miter) {
+            bool reuse_trial = false;
             const bool update_t3 = verify || (nested_triples_ ? miter + 1 == n_microiterations : miter == 0);
             // Project T1 into pair domains and triplet domains
             form_projected_singles();
 
-            project_triples_amplitudes();
+            if (update_t3 || (miter + 1) % t1_per_t2_ == 0) project_triples_amplitudes();
 
             // Update spin-resolved T1-dressed CCSD pair intermediates
             t1_ints_spin();
@@ -5477,94 +5469,114 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             // (1) Triples residual and Jacobi update
             timer_on("RO-DLPNO-CCSDT : R_iajbkc");
             if (update_t3) {
-                ro_ccsdt_compute_R_iajbkc(R_iajbkc_spin);
+                ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, R_iajbkc_spin);
 
-                r_curr3 = 0.0;
-#pragma omp parallel reduction(max : r_curr3)
-                {
-                    DlpnoRoTripletUpdateGraph t3_upd_tpl;
-#pragma omp for schedule(dynamic, 1)
-                for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
-                    const int ijk = sorted_triplets_ro_[ijk_sorted];
-                    const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
-                    const int ntno = n_tno_ro_[ijk];
-                    const int ntno_alpha = ntno - nsomo;
-
-                    for (const TripleSpinCase spin : kTripleSpins) {
-                        const int ts = static_cast<int>(spin);
-                        if (!active_ijk_spin_[ts][ijk]) continue;
-                        const auto spins = get_spin_triple(spin);
-                        const int s0 = static_cast<int>(spins[0]);
-                        const int s1 = static_cast<int>(spins[1]);
-                        const int s2 = static_cast<int>(spins[2]);
-                        const ROTriplesSpace space(ts, ntno, nsomo);
-                        auto R3 = space.expand(R3_packed_[ts][ijk]);
-                        auto T3 = ro_triples_block(ts, ijk);
-                        const double rms = tensor_rms(R3);
-                        if (verify) {
-                            r_curr3 = std::max(r_curr3, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
-                            continue;
-                        }
-                        const double F_ijk = (*F_lmo_spin[s0])(i, i) + (*F_lmo_spin[s1])(j, j) + (*F_lmo_spin[s2])(k, k);
-                        const double f_occ_third = F_ijk / 3.0;
-                        const auto& Fa = F_tno_spin_[s0][ijk];
-                        const auto& Fb = F_tno_spin_[s1][ijk];
-                        const auto& Fc = F_tno_spin_[s2][ijk];
-                        double alpha = (std::fabs(rms) > std::fabs(R_iajbkc_rms[ts][ijk])) ? damping_ratio_ro_ : 0.0;
-                        // Matthews (2020), Secs. 2.3-2.4: signed block probe at the highest rank only.
-                        if (dynamic_damping_)
-                            alpha = std::max(alpha, history[4UL * ijk + ts].higher(T3, R3, F_ijk, Fa, Fb, Fc));
-                        const double inv_scale = 1.0 / (1.0 - alpha);
-                        const int a_end = (spins[0] == SpinCase::Alpha) ? ntno_alpha : ntno;
-                        const int b_end = (spins[1] == SpinCase::Alpha) ? ntno_alpha : ntno;
-                        const int c_end = (spins[2] == SpinCase::Alpha) ? ntno_alpha : ntno;
-
-                        RuntimeTensor<double> ea("e0", {static_cast<size_t>(ntno)});
-                        RuntimeTensor<double> eb("e1", {static_cast<size_t>(ntno)});
-                        RuntimeTensor<double> ec("e2", {static_cast<size_t>(ntno)});
-                        bool finite_e = std::isfinite(rms) && std::isfinite(inv_scale);
-                        double min_a = std::numeric_limits<double>::infinity();
-                        double min_b = std::numeric_limits<double>::infinity();
-                        double min_c = std::numeric_limits<double>::infinity();
-                        for (int a = 0; a < ntno; ++a) {
-                            const double da = (a < a_end) ? (Fa(a, a) - f_occ_third) : 1.0;
-                            const double db = (a < b_end) ? (Fb(a, a) - f_occ_third) : 1.0;
-                            const double dc = (a < c_end) ? (Fc(a, a) - f_occ_third) : 1.0;
-                            finite_e = finite_e && std::isfinite(da) && std::isfinite(db) && std::isfinite(dc);
-                            min_a = std::min(min_a, da);
-                            min_b = std::min(min_b, db);
-                            min_c = std::min(min_c, dc);
-                            ea(a) = da * inv_scale;
-                            eb(a) = db * inv_scale;
-                            ec(a) = dc * inv_scale;
-                        }
-                        if (!finite_e) {
-                            r_curr3 = std::numeric_limits<double>::infinity();
-                            continue;
-                        }
-                        if (min_a + min_b + min_c > 1.0e-12) {
-                            t3_upd_tpl.run(R3, ea, eb, ec, T3);
+                // Matthews (2020), Eqs. (20)-(26), (27). Measure the
+                // undamped output before DIIS. Replaying -alpha times the same
+                // Jacobi increment avoids a second bank of high-rank amplitudes.
+                const bool damp = dynamic_damping_ && !verify;
+                double input = 0.0, fraction = 0.0;
+                for (int trial = 0; trial <= int(damp); ++trial) {
+                    if (damp) {
+                        // Eq. (27): Q3,1 is independent of the singles dressing.
+                        if (trial || miter == 0) ro_ccsdt_compute_R_ia(R1_from_T3, R_ia_buffer);
+                        ro_ccsdt_compute_R_iajb(F_lmo_pao_spin, R_iajb_spin, Rn_iajb_spin, R_iajb_buffer, true);
+                        const double A = partial_energy(R1_from_T3, R_iajb_spin, Fia_energy_spin);
+                        if (!trial) {
+                            input = A;
                         } else {
-                            for (int a = 0; a < a_end; ++a) {
-                                const double f_a = Fa(a, a);
-                                for (int b = 0; b < b_end; ++b) {
-                                    const double f_ab = f_a + Fb(b, b);
-                                    for (int c = 0; c < c_end; ++c) {
-                                        const double denom = f_ab + Fc(c, c) - F_ijk;
-                                        if (std::fabs(denom) > 1.0e-14) {
-                                            T3(a, b, c) -= (1.0 - alpha) * R3(a, b, c) / denom;
+                            fraction = history.damping(input, A);
+                            if (fraction <= std::numeric_limits<double>::epsilon()) {
+                                reuse_trial = true;
+                                break;
+                            }
+                        }
+                    }
+                    r_curr3 = 0.0;
+    #pragma omp parallel reduction(max : r_curr3)
+                    {
+                        DlpnoRoTripletUpdateGraph t3_upd_tpl;
+    #pragma omp for schedule(dynamic, 1)
+                    for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
+                        const int ijk = sorted_triplets_ro_[ijk_sorted];
+                        const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
+                        const int ntno = n_tno_ro_[ijk];
+                        const int ntno_alpha = ntno - nsomo;
+
+                        for (const TripleSpinCase spin : kTripleSpins) {
+                            const int ts = static_cast<int>(spin);
+                            if (!active_ijk_spin_[ts][ijk]) continue;
+                            const auto spins = get_spin_triple(spin);
+                            const int s0 = static_cast<int>(spins[0]);
+                            const int s1 = static_cast<int>(spins[1]);
+                            const int s2 = static_cast<int>(spins[2]);
+                            const ROTriplesSpace space(ts, ntno, nsomo);
+                            auto R3 = space.expand(R3_packed_[ts][ijk]);
+                            auto T3 = ro_triples_block(ts, ijk);
+                            const double rms = tensor_rms(R3);
+                            if (verify) {
+                                r_curr3 = std::max(r_curr3, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
+                                continue;
+                            }
+                            const double F_ijk = (*F_lmo_spin[s0])(i, i) + (*F_lmo_spin[s1])(j, j) + (*F_lmo_spin[s2])(k, k);
+                            const double f_occ_third = F_ijk / 3.0;
+                            const auto& Fa = F_tno_spin_[s0][ijk];
+                            const auto& Fb = F_tno_spin_[s1][ijk];
+                            const auto& Fc = F_tno_spin_[s2][ijk];
+                            const double alpha = (std::fabs(rms) > std::fabs(R_iajbkc_rms[ts][ijk])) ? damping_ratio_ro_ : 0.0;
+                            const double step = damp ? (trial ? -fraction : 1.0) : 1.0 - alpha;
+                            const double inv_scale = 1.0 / step;
+                            const int a_end = (spins[0] == SpinCase::Alpha) ? ntno_alpha : ntno;
+                            const int b_end = (spins[1] == SpinCase::Alpha) ? ntno_alpha : ntno;
+                            const int c_end = (spins[2] == SpinCase::Alpha) ? ntno_alpha : ntno;
+
+                            RuntimeTensor<double> ea("e0", {static_cast<size_t>(ntno)});
+                            RuntimeTensor<double> eb("e1", {static_cast<size_t>(ntno)});
+                            RuntimeTensor<double> ec("e2", {static_cast<size_t>(ntno)});
+                            bool finite_e = std::isfinite(rms) && std::isfinite(inv_scale);
+                            double min_a = std::numeric_limits<double>::infinity();
+                            double min_b = std::numeric_limits<double>::infinity();
+                            double min_c = std::numeric_limits<double>::infinity();
+                            for (int a = 0; a < ntno; ++a) {
+                                const double da = (a < a_end) ? (Fa(a, a) - f_occ_third) : 1.0;
+                                const double db = (a < b_end) ? (Fb(a, a) - f_occ_third) : 1.0;
+                                const double dc = (a < c_end) ? (Fc(a, a) - f_occ_third) : 1.0;
+                                finite_e = finite_e && std::isfinite(da) && std::isfinite(db) && std::isfinite(dc);
+                                min_a = std::min(min_a, da);
+                                min_b = std::min(min_b, db);
+                                min_c = std::min(min_c, dc);
+                                ea(a) = da * inv_scale;
+                                eb(a) = db * inv_scale;
+                                ec(a) = dc * inv_scale;
+                            }
+                            if (!finite_e) {
+                                r_curr3 = std::numeric_limits<double>::infinity();
+                                continue;
+                            }
+                            if (min_a + min_b + min_c > 1.0e-12) {
+                                t3_upd_tpl.run(R3, ea, eb, ec, T3);
+                            } else {
+                                for (int a = 0; a < a_end; ++a) {
+                                    const double f_a = Fa(a, a);
+                                    for (int b = 0; b < b_end; ++b) {
+                                        const double f_ab = f_a + Fb(b, b);
+                                        for (int c = 0; c < c_end; ++c) {
+                                            const double denom = f_ab + Fc(c, c) - F_ijk;
+                                            if (std::fabs(denom) > 1.0e-14) {
+                                                T3(a, b, c) -= step * R3(a, b, c) / denom;
+                                            }
                                         }
                                     }
                                 }
                             }
+                            triples_spin_enforcer(T3, spin, i, j, k);
+                            space.transform<false>(T3, T3_packed_[ts][ijk]);
+                            R_iajbkc_rms[ts][ijk] = rms;
+                            r_curr3 = std::max(r_curr3, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
                         }
-                        triples_spin_enforcer(T3, spin, i, j, k);
-                        space.transform<false>(T3, T3_packed_[ts][ijk]);
-                        R_iajbkc_rms[ts][ijk] = rms;
-                        r_curr3 = std::max(r_curr3, std::isfinite(rms) ? rms : std::numeric_limits<double>::infinity());
                     }
+                    } // end omp parallel
                 }
-                } // end omp parallel
             }
             timer_off("RO-DLPNO-CCSDT : R_iajbkc");
             if (!std::isfinite(r_curr3)) throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSDT R_iajbkc residual or update.");
@@ -5572,7 +5584,22 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             // (2) Doubles residual and Jacobi update (strong pairs only)
             if ((miter + 1) % t1_per_t2_ == 0) {
                 timer_on("RO-DLPNO-CCSDT : R_iajb");
-                ro_ccsdt_compute_R_iajb(R_iajb_spin, Rn_iajb_spin, R_iajb_buffer);
+                if (reuse_trial) {
+                    // Q3,2 already has the accepted T3 and the current T1. Save
+                    // its numerator in the idle first worker buffer across CCSD.
+                    for (int ds = 0; ds < 3; ++ds) R_iajb_spin[ds].swap(R_iajb_buffer[ds][0]);
+                    RO_DLPNOCCSD::compute_R_iajb(R_iajb_spin, Rn_iajb_spin);
+                    for (int ds = 0; ds < 3; ++ds) {
+                        R_iajb_spin[ds].swap(R_iajb_buffer[ds][0]);
+                        for (int ij = 0; ij < n_lmo_pairs; ++ij)
+                            cg::axpy(1.0, R_iajb_buffer[ds][0][ij], &R_iajb_spin[ds][ij]);
+                        const auto spin = static_cast<DoubleSpinCase>(ds);
+                        if (spin != DoubleSpinCase::AB) antisymmetrize_same_spin_doubles(R_iajb_spin[ds]);
+                        double_spin_enforcer(R_iajb_spin[ds], spin);
+                    }
+                } else {
+                    ro_ccsdt_compute_R_iajb(F_lmo_pao_spin, R_iajb_spin, Rn_iajb_spin, R_iajb_buffer);
+                }
 
                 r_curr2 = 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(max : r_curr2)
@@ -5623,7 +5650,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             // (3) Singles residual and Jacobi update
             timer_on("RO-DLPNO-CCSDT : R_ia");
             RO_DLPNOCCSD::compute_R_ia(R_ia_spin, R_ia_buffer);
-            if (miter == 0 || update_t3) ro_ccsdt_compute_R_ia(R1_from_T3, R_ia_buffer);
+            if (!reuse_trial && (miter == 0 || update_t3)) ro_ccsdt_compute_R_ia(R1_from_T3, R_ia_buffer);
             for (int s = 0; s < 2; ++s)
                 for (int i = 0; i < naocc; ++i) cg::axpy(1.0, R1_from_T3[s][i], &R_ia_spin[s][i]);
 

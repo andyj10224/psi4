@@ -1657,14 +1657,41 @@ doubles (Eq. 93) are refreshed after extrapolation and parent updates.
   (2 or 3) default to 4 and 3. They limit extrapolation only.
   Setting |dlpno__extrapolate_t4| to false still excludes quadruples.
 * |dlpno__dlpno_dynamic_damping| and |dlpno__dlpno_lambda_dynamic_damping|
-  are experimental and default to false. Only the highest iterative rank
-  receives dynamic damping. For negative signed secant slope :math:`m`,
-  the fraction retained is :math:`m/(m-1)` (Matthews 2020, Eqs. 20–26),
-  capped here at 0.8. The larger of this fraction and the existing damping
-  applies. This local approximation monitors a pair energy projection or
-  the initially largest residual coordinate in each higher-rank block.
-  It omits the chained partial-energy monitor of Eqs. 27–31.
-  Residual equations and convergence thresholds are unchanged.
+  are experimental and default to false. The first controls the right-hand
+  solve and the second controls the adjoint. Both work with RHF and ROHF.
+
+Dynamic damping
+^^^^^^^^^^^^^^^
+
+Each solver monitors its highest iterative rank before DIIS. Following
+`Matthews (2020) <https://doi.org/10.1080/00268976.2020.1757774>`_,
+Eqs. (20)–(26), the secant slope :math:`m` compares successive changes in
+the undamped Jacobi output with changes in the input. For :math:`m<0`,
+the update retains a fraction :math:`m/(m-1)` of the old amplitudes.
+The first step, an unresolved input difference, or a nonnegative slope
+gives zero dynamic damping. Residual equations and convergence thresholds
+are unchanged.
+
+* CCSDT uses one signed partial energy for all triples, including the
+  singles, disconnected singles product and doubles terms in Eq. (27).
+* CCSDTQ uses one partial energy for all quadruples. Eqs. (28)–(30)
+  include both direct quadruples feedback into doubles and feedback
+  through the preconditioned triples source into singles and doubles.
+  Both right-hand solvers replace the highest-rank RMS damping rule
+  when dynamic damping is enabled.
+* Lambda-CCSDT uses the pseudoenergy of Eq. (31), including the
+  :math:`\Lambda_2 V_N T_3` contribution to the singles source. The
+  trial requires one packed triples increment and a second adjoint
+  contraction at fixed right amplitudes. The accepted source is reused
+  during lower-rank subiterations. Explicit Lambda damping sets a minimum.
+* CCSD and Lambda-CCSD retain a local extension of Eqs. (20)–(26).
+  Each active doubles block monitors its signed contraction with the
+  pair integrals. The dynamic fraction is capped at 0.8 and the larger
+  of this fraction and the existing damping applies.
+
+Partial energies use the working CC pair spaces. They are convergence
+diagnostics and do not enter the reported correlation energy. The extra
+contractions can increase wall time even if the iteration count falls.
 
 Practical Advice
 ----------------

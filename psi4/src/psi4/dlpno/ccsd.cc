@@ -433,7 +433,7 @@ void DLPNOCCSD::estimate_memory() {
     }
 
     const size_t occupied = spins * naocc * naocc;
-    fock += occupied + (ro ? 4 : 1) * singles;  // Fkj, Fai and the RO Fia energy blocks
+    fock += occupied + 2 * spins * singles;  // Fkj, Fai and the cached bare Fia energy blocks
     if (ro) {
         // Spin-resolved PAO Fock matrices and bare LMO-PAO energy blocks.
         const size_t npao = C_pao_.dim(1);
@@ -3556,17 +3556,119 @@ void DLPNOCCSD::compute_R_iajb(std::vector<Tensor<double, 2>>& R_iajb, std::vect
     timer_off("DLPNO-CCSD: Compute R2");
 }
 
-double DLPNOCCSD::singles_fock_energy(const std::vector<Tensor<double, 1>>& singles) const {
+// Bare f_ia in the diagonal pair basis is fixed throughout a solve, including
+// for a non-Brillouin reference. Rebuild only when the orbital frame changes.
+std::vector<Tensor<double, 1>> DLPNOCCSD::projected_fock(const Tensor<double, 2>& F) {
+    std::vector<Tensor<double, 1>> Fia(i_j_to_ij_.size());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int i = 0; i < static_cast<int>(Fia.size()); ++i) {
+        const int ii = i_j_to_ij_[i][i];
+        auto row = subtensor_rows_and_cols(F, {i}, lmopair_to_paos_[ii]);
+        auto projected = tensor_gemm<false, false>(row, X_pno_[ii]);
+        Fia[i] = Tensor<double, 1>("f_ia", n_pno_[ii]);
+        std::copy_n(projected.data(), n_pno_[ii], Fia[i].data());
+    }
+    return Fia;
+}
+
+// Matthews, Mol. Phys. (2020), Eqs. (27)-(31), in the active CC PNOs.
+// D = sum f_ii - sum f_aa. R1,R2 contain only the high-rank sources.
+// In the RHF adjoint, U1 is spin summed. The ordered raw U2 gradient
+// contracts directly with K: the ij,ji permutation cancels the 1/2 metric.
+double DLPNOCCSD::partial_energy(const std::vector<Tensor<double, 1>>& R1,
+                                  const std::vector<Tensor<double, 2>>& R2,
+                                  const std::vector<Tensor<double, 1>>& Fia, bool left) {
+    auto Q1 = R1;
+    double A = 0.0;
+    for (int i = 0; i < static_cast<int>(Q1.size()); ++i) {
+        const int ii = i_j_to_ij_[i][i];
+        for (int a = 0; a < n_pno_[ii]; ++a) {
+            const double D = F_lmo_(i, i) - e_pno_[ii](a);
+            Q1[i](a) = std::abs(D) > 1.e-14 ? (left ? 0.5 : 1.0) * R1[i](a) / D : 0.0;
+        }
+        if (Q1[i].size()) A += 2.0 * cg::dot(Fia[i], Q1[i]);
+    }
+    prime_tensor_liveness_tokens(Q1);
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : A)
+    for (int ij = 0; ij < static_cast<int>(R2.size()); ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        const int n = n_pno_[ij];
+        if (!n) continue;
+        const bool active = left ? i_j_to_ij_strong_[i][j] >= 0 : !schur_ || i_j_to_ij_weak_[i][j] < 0;
+        Tensor<double, 1> Qi("Qi", n), Qj("Qj", n);
+        cg::einsum("a <- ap ; p", &Qi, S_PNO(ij, i_j_to_ij_[i][i]), Q1[i]);
+        cg::einsum("b <- bp ; p", &Qj, S_PNO(ij, i_j_to_ij_[j][j]), Q1[j]);
+        const auto& K = K_iajb_[ij];
+        for (int a = 0; a < n; ++a)
+            for (int b = 0; b < n; ++b) {
+                const double D = F_lmo_(i, i) + F_lmo_(j, j) - e_pno_[ij](a) - e_pno_[ij](b);
+                const double Q2 = active && std::abs(D) > 1.e-14 ? R2[ij](a, b) / D : 0.0;
+                const double L = 2.0 * K(a, b) - K(b, a);
+                A += (left ? K(a, b) : L) * Q2 + L * Qi(a) * Qj(b);
+            }
+    }
+    return A;
+}
+
+// Spin-integrated Matthews (2020), Eqs. (27)-(31). As in Jiang Eq. 102,
+// AA/BB have weights 1/4 for Q2 and 1/2 for Q1 Q1. In Eq. (31) the raw
+// adjoint source precedes (1-Pij)(1-Pab), cancelling the 1/4. AB occurs once.
+double RO_DLPNOCCSD::partial_energy(const std::array<std::vector<Tensor<double, 1>>, 2>& R1,
+                                     const std::array<std::vector<Tensor<double, 2>>, 3>& R2,
+                                     const std::array<std::vector<Tensor<double, 1>>, 2>& Fia, bool left) {
+    const int nbocc = nbeta_ - nfrzc(), nsomo = nalpha_ - nbeta_;
+    const std::array<const Tensor<double, 2>*, 2> F = {&F_lmo_a_, &F_lmo_b_};
+    auto Q1 = R1;
+    double A = 0.0;
+    for (int s = 0; s < 2; ++s) {
+        for (int i = 0; i < static_cast<int>(Q1[s].size()); ++i) {
+            const int ii = i_j_to_ij_[i][i];
+            Q1[s][i].zero();
+            if (s && i >= nbocc) continue;
+            for (int a = 0; a < n_pno_[ii] - (s ? 0 : nsomo); ++a) {
+                const double D = (*F[s])(i, i) - F_pno_spin_[s][ii](a, a);
+                if (std::abs(D) > 1.e-14) Q1[s][i](a) = R1[s][i](a) / D;
+            }
+            if (Q1[s][i].size()) A += cg::dot(Fia[s][i], Q1[s][i]);
+        }
+        prime_tensor_liveness_tokens(Q1[s]);
+    }
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : A)
+    for (int ij = 0; ij < static_cast<int>(ij_to_i_j_.size()); ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        const int n = n_pno_[ij];
+        const bool active = i_j_to_ij_strong_[i][j] >= 0;
+        if (!n) continue;
+        const auto& K = K_iajb_[ij];
+        for (const auto spin : {DoubleSpinCase::AA, DoubleSpinCase::AB, DoubleSpinCase::BB}) {
+            const auto [sigma, tau] = get_spin_pair(spin);
+            const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
+            if ((s && i >= nbocc) || (t && j >= nbocc) || (s == t && i == j)) continue;
+            const auto& R = R2[static_cast<int>(spin)][ij];
+            Tensor<double, 1> Qi("Qi", n), Qj("Qj", n);
+            cg::einsum("a <- ap ; p", &Qi, spin_pno_overlap(ij, i_j_to_ij_[i][i], sigma), Q1[s][i]);
+            cg::einsum("b <- bp ; p", &Qj, spin_pno_overlap(ij, i_j_to_ij_[j][j], tau), Q1[t][j]);
+            for (int a = 0; a < n - (s ? 0 : nsomo); ++a)
+                for (int b = 0; b < n - (t ? 0 : nsomo); ++b) {
+                    const double D = (*F[s])(i, i) + (*F[t])(j, j) -
+                                     F_pno_spin_[s][ij](a, a) - F_pno_spin_[t][ij](b, b);
+                    const double Q2 = active && std::abs(D) > 1.e-14 ? R(a, b) / D : 0.0;
+                    const double g = s == t ? K(a, b) - K(b, a) : K(a, b);
+                    A += g * ((s == t && !left ? 0.25 : 1.0) * Q2 + (s == t ? 0.5 : 1.0) * Qi(a) * Qj(b));
+                }
+        }
+    }
+    return A;
+}
+
+double DLPNOCCSD::singles_fock_energy(const std::vector<Tensor<double, 1>>& singles,
+                                       const std::vector<Tensor<double, 1>>& Fia) const {
     // E_corr = 2 f_ia t_i^a + (2(ia|jb)-(ib|ja))(t_ij^ab+t_i^a t_j^b).
     // This term survives at a mixed-rank reference, and is needed throughout
     // every Brueckner macroiteration, even though the optimized singles vanish.
     double energy = 0.0;
-    for (int i = 0; i < nalpha_ - nfrzc(); ++i) {
-        const int ii = i_j_to_ij_[i][i];
-        const auto F = subtensor_rows_and_cols(F_lmo_pao_, std::vector<int>{i}, lmopair_to_paos_[ii]);
-        const auto F_pno = tensor_gemm<false, false>(F, X_pno_[ii]);
-        for (int a = 0; a < n_pno_[ii]; ++a) energy += F_pno(0, a) * singles[i](a);
-    }
+    for (size_t i = 0; i < Fia.size(); ++i)
+        if (Fia[i].size()) energy += cg::dot(Fia[i], singles[i]);
     return energy;
 }
 
@@ -3642,6 +3744,7 @@ void DLPNOCCSD::lccsd_iterations() {
     int stagnant_iters = 0;
     int diis_cooldown = 0;
 
+    const auto Fia = projected_fock(F_lmo_pao_);
     std::vector<JacobiSecant> history(dynamic_damping_ ? n_lmo_pairs : 0);
     DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), "dlpno_lccsd_diis");
     for (int i = 0; i < naocc; ++i) {
@@ -3884,7 +3987,7 @@ void DLPNOCCSD::lccsd_iterations() {
             e_curr += e_ij;
             if (i_j_to_ij_strong_[i][j] == -1) e_weak += e_ij;
         }
-        e_curr += singles_fock_energy();
+        e_curr += 2.0 * singles_fock_energy(T_ia_, Fia);
         times.record(times.energy);
         if (!std::isfinite(e_curr)) {
             throw PSIEXCEPTION("Nonfinite LCCSD correlation energy.");

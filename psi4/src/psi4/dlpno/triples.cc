@@ -2929,7 +2929,6 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
     const size_t iteration_vector_words = singles_words + doubles_diis_words + triples_diis_words;
     const size_t diis_memory = diis_memory_words(iteration_vector_words, max_vecs);
     const size_t disk_workspace = diis_memory_words(iteration_vector_words, max_vecs, true);
-    const size_t secant_words = ijk_to_i_j_k_.size() * sizeof(JacobiSecant) / sizeof(double);
     const size_t lambda_words = solve_left ? singles_words + doubles_words + (lambda_diis_max_rank_ >= 3 ? lambda3_words : 0) : 0;
     const size_t lambda_history = diis_memory_words(lambda_words, max_vecs);
     const size_t lambda_disk = diis_memory_words(lambda_words, max_vecs, true);
@@ -2971,7 +2970,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
         const size_t iteration_resident = common_memory + triples_iteration_memory + lower_rank_iteration_memory;
         const size_t right_workspace = rho_intermediate_memory + nthreads * contraction_workspace_per_thread;
         // The flattened disk buffers are released before the next residual build.
-        const size_t right_peak = checked_add_size(iteration_resident + (dynamic_damping_ ? secant_words : 0),
+        const size_t right_peak = checked_add_size(iteration_resident + singles_words + (dynamic_damping_ ? singles_words : 0),
             ccsdt_disk_diis_ ? std::max({disk_workspace, right_workspace, ccsd_iteration_workspace_doubles_})
                              : checked_add_size(diis_memory, std::max(right_workspace, ccsd_iteration_workspace_doubles_)));
         // Dense reverse accumulation, packed Lambda3/Z3, rho and the two
@@ -2980,9 +2979,11 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
             2 * (singles_words + doubles_words) + 2 * rho_intermediate_memory : 0;
         const size_t lambda_diis_memory = lambda_disk_diis_ ? lambda_disk : lambda_history;
         const size_t lambda_workspace = nthreads * contraction_workspace_per_thread;
+        // Matthews (2020), Eq. (31). One packed Delta Lambda3 and the preconditioned U3,1.
+        const size_t monitor = lambda_dynamic_damping_ ? lambda3_words + singles_words : 0;
         const size_t lambda_peak = solve_left ? checked_add_size(common_memory + triples_iteration_resident_memory +
-            lambda_amp_res_memory + lambda12 + (lambda_dynamic_damping_ ? secant_words : 0), lambda_disk_diis_ ? std::max(lambda_disk, lambda_workspace)
-                                                               : checked_add_size(lambda_history, lambda_workspace)) : 0;
+            lambda_amp_res_memory + lambda12 + monitor, lambda_disk_diis_ ? std::max(lambda_disk, lambda_workspace)
+                                                                       : checked_add_size(lambda_history, lambda_workspace)) : 0;
         const size_t iteration_peak = std::max(right_peak, lambda_peak);
         outfile->Printf("\n  ==> %s <==\n\n", title);
         print_memory_line("Inherited DLPNO-CCSD baseline estimate", ccsd_baseline_memory_doubles_);
@@ -3693,13 +3694,19 @@ void DLPNOCCSDT::compute_R_ia_triples(std::vector<Tensor<double, 1>>& R_ia,
 }
 
 void DLPNOCCSDT::compute_R_iajb_triples(std::vector<Tensor<double, 2>>& R_iajb, std::vector<Tensor<double, 2>>& Rn_iajb,
-                                        std::vector<std::vector<Tensor<double, 2>>>& R_iajb_buffer) {
+                                        std::vector<std::vector<Tensor<double, 2>>>& R_iajb_buffer, bool source_only) {
 
     const size_t n_lmo_pairs = ij_to_i_j_.size();
 
     // Start from the CCSD part, then add the canonical T3 terms of manuscript Eq. (33)
     // and apply Eq. (34) through the local contractions in Eqs. (87)-(90), Algorithm 2.
-    DLPNOCCSD::compute_R_iajb(R_iajb, Rn_iajb);
+    // Matthews (2020), Eqs. (27),(30): isolate the linear T3 contribution
+    // at fixed T1. Never subtract two nearly equal full CCSDT residuals.
+    if (source_only) {
+        for (auto& R : R_iajb) R.zero();
+    } else {
+        DLPNOCCSD::compute_R_iajb(R_iajb, Rn_iajb);
+    }
 
     // Clean buffers
 #pragma omp parallel for
@@ -5126,7 +5133,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
     rho_dbck_contribution(D_dbck_cont, &R_iajbkc);
 }
 
-void DLPNOCCSDT::project_triples_amplitudes() {
+void DLPNOCCSDT::project_triples_amplitudes(bool project_t3) {
     const int n_lmo_triplets = ijk_to_i_j_k_.size();
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
@@ -5148,6 +5155,8 @@ void DLPNOCCSDT::project_triples_amplitudes() {
             cg::einsum("a <- ap ; p", &t_row, S_ijk_ll, T_ia_[l]);
         } // end l_ijk
 
+        // Only DIIS can invalidate U3 between Jacobi updates. T1 changes every microiteration.
+        if (!project_t3) continue;
         // Project the orbital triples tensor through the spin-summed representation
         // using Matthews and Stanton's spin-summation procedure and Eq. (27) (in-place for DIIS buffer stability).
         auto T_proj = triples_spin_desummation(triples_spin_summation(T_iajbkc_[ijk]));
@@ -5197,7 +5206,7 @@ void DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 1>*>& amplitudes,
                     2.0 * BYTES_TO_GIB * sizeof(double) * words);
 }
 
-double DLPNOCCSDT::update_lambda3(double step, std::vector<JacobiSecant>* history) {
+double DLPNOCCSDT::update_lambda3(double step, std::vector<Tensor<double, 1>>* increment) {
     double max_rms = 0.0;
 #pragma omp parallel reduction(max : max_rms)
     {
@@ -5216,13 +5225,14 @@ double DLPNOCCSDT::update_lambda3(double step, std::vector<JacobiSecant>* histor
             }
             const int equal = i == j ? 0 : j == k ? 1 : -1;
             Tensor<double, 3> L("Lambda3", n, n, n);
-            RHFSpinSpace<3>::transform<true>(L, lambda_iajbkc_[ijk].data(), equal);
-            // Matthews (2020), Sec. 2.3, using a signed Lambda3 coordinate in place of Eq. (31).
-            const double block_step = history
-                ? std::min(step, 1.0 - (*history)[ijk].higher(L, Z, Fijk, e, e, e))
-                : step;
+            if (increment) {
+                L.zero();
+                dT_n_ijk_[ijk].zero();
+            } else {
+                RHFSpinSpace<3>::transform<true>(L, lambda_iajbkc_[ijk].data(), equal);
+            }
             const double f_occ_third = Fijk / 3.0;
-            const double inv_step = 1.0 / block_step;
+            const double inv_step = 1.0 / step;
             double min_e = std::numeric_limits<double>::infinity();
             RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(n)});
             for (int a = 0; a < n; ++a) {
@@ -5238,12 +5248,15 @@ double DLPNOCCSDT::update_lambda3(double step, std::vector<JacobiSecant>* histor
                         for (int c = 0; c < n; ++c) {
                             const double D = e(a) + e(b) + e(c) - Fijk;
                             if (std::abs(D) > 1.0e-14)
-                                L(a, b, c) -= block_step * Z(a, b, c) / D;
+                                L(a, b, c) -= step * Z(a, b, c) / D;
                         }
             }
-            RHFSpinSpace<3>::transform<false>(L, lambda_iajbkc_[ijk].data(), equal);
+            auto& result = increment ? (*increment)[ijk] : lambda_iajbkc_[ijk];
+            if (increment) result = Tensor<double, 1>("dLambda3", lambda_iajbkc_[ijk].size());
+            RHFSpinSpace<3>::transform<false>(L, result.data(), equal);
             RHFSpinSpace<3>::transform<false>(Z, Z3_packed_[ijk].data(), equal);
-            Z = Tensor<double, 3>();
+            if (increment) Z.zero();
+            else Z = Tensor<double, 3>();
         }
     }
     return max_rms;
@@ -5329,7 +5342,8 @@ void DLPNOCCSDT::lccsdt_iterations() {
     // Eric Fowler (Georgia Tech) suggested 3:1 T1/T2. Generalize the
     // staggering of Matthews & Stanton (2015), Figs. 3-4, with the full
     // step last per Matthews, Mol. Phys. (2020), Sec. 2.4. One DIIS per cycle.
-    std::vector<JacobiSecant> history(dynamic_damping_ ? n_lmo_triplets : 0);
+    JacobiSecant history;
+    const auto Fia = projected_fock(F_lmo_pao_);
     // Jiang Eq. (80) contains bare integrals and T3 only. Refresh this
     // source after DIIS and every T3 update (Matthews & Stanton 2015, Figs. 3-4).
     auto R1_from_T3 = R_ia;
@@ -5381,11 +5395,12 @@ void DLPNOCCSDT::lccsdt_iterations() {
         const auto time_start = std::chrono::steady_clock::now();
 
         for (int miter = verify ? n_microiterations - 1 : 0; miter < n_microiterations; ++miter) {
+            bool reuse_trial = false;
             const bool update_t3 = verify || (nested_triples_ ? miter + 1 == n_microiterations : miter == 0);
 
             // Create T_n_ij and T_n_ijk intermediates
             project_t1();
-            project_triples_amplitudes();
+            if (!miter || (miter + 1) % t1_per_t2_ == 0 || update_t3) project_triples_amplitudes(verify || !miter);
 
             // Canonical t1 dressing and its DF factorization, manuscript Eqs. (20)-(31); the local forms are
             // detailed in SI Algorithms S1-S2.
@@ -5406,57 +5421,76 @@ void DLPNOCCSDT::lccsdt_iterations() {
                 }
 
                 // Update triples amplitude via per-thread symbolic DlpnoTripletUpdateGraph (DenominatorFusion).
-                r_curr3 = 0.0;
-#pragma omp parallel reduction(max : r_curr3)
-                {
-                    DlpnoTripletUpdateGraph upd_tpl;
-#pragma omp for schedule(dynamic, 1)
-                    for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
-                        const int ijk = sorted_triplets_[ijk_sorted];
-                        const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
-                        const double r3_rms = tensor_rms(R_iajbkc[ijk]);
-                        if (verify) {
-                            r_curr3 = std::max(r_curr3, std::isfinite(r3_rms) ? r3_rms : std::numeric_limits<double>::infinity());
-                            continue;
-                        }
-                        const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k);
-                        double alpha = (fabs(r3_rms) > fabs(R_iajbkc_rms[ijk])) ? damping_ratio_ : 0.0;
-                        // Matthews (2020), Secs. 2.3-2.4: signed block probe at the highest rank only.
-                        if (dynamic_damping_)
-                            alpha = std::max(alpha, history[ijk].higher(
-                                T_iajbkc_[ijk], R_iajbkc[ijk], f_occ_sum, e_tno_[ijk], e_tno_[ijk], e_tno_[ijk]));
-                        const double inv_scale = 1.0 / (1.0 - alpha);
-                        R_iajbkc_rms[ijk] = r3_rms;
-                        r_curr3 = std::max(r_curr3, std::isfinite(r3_rms) ? r3_rms : std::numeric_limits<double>::infinity());
-
-                        const double f_occ_third = f_occ_sum / 3.0;
-                        RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(n_tno_[ijk])});
-                        double min_e = std::numeric_limits<double>::infinity();
-                        bool finite_e = std::isfinite(f_occ_sum);
-                        for (int a_ijk = 0; a_ijk < n_tno_[ijk]; ++a_ijk) {
-                            const double ea = e_tno_[ijk](a_ijk) - f_occ_third;
-                            finite_e = finite_e && std::isfinite(ea);
-                            min_e = std::min(min_e, ea);
-                            e_shift(a_ijk) = ea * inv_scale;
-                        }
-                        if (finite_e && 3.0 * min_e > 1.0e-12) {
-                            upd_tpl.run(R_iajbkc[ijk], e_shift, T_iajbkc_[ijk]);
+                // Matthews (2020), Eqs. (20)-(26), (27). Measure the
+                // undamped output before DIIS. Replaying -alpha times the same
+                // Jacobi increment avoids a second bank of high-rank amplitudes.
+                const bool damp = dynamic_damping_ && !verify;
+                double input = 0.0, fraction = 0.0;
+                for (int trial = 0; trial <= int(damp); ++trial) {
+                    if (damp) {
+                        // Eq. (27): Q3,1 is independent of the singles dressing.
+                        if (trial || miter == 0) compute_R_ia_triples(R1_from_T3, R_ia_buffer);
+                        compute_R_iajb_triples(R_iajb, Rn_iajb, R_iajb_buffer, true);
+                        const double A = partial_energy(R1_from_T3, R_iajb, Fia);
+                        if (!trial) {
+                            input = A;
                         } else {
+                            fraction = history.damping(input, A);
+                            if (fraction <= std::numeric_limits<double>::epsilon()) {
+                                reuse_trial = true;
+                                break;
+                            }
+                        }
+                    }
+                    r_curr3 = 0.0;
+    #pragma omp parallel reduction(max : r_curr3)
+                    {
+                        DlpnoTripletUpdateGraph upd_tpl;
+    #pragma omp for schedule(dynamic, 1)
+                        for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
+                            const int ijk = sorted_triplets_[ijk_sorted];
+                            const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
+                            const double r3_rms = tensor_rms(R_iajbkc[ijk]);
+                            if (verify) {
+                                r_curr3 = std::max(r_curr3, std::isfinite(r3_rms) ? r3_rms : std::numeric_limits<double>::infinity());
+                                continue;
+                            }
+                            const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k);
+                            const double alpha = (fabs(r3_rms) > fabs(R_iajbkc_rms[ijk])) ? damping_ratio_ : 0.0;
+                            const double step = damp ? (trial ? -fraction : 1.0) : 1.0 - alpha;
+                            const double inv_scale = 1.0 / step;
+                            R_iajbkc_rms[ijk] = r3_rms;
+                            r_curr3 = std::max(r_curr3, std::isfinite(r3_rms) ? r3_rms : std::numeric_limits<double>::infinity());
+
+                            const double f_occ_third = f_occ_sum / 3.0;
+                            RuntimeTensor<double> e_shift("e_shift", {static_cast<size_t>(n_tno_[ijk])});
+                            double min_e = std::numeric_limits<double>::infinity();
+                            bool finite_e = std::isfinite(f_occ_sum);
                             for (int a_ijk = 0; a_ijk < n_tno_[ijk]; ++a_ijk) {
-                                const double ea = e_tno_[ijk](a_ijk) - f_occ_sum;
-                                for (int b_ijk = 0; b_ijk < n_tno_[ijk]; ++b_ijk) {
-                                    const double eab = ea + e_tno_[ijk](b_ijk);
-                                    for (int c_ijk = 0; c_ijk < n_tno_[ijk]; ++c_ijk) {
-                                        const double denom = eab + e_tno_[ijk](c_ijk);
-                                        if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
-                                            T_iajbkc_[ijk](a_ijk, b_ijk, c_ijk) -=
-                                                (1.0 - alpha) * R_iajbkc[ijk](a_ijk, b_ijk, c_ijk) / denom;
+                                const double ea = e_tno_[ijk](a_ijk) - f_occ_third;
+                                finite_e = finite_e && std::isfinite(ea);
+                                min_e = std::min(min_e, ea);
+                                e_shift(a_ijk) = ea * inv_scale;
+                            }
+                            if (finite_e && 3.0 * min_e > 1.0e-12) {
+                                upd_tpl.run(R_iajbkc[ijk], e_shift, T_iajbkc_[ijk]);
+                            } else {
+                                for (int a_ijk = 0; a_ijk < n_tno_[ijk]; ++a_ijk) {
+                                    const double ea = e_tno_[ijk](a_ijk) - f_occ_sum;
+                                    for (int b_ijk = 0; b_ijk < n_tno_[ijk]; ++b_ijk) {
+                                        const double eab = ea + e_tno_[ijk](b_ijk);
+                                        for (int c_ijk = 0; c_ijk < n_tno_[ijk]; ++c_ijk) {
+                                            const double denom = eab + e_tno_[ijk](c_ijk);
+                                            if (std::isfinite(denom) && std::fabs(denom) > 1.0e-14) {
+                                                T_iajbkc_[ijk](a_ijk, b_ijk, c_ijk) -=
+                                                    step * R_iajbkc[ijk](a_ijk, b_ijk, c_ijk) / denom;
+                                            }
                                         }
                                     }
                                 }
                             }
+                            U_iajbkc_[ijk] = triples_spin_summation(T_iajbkc_[ijk]);
                         }
-                        U_iajbkc_[ijk] = triples_spin_summation(T_iajbkc_[ijk]);
                     }
                 }
             } // end if
@@ -5465,7 +5499,17 @@ void DLPNOCCSDT::lccsdt_iterations() {
             // Doubles residual: canonical Eqs. (33)-(34), DLPNO Eqs. (87)-(90).
             if ((miter + 1) % t1_per_t2_ == 0) {
                 timer_on("DLPNO-CCSDT : R_iajb");
-                compute_R_iajb_triples(R_iajb, Rn_iajb, R_iajb_buffer);
+                if (reuse_trial) {
+                    // Q3,2 already has the accepted T3 and the current T1. Save
+                    // its numerator in the idle first worker buffer across CCSD.
+                    R_iajb.swap(R_iajb_buffer[0]);
+                    DLPNOCCSD::compute_R_iajb(R_iajb, Rn_iajb);
+                    R_iajb.swap(R_iajb_buffer[0]);
+                    for (int ij = 0; ij < n_lmo_pairs; ++ij)
+                        cg::axpy(1.0, R_iajb_buffer[0][ij], &R_iajb[ij]);
+                } else {
+                    compute_R_iajb_triples(R_iajb, Rn_iajb, R_iajb_buffer);
+                }
 
                 // Update doubles amplitude
                 r_curr2 = 0.0;
@@ -5504,7 +5548,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
             // Singles residual: canonical Eq. (32), DLPNO Eq. (80).
             timer_on("DLPNO-CCSDT : R_ia");
             DLPNOCCSD::compute_R_ia(R_ia, R_ia_buffer);
-            if (miter == 0 || update_t3) compute_R_ia_triples(R1_from_T3, R_ia_buffer);
+            if (!reuse_trial && (miter == 0 || update_t3)) compute_R_ia_triples(R1_from_T3, R_ia_buffer);
             for (int i = 0; i < naocc; ++i) cg::axpy(1.0, R1_from_T3[i], &R_ia[i]);
 
             // Update singles amplitude
@@ -5597,7 +5641,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
             if (i_j_to_ij_strong_[i][j] == -1) e_weak += e_ij;
         }
 
-        e_curr += singles_fock_energy();
+        e_curr += 2.0 * singles_fock_energy(T_ia_, Fia);
         r_converged = fabs(r_curr1) < options_.get_double("R_CONVERGENCE");
         r_converged &= fabs(r_curr2) < options_.get_double("R_CONVERGENCE");
         r_converged &= fabs(r_curr3) < options_.get_double("R_CONVERGENCE");

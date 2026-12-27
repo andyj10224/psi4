@@ -2812,9 +2812,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_int("DLPNO_DIIS_MAX_RANK", 4);
         /*- Highest excitation rank in DLPNO Lambda DIIS (2 or 3) !expert -*/
         options.add_int("DLPNO_LAMBDA_DIIS_MAX_RANK", 3);
-        /*- Experimental signed block secant damping of the highest iterative rank !expert -*/
+        /*- Experimental Matthews partial-energy damping of T3 or T4, or pair damping in CCSD !expert -*/
         options.add_bool("DLPNO_DYNAMIC_DAMPING", false);
-        /*- Experimental signed block secant damping of the highest Lambda rank !expert -*/
+        /*- Experimental Matthews pseudoenergy damping of Lambda3, or pair damping in Lambda-CCSD !expert -*/
         options.add_bool("DLPNO_LAMBDA_DYNAMIC_DAMPING", false);
         /*- How much to damp T1 updates in DLPNO-CCSD -*/
         options.add_double("DLPNO_T1_DAMPING", 0.0);

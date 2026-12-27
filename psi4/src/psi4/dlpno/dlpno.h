@@ -1625,22 +1625,20 @@ struct DlpnoDiisGraph {
 };
 
 // D. A. Matthews, Mol. Phys. (2020), doi:10.1080/00268976.2020.1757774,
-// Eqs. (20)-(26). Compare signed *undamped* Jacobi outputs. DLPNO experiment:
-// use a pair energy projection, or one fixed coordinate per higher-rank block,
-// in place of the full chained partial energies in Eqs. (27)-(31). Keep at
-// least 20% of the raw step unless the user explicitly requested more damping.
+// Eqs. (20)-(26). One signed input/output pair for the entire highest
+// rank. Neither DIIS nor a damped iterate is the raw Jacobi output.
 struct JacobiSecant {
     double input = std::numeric_limits<double>::quiet_NaN(), output = 0.0;
-    size_t pivot = std::numeric_limits<size_t>::max();
 
     double damping(double x, double y) {
+        if (!std::isfinite(x) || !std::isfinite(y)) throw PSIEXCEPTION("Nonfinite DLPNO partial energy.");
         const double dx = x - input, dy = y - output;
         const double noise = 64 * std::numeric_limits<double>::epsilon() * std::max({1.0, std::abs(x), std::abs(input)});
         input = x;
         output = y;
         if (!std::isfinite(dx) || !std::isfinite(dy) || std::abs(dx) <= noise) return 0.0;
-        const double m = dy / dx;
-        return m < 0.0 && std::isfinite(m) ? std::min(0.8, m / (m - 1.0)) : 0.0;
+        // m/(m-1) = dy/(dy-dx), avoiding a large intermediate slope.
+        return std::signbit(dx) != std::signbit(dy) ? dy / (dy - dx) : 0.0;
     }
 
     template <size_t Rank>
@@ -1663,37 +1661,11 @@ struct JacobiSecant {
                 x += K(a, b) * T(a, b);
                 if (std::abs(D) > 1.e-14) delta -= K(a, b) * R(a, b) / D;
             }
-        return damping(x, x + delta);
+        // Pair updates can run inside an OpenMP region. The outer residual check reports failures.
+        // Retain at least 20% of the CCSD step for this local extension of Matthews (2020).
+        return std::isfinite(x) && std::isfinite(x + delta) ? std::min(0.8, damping(x, x + delta)) : 0.0;
     }
 
-    // Fix the largest initial residual component for the whole solve. Changing
-    // the projection between samples would introduce spurious sign changes.
-    void select(const double* R, size_t n) {
-        if (pivot < n) return;
-        double largest = 0.0;
-        for (size_t i = 0; i < n; ++i)
-            if (std::abs(R[i]) > largest) {
-                largest = std::abs(R[i]);
-                pivot = i;
-            }
-    }
-
-    template <size_t Rank, typename... Energies>
-    double higher(const einsums::Tensor<double, Rank>& T, const einsums::Tensor<double, Rank>& R,
-                  double occupied, const Energies&... F) {
-        static_assert(sizeof...(F) == Rank);
-        select(R.data(), R.size());
-        if (pivot >= R.size()) return 0.0;
-        double D = -occupied;
-        size_t axis = 0;
-        for (const auto* f : {&F...}) {
-            D += energy(*f, (pivot / R.stride(axis)) % R.dim(axis));
-            ++axis;
-        }
-        if (std::abs(D) <= 1.e-14) return 0.0;
-        const double x = T.data()[pivot];
-        return damping(x, x - R.data()[pivot] / D);
-    }
 };
 
 /// Eagerly initialize Einsums 2.0 Tensor liveness tokens serially before OpenMP parallel
@@ -3649,8 +3621,12 @@ class PSI_API DLPNOCCSD : public DLPNO {
     void require_converged_brueckner_reference(int stage_rank, const std::string& stage) const;
     /// Spin-adapted, antisymmetric singles generator in the common optimizer frame.
     virtual SharedMatrix brueckner_singles_generator(const SharedMatrix& C_opt);
-    double singles_fock_energy(const std::vector<einsums::Tensor<double, 1>>& singles) const;
-    double singles_fock_energy() const { return 2.0 * singles_fock_energy(T_ia_); }
+    std::vector<einsums::Tensor<double, 1>> projected_fock(const einsums::Tensor<double, 2>& F);
+    double partial_energy(const std::vector<einsums::Tensor<double, 1>>& R1,
+                          const std::vector<einsums::Tensor<double, 2>>& R2,
+                          const std::vector<einsums::Tensor<double, 1>>& Fia, bool left = false);
+    double singles_fock_energy(const std::vector<einsums::Tensor<double, 1>>& singles,
+                               const std::vector<einsums::Tensor<double, 1>>& Fia) const;
 
     // => Optional Lambda-CCSD calculation <= //
 
@@ -3767,6 +3743,9 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     /// Restore fixed weak amplitudes after DIIS, which otherwise has no
     /// knowledge of the strong/weak distinction.
     void restore_srolmp2_weak_amplitudes();
+    double partial_energy(const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& R1,
+                          const std::array<std::vector<einsums::Tensor<double, 2>>, 3>& R2,
+                          const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& Fia, bool left = false);
     std::pair<double, double> ro_correlation_energy(
         const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& Fia_energy_spin);
 
@@ -4047,10 +4026,10 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     void post_ccsd_correction(DLPNOCCSDPhase phase) override;
     double compute_full_triples_energy();
     friend class DLPNOCCSD;
-    void project_triples_amplitudes();
+    void project_triples_amplitudes(bool project_t3 = true);
     void initialize_lambda3(std::vector<einsums::Tensor<double, 1>*>& amplitudes,
                             std::vector<const einsums::Tensor<double, 1>*>& residuals);
-    double update_lambda3(double step, std::vector<JacobiSecant>* history = nullptr);
+    double update_lambda3(double step, std::vector<einsums::Tensor<double, 1>>* increment = nullptr);
     std::vector<einsums::Tensor<double, 3>> Z_iajbkc_;  ///< Temporary scatter target for the adjoint
     std::vector<einsums::Tensor<double, 1>> lambda_iajbkc_, Z3_packed_;
     std::vector<einsums::Tensor<double, 1>> Z_ia_;
@@ -4125,7 +4104,7 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     /// Add triples to the doubles residual: canonical Eqs. (33)-(34), DLPNO Eqs. (87)-(90), Algorithm 2
     void compute_R_iajb_triples(std::vector<einsums::Tensor<double, 2>>& R_iajb,
                                 std::vector<einsums::Tensor<double, 2>>& Rn_iajb,
-                                std::vector<std::vector<einsums::Tensor<double, 2>>>& R_iajb_buffer);
+                                std::vector<std::vector<einsums::Tensor<double, 2>>>& R_iajb_buffer, bool source_only = false);
     /// Form the triples residual: canonical Eqs. (37)-(50), DLPNO Eqs. (99)-(110), Algorithms 3-4
     void compute_R_iajbkc(std::vector<einsums::Tensor<double, 3>>& R_iajbkc,
                           const std::vector<einsums::Tensor<double, 1>>* lambda_iajbkc = nullptr);
@@ -4193,7 +4172,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     void project_triples_amplitudes();
     void initialize_lambda3(std::vector<einsums::Tensor<double, 1>*>& amplitudes,
                             std::vector<const einsums::Tensor<double, 1>*>& residuals);
-    double update_lambda3(double step, std::vector<JacobiSecant>* history = nullptr);
+    double update_lambda3(double step, std::array<std::vector<einsums::Tensor<double, 1>>, 4>* increment = nullptr);
     std::array<std::vector<einsums::Tensor<double, 3>>, 4> Z_iajbkc_;  ///< Temporary scatter target for the adjoint
     std::array<std::vector<einsums::Tensor<double, 1>>, 4> lambda_iajbkc_, Z3_packed_;
     std::array<std::vector<einsums::Tensor<double, 1>>, 2> Z_ia_;
@@ -4261,11 +4240,13 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     void ro_ccsdt_compute_R_ia(std::array<std::vector<einsums::Tensor<double, 1>>, 2>& R_ia,
                                std::array<std::vector<std::vector<einsums::Tensor<double, 1>>>, 2>& R_ia_buffer);
     /// Add spin-integrated T3 contributions to the AA/AB/BB doubles residuals R_iajb[0..2].
-    void ro_ccsdt_compute_R_iajb(std::array<std::vector<einsums::Tensor<double, 2>>, 3>& R_iajb,
+    void ro_ccsdt_compute_R_iajb(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                                 std::array<std::vector<einsums::Tensor<double, 2>>, 3>& R_iajb,
                                  std::array<std::vector<einsums::Tensor<double, 2>>, 3>& Rn_iajb,
-                                 std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>& R_iajb_buffer);
+                                 std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>& R_iajb_buffer, bool source_only = false);
     /// Form spin-integrated T3 residuals R_iajbkc[AAA/AAB/BBA/BBB] for all active triplets.
-    void ro_ccsdt_compute_R_iajbkc(std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc,
+    void ro_ccsdt_compute_R_iajbkc(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                                   std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc,
                                    const std::array<std::vector<einsums::Tensor<double, 1>>, 4>* lambda_iajbkc = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
     /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
@@ -4275,12 +4256,14 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     /// (2026, DOI 10.1021/acs.jctc.6c00758), extended here to CCSDT.
     /// Ordered AA/BB pairs carry 1/4, AB carries 1. Unique AAA/BBB and AAB/BBA
     /// occupied triplets carry 1/6 and 1/2, respectively, for full virtual cubes.
-    void compute_lambda3(const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& lambda_ia,
+    void compute_lambda3(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                         const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& lambda_ia,
                          const std::array<std::vector<einsums::Tensor<double, 2>>, 3>& lambda_iajb,
                          const std::array<std::vector<einsums::Tensor<double, 1>>, 4>& lambda_iajbkc,
                          std::array<std::vector<einsums::Tensor<double, 3>>, 4>& Z_iajbkc);
     /// Forward T3 -> R2, or the adjoint of T3 -> (R1,R2) when Z_iajbkc is supplied.
-    void contract_triples_doubles(std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>* R_iajb_buffer,
+    void contract_triples_doubles(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                                  std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>* R_iajb_buffer,
                                   const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& lambda_ia,
                                   const std::array<std::vector<einsums::Tensor<double, 2>>, 3>& lambda_iajb,
                                   std::array<std::vector<einsums::Tensor<double, 3>>, 4>* Z_iajbkc);
@@ -4461,9 +4444,11 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     void ro_add_t4_to_doubles_residual(std::array<std::vector<einsums::Tensor<double, 2>>, 3>& R_iajb,
                                        std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>& R_iajb_buffer);
     /// Add spin-integrated T4 contributions to triples residuals R_iajbkc[AAA/AAB/BBA/BBB] (Eq. (35)/(94)-(96)).
-    void ro_add_t4_to_triples_residual(std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc);
+    void ro_add_t4_to_triples_residual(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                                       std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc, bool source_only = false);
     /// Form spin-integrated quadruples residuals R_sq for all active oriented spin quadruplets (Eqs. (37)-(50)).
-    void ro_compute_quadruples_residual(std::vector<einsums::Tensor<double, 1>>& R_sq);
+    void ro_compute_quadruples_residual(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
+                                        std::vector<einsums::Tensor<double, 1>>& R_sq);
 
     void ro_ccsdtq_print_header();
     void ro_ccsdtq_estimate_memory();
@@ -4675,7 +4660,7 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     void add_t4_to_doubles_residual(std::vector<einsums::Tensor<double, 2>>& R_iajb,
                                     std::vector<std::vector<einsums::Tensor<double, 2>>>& R_iajb_buffer);
     /// Add the T4-dependent triples residual (main-text Eqs. (94)--(96); SI Eqs. (S17)--(S19)).
-    void add_t4_to_triples_residual(std::vector<einsums::Tensor<double, 3>>& R_iajbkc);
+    void add_t4_to_triples_residual(std::vector<einsums::Tensor<double, 3>>& R_iajbkc, bool source_only = false);
     /// Form the local quadruples residual (main-text Eq. (50); SI Eqs. (S20)--(S34)).
     void compute_quadruples_residual(std::vector<einsums::Tensor<double, 1>>& R_iajbkcld);
 
