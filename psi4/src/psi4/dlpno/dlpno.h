@@ -3299,6 +3299,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     // Frozen SC-LMP2 sources are indexed by the original crude pair map.
     SparseMap sc_pairs_, sc_paos_;
     std::vector<einsums::Tensor<double, 2>> T_sc_uv_;
+    // Semi-internal ROHF selector amplitudes, retained only between the two PNO selections.
+    std::vector<einsums::Tensor<double, 2>> T_iajS_;
     // Frozen source directions in the first PNO frame (RHF).
     std::vector<einsums::Tensor<double, 2>> dT_sc_uv_, R_sc_mp2_, dR_sc_mp2_;
     std::vector<einsums::Tensor<double, 1>> e_pno_large_;

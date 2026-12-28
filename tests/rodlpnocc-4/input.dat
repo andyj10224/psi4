@@ -1,15 +1,17 @@
 #! Full-space iterative ROHF DLPNO-CCSD(T) regression for the CN radical
-#! Canonical reference components are from cc8a. Opening every local cutoff
-#! makes this a compact oracle for the AAA, AAB, ABB, and BBB triples blocks.
+#! cc8a uses conventional correlation integrals. Match the DLPNO RI basis
+#! with PySCF 2.15.1 DF-UCCSD(T) on the same direct ROHF determinant.
+#! Freeze both 1s orbitals before semicanonicalizing the active spin blocks.
+#! Opening every local cutoff tests the AAA, AAB, ABB, and BBB triples blocks.
 
 ref_scf   = -92.195556565280143  #TEST
-ref_ccsd  =  -0.281342908789723  #TEST
-ref_aaa   =  -0.000197427882648  #TEST
-ref_aab   =  -0.007154863588219  #TEST
-ref_abb   =  -0.006445976029399  #TEST
-ref_bbb   =  -0.000175823746097  #TEST
-ref_t     =  -0.013974091246363  #TEST
-ref_total = -92.490873565316235  #TEST
+ref_ccsd  =  -0.281585434881520  #TEST
+ref_aaa   =  -0.000196889785128  #TEST
+ref_aab   =  -0.007150200603712  #TEST
+ref_abb   =  -0.006446814883898  #TEST
+ref_bbb   =  -0.000175042374085  #TEST
+ref_t     =  -0.013968947646823  #TEST
+ref_total = -92.491110947808480  #TEST
 
 molecule cn {
 0 2
@@ -22,6 +24,7 @@ symmetry c1
 set {
   reference rohf
   basis cc-pVDZ
+  df_basis_cc cc-pvdz-ri
   docc [6]
   socc [1]
   freeze_core true
@@ -69,20 +72,19 @@ e_bbb = variable('BBB (T) CORRECTION ENERGY')
 e_t = variable('(T) CORRECTION ENERGY')
 
 compare_values(ref_scf, variable('SCF TOTAL ENERGY'), 8, 'scf ref')                   #TEST
-compare_values(ref_ccsd, variable('CCSD CORRELATION ENERGY'), 6, 'ccsd correlation') #TEST
-compare_values(ref_aaa, e_aaa, 6, 'AAA triples contribution')                        #TEST
-compare_values(ref_aab, e_aab, 6, 'AAB triples contribution')                        #TEST
-compare_values(ref_abb, e_abb, 6, 'ABB triples contribution')                        #TEST
-compare_values(ref_bbb, e_bbb, 6, 'BBB triples contribution')                        #TEST
-compare_values(ref_t, e_t, 6, 'iterative triples correction')                        #TEST
+compare_values(ref_ccsd, variable('CCSD CORRELATION ENERGY'), 8, 'ccsd correlation') #TEST
+compare_values(ref_aaa, e_aaa, 8, 'AAA triples contribution')                        #TEST
+compare_values(ref_aab, e_aab, 8, 'AAB triples contribution')                        #TEST
+compare_values(ref_abb, e_abb, 8, 'ABB triples contribution')                        #TEST
+compare_values(ref_bbb, e_bbb, 8, 'BBB triples contribution')                        #TEST
+compare_values(ref_t, e_t, 8, 'iterative triples correction')                        #TEST
 compare_values(e_t, e_aaa + e_aab + e_abb + e_bbb, 10, 'spin-component sum')         #TEST
-compare_values(ref_total, variable('CCSD(T) TOTAL ENERGY'), 6, 'ccsd(t) total')       #TEST
-compare_values(ref_total, variable('CURRENT ENERGY'), 6, 'current total')             #TEST
-compare_values(ref_total, val, 6, 'dlpno-ccsd(t) return')                             #TEST
+compare_values(ref_total, variable('CCSD(T) TOTAL ENERGY'), 8, 'ccsd(t) total')       #TEST
+compare_values(ref_total, variable('CURRENT ENERGY'), 8, 'current total')             #TEST
+compare_values(ref_total, val, 8, 'dlpno-ccsd(t) return')                             #TEST
 clean()
 
-# Force both triples generations and W/V to disk. This exercises the
-# alternating per-block PSIO slots against the in-core numerical oracle.
+# Check in-place triples updates and disk-backed W/V against the in-core result.
 set write_triples_intermediates true
 set write_triples_amplitudes true
 val_disk = energy('dlpno-ccsd(t)')

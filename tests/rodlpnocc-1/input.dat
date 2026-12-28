@@ -16,11 +16,23 @@ symmetry c1
 set basis aug-cc-pvdz
 set freeze_core false
 set scf_type direct
+# Converge the ROHF orbitals tightly enough to resolve the CCSD correlation energy.
+set scf {
+  e_convergence 1.0e-10
+  d_convergence 1.0e-9
+}
 set e_convergence 1.0e-8
 set r_convergence 1.0e-8
 set t_cut_pno 0.0
 set t_cut_pno_mp2 0.0
 set t_cut_pairs 0.0
+set t_cut_pairs_mp2 0.0
+set t_cut_pre 0.0
+set t_cut_do_pre 0.0
+set t_cut_do_ij 0.0
+set t_cut_clmo 0.0
+set t_cut_cpao 0.0
+set f_cut 0.0
 set t_cut_do 0.0
 set t_cut_mkn 0.0
 set t_cut_tno 0.0
@@ -39,4 +51,36 @@ compare_values(ref_scf, variable('CURRENT REFERENCE ENERGY'), 7, 'current ref') 
 compare_values(ref_roccsd_corl, variable('CURRENT CORRELATION ENERGY'), 7, 'current corl') #TEST
 compare_values(ref_roccsd_tot, variable('CURRENT ENERGY'), 7, 'current total')           #TEST
 compare_values(ref_roccsd_tot, val, 7, 'dlpno-ccsd return')                              #TEST
+clean()
+
+# A full-space check cannot detect the loss of external partners of beta SOMOs.
+# O24by5 system 9 monomer. PySCF 2.15.1 DF-UCCSD on the frozen-core ROHF
+# determinant gives -149.974704107133 Eh. Omitting these partners lost 3.9 mEh.
+clean_options()
+molecule o2_normal {
+0 3
+O  0.601  0.0  0.0
+O -0.601  0.0  0.0
+units angstrom
+symmetry c1
+no_reorient
+no_com
+}
+set {
+  reference rohf
+  basis cc-pvdz
+  freeze_core true
+  scf_type df
+  df_basis_scf cc-pvdz-jkfit
+  df_basis_cc cc-pvdz-ri
+  e_convergence 1.0e-8
+  r_convergence 1.0e-8
+  pno_convergence normal
+}
+set scf {
+  e_convergence 1.0e-10
+  d_convergence 1.0e-8
+}
+val_normal = energy('dlpno-ccsd')
+compare_values(-149.974704107133, val_normal, 1.0e-4, 'O2 NormalPNO error vs DF-CCSD')  #TEST
 clean()

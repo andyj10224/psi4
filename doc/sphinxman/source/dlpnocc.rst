@@ -1059,6 +1059,18 @@ including any subsequent Brueckner rotations. A
 broken-symmetry UHF singlet cannot be represented by this high-spin restricted
 formalism and is rejected; a collapsed closed-shell UHF reference is allowed.
 
+For open-shell pairs, both PNO selections include the external partners
+of excitations into singly occupied orbitals (SOMOs). Appending the SOMOs
+as beta virtuals after truncation alone would lose these partners. For two
+distinct doubly occupied orbitals :math:`i,j`, let :math:`A_{aS}=(ia|jS)/D_{ij}^{aS}`
+and :math:`B_{aS}=(ja|iS)/D_{ij}^{aS}`, with external orbital :math:`a`,
+SOMO :math:`S` and the spin-averaged occupied and external energies in
+:math:`D_{ij}^{aS}=f_{ii}+f_{jj}-\epsilon_a-f^\beta_{SS}`. The common
+pair density gains :math:`AA^T+BB^T+(A-B)(A-B)^T`. Only :math:`BB^T` enters
+for :math:`i=j` doubly occupied or :math:`j` singly occupied with :math:`i`
+doubly occupied. Two SOMOs have no occupied beta spin orbital. This changes
+the choice of PNOs without adding a separate MP2 energy term.
+
 The ROHF triples solver retains the full alpha/beta virtual Fock action in
 the common TNO basis. Its numerator and Fock contractions use BLAS without
 changing the PNO/TNO thresholds or spin conventions. Reusable pair densities

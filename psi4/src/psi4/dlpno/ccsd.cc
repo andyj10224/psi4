@@ -646,6 +646,8 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         de_pno_.resize(n_lmo_pairs);
     }
 
+    const int nbocc = nbeta_ - nfrzc();
+    const int nsomo = T_iajS_.empty() ? 0 : nalpha_ - nbeta_;
     auto canonical_pao_ij = pair_pao_cache();
 
     // Step 1: compute SC-LMP2 pair energies
@@ -667,8 +669,10 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         // number of auxiliary basis in the domain
         const int naux_ij = lmopair_to_ribfs_[ij].size();
 
-        Tensor<double, 2> i_qa("i_qa", naux_ij, npao_ij);
-        Tensor<double, 2> j_qa("j_qa", naux_ij, npao_ij);
+        // i <= j. A beta hole is required for a semi-internal excitation into a SOMO S.
+        const int nsomo_ij = i < nbocc ? nsomo : 0;
+        Tensor<double, 2> i_qa("i_qa", naux_ij, npao_ij + nsomo_ij);
+        Tensor<double, 2> j_qa("j_qa", naux_ij, npao_ij + nsomo_ij);
 
         for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
             int q = lmopair_to_ribfs_[ij][q_ij];
@@ -677,6 +681,13 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
                 int a = lmopair_to_paos_[ij][a_ij];
                 i_qa(q_ij, a_ij) = qia_[q](riatom_to_lmos_ext_dense_[centerq][i], riatom_to_paos_ext_dense_[centerq][a]);
                 j_qa(q_ij, a_ij) = qia_[q](riatom_to_lmos_ext_dense_[centerq][j], riatom_to_paos_ext_dense_[centerq][a]);
+            }
+            // Include (iS|Q) in the same metric solve as (ia|Q).
+            const auto& lmo = riatom_to_lmos_ext_dense_[centerq];
+            for (int S = 0; S < nsomo_ij; ++S) {
+                const int s = lmo[nbocc + S];
+                i_qa(q_ij, npao_ij + S) = s < 0 ? 0.0 : qij_[q](lmo[i], s);
+                j_qa(q_ij, npao_ij + S) = s < 0 ? 0.0 : qij_[q](lmo[j], s);
             }
         }
 
@@ -699,6 +710,41 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         const Tensor<double, 1>& e_pao_ij =
             canonical_pao_ij[ij].second ? *canonical_pao_ij[ij].second : local_pao_ij.second;
 
+        if (nsomo_ij) {
+            const auto i_qS = tensor_col_block(i_qa, npao_ij, nsomo_ij);
+            const auto j_qS = tensor_col_block(j_qa, npao_ij, nsomo_ij);
+            i_qa = tensor_subcols(i_qa, npao_ij);
+            j_qa = tensor_subcols(j_qa, npao_ij);
+
+            // Local extension of the common SROMP2 selector described below (Krause and Werner,
+            // JCTC 15, 987, 2019). Appending S after truncation cannot recover a discarded partner a.
+            // D_semi = A A^T + B B^T + (A-B)(A-B)^T for distinct doubly occupied i,j.
+            // A = (ia|jS)/Delta and B = (ja|iS)/Delta are the two alpha-beta orientations.
+            // Delta = f_ii + f_jj - eps_a - f^beta_SS uses the common external orbital energies.
+            // Only B survives for i == j or a singly occupied j. No MP2 energy is added here.
+            const auto K_jaiS = tensor_gemm<true, false>(X_pao_ij, tensor_gemm<true, false>(j_qa, i_qS));
+            const bool both = i != j && j < nbocc;
+            const auto K_iajS = both ? tensor_gemm<true, false>(X_pao_ij, tensor_gemm<true, false>(i_qa, j_qS))
+                                     : Tensor<double, 2>();
+            auto& T_iajS = T_iajS_[ij];
+            T_iajS = Tensor<double, 2>("T_iajS", X_pao_ij.dim(1), both ? 3 * nsomo_ij : nsomo_ij);
+            for (size_t a = 0; a < X_pao_ij.dim(1); ++a) {
+                for (int S = 0; S < nsomo_ij; ++S) {
+                    const double denom = F_lmo_(i, i) + F_lmo_(j, j) - e_pao_ij(a) - F_lmo_b_(nbocc + S, nbocc + S);
+                    if (std::abs(denom) < 1.e-14) {
+                        solve_errors[ij] = "Singular semi-internal PNO denominator for pair (" + std::to_string(i) +
+                                           "," + std::to_string(j) + ")";
+                        break;
+                    }
+                    T_iajS(a, S) = K_jaiS(a, S) / denom;
+                    if (both) {
+                        T_iajS(a, nsomo_ij + S) = K_iajS(a, S) / denom;
+                        T_iajS(a, 2 * nsomo_ij + S) = T_iajS(a, nsomo_ij + S) - T_iajS(a, S);
+                    }
+                }
+            }
+            if (!solve_errors[ij].empty()) continue;
+        }
         const auto K_pao_ij = pair_exchange(i_qa, j_qa, X_pao_ij);
 
         // number of PAOs in the domain after removing linear dependencies
@@ -750,6 +796,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
             const auto D_ij_t = tensor_gemm<true, false>(Tt_pao_ij, T_pao_ij);
             cg::axpy(1.0, D_ij_t, &D_ij);
             if (i == j) cg::scale(0.5, &D_ij);
+            if (nsomo_ij) cg::einsum("ab <- ap ; bp", 1.0, &D_ij, 1.0, T_iajS_[ij], T_iajS_[ij]);
 
             // Diagonalization of pair density gives PNOs (in basis of the LMO's virtual domain) and PNO occ numbers
             Tensor<double, 1> pno_occ;
@@ -803,6 +850,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
             // This transformation gives orbitals that are orthonormal and canonical
             X_pno_ij = tensor_gemm<false, false>(X_pno_ij, pno_canon, "X_pno_can");
 
+            if (nsomo_ij) T_iajS_[ij] = tensor_gemm<true, false>(X_pno_ij, T_iajS_[ij], "T_iajS");
             auto K_pno_ij = tensor_project(X_pno_ij, K_pao_ij, true, "K_pno_ij");
             auto T_pno_ij = tensor_project(X_pno_ij, T_pao_ij, true, "T_pno_ij");
             auto Tt_pno_ij = tensor_project(X_pno_ij, Tt_pao_ij, true, "Tt_pno_ij");
@@ -934,6 +982,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
         const size_t npno_ij = rank[ij];
         amplitude_memory += npno_ij * npno_ij;
         pno_transform_memory += X[ij].size() + eps[ij].size();
+        if (!T_iajS_.empty()) pno_transform_memory += T_iajS_[ij].size();
         if (i > j) continue;
 
         pno_overlap_memory += couplings[ij].capacity() * sizeof(LMP2Coupling) / sizeof(double);
@@ -1383,6 +1432,10 @@ void DLPNOCCSD::recompute_pnos() {
             cg::axpy(1.0, D_ij_t, &D_ij);
             if (i == j) cg::scale(0.5, &D_ij);
         }
+
+        // Keep the same semi-internal density in the parent PNO frame at the second selection.
+        if (!T_iajS_.empty() && T_iajS_[ij].size())
+            cg::einsum("ab <- ap ; bp", 1.0, &D_ij, 1.0, T_iajS_[ij], T_iajS_[ij]);
 
         // Diagonalization of pair density gives PNOs (in basis of the LMO's virtual domain) and PNO occ numbers
         Tensor<double, 1> pno_occ;
@@ -4849,10 +4902,9 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
      * Ma and Werner subsequently used spin-independent SROMP2 PNOs for
      * PNO-RCCSD, JCTC 16, 3135 (2020), DOI: 10.1021/acs.jctc.0c00192.
      *
-     * Only the energy bookkeeping below is spin resolved.  Consequently the
-     * PNO occupation, trace, and energy truncation tests remain exactly the
-     * closed-shell Jiang implementation, independent of whether i and j are
-     * DOCCs or SOMOs.
+     * The energy bookkeeping below is spin resolved. The Jiang occupation,
+     * trace and energy tests use one common density per pair. Its external
+     * block also includes the semi-internal partners in compute_pair_energies.
      */
     const int nbocc = nbeta_ - nfrzc();
     const int n_lmo_pairs = ij_to_i_j_.size();
@@ -5073,8 +5125,8 @@ std::vector<double> RO_DLPNOCCSD::compute_pair_energies() {
         return compute_semicanonical_sromp2_pair_energies(true);
     } else {
         // Save the untruncated physical pair energy.  The base routine then
-        // constructs and truncates one closed-shell-form PNO density, exactly
-        // as required for SOMO-independent PNO selection.
+        // truncates one common PNO density for all spin cases, including
+        // the external partners of excitations into beta SOMOs.
         const auto e_ijs_full = compute_semicanonical_sromp2_pair_energies(false);
         DLPNOCCSD::compute_pair_energies<false>();
         const auto e_ijs_truncated = update_sromp2_pair_energies();
@@ -5216,6 +5268,7 @@ void RO_DLPNOCCSD::pair_prescreening() {
         outfile->Printf("\n  ==> Determining Strong and Weak Pairs with SROLMP2 <==\n");
         const int n_lmo_pairs = ij_to_i_j_.size();
         compute_pair_energies<false>();
+        qij_.clear();
         timer_on("PNO-SROLMP2 Iterations");
         const auto e_ijs = pno_lmp2_iterations();
         timer_off("PNO-SROLMP2 Iterations");
@@ -5265,6 +5318,7 @@ void RO_DLPNOCCSD::recompute_pnos() {
     const auto e_before = update_sromp2_pair_energies();
     const auto de_pno_before = de_pno_;
     DLPNOCCSD::recompute_pnos();
+    T_iajS_.clear();
     const auto e_after = update_sromp2_pair_energies();
 
     de_pno_total_ = 0.0;
@@ -7515,7 +7569,12 @@ double RO_DLPNOCCSD::compute_dlpno_ccsd_energy() {
 
     timer_on("Refined DF Ints");
     print_integral_sparsity();
-    compute_qia();
+    const bool semi_internal = nalpha_ > nbeta_ && (T_CUT_PNO_MP2_ > 0.0 || T_CUT_PNO_ > 0.0);
+    compute_qia(semi_internal);
+    if (semi_internal) {
+        compute_qij();
+        T_iajS_.resize(ij_to_i_j_.size());
+    }
     timer_off("Refined DF Ints");
 
     timer_on("Refined Pair Prescreening");
