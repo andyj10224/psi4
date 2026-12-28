@@ -142,6 +142,8 @@ convergence checks use only active targets at each rank.
 
 * With |dlpno__dlpno_schur| true (the experimental default for coupled
   cluster energies), the solver keeps the frozen amplitudes as sources.
+  Dipole and screened semicanonical MP2 pairs contribute to strong
+  doubles through occupied Fock elements above |dlpno__f_cut|.
   A frozen :math:`T_4` can contribute to strong :math:`R_2`, :math:`R_3`
   and :math:`R_4` blocks. Frozen triples enter the quadruples correction.
   They have no independent Lambda3 variable, so the asymmetric quadruples
@@ -485,6 +487,12 @@ guess one block at a time. Both :math:`T_3` and :math:`R_3` remain packed
 between contractions. The :math:`(Q)` and :math:`(Q)_\Lambda` energy
 contractions expand the requested right or left source before projection.
 
+In RO-CCSDTQ each worker reuses canonical :math:`T_3` and pair
+:math:`\Delta M` projections across spin orientations of one spatial
+quadruplet. It sums the E and F terms over occupied neighbors before
+applying their common virtual permutations. The R4 workspace estimate
+includes the domain-local tensors.
+
 RHF keeps dense spatial amplitudes for contractions. To preserve the
 Pulay metric, DIIS uses an orthonormal basis for the range of the
 spin projector in each virtual permutation orbit. For triples this leaves
@@ -826,10 +834,28 @@ the forward substitution is
 
 The off-diagonal blocks contain minus the occupied Fock element times
 the two virtual-space overlaps. Build :math:`A_{IC}t_C` once per MP2
-solve and release the screened amplitudes. The reciprocal Schur term
+solve. The reciprocal Schur term
 :math:`-A_{IC}D_C^{-1}A_{CI}` is omitted. With bounded domains and
 bounded |dlpno__f_cut| neighbor counts, the extra contractions scale with
 the number of target pairs. The initial pair tables still have quadratic size.
+
+After selecting strong pairs and the final CC virtual spaces, form the
+following additional source once for each strong target :math:`ij`.
+
+.. math::
+
+   C_{ij} = -\sum_{k:\,kj\in C\cup D} f_{ik}\,\mathcal P_{ij} t_{kj}
+            -\sum_{k:\,ik\in C\cup D} f_{jk}\,\mathcal P_{ij} t_{ik} .
+
+Here :math:`\mathcal P_{ij}` projects both virtual indices into the
+target PNO basis. Both sums require :math:`|f|>` |dlpno__f_cut| and
+both contribute on the diagonal. ROHF uses the Fock matrix of the
+replaced spin and antisymmetrizes equal-spin amplitudes. The solver
+releases the screened amplitudes and adds :math:`C_{ij}` to every
+CC doubles residual, including the doubles equations in CCSDT and
+CCSDTQ. ``DLPNO SCREENED R2 SOURCE NORM`` reports the Frobenius norm
+over ordered targets and spin blocks. The fixed term has zero derivative
+with respect to the iterated CC amplitudes.
 
 Let :math:`U` be the second PNO transformation, from the final CC basis
 :math:`S` into the larger PNO-LMP2 basis :math:`L`. The CC residuals,
@@ -894,9 +920,12 @@ The derivatives reported as ``DLPNO LAMBDA SC-LMP2 RESPONSE`` and
 
 .. math::
 
-   E_C + \tfrac12 Z:b,\qquad
-   E_D + L_C:\dot t_C + \tfrac12 Z:(A_{IC}\dot t_C).
+   E_C + \tfrac12 Z:b + \tfrac12 \Lambda_s:(A_{sC}t_C),\qquad
+   E_D + L_C:\dot t_C + \tfrac12 Z:(A_{IC}\dot t_C)
+       + \tfrac12 \Lambda_s:(A_{sD}t_D + A_{sC}\dot t_C).
 
+Here :math:`A_{sC}` and :math:`A_{sD}` are the two screened source
+blocks entering the strong CC equations in the final PNO frame.
 The first scale multiplies the entire screened-pair driving term,
 including its dipole part. The second scales the distant driving term.
 Both contractions use the upper triangle with the ordered-pair weights.

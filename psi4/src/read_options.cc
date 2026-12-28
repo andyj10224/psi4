@@ -2886,7 +2886,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_CPAO", 1e-4);
         /*- Overlap matrix threshold for removing linear dependencies !expert -*/
         options.add_double("S_CUT", 1e-8);
-        /*- Fock matrix threshold for treating amplitudes as coupled during local MP2 iterations !expert -*/
+        /*- Occupied Fock threshold for local MP2 couplings and, with DLPNO_SCHUR,
+            frozen dipole and semicanonical MP2 sources in the CC doubles residual !expert -*/
         options.add_double("F_CUT", 1e-5);
         /*- AO ERI Schwarz Screening tolerance for building DF ints in DLPNO !expert -*/
         options.add_double("DLPNO_AO_INTS_TOL", 1.0e-10);

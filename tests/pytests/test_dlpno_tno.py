@@ -272,6 +272,34 @@ def test_lambda_semidirect():
 
 
 @dimers
+@pytest.mark.parametrize("dipole", [True, False], ids=["dipole", "semicanonical"])
+def test_schur_screened_r2(reference, first_monomer, dipole):
+    """Isolate each frozen source and switch off its occupied Fock couplings."""
+    mol = psi4.geometry(first_monomer + """
+        O  2.90  0.20  0.00
+        H  3.25  0.30  0.90
+        H  3.24  0.90 -0.55
+        symmetry c1
+    """)
+    psi4.set_options(dict(basis="6-31g", reference=reference, freeze_core=True, scf_type="df",
+                          dlpno_local_orbitals="boys", dlpno_local_fock_weight=0., local_ah_max_subspace=20,
+                          dlpno_schur=True, t_cut_do_ij=0.08 if dipole else 0., t_cut_pre=1.e-4 if dipole else 0.,
+                          t_cut_pairs_mp2=0. if dipole else 1.e-4, t_cut_pairs=4.e-4 if reference == "rhf" else 3.e-3,
+                          min_pnos=2, t_cut_pno=2.e-5, t_cut_trace=0., t_cut_energy=0.))
+    _, ref = psi4.energy("scf", molecule=mol, return_wfn=True)
+    for cutoff in (1.e-5, 100.):
+        psi4.set_options({"f_cut": cutoff})
+        _, wfn = psi4.energy("dlpno-ccsd", molecule=mol, ref_wfn=ref, return_wfn=True)
+        assert (abs(wfn.variable("DLPNO DIPOLE ENERGY")) > 1.e-10) == dipole
+        assert (abs(wfn.variable("DLPNO SC-LMP2 PAIR ENERGY")) > 1.e-10) != dipole
+        norm = wfn.variable("DLPNO SCREENED R2 SOURCE NORM")
+        if cutoff == 100.:
+            assert norm == 0.
+        else:
+            assert norm > 1.e-8
+
+
+@dimers
 def test_schur_pairs(reference, first_monomer):
     """Activate all four pair classes and compare stored and semi-direct overlaps."""
     mol = psi4.geometry(first_monomer + """
@@ -292,18 +320,18 @@ def test_schur_pairs(reference, first_monomer):
                           diis_max_vecs=8, dlpno_maxiter=130, dlpno_toggle_memory=False,
                           e_convergence=1.e-9, r_convergence=1.e-8, d_convergence=1.e-10))
     _, ref = psi4.energy("scf", molecule=mol, return_wfn=True)
-    keys = ["DLPNO DIPOLE TO SC-LMP2 ENERGY", "DLPNO SC-LMP2 SOURCE NORM",
+    keys = ["DLPNO DIPOLE TO SC-LMP2 ENERGY", "DLPNO SC-LMP2 SOURCE NORM", "DLPNO SCREENED R2 SOURCE NORM",
             "DLPNO LMP2 WEAK PAIR ENERGY", "(T) CORRECTION ENERGY"]
     if rhf:
         # Centered CCSD energy differences at fixed domains, h = 0.1. For the
         # weak-only directions displace the sole independent weak pair by
         # -h D_w^{-1} U^T b U. For the full directions re-solve all MP2 pairs
-        # and include the explicit screened and distant energy derivatives.
+        # and vary the fixed CC R2 source along with the explicit energy terms.
         derivatives = {
-            "DLPNO WEAK LAMBDA SC-LMP2 RESPONSE": -5.93628258e-6,
-            "DLPNO WEAK LAMBDA DIPOLE RESPONSE": -3.36417827e-8,
-            "DLPNO LAMBDA SC-LMP2 RESPONSE": -4.33047961e-4,
-            "DLPNO LAMBDA DIPOLE RESPONSE": -2.14097043e-4,
+            "DLPNO WEAK LAMBDA SC-LMP2 RESPONSE": -5.93630503e-6,
+            "DLPNO WEAK LAMBDA DIPOLE RESPONSE": -3.36142136e-8,
+            "DLPNO LAMBDA SC-LMP2 RESPONSE": -4.69347235e-4,
+            "DLPNO LAMBDA DIPOLE RESPONSE": -2.14506722e-4,
         }
         keys += [*derivatives, "A-(T) CORRECTION ENERGY"]
     for disk in (False, True):
@@ -330,6 +358,7 @@ def test_schur_complete_space(reference, geometry, tno_run):
     psi4.set_options(dict(dlpno_schur=True))
     lifted, wfn = tno_run(method, 1.e-7, False)
     assert wfn.variable("DLPNO SC-LMP2 SOURCE NORM") == 0.
+    assert wfn.variable("DLPNO SCREENED R2 SOURCE NORM") == 0.
     assert lifted == pytest.approx(original, abs=1.e-9, rel=0.)
 
 

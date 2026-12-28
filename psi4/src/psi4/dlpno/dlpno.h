@@ -3390,6 +3390,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
     // Frozen SC-LMP2 sources are indexed by the original crude pair map.
     SparseMap sc_pairs_, sc_paos_;
     std::vector<einsums::Tensor<double, 2>> T_sc_uv_;
+    // Fixed occupied-Fock contribution in each strong pair's final CC frame.
+    // RHF uses only the first block. ROHF uses the AA, AB and BB ordering.
+    std::array<std::vector<einsums::Tensor<double, 2>>, 3> R2_screened_;
     // Semi-internal ROHF selector amplitudes, retained only between the two PNO selections.
     std::vector<einsums::Tensor<double, 2>> T_iajS_;
     // Frozen source directions in the first PNO frame (RHF).
@@ -3397,6 +3400,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::vector<einsums::Tensor<double, 1>> e_pno_large_;
     std::vector<double> de_sc_dipole_;
     bool need_pair_integrals(int i, int j) const;
+    einsums::Tensor<double, 2> project_dipole_pair(int m, int n, const std::vector<int>& paos,
+                                                   const einsums::Tensor<double, 2>& X) const;
+    void build_screened_R2(bool open_shell);
     void dress_screened_pair(int ij, const einsums::Tensor<double, 2>& X, const einsums::Tensor<double, 1>& eps,
                              einsums::Tensor<double, 2>& T);
     std::vector<einsums::Tensor<double, 2>> screened_pair_residual();

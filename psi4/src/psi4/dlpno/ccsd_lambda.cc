@@ -2226,11 +2226,22 @@ void DLPNOCCSD::solve_mp2_adjoint(const std::vector<Tensor<double, 2>>& dL_dT) {
     // This includes every path through M without storing distant pair tensors.
     double sc = 0.0, dipole = 0.0;
     for (int ij = 0; ij < npair; ++ij) {
-        if (R_sc_mp2_[ij].size() == 0) continue;
         const auto& [i, j] = ij_to_i_j_[ij];
+        if (i > j) continue;
         const double weight = i == j ? 0.5 : 1.0;
+        // The fixed CC source has no T derivative. Its dipole direction is the
+        // direct dipole term plus the part transmitted through SC-LMP2.
+        const auto& R = R2_screened_[0][ij];
+        if (R.size()) dipole += weight * cg::dot(lambda_iajb_[ij], R);
+        if (!R_sc_mp2_[ij].size()) continue;
         sc += weight * cg::dot(lambda_iajb_large_[ij], R_sc_mp2_[ij]);
         dipole += weight * cg::dot(lambda_iajb_large_[ij], dR_sc_mp2_[ij]);
+        if (R.size()) {
+            const auto L = tensor_project(U_ij_[ij], lambda_iajb_[ij], false);
+            const double cc_sc = weight * cg::dot(L, R_sc_mp2_[ij]);
+            sc += cc_sc;
+            dipole += weight * cg::dot(L, dR_sc_mp2_[ij]) - cc_sc;
+        }
     }
     // Scale the right-hand driving terms, holding the energy integrals fixed.
     // Both direct terms are already present in the energy. Do not add them again.
