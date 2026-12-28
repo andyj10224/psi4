@@ -2518,7 +2518,8 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
     const int max_iteration = options_.get_int("DLPNO_MAXITER");
     const double f_cut = options_.get_double("F_CUT_Q");
     const double t_cut_iter = options_.get_double("T_CUT_ITER_Q");
-    const std::array<int, 2> nocc_spin = {naocc, nbocc};
+    const std::array<FockNeighbors, 2> fock_neighbors{
+        off_diagonal_fock(F_lmo_a_, naocc, f_cut), off_diagonal_fock(F_lmo_b_, nbocc, f_cut)};
     const std::array<const Tensor<double, 2>*, 2> F_lmo_spin = {&F_lmo_a_, &F_lmo_b_};
     const std::array<Tensor<double, 2>, 2> F_lmo_pao_spin = {
         tensor_overlap(C_lmo_, F_reference_a_, C_pao_, "F_lmo_pao_a"),
@@ -2592,8 +2593,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
         for (int p = 0; p < 4; ++p) {
             const int sp = spins[p];
             const int ip = occ[p];
-            for (int m = 0; m < nocc_spin[sp]; ++m) {
-                if (m == ip || std::fabs((*F_lmo_spin[sp])(m, ip)) < f_cut) continue;
+            for (const auto& [m, f] : fock_neighbors[sp][ip]) {
                 std::array<int, 4> nb_occ = occ;
                 nb_occ[p] = m;
                 const auto [nb_sq, sgn] = lookup_spin_quadruplet(
@@ -2653,9 +2653,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
         for (int p = 0; p < 4; ++p) {
             const int sp = spins[p];
             const int ip = occ[p];
-            for (int m = 0; m < nocc_spin[sp]; ++m) {
-                const double f_mip = (*F_lmo_spin[sp])(m, ip);
-                if (m == ip || std::fabs(f_mip) < f_cut) continue;
+            for (const auto& [m, f_mip] : fock_neighbors[sp][ip]) {
                 std::array<int, 4> nb_occ = occ;
                 nb_occ[p] = m;
                 const auto [nb_sq, sgn] = lookup_spin_quadruplet(
@@ -2904,8 +2902,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                     for (int p = 0; p < 4; ++p) {
                         const int sp = spins[p];
                         const int ip = meta.occ[p];
-                        for (int m = 0; m < nocc_spin[sp]; ++m) {
-                            if (m == ip || std::fabs((*F_lmo_spin[sp])(m, ip)) < f_cut) continue;
+                        for (const auto& [m, f] : fock_neighbors[sp][ip]) {
                             std::array<int, 4> nb_occ = meta.occ;
                             nb_occ[p] = m;
                             const auto [nb_sq, sgn] = lookup_spin_quadruplet(
@@ -3222,6 +3219,13 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_print_header() {
     outfile->Printf("    NTHREADS                    = %d\n\n", nthread_ro_);
 }
 
+std::pair<int, double> RO_DLPNOCCSDTQ::connected_spin_quadruplet(
+    QuadrupleSpinCase spin, int i, int j, int k, int l, size_t naocc) const {
+    const auto source = lookup_spin_quadruplet(spin_quad_map_, spin, i, j, k, l, naocc);
+    if (source.first >= 0 && weak_quadruplets_[spin_quadruplets_[source.first].domain]) return {-1, 0.0};
+    return source;
+}
+
 void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
     timer_on("RO XPNO transform");
 
@@ -3243,6 +3247,8 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
     std::vector<Tensor<double, 2>> D_ij_list(n_lmo_pairs);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        if (i_j_to_ij_weak_[i][j] != -1) continue;
         D_ij_list[ij] = tno_pair_density(ij);
     }
 
@@ -3250,7 +3256,7 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
     std::vector<double> dom_weight(n_domains, 1.0);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int q_dom = 0; q_dom < n_domains; ++q_dom) {
-        if (!quadruplet_source(q_dom)) continue;
+        if (weak_quadruplets_[q_dom]) continue;
         double norm_sq = 0.0;
         for (const int sq : domain_to_spin_quads_[q_dom]) {
             norm_sq += cg::dot(T_sq_ro_[sq], T_sq_ro_[sq]);
@@ -3499,6 +3505,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
         packed_t4 = checked_add_size(packed_t4, space.size());
         if (!weak_quadruplets_[spin_quadruplets_[sq].domain])
             packed_r4 = checked_add_size(packed_r4, space.size());
+        if (weak_quadruplets_[spin_quadruplets_[sq].domain]) continue;
         const auto& occ = spin_quadruplets_[sq].occ;
         std::unordered_set<int> seen_kl;
         for (int u = 0; u < 4; ++u) {
@@ -3529,6 +3536,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
         const size_t np2 = checked_mul_size(np, np), np4 = checked_mul_size(np2, np2);
         const auto [i, j] = ij_to_i_j_[ij];
         frozen_r2 = checked_add_size(frozen_r2, 3 * np2);
+        if (i_j_to_ij_weak_[i][j] != -1) continue;
         const size_t n_dm = (i < j) ? 6 : 2;
         const size_t n_dl = (i < j) ? 6 : 2;
         delta_lm_memory = checked_add_size(delta_lm_memory, checked_mul_size(n_dm, np4));
@@ -3895,6 +3903,7 @@ RO_DLPNOCCSDTQ::RODeltaLM RO_DLPNOCCSDTQ::ro_compute_delta_L_M() {
         if (pair_error.has_error()) continue;
         try {
         const auto [i, j] = ij_to_i_j_[ij];
+        if (i_j_to_ij_weak_[i][j] != -1) continue;
         const int nlmo_ij = static_cast<int>(lmopair_to_lmos_[ij].size());
         const int npno_ij = n_pno_[ij];
 
@@ -3987,7 +3996,7 @@ RO_DLPNOCCSDTQ::RODeltaLM RO_DLPNOCCSDTQ::ro_compute_delta_L_M() {
                     for (const auto& term : terms) {
                         if (!term.allowed) continue;
                         const auto& [u, v, w, z] = term.occ;
-                        const auto [sq, sign] = lookup_spin_quadruplet(spin_quad_map_, term.spin, u, v, w, z, naocc);
+                        const auto [sq, sign] = connected_spin_quadruplet(term.spin, u, v, w, z, naocc);
                         if (sq == -1) continue;
                         const int dom = spin_quadruplets_[sq].domain;
                         auto [it, inserted] = S_pno_qno_cache.try_emplace(dom);
@@ -4163,7 +4172,8 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_doubles_residual(
 }
 
 void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<double, 2>, 2>& F_lmo_pao_spin,
-                                                   std::array<std::vector<Tensor<double, 3>>, 4>& R_iajbkc, bool source_only) {
+                                                   std::array<std::vector<Tensor<double, 3>>, 4>& R_iajbkc,
+                                                   const SpinFockNeighbors& weak_fock, bool source_only) {
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
@@ -4178,7 +4188,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
             for (auto& R : spin)
                 if (R.size()) R.zero();
     } else {
-        RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, R_iajbkc);
+        RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, R_iajbkc, weak_fock);
         report_ccsdtq_phase("CCSDT triples residual", phase_start, options_.get_int("PRINT"));
     }
     if (spin_quadruplets_.empty()) return;
@@ -4353,7 +4363,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
             for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
                 const int m = lmos_ijk[m_loc];
                 if (m < no_s) {
-                    const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_same, i, j, k, m, naocc);
+                    const auto [sq, sgn] = connected_spin_quadruplet(qs_same, i, j, k, m, naocc);
                     if (sq != -1) {
                         const auto& S = get_S_tno_qno(sq);
                         const ROQuadSpace space(spin_quadruplets_[sq].spin, S.dim(1), nsomo);
@@ -4365,7 +4375,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
                     }
                 }
                 if (m < no_sb) {
-                    const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_mix, i, j, k, m, naocc);
+                    const auto [sq, sgn] = connected_spin_quadruplet(qs_mix, i, j, k, m, naocc);
                     if (sq != -1) {
                         const auto& S = get_S_tno_qno(sq);
                         const ROQuadSpace space(spin_quadruplets_[sq].spin, S.dim(1), nsomo);
@@ -4394,13 +4404,13 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
                     for (int n_loc = 0; n_loc < nlmo; ++n_loc) {
                         const int n = lmos_ijk[n_loc];
                         if (n < no_s) {
-                            const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_same, m, n, p1, p2, naocc);
+                            const auto [sq, sgn] = connected_spin_quadruplet(qs_same, m, n, p1, p2, naocc);
                             if (sq != -1) {
                                 add_vector(sq, ts, eabc, c_sgn * sgn, K_ooov[s][s][idx_free](m_loc, n_loc, All));
                             }
                         }
                         if (n < no_sb) {
-                            const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_mix, m, p1, p2, n, naocc);
+                            const auto [sq, sgn] = connected_spin_quadruplet(qs_mix, m, p1, p2, n, naocc);
                             if (sq != -1) {
                                 add_vector(sq, ts, abce, -c_sgn * sgn, K_ooov[s][sb][idx_free](m_loc, n_loc, All));
                             }
@@ -4447,7 +4457,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
             for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
                 const int m = lmos_ijk[m_loc];
                 if (m < no_s) {
-                    const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_31, i, j, m, k, naocc);
+                    const auto [sq, sgn] = connected_spin_quadruplet(qs_31, i, j, m, k, naocc);
                     if (sq != -1) {
                         add_vector(sq, ts, abec, sgn, F_me[s](m_loc, All));
                         add_vvov(sq, sgn, s, m_loc, efbc, abfe, "abc <- fae ; efbc", "abc <- fce ; abfe");
@@ -4455,8 +4465,8 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
                 }
                 if (m < no_sb) {
                     const auto [sq, sgn] = (s == 0)
-                        ? lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, i, j, k, m, naocc)
-                        : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, k, m, i, j, naocc);
+                        ? connected_spin_quadruplet(QuadrupleSpinCase::AABB, i, j, k, m, naocc)
+                        : connected_spin_quadruplet(QuadrupleSpinCase::AABB, k, m, i, j, naocc);
                     if (sq != -1) {
                         if (s == 0) {
                             add_vector(sq, ts, abce, sgn, F_me[sb](m_loc, All));
@@ -4485,15 +4495,15 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
                     for (int n_loc = 0; n_loc < nlmo; ++n_loc) {
                         const int n = lmos_ijk[n_loc];
                         if (n < no_s) {
-                            const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_31, m, n, p_other, k, naocc);
+                            const auto [sq, sgn] = connected_spin_quadruplet(qs_31, m, n, p_other, k, naocc);
                             if (sq != -1) {
                                 add_vector(sq, ts, eabc, p_sgn * sgn, K_ooov[s][s][idx_free](m_loc, n_loc, All));
                             }
                         }
                         if (n < no_sb) {
                             const auto [sq, sgn] = (s == 0)
-                                ? lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, m, p_other, n, k, naocc)
-                                : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, n, k, m, p_other, naocc);
+                                ? connected_spin_quadruplet(QuadrupleSpinCase::AABB, m, p_other, n, k, naocc)
+                                : connected_spin_quadruplet(QuadrupleSpinCase::AABB, n, k, m, p_other, naocc);
                             if (sq != -1) {
                                 add_vector(sq, ts, s == 0 ? abec : ecab, -p_sgn * sgn, K_ooov[s][sb][idx_free](m_loc, n_loc, All));
                             }
@@ -4510,14 +4520,14 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
                     const int n = lmos_ijk[n_loc];
                     if (n < no_sb) {
                         const auto [sq, sgn] = (s == 0)
-                            ? lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, i, j, m, n, naocc)
-                            : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, m, n, i, j, naocc);
+                            ? connected_spin_quadruplet(QuadrupleSpinCase::AABB, i, j, m, n, naocc)
+                            : connected_spin_quadruplet(QuadrupleSpinCase::AABB, m, n, i, j, naocc);
                         if (sq != -1) {
                             add_vector(sq, ts, s == 0 ? abec : ecab, sgn, K_ooov[sb][sb][2](m_loc, n_loc, All));
                         }
                     }
                     if (n < no_s) {
-                        const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_31, i, j, n, m, naocc);
+                        const auto [sq, sgn] = connected_spin_quadruplet(qs_31, i, j, n, m, naocc);
                         if (sq != -1) {
                             add_vector(sq, ts, eabc, -sgn, K_ooov[sb][s][2](m_loc, n_loc, All));
                         }
@@ -4589,7 +4599,8 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
 }
 
 void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<double, 2>, 2>& F_lmo_pao_spin,
-                                                    std::vector<Tensor<double, 1>>& R_sq) {
+                                                    std::vector<Tensor<double, 1>>& R_sq,
+                                                    const SpinFockNeighbors& weak_fock) {
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
@@ -4942,7 +4953,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
             out.zero();
             if ((s1 == 1 && occ1 >= nbocc) || (s2 == 1 && occ2 >= nbocc)) return out;
             if (s1 == s2 && occ1 == occ2) return out;
-            const int ij = i_j_to_ij_[occ1][occ2];
+            const int ij = connected_pair(occ1, occ2);
             if (ij == -1) return out;
             const auto& S = get_S_pno(ij);
             if (s1 == 0 && s2 == 0) {
@@ -5061,7 +5072,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
         auto project_t3_cube = [&](TripleSpinCase spin, int o1, int o2, int o3, double* dest) {
             TensorView<double, 3> out(dest, Dim<3>{nqno_sz, nqno_sz, nqno_sz});
             const int ts = static_cast<int>(spin);
-            const int ijk = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(o1, o2, o3, naocc));
+            const int ijk = connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(o1, o2, o3, naocc));
             if (ijk == -1 || !active_ijk_spin_[ts][ijk]) {
                 out.zero();
                 return;
@@ -5700,8 +5711,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                     std::array<int, 4> nb_occ = occ;
                     nb_occ[slot_u] = m;
                     nb_occ[slot_v] = n;
-                    const auto [nb_sq, sgn] = lookup_spin_quadruplet(
-                        spin_quad_map_, qs, nb_occ[0], nb_occ[1], nb_occ[2], nb_occ[3], naocc);
+                    const auto [nb_sq, sgn] = connected_spin_quadruplet(
+                        qs, nb_occ[0], nb_occ[1], nb_occ[2], nb_occ[3], naocc);
                     if (nb_sq == -1) continue;
 
                     const double coeff = (su == sv ? 2.0 * factor : factor) * sgn * G_mat(m_loc, n_loc);
@@ -5772,8 +5783,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                         if (m < no_s) {
                             std::array<int, 4> nb_occ = occ;
                             nb_occ[p] = m;
-                            const auto [nb_sq, sgn] = lookup_spin_quadruplet(
-                                spin_quad_map_, qs, nb_occ[0], nb_occ[1], nb_occ[2], nb_occ[3], naocc);
+                            const auto [nb_sq, sgn] = connected_spin_quadruplet(
+                                qs, nb_occ[0], nb_occ[1], nb_occ[2], nb_occ[3], naocc);
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 const double f_c = sgn * F_mi_t[s][pp](m_loc);
@@ -5783,8 +5794,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                             }
                         }
                         if (m < no_sb) {
-                            const auto [nb_sq, sgn] = lookup_spin_quadruplet(
-                                spin_quad_map_, qs_31, rem3[0], rem3[1], rem3[2], m, naocc);
+                            const auto [nb_sq, sgn] = connected_spin_quadruplet(
+                                qs_31, rem3[0], rem3[1], rem3[2], m, naocc);
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 cg::einsum("abcd <- ae ; bcde", 1.0, &tmp4, p_sgn * sgn, E_os[sb][pp](m_loc, All, All), T_nb);
@@ -5894,8 +5905,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                         if (m < no_s) {
                             std::array<int, 4> nb_occ = occ;
                             nb_occ[p] = m;
-                            const auto [nb_sq, sgn] = lookup_spin_quadruplet(
-                                spin_quad_map_, qs, nb_occ[0], nb_occ[1], nb_occ[2], nb_occ[3], naocc);
+                            const auto [nb_sq, sgn] = connected_spin_quadruplet(
+                                qs, nb_occ[0], nb_occ[1], nb_occ[2], nb_occ[3], naocc);
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 const double f_c = sgn * F_mi_t[s][pp](m_loc);
@@ -5908,8 +5919,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                         }
                         if (m < no_sb) {
                             const auto [nb_sq, sgn] = (s == 0)
-                                ? lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, rem2[0], rem2[1], m, occ[3], naocc)
-                                : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, m, occ[3], rem2[0], rem2[1], naocc);
+                                ? connected_spin_quadruplet(QuadrupleSpinCase::AABB, rem2[0], rem2[1], m, occ[3], naocc)
+                                : connected_spin_quadruplet(QuadrupleSpinCase::AABB, m, occ[3], rem2[0], rem2[1], naocc);
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 const char* spec = (s == 0) ? "abcd <- ae ; bced" : "abcd <- ae ; edbc";
@@ -5921,8 +5932,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                 for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
                     const int m = lmos_dom[m_loc];
                     if (m < no_sb) {
-                        const auto [nb_sq, sgn] = lookup_spin_quadruplet(
-                            spin_quad_map_, qs, occ[0], occ[1], occ[2], m, naocc);
+                        const auto [nb_sq, sgn] = connected_spin_quadruplet(qs, occ[0], occ[1], occ[2], m, naocc);
                         if (nb_sq != -1) {
                             const auto& T_nb = get_nb_t4(nb_sq);
                             const double f_c = sgn * F_mi_t[sb][pl0](m_loc);
@@ -5934,8 +5944,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                         }
                     }
                     if (m < no_s) {
-                        const auto [nb_sq, sgn] = lookup_spin_quadruplet(
-                            spin_quad_map_, qs_same, occ[0], occ[1], occ[2], m, naocc);
+                        const auto [nb_sq, sgn] = connected_spin_quadruplet(qs_same, occ[0], occ[1], occ[2], m, naocc);
                         if (nb_sq != -1) {
                             const auto& T_nb = get_nb_t4(nb_sq);
                             cg::einsum("abcd <- de ; abce", 1.0, &R, sgn, E_os[s][pl0](m_loc, All, All), T_nb);
@@ -6068,8 +6077,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                         if (m < naocc) {
                             std::array<int, 4> nb_occ = occ;
                             nb_occ[p] = m;
-                            const auto [nb_sq, sgn] = lookup_spin_quadruplet(
-                                spin_quad_map_, QuadrupleSpinCase::AABB, nb_occ[0], nb_occ[1], nb_occ[2], nb_occ[3], naocc);
+                            const auto [nb_sq, sgn] = connected_spin_quadruplet(
+                                QuadrupleSpinCase::AABB, nb_occ[0], nb_occ[1], nb_occ[2], nb_occ[3], naocc);
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 const double f_c = sgn * F_mi_t[0][pp](m_loc);
@@ -6081,8 +6090,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                             }
                         }
                         if (m < nbocc) {
-                            const auto [nb_sq, sgn] = lookup_spin_quadruplet(
-                                spin_quad_map_, QuadrupleSpinCase::BBBA, m, occ[2], occ[3], other_a, naocc);
+                            const auto [nb_sq, sgn] = connected_spin_quadruplet(
+                                QuadrupleSpinCase::BBBA, m, occ[2], occ[3], other_a, naocc);
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 cg::einsum("abcd <- ae ; ecdb", 1.0, &tmp4, pa_s * sgn, E_os[1][pp](m_loc, All, All), T_nb);
@@ -6100,8 +6109,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                         if (m < nbocc) {
                             std::array<int, 4> nb_occ = occ;
                             nb_occ[p] = m;
-                            const auto [nb_sq, sgn] = lookup_spin_quadruplet(
-                                spin_quad_map_, QuadrupleSpinCase::AABB, nb_occ[0], nb_occ[1], nb_occ[2], nb_occ[3], naocc);
+                            const auto [nb_sq, sgn] = connected_spin_quadruplet(
+                                QuadrupleSpinCase::AABB, nb_occ[0], nb_occ[1], nb_occ[2], nb_occ[3], naocc);
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 const double f_c = sgn * F_mi_t[1][pp](m_loc);
@@ -6113,8 +6122,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                             }
                         }
                         if (m < naocc) {
-                            const auto [nb_sq, sgn] = lookup_spin_quadruplet(
-                                spin_quad_map_, QuadrupleSpinCase::AAAB, occ[0], occ[1], m, other_b, naocc);
+                            const auto [nb_sq, sgn] = connected_spin_quadruplet(
+                                QuadrupleSpinCase::AAAB, occ[0], occ[1], m, other_b, naocc);
                             if (nb_sq != -1) {
                                 const auto& T_nb = get_nb_t4(nb_sq);
                                 cg::einsum("abcd <- ce ; abed", 1.0, &tmp_cd, pb_s * sgn, E_os[0][pp](m_loc, All, All), T_nb);
@@ -6266,6 +6275,21 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                     }
                 }
             }
+            // Eq. (62) uses the bare spin Fock matrix and the same canonical
+            // parity as iterative (Q). No weak neighbor enters the E/F or G terms.
+            if (!weak_fock[0].empty()) {
+                const auto spins = quad_spin_slots(qs);
+                for (int p = 0; p < 4; ++p) {
+                    for (const auto& [m, f] : weak_fock[spins[p]][occ[p]]) {
+                        auto src = occ;
+                        src[p] = m;
+                        const auto [nb, sign] = lookup_spin_quadruplet(
+                            spin_quad_map_, qs, src[0], src[1], src[2], src[3], naocc);
+                        if (nb != -1 && weak_quadruplets_[spin_quadruplets_[nb].domain])
+                            cg::axpy(-sign * f, get_nb_t4(nb), &R);
+                    }
+                }
+            }
             // Antisymmetrization is linear. Add the deferred ladder in the same ordered basis.
             // Projection is linear. Enforce fermionic antisymmetry and the SOMO mask
             // here and on the XPNO contribution separately, before accumulation.
@@ -6376,6 +6400,8 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
     const int n_triplets = static_cast<int>(ijk_to_i_j_k_ro_.size());
     const int n_domains = static_cast<int>(ijkl_to_i_j_k_l_ro_.size());
     const int n_sq = static_cast<int>(spin_quadruplets_.size());
+    const auto t3_fock = frozen_fock_neighbors(weak_triplets_, options_.get_double("F_CUT_T"));
+    const auto t4_fock = frozen_fock_neighbors(weak_quadruplets_, options_.get_double("F_CUT_Q"));
 
     const std::array<const Tensor<double, 2>*, 2> F_lmo_spin = {&F_lmo_a_, &F_lmo_b_};
     const std::array<Tensor<double, 2>, 2> F_lmo_pao_spin = {
@@ -6584,7 +6610,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
             // (1) Quadruples residual and Jacobi update
             timer_on("RO-DLPNO-CCSDTQ : R_sq");
             if (update_t4) {
-                ro_compute_quadruples_residual(F_lmo_pao_spin, R_sq);
+                ro_compute_quadruples_residual(F_lmo_pao_spin, R_sq, t4_fock);
 
                 // Matthews (2020), Eqs. (20)-(26), (28)-(30). Measure the
                 // undamped output before DIIS. Replaying -alpha times the same
@@ -6595,7 +6621,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                     if (damp) {
                         // Eqs. (29)-(30): feed D3^-1 R3[T4] through the existing
                         // spin-adapted T3 -> R1,R2 maps, using the idle R3 storage.
-                        ro_add_t4_to_triples_residual(F_lmo_pao_spin, R_iajbkc_spin, true);
+                        ro_add_t4_to_triples_residual(F_lmo_pao_spin, R_iajbkc_spin, {}, true);
                         T3_packed_.swap(R3_packed_);
                         ro_ccsdt_compute_R_ia(R_ia_spin, R_ia_buffer);
                         ro_ccsdt_compute_R_iajb(F_lmo_pao_spin, R_iajb_spin, Rn_iajb_spin, R_iajb_buffer, true);
@@ -6679,7 +6705,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
             // (2) Triples residual (CCSDT + T4 -> R3) and Jacobi update
             timer_on("RO-DLPNO-CCSDTQ : R_iajbkc");
             if (update_t3) {
-                ro_add_t4_to_triples_residual(F_lmo_pao_spin, R_iajbkc_spin);
+                ro_add_t4_to_triples_residual(F_lmo_pao_spin, R_iajbkc_spin, t3_fock);
 
                 r_curr3 = 0.0;
 #pragma omp parallel reduction(max : r_curr3)

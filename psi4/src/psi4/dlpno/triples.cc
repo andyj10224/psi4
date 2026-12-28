@@ -3501,7 +3501,7 @@ void DLPNOCCSDT::compute_lambda3(const std::vector<Tensor<double, 1>>& lambda_ia
         cg::permute("ba <- ab", 1.0, &L_iajb[ij], 1.0 / 3.0, L);
     }
     contract_triples_doubles(nullptr, lambda_ia, L_iajb, &Z_iajbkc);
-    compute_R_iajbkc(Z_iajbkc, &lambda_iajbkc);
+    compute_R_iajbkc(Z_iajbkc, {}, &lambda_iajbkc);
 
     // Same redundant-direction removal as for the right triples, plus
     // projection onto the symmetric subspace (a <-> b for i == j, b <-> c for
@@ -3989,8 +3989,8 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
             for (int l_k = 0; l_k < nlmo_k; ++l_k) {
                 int l = lmopair_to_lmos_[kk][l_k];
 
-                const int mlk = domain_index(i_j_k_to_ijk_, triplet_key(m, l, k, naocc));
-                if (mlk == -1 || (Z_iajbkc && weak_triplets_[mlk])) continue;
+                const int mlk = connected_triplet(i_j_k_to_ijk_, triplet_key(m, l, k, naocc));
+                if (mlk == -1) continue;
 
                 // S_k_mlk has shape (npno_k, n_tno_[mlk])
                 auto S_k_mlk = tensor_overlap(
@@ -4027,6 +4027,7 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
 }
 
 void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
+                                  const SpinFockNeighbors& weak_fock,
                                   const std::vector<Tensor<double, 1>>* lambda_iajbkc) {
     const size_t naocc = i_j_to_ij_.size();
     const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
@@ -4108,7 +4109,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     triplet_ext_domain = merge_lists(triplet_ext_domain, lmopair_to_paos_[mj]);
                     triplet_ext_domain = merge_lists(triplet_ext_domain, lmopair_to_paos_[mk]);
                     for (const size_t key : {triplet_key(m, j, k, naocc), triplet_key(i, m, k, naocc), triplet_key(i, j, m, naocc)}) {
-                        const int t_dom = domain_index(i_j_k_to_ijk_, key);
+                        const int t_dom = connected_triplet(i_j_k_to_ijk_, key);
                         if (t_dom != -1) triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[t_dom]);
                     }
                     for (const int l : lmos_ijk) {
@@ -4119,7 +4120,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                         triplet_ext_domain = merge_lists(triplet_ext_domain, lmopair_to_paos_[i_j_to_ij_[l][k]]);
                         triplet_ext_domain = merge_lists(triplet_ext_domain, lmopair_to_paos_[ml]);
                         for (const size_t key : {triplet_key(m, l, i, naocc), triplet_key(m, l, j, naocc), triplet_key(m, l, k, naocc)}) {
-                            const int t_dom = domain_index(i_j_k_to_ijk_, key);
+                            const int t_dom = connected_triplet(i_j_k_to_ijk_, key);
                             if (t_dom != -1) triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[t_dom]);
                         }
                     }
@@ -4174,7 +4175,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     const int l = lmos_ijk[l_ijk];
                     for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
                         const int m = lmos_ijk[m_ijk];
-                        const int lm = i_j_to_ij_[l][m];
+                        const int lm = connected_pair(l, m);
                         if (lm == -1) continue;
                         auto it_lm = pno_overlap_cache.find(lm);
                         if (it_lm == pno_overlap_cache.end()) {
@@ -4228,7 +4229,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     T_proj_l_list[idx].zero();
                     for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
                         const int l = lmos_ijk[l_ijk];
-                        const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, pj, pk, naocc));
+                        const int ljk = connected_triplet(i_j_k_to_ijk_, triplet_key(l, pj, pk, naocc));
                         if (ljk == -1) continue;
                         const Tensor<double, 3>* T_canon_ptr = &T_iajbkc_[ijk];
                         if (ljk != ijk) {
@@ -4335,7 +4336,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                             const int m = lmos_ijk[m_ijk];
                             const double val = chi_jk(l_ijk, m_ijk);
                             if (std::fabs(val) < 1.0e-15) continue;
-                            const int ilm = domain_index(i_j_k_to_ijk_, triplet_key(o0, l, m, naocc));
+                            const int ilm = connected_triplet(i_j_k_to_ijk_, triplet_key(o0, l, m, naocc));
                             if (ilm == -1) continue;
                             const int canon_pid = compose_triples_flush_perm(static_cast<int>(idx), triples_perm_order(o0, l, m));
                             auto it = hh_coeffs.find(ilm);
@@ -4408,6 +4409,24 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     cg::permute(cg::PermuteFormatString(std::string("abc <- ") + kTriplesPermStrs[p]),
                                 1.0, &R_ijk, 1.0, H_acc_bufs[p - 1]);
                 }
+
+                // Eq. (111) only. No T1 dressing, rings or ladders on a frozen neighbor.
+                if (!weak_fock[0].empty()) {
+                    const std::array<int, 3> occ{i, j, k};
+                    for (int p = 0; p < 3; ++p) {
+                        for (const auto& [m, f] : weak_fock[0][occ[p]]) {
+                            auto src = occ;
+                            src[p] = m;
+                            const auto [u, v, w] = src;
+                            const int uvw = domain_index(i_j_k_to_ijk_, triplet_key(u, v, w, naocc));
+                            if (uvw < 0 || !weak_triplets_[uvw]) continue;
+                            const auto S = tensor_overlap(X_tno_[ijk],
+                                subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_[ijk], lmotriplet_to_paos_[uvw]),
+                                X_tno_[uvw]);
+                            cg::axpy(-f, matmul_3d_permuted(T_iajbkc_[uvw], S, n_tno_[uvw], ntno_ijk, u, v, w), &R_ijk);
+                        }
+                    }
+                }
                 } catch (const std::exception& e) {
                     omp_err.record("DLPNO-CCSDT compute_R_iajbkc failed for triplet " + std::to_string(ijk) +
                                        " (naux=" + std::to_string(naux_ijk) + ", nlmo=" + std::to_string(nlmo_ijk) +
@@ -4455,17 +4474,17 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             triplet_ext_domain = merge_lists(triplet_ext_domain, lmopair_to_paos_[mj]);
             triplet_ext_domain = merge_lists(triplet_ext_domain, lmopair_to_paos_[mk]);
 
-            const int mjk = domain_index(i_j_k_to_ijk_, triplet_key(m, j, k, naocc));
+            const int mjk = connected_triplet(i_j_k_to_ijk_, triplet_key(m, j, k, naocc));
             if (mjk != -1) {
                 triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[mjk]);
             }
 
-            const int imk = domain_index(i_j_k_to_ijk_, triplet_key(i, m, k, naocc));
+            const int imk = connected_triplet(i_j_k_to_ijk_, triplet_key(i, m, k, naocc));
             if (imk != -1) {
                 triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[imk]);
             }
 
-            const int ijm = domain_index(i_j_k_to_ijk_, triplet_key(i, j, m, naocc));
+            const int ijm = connected_triplet(i_j_k_to_ijk_, triplet_key(i, j, m, naocc));
             if (ijm != -1) {
                 triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ijm]);
             }
@@ -4479,17 +4498,17 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 triplet_ext_domain = merge_lists(triplet_ext_domain, lmopair_to_paos_[lk]);
                 triplet_ext_domain = merge_lists(triplet_ext_domain, lmopair_to_paos_[ml]);
 
-                const int mli = domain_index(i_j_k_to_ijk_, triplet_key(m, l, i, naocc));
+                const int mli = connected_triplet(i_j_k_to_ijk_, triplet_key(m, l, i, naocc));
                 if (mli != -1) {
                     triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[mli]);
                 }
 
-                const int mlj = domain_index(i_j_k_to_ijk_, triplet_key(m, l, j, naocc));
+                const int mlj = connected_triplet(i_j_k_to_ijk_, triplet_key(m, l, j, naocc));
                 if (mlj != -1) {
                     triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[mlj]);
                 }
 
-                const int mlk = domain_index(i_j_k_to_ijk_, triplet_key(m, l, k, naocc));
+                const int mlk = connected_triplet(i_j_k_to_ijk_, triplet_key(m, l, k, naocc));
                 if (mlk != -1) {
                     triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[mlk]);
                 }
@@ -4598,7 +4617,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             const int l = lmos_ijk[l_ijk];
             for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
                 const int m = lmos_ijk[m_ijk];
-                const int lm = i_j_to_ij_[l][m];
+                const int lm = connected_pair(l, m);
                 if (lm == -1) continue;
 
                 auto it_lm = pno_overlap_cache.find(lm);
@@ -4772,7 +4791,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 auto& [p_i, p_j, p_k] = long_perms[idx];
                 for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
                     const int m = lmos_ijk[m_ijk];
-                    const int mjk = domain_index(i_j_k_to_ijk_, triplet_key(m, p_j, p_k, naocc));
+                    const int mjk = connected_triplet(i_j_k_to_ijk_, triplet_key(m, p_j, p_k, naocc));
                     if (mjk == -1) continue;
 
                     const Tensor<double, 3>& T_base = get_t3_in_tno(mjk);
@@ -4830,7 +4849,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 D.rho_hole(j_idx, k_idx, D_jk, D, densities);
                 for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
                     int m = lmos_ijk[m_ijk];
-                    const int mjk = domain_index(i_j_k_to_ijk_, triplet_key(m, p_j, p_k, naocc));
+                    const int mjk = connected_triplet(i_j_k_to_ijk_, triplet_key(m, p_j, p_k, naocc));
                     if (mjk == -1) continue;
 
                     const auto& S_ijk_mjk = get_tno_overlap(mjk);
@@ -4887,7 +4906,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
 
                 for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
                     const int l = lmos_ijk[l_ijk];
-                    const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, pj, pk, naocc));
+                    const int ljk = connected_triplet(i_j_k_to_ijk_, triplet_key(l, pj, pk, naocc));
                     if (ljk == -1) continue;
 
                     const Tensor<double, 3>& T_base = get_t3_in_tno(ljk);
@@ -4934,7 +4953,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     const int l = lmos_ijk[l_ijk];
                     for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
                         const int m = lmos_ijk[m_ijk];
-                        const int ilm = domain_index(i_j_k_to_ijk_, triplet_key(pi, l, m, naocc));
+                        const int ilm = connected_triplet(i_j_k_to_ijk_, triplet_key(pi, l, m, naocc));
                         if (ilm == -1) continue;
                         const int pid = triples_perm_to_idx(triples_perm_order(pi, l, m));
                         ilm_groups[ilm].push_back({l_ijk, m_ijk, pid, chi_jk_list[idx](l_ijk, m_ijk)});
@@ -5190,6 +5209,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
     const int naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
     const int n_lmo_triplets = ijk_to_i_j_k_.size();
+    const auto t3_fock = frozen_fock_neighbors(weak_triplets_, options_.get_double("F_CUT_T"));
 
     // Thread and OMP Parallel Info
     int nthreads = 1;
@@ -5335,7 +5355,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
             // Triples residual: canonical Eqs. (37)-(50), DLPNO Eqs. (99)-(110).
             timer_on("DLPNO-CCSDT : R_iajbkc");
             if (update_t3) {
-                compute_R_iajbkc(R_iajbkc);
+                compute_R_iajbkc(R_iajbkc, t3_fock);
 
                 // spin adapt and then de-adapt triples residual (in-place to keep DIIS buffer addresses stable)
         #pragma omp parallel for schedule(dynamic, 1)

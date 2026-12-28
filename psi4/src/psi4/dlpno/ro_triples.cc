@@ -1290,6 +1290,8 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
     const int ntriplets = ijk_to_i_j_k_ro_.size();
     const std::array<const Tensor<double, 2>*, 2> F_lmo_spin = {&F_lmo_a_, &F_lmo_b_};
     const double F_cut = options_.get_double("F_CUT_T");
+    const std::array<FockNeighbors, 2> fock_neighbors{
+        off_diagonal_fock(F_lmo_a_, naocc, F_cut), off_diagonal_fock(F_lmo_b_, nbocc, F_cut)};
     const double t_cut_iter = options_.get_double("T_CUT_ITER");
 
     outfile->Printf("\n  ==> Iterative RO-DLPNO-(T) <==\n\n");
@@ -1408,12 +1410,7 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
         const bool is_mixed = (spin == TripleSpinCase::AAB || spin == TripleSpinCase::BBA);
         for (int axis = 0; axis < 3; ++axis) {
             const int s = static_cast<int>(spins[axis]);
-            const int noccupied = spins[axis] == SpinCase::Alpha ? naocc : nbocc;
-            for (int l = 0; l < noccupied; ++l) {
-                if (l == occ[axis]) continue;
-                const double F_lp = (*F_lmo_spin[s])(l, occ[axis]);
-                if (std::fabs(F_lp) < F_cut) continue;
-
+            for (const auto& [l, F_lp] : fock_neighbors[s][occ[axis]]) {
                 auto occ_l = occ;
                 occ_l[axis] = l;
                 const size_t key = triplet_key(occ_l[0], occ_l[1], occ_l[2], naocc);
@@ -1662,10 +1659,7 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
                         const std::array<int, 3> occ = {i, j, k};
                         for (int axis = 0; axis < 3; ++axis) {
                             const int s = static_cast<int>(spins[axis]);
-                            const int noccupied = spins[axis] == SpinCase::Alpha ? naocc : nbocc;
-                            for (int l = 0; l < noccupied; ++l) {
-                                if (l == occ[axis]) continue;
-                                if (std::fabs((*F_lmo_spin[s])(l, occ[axis])) < F_cut) continue;
+                            for (const auto& [l, f] : fock_neighbors[s][occ[axis]]) {
                                 auto occ_l = occ;
                                 occ_l[axis] = l;
                                 const int lmn = domain_index(i_j_k_to_ijk_spin_[ts],
@@ -2752,7 +2746,7 @@ void RO_DLPNOCCSDT::compute_lambda3(const std::array<Tensor<double, 2>, 2>& F_lm
             antisymmetrize_same_spin_doubles(L_iajb[ds]);
     }
     contract_triples_doubles(F_lmo_pao_spin, nullptr, L_ia, L_iajb, &Z_iajbkc);
-    ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, Z_iajbkc, &lambda_iajbkc);
+    ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, Z_iajbkc, {}, &lambda_iajbkc);
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_ro_.size()); ++ijk) {
@@ -3376,13 +3370,13 @@ void RO_DLPNOCCSDT::ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
                     // Same-spin rho_cont[s][s][k] (requires k valid for spin s)
                     if (!(s == 1 && k >= nbocc)) {
                         if (!(s == 1 && m >= nbocc)) {
-                            const int lmk = domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_sss)],
+                            const int lmk = connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_sss)],
                                                          triplet_key(l, m, k, naocc));
                             if (lmk != -1)
                                 channels.push_back({s, s, spin_sss, lmk, l, m, k, 1.0, false, "dbc <- de ; ebc", "ebc <- de ; dbc"});
                         }
                         if (!(sb == 1 && m >= nbocc)) {
-                            const int lkm = domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_ssb)],
+                            const int lkm = connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_ssb)],
                                                          triplet_key(l, k, m, naocc));
                             if (lkm != -1)
                                 channels.push_back({s, s, spin_ssb, lkm, l, k, m, -1.0, true, "dbc <- de ; bce", "bce <- de ; dbc"});
@@ -3392,13 +3386,13 @@ void RO_DLPNOCCSDT::ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
                     // Mixed-spin rho_cont[s][sb][k] (requires k valid for spin sb)
                     if (!(sb == 1 && k >= nbocc)) {
                         if (!(s == 1 && m >= nbocc)) {
-                            const int lmk = domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_ssb)],
+                            const int lmk = connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_ssb)],
                                                          triplet_key(l, m, k, naocc));
                             if (lmk != -1)
                                 channels.push_back({s, sb, spin_ssb, lmk, l, m, k, 1.0, true, "dbc <- de ; ebc", "ebc <- de ; dbc"});
                         }
                         if (!(sb == 1 && m >= nbocc)) {
-                            const int mkl = domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_sbsbs)],
+                            const int mkl = connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_sbsbs)],
                                                          triplet_key(m, k, l, naocc));
                             if (mkl != -1)
                                 channels.push_back({s, sb, spin_sbsbs, mkl, m, k, l, -1.0, true, "dbc <- de ; ecb", "ecb <- de ; dbc"});
@@ -3412,7 +3406,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
                 Tensor<double, 3> T_buf("RO T_rho_buf", npno_k, npno_k, npno_k);
                 if (Z_iajbkc) {
                     for (const auto& ch : channels) {
-                        if (weak_triplets_[ch.idx]) continue;
                         cg::einsum(cg::EinsumFormatString(ch.adj_spec), &T_buf, g_de, rho_cont[ch.s1][ch.s2][k]);
                         auto& Z = (*Z_iajbkc)[static_cast<int>(ch.spin)][ch.idx];
                         DLPNOCCSDT::accumulate_lambda3(Z, T_buf, get_S_kk_lmn(ch.idx), ch.o0, ch.o1, ch.o2, ch.alpha, ch.mixed);
@@ -3465,6 +3458,7 @@ ROTriplesStripedLocks& ro_triples_striped_locks() {
 
 void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>, 2>& F_lmo_pao_spin,
                                               std::array<std::vector<Tensor<double, 3>>, 4>& R_iajbkc,
+                                              const SpinFockNeighbors& weak_fock,
                                               const std::array<std::vector<Tensor<double, 1>>, 4>* lambda_iajbkc) {
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
@@ -3628,9 +3622,9 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             for (int ts = 0; ts < 4; ++ts) {
                 const auto& tmap = i_j_k_to_ijk_spin_[ts];
                 const std::array<int, 6> nbrs = {
-                    domain_index(tmap, triplet_key(m, j, k, naocc)), domain_index(tmap, triplet_key(i, m, k, naocc)),
-                    domain_index(tmap, triplet_key(i, j, m, naocc)), domain_index(tmap, triplet_key(j, k, m, naocc)),
-                    domain_index(tmap, triplet_key(i, k, m, naocc)), domain_index(tmap, triplet_key(m, k, j, naocc))};
+                    connected_triplet(tmap, triplet_key(m, j, k, naocc)), connected_triplet(tmap, triplet_key(i, m, k, naocc)),
+                    connected_triplet(tmap, triplet_key(i, j, m, naocc)), connected_triplet(tmap, triplet_key(j, k, m, naocc)),
+                    connected_triplet(tmap, triplet_key(i, k, m, naocc)), connected_triplet(tmap, triplet_key(m, k, j, naocc))};
                 for (const int n_idx : nbrs) {
                     if (n_idx != -1) triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_ro_[n_idx]);
                 }
@@ -3641,9 +3635,9 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                 for (int ts = 0; ts < 4; ++ts) {
                     const auto& tmap = i_j_k_to_ijk_spin_[ts];
                     const std::array<int, 6> nbrs = {
-                        domain_index(tmap, triplet_key(i, l, m, naocc)), domain_index(tmap, triplet_key(j, l, m, naocc)),
-                        domain_index(tmap, triplet_key(k, l, m, naocc)), domain_index(tmap, triplet_key(l, m, i, naocc)),
-                        domain_index(tmap, triplet_key(l, m, j, naocc)), domain_index(tmap, triplet_key(l, m, k, naocc))};
+                        connected_triplet(tmap, triplet_key(i, l, m, naocc)), connected_triplet(tmap, triplet_key(j, l, m, naocc)),
+                        connected_triplet(tmap, triplet_key(k, l, m, naocc)), connected_triplet(tmap, triplet_key(l, m, i, naocc)),
+                        connected_triplet(tmap, triplet_key(l, m, j, naocc)), connected_triplet(tmap, triplet_key(l, m, k, naocc))};
                     for (const int n_idx : nbrs) {
                         if (n_idx != -1)
                             triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_ro_[n_idx]);
@@ -3843,7 +3837,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             const int l = lmos_ijk[l_ijk];
             for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
                 const int m = lmos_ijk[m_ijk];
-                const int lm = i_j_to_ij_[l][m];
+                const int lm = connected_pair(l, m);
                 if (lm == -1) continue;
                 const auto& S_ijk_lm = get_S_pno(lm);
 
@@ -4265,11 +4259,11 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
                             const int m = lmos_ijk[m_ijk];
                             const int mjk = !(s == 1 && m >= nbocc)
-                                                ? domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_sss)],
+                                                ? connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_sss)],
                                                                triplet_key(m, oj, ok, naocc))
                                                 : -1;
                             const int jkm = !(sb == 1 && m >= nbocc)
-                                                ? domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_ssb)],
+                                                ? connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_ssb)],
                                                                triplet_key(oj, ok, m, naocc))
                                                 : -1;
                             if (mjk != -1) {
@@ -4291,11 +4285,11 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
                             const int m = lmos_ijk[m_ijk];
                             const int mjk = !(s == 1 && m >= nbocc)
-                                                ? domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_ssb)],
+                                                ? connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_ssb)],
                                                                triplet_key(m, oj, ok, naocc))
                                                 : -1;
                             const int mkj = !(sb == 1 && m >= nbocc)
-                                                ? domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_sbsbs)],
+                                                ? connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_sbsbs)],
                                                                triplet_key(m, ok, oj, naocc))
                                                 : -1;
                             if (mjk != -1) {
@@ -4468,7 +4462,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     const double sign = p == 0 ? 1.0 : -1.0;
                     for (int u = 0; u < nlmo_ijk; ++u) {
                         const int l = lmos_ijk[u];
-                        const int ljk = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(l, j0, k0, naocc));
+                        const int ljk = connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(l, j0, k0, naocc));
                         if (ljk != -1) {
                             const auto& T_ljk = get_proj_t3_permuted(spin, ljk, l, j0, k0, T_proj_buf);
                             density[s].dFli[p](u) -= sign * cg::dot(T_ljk, L_ijk);
@@ -4486,7 +4480,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                             DLPNOCCSDT::accumulate_lambda3(R_iajbkc[ts][ljk], v_cube, get_S_tno(ljk), l, j0, k0, sign, mixed);
                         }
                         const int a = mixed ? l : j0, b = mixed ? j0 : l;
-                        const int akb = domain_index(i_j_k_to_ijk_spin_[ts_other], triplet_key(a, k0, b, naocc));
+                        const int akb = connected_triplet(i_j_k_to_ijk_spin_[ts_other], triplet_key(a, k0, b, naocc));
                         if (akb == -1) continue;
                         const auto& T_akb = get_proj_t3_permuted(other, akb, a, k0, b, T_proj_buf);
                         auto chi = chi_ladi_dir[sb][s][p](u, All, All);
@@ -4514,7 +4508,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     const auto spin_sss_enum = static_cast<TripleSpinCase>(sss);
                     for (int u = 0; u < nlmo_ijk; ++u) {
                         const int l = lmos_ijk[u];
-                        const int ijl = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(i, j, l, naocc));
+                        const int ijl = connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(i, j, l, naocc));
                         if (ijl != -1) {
                             const auto& T_ijl = get_proj_t3_permuted(spin, ijl, i, j, l, T_proj_buf);
                             density[sb].dFli[2](u) -= cg::dot(T_ijl, L_ijk);
@@ -4529,7 +4523,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                             cg::einsum("da <- dbc ; abc", 0.0, &exchange, -2.0, T_ijl, L_ijk);
                             DLPNOCCSDT::accumulate_lambda3(R_iajbkc[ts][ijl], v_cube, get_S_tno(ijl), i, j, l, 1.0, true);
                         }
-                        const int same = domain_index(i_j_k_to_ijk_spin_[sss], triplet_key(i, j, l, naocc));
+                        const int same = connected_triplet(i_j_k_to_ijk_spin_[sss], triplet_key(i, j, l, naocc));
                         if (same == -1) continue;
                         const auto& T_same = get_proj_t3_permuted(spin_sss_enum, same, i, j, l, T_proj_buf);
                         auto chi_dir_u = chi_ladi_dir[s][sb][2](u, All, All);
@@ -4576,7 +4570,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                             const int a = ss_pair ? lmos_ijk[u] : occ[p];
                             const int b = ss_pair ? lmos_ijk[v] : lmos_ijk[u];
                             const int c = ss_pair ? k : lmos_ijk[v];
-                            const int abc = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(a, b, c, naocc));
+                            const int abc = connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(a, b, c, naocc));
                             if (abc == -1) continue;
                             const int pid = mixed ? (a > b ? 1 : 0) : ro_perm_to_idx(DLPNOCCSDT::triples_perm_order(a, b, c));
                             abc_groups[abc].push_back({u, v, pid, val});
@@ -4659,7 +4653,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                                 const int a = sm != s && s == t ? oj : m;
                                 const int b = sm == s ? oj : ok;
                                 const int c = sm == s ? ok : (s == t ? m : oj);
-                                const int abc = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(a, b, c, naocc));
+                                const int abc = connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(a, b, c, naocc));
                                 if (abc == -1) continue;
                                 auto K = K_ldme[s][sm](All, All, u, All);
                                 if (sm == s)
@@ -4715,7 +4709,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     cg::axpy(1.0, z1, &Z_ia_[s][u]);
 #endif
                     for (int m = 0; m < nlmo_ijk; ++m) {
-                        const int v = lmos_ijk[m], lm = i_j_to_ij_[u][v];
+                        const int v = lmos_ijk[m], lm = connected_pair(u, v);
                         if (lm == -1) continue;
                         const auto& S = get_S_pno(lm);
                         for (int t = 0; t < 2; ++t) {
@@ -4755,6 +4749,31 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             }
             continue;
         }
+
+        // Eq. (111) in the target spin order, before the common antisymmetrizer.
+        if (!weak_fock[0].empty()) {
+            const std::array<int, 3> target{i, j, k};
+            for (const auto spin : kTripleSpins) {
+                const int ts = static_cast<int>(spin);
+                if (!active_ijk_spin_[ts][ijk]) continue;
+                const auto spins = get_spin_triple(spin);
+                for (int p = 0; p < 3; ++p) {
+                    const int s = static_cast<int>(spins[p]);
+                    for (const auto& [m, f] : weak_fock[s][target[p]]) {
+                        auto src = target;
+                        src[p] = m;
+                        const auto [u, v, w] = src;
+                        const int uvw = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(u, v, w, naocc));
+                        if (uvw < 0 || !weak_triplets_[uvw]) continue;
+                        const auto S = tensor_overlap(X_tno_ro_[ijk],
+                            subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_ro_[ijk], lmotriplet_to_paos_ro_[uvw]),
+                            X_tno_ro_[uvw]);
+                        cg::axpy(-f, transform_ro_t3_neighbor(spin, uvw, S, ntno_ijk, u, v, w), &R_iajbkc[ts][ijk]);
+                    }
+                }
+            }
+        }
+
         // --- Template 1: Same-spin AAA (ts=0, s=0) and BBB (ts=3, s=1) ---
         for (const TripleSpinCase spin : {TripleSpinCase::AAA, TripleSpinCase::BBB}) {
             const int ts = static_cast<int>(spin);
@@ -4809,10 +4828,10 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                 for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
                     const int l = lmos_ijk[l_ijk];
                     const int ljk = !(s == 1 && l >= nbocc)
-                                        ? domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(l, o1, o2, naocc))
+                                        ? connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(l, o1, o2, naocc))
                                         : -1;
                     const int jkl = !(sb == 1 && l >= nbocc)
-                                        ? domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_ssb)],
+                                        ? connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_ssb)],
                                                        triplet_key(o1, o2, l, naocc))
                                         : -1;
                     if (ljk != -1) {
@@ -4854,7 +4873,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                             if (s == 1 && m >= nbocc) continue;
                             const double val = sgn * lmjk_sgn * chi_jk_mat(l_ijk, m_ijk);
                             if (std::fabs(val) < 1.0e-15) continue;
-                            const int olm = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(occ[p0], l, m, naocc));
+                            const int olm = connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(occ[p0], l, m, naocc));
                             if (olm == -1) continue;
                             const int pid = ro_perm_to_idx(DLPNOCCSDT::triples_perm_order(occ[p0], l, m));
                             auto it = hh_domain_coeffs.find(olm);
@@ -4958,10 +4977,10 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                 for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
                     const int l = lmos_ijk[l_ijk];
                     const int lqk = !(s == 1 && l >= nbocc)
-                                        ? domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(l, oq, k, naocc))
+                                        ? connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(l, oq, k, naocc))
                                         : -1;
                     const int lkq = !(sb == 1 && l >= nbocc)
-                                        ? domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_sbsbs)],
+                                        ? connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_sbsbs)],
                                                        triplet_key(l, k, oq, naocc))
                                         : -1;
                     if (lqk != -1) {
@@ -4992,10 +5011,10 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
                 const int l = lmos_ijk[l_ijk];
                 const int ijl_mix = !(sb == 1 && l >= nbocc)
-                                        ? domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(i, j, l, naocc))
+                                        ? connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(i, j, l, naocc))
                                         : -1;
                 const int ijl_ss = !(s == 1 && l >= nbocc)
-                                       ? domain_index(i_j_k_to_ijk_spin_[static_cast<int>(spin_sss)],
+                                       ? connected_triplet(i_j_k_to_ijk_spin_[static_cast<int>(spin_sss)],
                                                       triplet_key(i, j, l, naocc))
                                        : -1;
                 if (ijl_mix != -1) {
@@ -5034,7 +5053,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         if (s == 1 && m >= nbocc) continue;
                         const double val = chi_ij_mat(l_ijk, m_ijk);
                         if (std::fabs(val) < 1.0e-15) continue;
-                        const int lmk = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(l, m, k, naocc));
+                        const int lmk = connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(l, m, k, naocc));
                         if (lmk == -1) continue;
                         auto it = hh_domain_coeffs.find(lmk);
                         if (it == hh_domain_coeffs.end()) it = hh_domain_coeffs.emplace(lmk, std::array<double, 2>{0.0, 0.0}).first;
@@ -5052,7 +5071,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                             if (sb == 1 && m >= nbocc) continue;
                             const double val = sgn_ij * chi_qk_mat(l_ijk, m_ijk);
                             if (std::fabs(val) < 1.0e-15) continue;
-                            const int plm = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(occ[p], l, m, naocc));
+                            const int plm = connected_triplet(i_j_k_to_ijk_spin_[ts], triplet_key(occ[p], l, m, naocc));
                             if (plm == -1) continue;
                             auto it = hh_domain_coeffs.find(plm);
                             if (it == hh_domain_coeffs.end()) it = hh_domain_coeffs.emplace(plm, std::array<double, 2>{0.0, 0.0}).first;
@@ -5261,6 +5280,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
     const int nsomo = naocc - nbocc;
     const int n_lmo_pairs = ij_to_i_j_.size();
     const int n_lmo_triplets = ijk_to_i_j_k_ro_.size();
+    const auto t3_fock = frozen_fock_neighbors(weak_triplets_, options_.get_double("F_CUT_T"));
 
     constexpr std::array<DoubleSpinCase, 3> double_spins = {DoubleSpinCase::AA, DoubleSpinCase::AB, DoubleSpinCase::BB};
 
@@ -5453,7 +5473,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             // (1) Triples residual and Jacobi update
             timer_on("RO-DLPNO-CCSDT : R_iajbkc");
             if (update_t3) {
-                ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, R_iajbkc_spin);
+                ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, R_iajbkc_spin, t3_fock);
 
                 // Matthews (2020), Eqs. (20)-(26), (27). Measure the
                 // undamped output before DIIS. Replaying -alpha times the same

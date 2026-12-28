@@ -3666,6 +3666,43 @@ class PSI_API DLPNOCCSD : public DLPNO {
     bool triplet_source(size_t ijk) const { return schur_ || !weak_triplets_[ijk]; }
     bool quadruplet_source(size_t ijkl) const { return schur_ || !weak_quadruplets_[ijkl]; }
 
+    // Connected R3/R4 contractions and their transposes use only active sources.
+    // Keep the complete maps for the moments, R1/R2 feedback and bare Fock action.
+    int connected_pair(int i, int j) const {
+        return schur_ && i_j_to_ij_weak_[i][j] != -1 ? -1 : i_j_to_ij_[i][j];
+    }
+
+    int connected_triplet(const std::unordered_map<size_t, int>& domains, size_t key) const {
+        const int ijk = domain_index(domains, key);
+        return ijk >= 0 && weak_triplets_[ijk] ? -1 : ijk;
+    }
+
+    // Jiang Eq. (111) for triples and Eq. (62) for quadruples. The replacement
+    // orbital need not belong to the local occupied domain of the target.
+    using FockNeighbors = std::vector<std::vector<std::pair<int, double>>>;
+    static FockNeighbors off_diagonal_fock(const einsums::Tensor<double, 2>& F, int nocc, double cutoff) {
+        FockNeighbors neighbors(nocc);
+        for (int i = 0; i < nocc; ++i) {
+            for (int m = 0; m < nocc; ++m) {
+                if (m == i) continue;
+                const double f = F.data()[m * F.dim(1) + i];
+                if (std::abs(f) >= cutoff) neighbors[i].emplace_back(m, f);
+            }
+        }
+        return neighbors;
+    }
+
+    // Build once per right-hand solve. The frozen drive has no active-amplitude
+    // derivative, so the Lambda equations never need these lists.
+    using SpinFockNeighbors = std::array<FockNeighbors, 2>;
+    SpinFockNeighbors frozen_fock_neighbors(const std::vector<uint8_t>& weak, double cutoff) const {
+        if (!schur_ || std::find(weak.begin(), weak.end(), 1) == weak.end()) return {};
+        SpinFockNeighbors neighbors;
+        neighbors[0] = off_diagonal_fock(somo_augmented_ ? F_lmo_a_ : F_lmo_, nalpha_ - nfrzc(), cutoff);
+        if (somo_augmented_) neighbors[1] = off_diagonal_fock(F_lmo_b_, nbeta_ - nfrzc(), cutoff);
+        return neighbors;
+    }
+
     bool has_active_triplets() const {
         return std::find(weak_triplets_.begin(), weak_triplets_.end(), 0) != weak_triplets_.end();
     }
@@ -4236,6 +4273,7 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
                                 std::vector<std::vector<einsums::Tensor<double, 2>>>& R_iajb_buffer, bool source_only = false);
     /// Form the triples residual: canonical Eqs. (37)-(50), DLPNO Eqs. (99)-(110), Algorithms 3-4
     void compute_R_iajbkc(std::vector<einsums::Tensor<double, 3>>& R_iajbkc,
+                          const SpinFockNeighbors& weak_fock,
                           const std::vector<einsums::Tensor<double, 1>>* lambda_iajbkc = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
     /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
@@ -4376,6 +4414,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
     /// Form spin-integrated T3 residuals R_iajbkc[AAA/AAB/BBA/BBB] for all active triplets.
     void ro_ccsdt_compute_R_iajbkc(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
                                    std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc,
+                                   const SpinFockNeighbors& weak_fock,
                                    const std::array<std::vector<einsums::Tensor<double, 1>>, 4>* lambda_iajbkc = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
     /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
@@ -4563,6 +4602,8 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     double e_lccsdtq_ro_ = 0.0;
 
 
+    std::pair<int, double> connected_spin_quadruplet(QuadrupleSpinCase spin, int i, int j, int k,
+                                                     int l, size_t naocc) const;
     /// Construct ONE shared SOMO-augmented XPNO basis per active spatial pair via T4 1-RDM HOSVD.
     void ro_xpno_transform(double xpno_tolerance);
     /// Compute pair-domain delta_L and delta_M across all spin cases (Jiang 2026 Eqs. (98)--(102)).
@@ -4573,10 +4614,12 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
                                        std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>& R_iajb_buffer);
     /// Add spin-integrated T4 contributions to triples residuals R_iajbkc[AAA/AAB/BBA/BBB] (Eq. (35)/(94)-(96)).
     void ro_add_t4_to_triples_residual(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
-                                       std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc, bool source_only = false);
+                                       std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc,
+                                       const SpinFockNeighbors& weak_fock, bool source_only = false);
     /// Form spin-integrated quadruples residuals R_sq for all active oriented spin quadruplets (Eqs. (37)-(50)).
     void ro_compute_quadruples_residual(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
-                                        std::vector<einsums::Tensor<double, 1>>& R_sq);
+                                        std::vector<einsums::Tensor<double, 1>>& R_sq,
+                                        const SpinFockNeighbors& weak_fock);
 
     void ro_ccsdtq_print_header();
     void ro_ccsdtq_estimate_memory();
@@ -4634,6 +4677,10 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     SparseMap lmoquadruplet_to_lmos_; ///< which LMOs m form a significant pair with (i, j, k, or l)
     SparseMap lmoquadruplet_to_paos_; ///< which PAOs span the virtual space of a quadruplet of LMOs?
     std::unordered_map<size_t, int> i_j_k_l_to_ijkl_; ///< LMO indices (i, j, k, l) to significant LMO quadruplet index (ijkl), -1 if not found
+    int connected_quadruplet(size_t key) const {
+        const int ijkl = domain_index(i_j_k_l_to_ijkl_, key);
+        return ijkl >= 0 && weak_quadruplets_[ijkl] ? -1 : ijkl;
+    }
     std::vector<std::tuple<int, int, int, int>> ijkl_to_i_j_k_l_; ///< LMO quadruplet index (ijkl) to LMO index tuple (i, j, k, l)
     std::vector<int> sorted_quadruplets_; ///< quadruplets sorted by number of QNOs
 
@@ -4787,9 +4834,11 @@ class DLPNOCCSDTQ : public DLPNOCCSDT_Q {
     void add_t4_to_doubles_residual(std::vector<einsums::Tensor<double, 2>>& R_iajb,
                                     std::vector<std::vector<einsums::Tensor<double, 2>>>& R_iajb_buffer);
     /// Add the T4-dependent triples residual (main-text Eqs. (94)--(96); SI Eqs. (S17)--(S19)).
-    void add_t4_to_triples_residual(std::vector<einsums::Tensor<double, 3>>& R_iajbkc, bool source_only = false);
+    void add_t4_to_triples_residual(std::vector<einsums::Tensor<double, 3>>& R_iajbkc,
+                                    const SpinFockNeighbors& weak_fock, bool source_only = false);
     /// Form the local quadruples residual (main-text Eq. (50); SI Eqs. (S20)--(S34)).
-    void compute_quadruples_residual(std::vector<einsums::Tensor<double, 1>>& R_iajbkcld);
+    void compute_quadruples_residual(std::vector<einsums::Tensor<double, 1>>& R_iajbkcld,
+                                     const SpinFockNeighbors& weak_fock);
 
     /// Print full-quadruples thresholds, iteration controls, and requested storage policy.
     void print_header();

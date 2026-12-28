@@ -160,21 +160,19 @@ void DLPNOCCSD::preflight_ccsdtq(const std::unordered_map<size_t, int>& quadrupl
     for (int kl = 0; kl < n_pairs; ++kl) {
         const auto& [k, l] = ij_to_i_j_[kl];
         if (k > l || i_j_to_ij_weak_[k][l] != -1) continue;
-        bool has_target = false;
         std::unordered_set<int> seen;
         auto ext_paos = lmopair_to_paos_[kl];
         for (const int m : lmopair_to_lmos_[kl]) {
             for (const int n : lmopair_to_lmos_[kl]) {
                 if (m > n || i_j_to_ij_[m][n] == -1) continue;
                 const int mnkl = domain_index(quadruplets, quadruplet_key(m, n, k, l, naocc));
-                if (mnkl == -1 || !seen.insert(mnkl).second) continue;
-                has_target |= !weak_quadruplets_[mnkl];
+                // Only the connected hole-hole ladder uses XPNOs.
+                if (mnkl == -1 || weak_quadruplets_[mnkl] || !seen.insert(mnkl).second) continue;
                 active_mnkl_[kl].emplace_back(m, n, mnkl);
                 ext_paos = merge_lists(ext_paos, paos[mnkl]);
             }
         }
-        if (has_target) lmopair_to_paos_ext_[kl] = std::move(ext_paos);
-        else active_mnkl_[kl].clear();
+        if (!active_mnkl_[kl].empty()) lmopair_to_paos_ext_[kl] = std::move(ext_paos);
     }
 
     size_t density = 0, transforms = 0, workspace = 0, active_pairs = 0;
@@ -488,6 +486,17 @@ void project_4d_permuted_into(const Tensor<double, 4>& A, const Tensor<double, 2
     project_4d_into(A, X, dim_old, dim_new, 1.0, 0.0,
                     TensorView<double, 4>(proj.data(), Dim<4>{n_new, n_new, n_new, n_new}), transpose_X);
     cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + perm_src), beta, &out, alpha, proj);
+}
+
+// Shared occupied Fock action for iterative (Q) and the frozen part of full R4.
+void add_quadruplet_fock(DlpnoQuadProj4Graph& projection, const Tensor<double, 4>& T,
+                         const Tensor<double, 2>& S, const char* order, double coefficient,
+                         Tensor<double, 4>& projected, Tensor<double, 4>& R) {
+    projection.run(T, S, projected);
+    if (order[0] == 'a' && order[1] == 'b' && order[2] == 'c' && order[3] == 'd')
+        cg::axpy(coefficient, projected, &R);
+    else
+        cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + order), 1.0, &R, coefficient, projected);
 }
 
 // Closed-shell quadruples spin adaptation alpha_ijkl (Jiang et al. 2026, Eq. (30)):
@@ -2674,15 +2683,7 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
                 const Tensor<double, 4>& T_uvwx =
                     write_t4_to_disk() ? T_disk : T_iajbkcld_[nb.uvwx];
 
-                proj4_tpl.run(T_uvwx, S_ijkl_uvwx, T_proj);
-                const bool is_id = (nb.perm_src[0] == 'a' && nb.perm_src[1] == 'b' &&
-                                    nb.perm_src[2] == 'c' && nb.perm_src[3] == 'd');
-                if (is_id) {
-                    cg::axpy(nb.f_val, T_proj, &R_ijkl);
-                } else {
-                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + nb.perm_src),
-                                1.0, &R_ijkl, nb.f_val, T_proj);
-                }
+                add_quadruplet_fock(proj4_tpl, T_uvwx, S_ijkl_uvwx, nb.perm_src, nb.f_val, T_proj, R_ijkl);
             }
         }
     };
@@ -3376,7 +3377,9 @@ void DLPNOCCSDTQ::estimate_memory() {
     // kl-batched ladder pass (Eqs. (83)--(85)) has six pair orientations
     // per target, including repeated spatial indices.
     std::vector<size_t> xpno_targets(n_lmo_pairs);
-    for (const auto& [i, j, k, l] : ijkl_to_i_j_k_l_) {
+    for (size_t q = 0; q < n_lmo_quadruplets; ++q) {
+        if (weak_quadruplets_[q]) continue;
+        const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[q];
         const std::array<int, 4> occ{i, j, k, l};
         for (int u = 0; u < 4; ++u)
             for (int v = u + 1; v < 4; ++v) {
@@ -3392,6 +3395,7 @@ void DLPNOCCSDTQ::estimate_memory() {
         const size_t npno2 = npno * npno;
         const size_t npno4 = npno2 * npno2;
 
+        if (i_j_to_ij_weak_[k][l] != -1) continue;
         delta_l_memory += nlmo * nlmo * npno2;
         delta_m_memory += npno4;
         const size_t pair_df_words = naux * nlmo * npno;
@@ -3689,13 +3693,15 @@ void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
     std::vector<Tensor<double, 2>> D_ij_list(n_lmo_pairs);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        if (i_j_to_ij_weak_[i][j] != -1) continue;
         D_ij_list[ij] = tno_pair_density(ij);
     }
 
     std::vector<double> quad_weight(n_lmo_quads, 1.0);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int q = 0; q < n_lmo_quads; ++q) {
-        if (!quadruplet_source(q)) continue;
+        if (weak_quadruplets_[q]) continue;
         const double norm_sq = cg::dot(T_iajbkcld_[q], T_iajbkcld_[q]);
         quad_weight[q] = (norm_sq > 0.0) ? std::sqrt(norm_sq) : 0.0;
     }
@@ -4269,7 +4275,8 @@ void DLPNOCCSDTQ::add_t4_to_doubles_residual(std::vector<Tensor<double, 2>>& R_i
     } // end ij
 }
 
-void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_iajbkc, bool source_only) {
+void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_iajbkc,
+                                             const SpinFockNeighbors& weak_fock, bool source_only) {
 
     const int naocc = i_j_to_ij_.size();
     const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
@@ -4280,7 +4287,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
     if (source_only) {
         for (auto& R : R_iajbkc) R.zero();
     } else {
-        DLPNOCCSDT::compute_R_iajbkc(R_iajbkc);
+        DLPNOCCSDT::compute_R_iajbkc(R_iajbkc, weak_fock);
         report_ccsdtq_phase("CCSDT triples residual", phase_start, options_.get_int("PRINT"));
     }
     prime_tensor_liveness_tokens(T_iajbkcld_);
@@ -4362,7 +4369,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
 
         for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
             const int m = lmos_ijk[m_ijk];
-            const int mijk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, i, j, k, naocc));
+            const int mijk = connected_quadruplet(quadruplet_key(m, i, j, k, naocc));
             if (mijk != -1) {
                 active_quads.insert(mijk);
                 q_to_mijk_list[mijk].push_back(m_ijk);
@@ -4373,7 +4380,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
                 const int p_k = ijk_idx[k_idx];
                 for (int n_ijk = 0; n_ijk < nlmo_ijk; ++n_ijk) {
                     const int n = lmos_ijk[n_ijk];
-                    const int mnjk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, p_j, p_k, naocc));
+                    const int mnjk = connected_quadruplet(quadruplet_key(m, n, p_j, p_k, naocc));
                     if (mnjk == -1) continue;
                     active_quads.insert(mnjk);
                     q_to_mnjk_list[mnjk].push_back({m_ijk, n_ijk, perm_idx});
@@ -4512,6 +4519,7 @@ DLPNOCCSDTQ::compute_delta_L_M() {
 #pragma omp for schedule(dynamic, 1)
     for (int ij = 0; ij < static_cast<int>(n_lmo_pairs); ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
+        if (i_j_to_ij_weak_[i][j] != -1) continue;
         const int nlmo_ij = static_cast<int>(lmopair_to_lmos_[ij].size());
         const int npno_ij = n_pno_[ij];
 
@@ -4530,7 +4538,7 @@ DLPNOCCSDTQ::compute_delta_L_M() {
             const int n = lmopair_to_lmos_[ij][n_ij];
             for (int x_ij = 0; x_ij < nlmo_ij; ++x_ij) {
                 const int x = lmopair_to_lmos_[ij][x_ij];
-                const int nijx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(n, i, j, x, naocc));
+                const int nijx = connected_quadruplet(quadruplet_key(n, i, j, x, naocc));
                 if (nijx != -1 && seen_quads.insert(nijx).second) {
                     ext_paos = merge_lists(ext_paos, lmoquadruplet_to_paos_[nijx]);
                 }
@@ -4563,7 +4571,7 @@ DLPNOCCSDTQ::compute_delta_L_M() {
             std::vector<ActiveX> active_xs;
             for (int x_ij = 0; x_ij < nlmo_ij; ++x_ij) {
                 const int x = lmopair_to_lmos_[ij][x_ij];
-                const int nijx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(n, i, j, x, naocc));
+                const int nijx = connected_quadruplet(quadruplet_key(n, i, j, x, naocc));
                 if (nijx == -1) continue;
                 active_xs.push_back({x_ij, nijx, quadruples_perm_order(n, i, j, x)});
             }
@@ -4615,7 +4623,8 @@ static Tensor<double, 4> form_Z_mij(const Tensor<double, 4>& T_mij) {
     return Z_mij;
 }
 
-void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_iajbkcld) {
+void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_iajbkcld,
+                                              const SpinFockNeighbors& weak_fock) {
 
     const int naocc = i_j_to_ij_.size();
     const size_t n_lmo_pairs = ij_to_i_j_.size();
@@ -4769,12 +4778,12 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
             const int m = lmos_ijkl[m_ijkl];
             for (int n_ijkl = m_ijkl; n_ijkl < nlmo_ijkl; ++n_ijkl) {
                 const int n = lmos_ijkl[n_ijkl];
-                const int mn = i_j_to_ij_[m][n];
+                const int mn = connected_pair(m, n);
                 if (mn != -1 && seen_pairs.insert(mn).second) {
                     ext_paos = merge_lists(ext_paos, lmopair_to_paos_[mn]);
                 }
                 for (int i_idx = 0; i_idx < FOUR; ++i_idx) {
-                    const int mni = domain_index(i_j_k_to_ijk_, triplet_key(m, n, ijkl_list[i_idx], naocc));
+                    const int mni = connected_triplet(i_j_k_to_ijk_, triplet_key(m, n, ijkl_list[i_idx], naocc));
                     if (mni != -1 && seen_triplets.insert(mni).second) {
                         ext_paos = merge_lists(ext_paos, lmotriplet_to_paos_[mni]);
                     }
@@ -4782,7 +4791,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
             }
             for (int idx = 0; idx < FOUR; ++idx) {
                 const auto& [c0, c1, c2] = complementary_triplets[idx];
-                const int nijk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, c0, c1, c2, naocc));
+                const int nijk = connected_quadruplet(quadruplet_key(m, c0, c1, c2, naocc));
                 if (nijk != -1 && seen_quads.insert(nijk).second) {
                     ext_paos = merge_lists(ext_paos, lmoquadruplet_to_paos_[nijk]);
                 }
@@ -4844,7 +4853,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
             const int m = lmos_ijkl[m_ijkl];
             for (int n_ijkl = m_ijkl; n_ijkl < nlmo_ijkl; ++n_ijkl) {
                 const int n = lmos_ijkl[n_ijkl];
-                const int mn = i_j_to_ij_[m][n];
+                const int mn = connected_pair(m, n);
                 if (mn == -1) continue;
                 auto S_ijkl_mn = qno_overlap_with(lmopair_to_paos_[mn], X_pno_[mn]);
                 auto T_mn_ijkl = tensor_project(S_ijkl_mn, T_iajb_[mn]);
@@ -4899,7 +4908,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
                 const int m = lmos_ijkl[m_ijkl];
                 for (int n_ijkl = 0; n_ijkl < nlmo_ijkl; ++n_ijkl) {
                     const int n = lmos_ijkl[n_ijkl];
-                    const int mni = domain_index(i_j_k_to_ijk_, triplet_key(m, n, oi, naocc));
+                    const int mni = connected_triplet(i_j_k_to_ijk_, triplet_key(m, n, oi, naocc));
                     if (mni == -1) continue;
 
                     auto it_t = T_tno_proj_cache.find(mni);
@@ -4939,7 +4948,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
                 int projected = -1;
                 for (int idx = 0; idx < FOUR; ++idx) {
                     const auto& [c0, c1, c2] = complementary_triplets[idx];
-                    const int nijk = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, c0, c1, c2, naocc));
+                    const int nijk = connected_quadruplet(quadruplet_key(m, c0, c1, c2, naocc));
                     if (nijk == -1) continue;
                     T_mijk_present[idx][m_ijkl] = 1;
                     if (nijk != ijkl && nijk != projected) {
@@ -5087,7 +5096,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
                     const int n = lmos_ijkl[n_ijkl];
                     for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
                         const int m = lmos_ijkl[m_ijkl];
-                        if (domain_index(i_j_k_to_ijk_, triplet_key(n, m, oj, naocc)) == -1) continue;
+                        if (connected_triplet(i_j_k_to_ijk_, triplet_key(n, m, oj, naocc)) == -1) continue;
                         const auto T_nmj = T_mni_list[j_idx](n_ijkl, m_ijkl, All, All, All);
                         cg::permute("abc <- abc", 0.0, &Z_nmj,  2.0, T_nmj);
                         cg::permute("abc <- bac", 1.0, &Z_nmj, -1.0, T_nmj);
@@ -5440,7 +5449,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
                 for (int n_ijkl = 0; n_ijkl < nlmo_ijkl; ++n_ijkl) {
                     const int n = lmos_ijkl[n_ijkl];
                     const int mn = i_j_to_ij_[m][n];
-                    const int mnkl = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(m, n, ok, ol, naocc));
+                    const int mnkl = connected_quadruplet(quadruplet_key(m, n, ok, ol, naocc));
                     if (mn == -1 || mnkl == -1) continue;
                     const double g_val = (G_ijmn_list[i_idx * FOUR + j_idx])(m_ijkl, n_ijkl);
                     if (std::fabs(g_val) < 1.0e-18) continue;
@@ -5479,12 +5488,12 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
 
                 // A_ej^{ab} contribution to canonical Eq. (50), local SI Eq. (S20).
                 // Read T_ikl and T_jkl directly from T_mni_list (already QNO-projected).
-                if (domain_index(i_j_k_to_ijk_, triplet_key(oi, ok, ol, naocc)) != -1) {
+                if (connected_triplet(i_j_k_to_ijk_, triplet_key(oi, ok, ol, naocc)) != -1) {
                     auto T_ikl = T_mni_list[l_idx](occupied_domain_positions[i_idx],
                                                    occupied_domain_positions[k_idx], All, All, All);
                     cg::einsum("abcd <- eab ; ecd", 1.0, &R_buf, 1.0, A_ejab_list[j_idx], T_ikl);
                 }
-                if (domain_index(i_j_k_to_ijk_, triplet_key(oj, ok, ol, naocc)) != -1) {
+                if (connected_triplet(i_j_k_to_ijk_, triplet_key(oj, ok, ol, naocc)) != -1) {
                     auto T_jkl = T_mni_list[l_idx](occupied_domain_positions[j_idx],
                                                    occupied_domain_positions[k_idx], All, All, All);
                     cg::einsum("abcd <- eab ; ecd", 1.0, &R_buf, 1.0, A_ejba_list[i_idx], T_jkl);
@@ -5574,6 +5583,27 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
         if (disk_qno_integrals_) {
             q_ov_ijkl_[ijkl] = Tensor<double, 3>(q_ov_ijkl_[ijkl].name(), 0, 0, 0);
             q_vv_ijkl_[ijkl] = Tensor<double, 3>(q_vv_ijkl_[ijkl].name(), 0, 0, 0);
+        }
+
+        // Eq. (62) is the only coupling from a frozen T4 to R4. Stream
+        // one projection at a time, including replacements outside lmos_ijkl.
+        if (!weak_fock[0].empty()) {
+            Tensor<double, 4> T_proj;
+            for (int p = 0; p < FOUR; ++p) {
+                for (const auto& [m, f] : weak_fock[0][ijkl_list[p]]) {
+                    auto src = ijkl_list;
+                    src[p] = m;
+                    const auto [u, v, w, x] = src;
+                    const int q = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(u, v, w, x, naocc));
+                    if (q < 0 || !weak_quadruplets_[q]) continue;
+                    const auto S = tensor_overlap(X_qno_[ijkl],
+                        subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], lmoquadruplet_to_paos_[q]),
+                        X_qno_[q]);
+                    if (!T_proj.size()) T_proj = Tensor<double, 4>("T_nb_proj", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+                    add_quadruplet_fock(proj4_tpl, T_iajbkcld_[q], S, quadruples_perm_order(u, v, w, x),
+                                        -f, T_proj, R_ijkl);
+                }
+            }
         }
 
         // Jiang (2026), Eqs. (37)-(50). Project A-M before releasing the domain scratch.
@@ -5683,6 +5713,8 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
     const int n_lmo_pairs = ij_to_i_j_.size();
     const int n_lmo_triplets = ijk_to_i_j_k_.size();
     const int n_lmo_quadruplets = ijkl_to_i_j_k_l_.size();
+    const auto t3_fock = frozen_fock_neighbors(weak_triplets_, options_.get_double("F_CUT_T"));
+    const auto t4_fock = frozen_fock_neighbors(weak_quadruplets_, options_.get_double("F_CUT_Q"));
 
     // Thread and OMP Parallel Info
     int nthreads = 1;
@@ -5871,7 +5903,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
             // compute quadruples amplitude
             timer_on("DLPNO-CCSDTQ : R_iajbkcld");
             if (update_t4) {
-                compute_quadruples_residual(R_iajbkcld);
+                compute_quadruples_residual(R_iajbkcld, t4_fock);
 
                 // Update quadruples amplitude via per-thread symbolic DlpnoQuadUpdateGraph (DenominatorFusion).
                 // Pass compute_norm = false since ||R||^2 is evaluated above prior to damping.
@@ -5884,7 +5916,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                     if (damp) {
                         // Eqs. (29)-(30): feed D3^-1 R3[T4] through the existing
                         // spin-adapted T3 -> R1,R2 maps, using the idle R3 storage.
-                        add_t4_to_triples_residual(R_iajbkc, true);
+                        add_t4_to_triples_residual(R_iajbkc, {}, true);
                         U_iajbkc_.swap(R_iajbkc);
                         compute_R_ia_triples(R_ia, R_ia_buffer);
                         compute_R_iajb_triples(R_iajb, Rn_iajb, R_iajb_buffer, true);
@@ -5981,7 +6013,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
             timer_on("DLPNO-CCSDTQ : R_iajbkc");
             if (update_t3) {
                 // form_T_mnk();
-                add_t4_to_triples_residual(R_iajbkc);
+                add_t4_to_triples_residual(R_iajbkc, t3_fock);
 
                 // spin adapt and then de-adapt triples residual (in-place to keep DIIS buffer addresses stable)
         #pragma omp parallel for schedule(dynamic, 1)

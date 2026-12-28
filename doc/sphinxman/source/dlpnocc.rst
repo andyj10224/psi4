@@ -140,17 +140,43 @@ Their orbital cutoffs are |dlpno__t_cut_tno_pre| (default 1.0e-8) and
 |dlpno__t_cut_qno_pre|. The residuals, updates, Pulay histories and
 convergence checks use only active targets at each rank.
 
-* With |dlpno__dlpno_schur| true (the experimental default for coupled
-  cluster energies), the solver keeps the frozen amplitudes as sources.
-  Dipole and screened semicanonical MP2 pairs contribute to strong
-  doubles through occupied Fock elements above |dlpno__f_cut|.
-  A frozen :math:`T_4` can contribute to strong :math:`R_2`, :math:`R_3`
-  and :math:`R_4` blocks. Frozen triples enter the quadruples correction.
-  They have no independent Lambda3 variable, so the asymmetric quadruples
-  correction uses their unrelaxed bra.
-* With |dlpno__dlpno_schur| false, the solver uses the original pair treatment
-  and discards frozen triples and quadruples after evaluating their energies.
-  The higher-rank equations use the same active targets in both modes.
+With |dlpno__dlpno_schur| true (the experimental default for coupled
+cluster energies), the following rules apply to both references.
+
+* The preliminary triples moments use strong and weak pairs. The preliminary
+  quadruples moments also use active and frozen triples. Both the ordinary
+  and Lambda energies include all admitted tuples. A frozen triple has no
+  independent Lambda3 variable, so the asymmetric quadruples correction
+  uses its unrelaxed bra.
+* The singles and strong doubles equations keep all applicable terms from
+  the retained weak amplitudes. In particular, frozen triples feed both
+  equations and frozen quadruples feed doubles. Dipole and screened
+  semicanonical pairs enter doubles only through the occupied Fock terms
+  above |dlpno__f_cut|.
+* In iterative (T) and (Q), only active tuples receive updates. A frozen
+  neighbor contributes through a single occupied substitution with the
+  bare Fock matrix. The same rule applies to the Lambda corrections.
+* In full CCSDT and CCSDTQ, connected triples and quadruples contractions
+  use strong pairs and active higher amplitudes. The only additional
+  contribution from frozen amplitudes at rank :math:`r=3,4` is
+
+  .. math::
+
+     \Delta R_I^{(r)} = -\sum_{p=1}^{r}\sum_{m\ne i_p}^{I[p\to m]\ \mathrm{frozen}}
+         f_{m i_p}\,\mathcal P_{I\gets I[p\to m]} T_{I[p\to m]}^{(r)} .
+
+  Here :math:`I[p\to m]` replaces occupied index :math:`i_p` by :math:`m`.
+  The projection restores the target virtual basis and index order.
+  |dlpno__f_cut_t| and |dlpno__f_cut_q| screen the absolute Fock element
+  at ranks three and four, respectively, in both perturbative and full
+  iterations. ROHF uses the spin of the substituted index. Frozen
+  quadruples do not enter the triples residual. The fixed Fock terms
+  have zero derivative with respect to active amplitudes, and the
+  connected Lambda contractions use the same active sources.
+
+With |dlpno__dlpno_schur| false, the solver uses the original pair treatment
+and discards frozen triples and quadruples after evaluating their energies.
+The higher-rank equations use the same active targets in both modes.
 
 Standalone MP2 is unchanged. One-particle density calculations default to
 the complete pair space and reject an explicit request for Schur response.

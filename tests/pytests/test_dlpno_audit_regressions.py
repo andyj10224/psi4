@@ -342,6 +342,8 @@ def test_dlpno_nested_pulay(reference, geometry, method):
 @pytest.mark.parametrize("method,rank,correction", [
     ("dlpno-ccsd(t)", "T", "(T) CORRECTION ENERGY"),
     ("dlpno-ccsd(t)_l", "T", "A-(T) CORRECTION ENERGY"),
+    ("dlpno-ccsdt", "T", "DLPNO (T) STAGE CORRECTION ENERGY"),
+    ("dlpno-ccsdt(q)", "Q", "(Q) CORRECTION ENERGY"),
     ("dlpno-ccsdt(q)_l", "Q", "(Q)_L CORRECTION ENERGY"),
     ("dlpno-ccsdtq", "Q", "DLPNO (Q) STAGE CORRECTION ENERGY"),
 ])
@@ -377,12 +379,11 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
     preliminary = f"DLPNO SEMICANONICAL ({rank}0) ENERGY"
     energy = psi4.energy(method, molecule=mol)
     if method == "dlpno-ccsdtq":
-        # Full four-leg PNO projection before the QNO contraction reorder
-        # (ae07a2b). Check both the spin recoupling and the final R4 solve.
+        # Mixed active/frozen domains. Check both the spin recoupling and the full R4 solve.
         reference_energy = {
-            ("rhf", True): -3.35237054887303,
+            ("rhf", True): -3.35237067041422,
             ("rhf", False): -3.35236771628719,
-            ("rohf", True): -2.70311337641199,
+            ("rohf", True): -2.70311329082577,
             ("rohf", False): -2.70311091763330,
         }
         assert energy == pytest.approx(reference_energy[reference, schur], abs=1.e-9, rel=0.)
@@ -408,4 +409,24 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
         else:
             assert abs(change - contribution) < 1.e-10
     psi4.core.clean()
+
+    if schur:
+        # Remove only the off-diagonal occupied Fock channel at this rank.
+        # The screened energy remains. In a full solve R1/R2 still see frozen
+        # sources, whereas the perturbative increment has no other route.
+        cutoff = "f_cut_t" if rank == "T" else "f_cut_q"
+        psi4.set_options({cutoff: 100.})
+        active_only = psi4.energy(method, molecule=mol)
+        active_correction = psi4.variable(correction)
+        psi4.core.clean()
+        psi4.set_options({limit: 3 if rank == "T" else 6})
+        with_frozen = psi4.energy(method, molecule=mol)
+        assert psi4.variable(preliminary) == pytest.approx(initial, abs=1.e-10, rel=0.)
+        assert psi4.variable(correction) - active_correction == pytest.approx(contribution, abs=1.e-10, rel=0.)
+        if method in ("dlpno-ccsdt", "dlpno-ccsdtq"):
+            assert abs(with_frozen - active_only - contribution) > 1.e-9
+            assert abs(with_frozen - energy) > 1.e-9
+        else:
+            assert with_frozen - active_only == pytest.approx(contribution, abs=1.e-10, rel=0.)
+        psi4.core.clean()
     psi4.core.clean_options()

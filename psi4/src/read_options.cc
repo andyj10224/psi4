@@ -2924,9 +2924,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Add the experimental mixed PAO/TNO direct correction to DLPNO-(T0) and (T)
             for RHF and ROHF, including asymmetric triples for both references. !expert -*/
         options.add_bool("DLPNO_TNO_CORRECTION", false);
-        /*- Enable experimental pair completion and coupling of frozen triplet and
-            quadruplet amplitudes into active residuals. Both settings include eligible
-            weak (T0) and (Q0) energies. OPDM calculations default to false. -*/
+        /*- Enable experimental pair completion and frozen feedback to singles and doubles.
+            Frozen triples and quadruples enter their own rank only through the bare
+            occupied Fock matrix. Both settings include eligible weak (T0) and (Q0)
+            energies. OPDM calculations default to false. -*/
         options.add_bool("DLPNO_SCHUR", true);
         /*- Maximum weak pair occurrences in a retained quadruplet (0 to 6). !expert -*/
         options.add_int("QUADS_MAX_WEAK_PAIRS", 6);
@@ -2950,7 +2951,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_TNO_WEAK", 1.0e-7);
         /*- Occupation cutoff for frozen triplets in the preliminary TNO space. !expert -*/
         options.add_double("T_CUT_TNO_PRE", 1e-8);
-        /*- Fock matrix threshold for treating amplitudes as coupled during local (T) iterations !expert -*/
+        /*- Occupied Fock threshold for local (T) iterations and frozen triples
+            coupling to active triples in the full equations with DLPNO_SCHUR !expert -*/
         options.add_double("F_CUT_T", 1e-3);
         /*- Energy-change threshold for removing converged triplets from iterative (T) updates !expert -*/
         options.add_double("T_CUT_ITER", 1e-5);
@@ -2985,7 +2987,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_QNO_WEAK", 3.33e-6);
         /*- Occupation cutoff for frozen quadruplets in the preliminary QNO space. !expert -*/
         options.add_double("T_CUT_QNO_PRE", 3.33e-6);
-        /*- Fock matrix threshold for treating amplitudes as coupled during local (Q) iterations !expert -*/
+        /*- Occupied Fock threshold for local (Q) iterations and frozen quadruples
+            coupling to active quadruples in the full equations with DLPNO_SCHUR !expert -*/
         options.add_double("F_CUT_Q", 1.0e-3);
         /*- Energy-change threshold for removing converged quadruplets from iterative (Q) updates !expert -*/
         options.add_double("T_CUT_ITER_Q", 1.0e-4);
