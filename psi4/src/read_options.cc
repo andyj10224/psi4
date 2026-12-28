@@ -2873,7 +2873,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_DO_IJ", 1e-5);
         /*- DOI threshold for treating PAOs (u,v) as interacting !expert -*/
         options.add_double("T_CUT_DO_UV", 1e-5);
-        /*- Pair energy threshold (dipole approximation) for treating LMOs (i, j) as interacting !expert -*/
+        /*- Pair energy threshold (dipole approximation) for treating LMOs (i, j) as interacting.
+            Coupled-cluster presets apply unless explicitly overridden. !expert -*/
         options.add_double("T_CUT_PRE", 1e-6); 
         /*- DOI threshold for including PAO (u) in domain of LMO (i) during pre-screening. Coupled cluster defaults to twice T_CUT_DO. !expert -*/
         options.add_double("T_CUT_DO_PRE", 3e-2);
@@ -3062,13 +3063,17 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             (M(T^MP2) + w M(delta T) beyond-MP2 response), or DELTA_PNO (exact spin-adapted
             signed pair-density difference Delta D_RHF augmentation with M(dT) safeguard). !expert -*/
         options.add_str("DLPNO_PNO_METRIC", "OCCUPATION", "OCCUPATION ABS_TRACE AMP_NORM RESIDUAL DELTA_PNO");
-        /*- Opt-in convenience toggle to enable experimental Delta-PNO augmentation (exact
-            spin-adapted Delta D_RHF signed eigenvectors + M(dT) amplitude safeguard) on top
-            of the baseline PNO basis across all closed/open-shell, Brueckner, Lambda, and
-            higher-order DLPNO methods. Off by default. !expert -*/
-        options.add_bool("DLPNO_DELTA_PNO", false);
-        /*- Signed-eigenvalue nuclear-norm tail threshold tau_{Delta D} for experimental
-            Delta-PNO augmentation (scaled by diag/core factors). !expert -*/
+        /*- Augment occupation-selected PNOs with signed pair-density changes in coupled
+            cluster. DELTA_PNO as the PNO metric also enables enrichment. Other adaptive
+            metrics require an explicit true value to add this correction. !expert -*/
+        options.add_bool("DLPNO_DELTA_PNO", true);
+        /*- With Delta-PNO enabled, include the initial occupied-Fock response in the full
+            pair domain before local MP2. False retains only the final approximate CCSD
+            response in the retained MP2 space. !expert -*/
+        options.add_bool("DLPNO_DELTA_PNO_TWO_STAGE", true);
+        /*- Tail threshold for each Delta-PNO selection, before diagonal and core scaling.
+            Defaults to 3.33e-5 for Loose and Normal, 1.0e-5 for Tight, and 1.0e-6 for
+            Very Tight and Glacier. An explicit value overrides the tier. !expert -*/
         options.add_double("T_CUT_DELTA_PNO", 1.0e-6);
         /*- Include independent M(dT) = dT dT^T + dT^T dT amplitude-error safeguard alongside
             signed Delta D_RHF eigenvectors when Delta-PNOs are enabled? !expert -*/

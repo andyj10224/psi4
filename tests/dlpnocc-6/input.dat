@@ -1,0 +1,77 @@
+#! Check the energy of the retained prefix and the two-stage Delta-PNO selectors.
+
+molecule water {
+0 1
+O 0 0 0
+H 0  0.757 0.586
+H 0 -0.757 0.586
+symmetry c1
+no_reorient
+no_com
+}
+
+molecule hydroxyl {
+0 2
+O 0 0 0
+H 0 0 0.97
+symmetry c1
+no_reorient
+no_com
+}
+
+set {
+  basis cc-pvdz
+  df_basis_scf cc-pvqz-jkfit
+  df_basis_cc cc-pvqz-ri
+  scf_type df
+  freeze_core true
+  pno_convergence normal
+  dlpno_local_orbitals pipek_mezey
+  dlpno_local_fock_weight 1.0
+  dlpno_schur true
+  e_convergence 1e-8
+  r_convergence 1e-8
+}
+set scf {
+  e_convergence 1e-10
+  d_convergence 1e-8
+}
+
+# Local regression energies in Eh. Both selections add directions on water.
+set reference rhf
+e_water = energy('dlpno-ccsd', molecule=water)
+compare_values(-76.23798002235456, e_water, 7, 'Normal two-stage RHF')  #TEST
+
+# Brueckner rotations must retain the Normal cutoffs at every step.
+e_bccd = energy('dlpno-bccd', molecule=water)
+compare_values(-76.23785038656219, e_bccd, 7, 'Normal RHF Brueckner preset')  #TEST
+
+set dlpno_delta_pno_two_stage false
+e_water = energy('dlpno-ccsd', molecule=water)
+compare_values(-76.23794742069207, e_water, 7, 'Final-stage RHF only')  #TEST
+
+set dlpno_delta_pno_two_stage true
+set dlpno_delta_pno false
+e_water = energy('dlpno-ccsd', molecule=water)
+compare_values(-76.23793467847123, e_water, 7, 'Occupation RHF without enrichment')  #TEST
+
+set reference rohf
+set dlpno_pno_metric delta_pno
+set t_cut_delta_pno 1e-6
+e_oh = energy('dlpno-ccsd', molecule=hydroxyl)
+compare_values(-75.55746249041462, e_oh, 7, 'ROHF metric with explicit budget')  #TEST
+
+# Make energy retention decisive. Testing one orbital behind changes the
+# predicted water energy by 2.93e-5 Eh and the OH energy by 1.58e-4 Eh.
+set {
+  dlpno_pno_metric occupation
+  min_pnos 3
+  t_cut_pno_mp2 0.1
+  t_cut_trace_mp2 0.5
+  t_cut_energy_mp2 0.98
+}
+e_oh = energy('dlpno-ccsd', molecule=hydroxyl)
+compare_values(-75.55728633056223, e_oh, 7, 'ROHF energy retention')  #TEST
+set reference rhf
+e_water = energy('dlpno-ccsd', molecule=water)
+compare_values(-76.23783667959280, e_water, 7, 'RHF energy retention')  #TEST

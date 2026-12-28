@@ -104,6 +104,61 @@ An example input file for a DLPNO-CCSD(T) computation is::
    
    energy('dlpno-ccsd(t)') # dlpno-ccsd(t0) for the semicanonical (T0) computation
 
+Two-stage Delta-PNO enrichment
+------------------------------
+
+The default pair selection uses MP2 occupations, trace and pair energy.
+At the first selection, the energy test includes the contribution of
+every orbital already retained. A direction with zero MP2 occupation
+can still be important once different pairs couple.
+
+On this experimental branch, coupled-cluster energies use both
+|dlpno__dlpno_delta_pno| and |dlpno__dlpno_delta_pno_two_stage| by default.
+The two switches control orbital selection independently of the frozen
+sources controlled by |dlpno__dlpno_schur|.
+
+* Before local MP2, one Jacobi response projects the semicanonical
+  amplitudes of retained neighboring pairs into the untruncated pair
+  domain. The two occupied Fock terms use |dlpno__f_cut|.
+* After local MP2, the existing approximate CCSD response uses ring
+  and quadratic terms inside the MP2 space. This second stage can only
+  select directions that survived the first.
+
+For final-stage enrichment alone, set |dlpno__dlpno_delta_pno_two_stage|
+to false. For ordinary occupation selection, set |dlpno__dlpno_delta_pno|
+to false and leave |dlpno__dlpno_pno_metric| at ``OCCUPATION``. The
+``DELTA_PNO`` metric explicitly requests enrichment even when the main
+switch is false. Other adaptive metrics retain their own selection unless
+|dlpno__dlpno_delta_pno| is explicitly set to true.
+
+The default |dlpno__t_cut_delta_pno| follows |dlpno__pno_convergence|.
+An explicit value overrides the tier for both selections, even when
+that value equals the registered default.
+
+====================  ===================
+PNO convergence       Delta-PNO threshold
+====================  ===================
+Loose, Normal         3.33e-5
+Tight                 1.0e-5
+Very Tight, Glacier   1.0e-6
+====================  ===================
+
+Both stages diagonalize the signed density change
+:math:`D(T+\delta T)-D(T)` and retain eigenvectors by absolute
+eigenvalue. |dlpno__t_cut_delta_pno| bounds the discarded sum of
+absolute eigenvalues separately at each stage, with the usual diagonal
+and core scaling. |dlpno__dlpno_delta_pno_guard| adds the independent
+amplitude-norm safeguard. These responses select orbitals only.
+The MP2 energy expression, pair classification rules and Schur
+treatment are unchanged. Open-shell calculations keep their semi-internal density
+in the baseline selection.
+
+The parent amplitudes are shared once per unordered pair. Each worker
+projects a single neighbor at a time. For a linear number of pairs with
+bounded local domains and neighbor counts, the extra work and storage
+are linear in system size. Larger retained spaces can increase the cost
+of the subsequent CC iterations and higher excitations.
+
 Higher-Order DLPNO Methods
 --------------------------
 
@@ -1723,8 +1778,29 @@ as well as the percentage energy recovery of the PNOs compared to the non-trunca
    +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
    | Very_Tight               | 1.0e-8     | 0.999       | 0.997        | 5e-3     | 1e-4      | 1e-6        | Benchmarking, Focal Point |
    +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
+   | Glacier                  | 1.0e-10    | 0.9999      | 0.999        | 1e-4     | 1e-5      | 1e-8        | Convergence checks        |
+   +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
 
 The same presets apply from DLPNO-CCSD through DLPNO-CCSDTQ.
+
+The following thresholds control the initial pair and MP2 selections
+within those coupled-cluster methods. Standalone DLPNO-MP2 uses its own
+presets. Normal is the default convergence level.
+
+.. csv-table:: Coupled-cluster pair screening and initial PNO selection
+   :header: "Tier", "T_CUT_PRE", "T_CUT_PAIRS_MP2", "T_CUT_PNO_MP2", "T_CUT_TRACE_MP2", "T_CUT_ENERGY_MP2"
+
+   Loose, 1e-7, 1e-6, 1e-8, 0.99, 0.99
+   Normal, 1e-7, 1e-6, 1e-9, 0.999, 0.997
+   Tight, 1e-8, 1e-6, 1e-10, 0.9999, 0.999
+   Very_Tight, 1e-9, 1e-7, 1e-12, 0.9999, 0.999
+   Glacier, 1e-9, 1e-9, 1e-12, 0.9999, 0.9995
+
+An explicit |dlpno__t_cut_pairs| caps the preset |dlpno__t_cut_pre|
+at one percent of the supplied pair threshold. An explicit
+|dlpno__t_cut_pre| takes precedence. Brueckner optimization uses the same
+preset and explicit overrides as the corresponding coupled-cluster
+calculation throughout the orbital iterations.
 
 Iteration controls and Pulay storage
 -------------------------------------

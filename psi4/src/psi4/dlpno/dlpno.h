@@ -3725,6 +3725,17 @@ class PSI_API DLPNOCCSD : public DLPNO {
     // while the non-crude splits up strong/weak pairs (see Riplinger 2016 for more details)
     template<bool crude> void pair_prescreening();
     template<bool crude> std::vector<double> compute_pair_energies();
+    struct MP2Parent {
+        const TensorOrbitalEigenpairs& orbitals;
+        SparseMap partners;
+        std::vector<einsums::Tensor<double, 2>> amplitudes;
+        double cutoff = 0.0, budget = 0.0;
+        bool guard = false;
+    };
+    int select_mp2_pnos(int ij, const einsums::Tensor<double, 2>& X_pao_ij, const einsums::Tensor<double, 1>& e_pao_ij,
+                        const einsums::Tensor<double, 2>& K_pao_ij, const einsums::Tensor<double, 2>& T_pao_ij,
+                        const einsums::Tensor<double, 2>& Tt_pao_ij, double e_ij_initial, double e_ij_singles_initial,
+                        double& singles_loss, const MP2Parent* parent);
     template<bool crude> double filter_pairs(const std::vector<double>& e_ijs);
 
     /// Semicanonical non-Brillouin MP2 singles energy in an orthonormal virtual

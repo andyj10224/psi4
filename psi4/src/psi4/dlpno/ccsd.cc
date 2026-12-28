@@ -609,6 +609,293 @@ static double pno_energy_increment(int a, const std::vector<int>& a_curr, const 
     return de_pno;
 }
 
+// Preserve an explicit choice of an alternative adaptive metric. The
+// DELTA_PNO metric remains an alias for enriched occupation selection.
+static bool delta_pno_enabled(Options& options) {
+    const auto metric = options.get_str("DLPNO_PNO_METRIC");
+    return metric == "DELTA_PNO" || (options.get_bool("DLPNO_DELTA_PNO") &&
+                                    (metric == "OCCUPATION" || options["DLPNO_DELTA_PNO"].has_changed()));
+}
+
+// Use the same unscaled tail budget in both spaces. An explicit value
+// overrides the tier even when it equals the registered option default.
+static double delta_pno_cutoff(Options& options) {
+    if (!options["T_CUT_DELTA_PNO"].has_changed()) {
+        const auto tier = options.get_str("PNO_CONVERGENCE");
+        if (tier == "LOOSE" || tier == "NORMAL") return 3.33e-5;
+        if (tier == "TIGHT") return 1.0e-5;
+    }
+    return options.get_double("T_CUT_DELTA_PNO");
+}
+
+// Both selectors use the same signed density difference and response guard.
+static void augment_delta_pnos(int i, int j, const Tensor<double, 2>& T, const Tensor<double, 2>& U,
+                                const Tensor<double, 2>& dT_ij, double tau_delta, bool delta_pno_guard,
+                                Tensor<double, 2>& X_pno_ij, int& nvir_ij_final, double& tail,
+                                const Tensor<double, 2>& density, double& trace) {
+    const size_t nvir_ij = T.dim(0);
+    // Experimental Delta-PNO augmentation (Jiang & Gyori, Delta-PNOs, Secs. 2--4):
+    // Exact spin-adapted RHF pair-density difference:
+    //   T = T_0 + dT,  U = U_0 + dU,  dU = 2 dT - dT^T,
+    //   Delta D_RHF = c_ij [ (U dT^T + dU T^T - dU dT^T) + (U^T dT + dU^T T - dU^T dT) ]
+    //               = c_ij [ (U_0 dT^T + dU T_0^T + dU dT^T) + (U_0^T dT + dU^T T_0 + dU^T dT) ],
+    // where c_ij = 1/2 (i == j) or 1 (i != j). Select signed eigenvectors by |lambda_a|
+    // under an absolute nuclear-norm tail budget, optionally guarded by M(dT), and
+    // augment the retained orthonormal baseline subspace via two-pass Modified Gram-Schmidt.
+    const auto dU_ij = spin_adapt_pair(dT_ij, "dU_ij");
+
+    Tensor<double, 2> Delta_D("Delta_D_RHF", nvir_ij, nvir_ij);
+    cg::gemm<false, true>(1.0, U, dT_ij, 0.0, &Delta_D);
+    cg::gemm<false, true>(1.0, dU_ij, T, 1.0, &Delta_D);
+    cg::gemm<false, true>(1.0, dU_ij, dT_ij, 1.0, &Delta_D);
+    cg::gemm<true, false>(1.0, U, dT_ij, 1.0, &Delta_D);
+    cg::gemm<true, false>(1.0, dU_ij, T, 1.0, &Delta_D);
+    cg::gemm<true, false>(1.0, dU_ij, dT_ij, 1.0, &Delta_D);
+    if (i == j) cg::scale(0.5, &Delta_D);
+    // Symmetrize to eliminate floating-point asymmetry before eigendecomposition.
+    const auto Delta_D_t = transpose_tensor(Delta_D, "Delta_D_t");
+    cg::axpby(0.5, Delta_D_t, 0.5, &Delta_D);
+
+    Tensor<double, 1> delta_evals;
+    const auto V_delta = tensor_syev_descending(Delta_D, delta_evals);
+    // Descending algebraic order means the largest remaining magnitude is at either end.
+    std::vector<size_t> abs_order(nvir_ij);
+    size_t first = 0, last = nvir_ij;
+    for (auto& col : abs_order)
+        col = std::fabs(delta_evals(first)) >= std::fabs(delta_evals(last - 1)) ? first++ : --last;
+
+    double disc_delta = 0.0;
+    size_t r_delta = nvir_ij;
+    for (size_t idx = nvir_ij; idx-- > 0;) {
+        const double w = std::fabs(delta_evals(abs_order[idx]));
+        if (disc_delta + w <= tau_delta) {
+            disc_delta += w;
+            r_delta = idx;
+        } else {
+            break;
+        }
+    }
+    tail = disc_delta;
+
+    Tensor<double, 2> V_guard;
+    size_t r_guard = 0;
+    if (delta_pno_guard) {
+        auto M_dT = tensor_gemm<false, true>(dT_ij, dT_ij, "M_dT");
+        const auto M_dT_t = tensor_gemm<true, false>(dT_ij, dT_ij);
+        cg::axpy(1.0, M_dT_t, &M_dT);
+        Tensor<double, 1> guard_evals;
+        V_guard = tensor_syev_descending(M_dT, guard_evals);
+        double disc_guard = 0.0;
+        r_guard = nvir_ij;
+        for (size_t idx = nvir_ij; idx-- > 0;) {
+            const double w = std::fabs(guard_evals(idx));
+            if (disc_guard + w <= tau_delta) {
+                disc_guard += w;
+                r_guard = idx;
+            } else {
+                break;
+            }
+        }
+    }
+
+    if (r_delta > 0 || r_guard > 0) {
+        const size_t baseline_rank = static_cast<size_t>(nvir_ij_final);
+        Tensor<double, 2> X_aug("X_pno_delta_aug", nvir_ij, nvir_ij);
+        for (size_t row = 0; row < nvir_ij; ++row) {
+            for (size_t col = 0; col < baseline_rank; ++col) {
+                X_aug(row, col) = X_pno_ij(row, col);
+            }
+        }
+        size_t ncols = baseline_rank;
+        std::vector<double> cand(nvir_ij);
+
+        for (size_t idx = 0; idx < r_delta + r_guard && ncols < nvir_ij; ++idx) {
+            const auto& V_src = idx < r_delta ? V_delta : V_guard;
+            const size_t src_col = idx < r_delta ? abs_order[idx] : idx - r_delta;
+            for (size_t row = 0; row < nvir_ij; ++row) cand[row] = V_src(row, src_col);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (size_t col = 0; col < ncols; ++col) {
+                    double proj = 0.0;
+                    for (size_t row = 0; row < nvir_ij; ++row) proj += X_aug(row, col) * cand[row];
+                    for (size_t row = 0; row < nvir_ij; ++row) cand[row] -= proj * X_aug(row, col);
+                }
+            }
+            double norm2 = 0.0;
+            for (size_t row = 0; row < nvir_ij; ++row) norm2 += cand[row] * cand[row];
+            if (norm2 > 1.0e-12) {
+                const double inv_norm = 1.0 / std::sqrt(norm2);
+                for (size_t row = 0; row < nvir_ij; ++row) X_aug(row, ncols) = cand[row] * inv_norm;
+                ++ncols;
+            }
+        }
+
+        const int added = static_cast<int>(ncols - baseline_rank);
+        if (added > 0) {
+            X_pno_ij = tensor_subcols(X_aug, ncols, "X_pno_delta_trunc");
+            nvir_ij_final = static_cast<int>(ncols);
+            trace = cg::dot(X_pno_ij, tensor_gemm<false, false>(density, X_pno_ij));
+        }
+    }
+}
+
+int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const Tensor<double, 1>& e_pao_ij,
+                        const Tensor<double, 2>& K_pao_ij, const Tensor<double, 2>& T_pao_ij,
+                        const Tensor<double, 2>& Tt_pao_ij, double e_ij_initial, double e_ij_singles_initial,
+                        double& singles_loss, const MP2Parent* parent) {
+    const auto [i, j] = ij_to_i_j_[ij];
+    const int ji = ij_to_ji_[ij];
+    const size_t nvir_ij = T_pao_ij.dim(0);
+    const int nsomo_ij = T_iajS_.empty() || i >= nbeta_ - nfrzc() ? 0 : nalpha_ - nbeta_;
+    const double e_ij_doubles_initial = i == j ? cg::dot(K_pao_ij, Tt_pao_ij) : e_ij_initial;
+    const int MIN_PNOS = options_.get_int("MIN_PNOS");
+
+    //                                           //
+    // ==> Canonical PAOs  to Canonical PNOs <== //
+    //                                           //
+
+    // PNOs defined in (DOI: 10.1063/1.3086717), EQ 17 through EQ 24
+
+    // Construct pair density from amplitudes
+    auto D_ij = tensor_gemm<false, true>(Tt_pao_ij, T_pao_ij, "D_ij");
+    const auto D_ij_t = tensor_gemm<true, false>(Tt_pao_ij, T_pao_ij);
+    cg::axpy(1.0, D_ij_t, &D_ij);
+    if (i == j) cg::scale(0.5, &D_ij);
+    if (nsomo_ij) cg::einsum("ab <- ap ; bp", 1.0, &D_ij, 1.0, T_iajS_[ij], T_iajS_[ij]);
+
+    // Diagonalization of pair density gives PNOs (in basis of the LMO's virtual domain) and PNO occ numbers
+    Tensor<double, 1> pno_occ;
+    auto X_pno_ij = tensor_syev_descending(D_ij, pno_occ);
+
+    double t_cut_scale = 1.0;
+    if (i == j) t_cut_scale *= T_CUT_PNO_DIAG_SCALE_;
+    if (i < ncore_ || j < ncore_) t_cut_scale *= T_CUT_PNO_CORE_SCALE_;
+
+    double occ_total = 0.0;
+    for (size_t a = 0; a < nvir_ij; ++a) {
+        occ_total += pno_occ(a);
+    }
+
+    double e_pno = 0.0;
+    double occ_pno = 0.0;
+
+    int nvir_ij_final = 0;
+    std::vector<int> a_curr;
+    Tensor<double, 2> K_pno_init, Tt_pno_init;
+
+    for (size_t a = 0; a < nvir_ij; ++a) {
+        if (fabs(pno_occ(a)) >= t_cut_scale * T_CUT_PNO_MP2_ || occ_pno / occ_total < T_CUT_TRACE_MP2_ ||
+                std::fabs(e_pno) < T_CUT_ENERGY_MP2_ * std::fabs(e_ij_doubles_initial) ||
+                static_cast<int>(a) < MIN_PNOS) {
+            // The next decision must use the energy of the entire retained prefix, including a.
+            e_pno += pno_energy_increment(a, a_curr, X_pno_ij, K_pao_ij, Tt_pao_ij, K_pno_init, Tt_pno_init);
+
+            // Trace criteria
+            occ_pno += pno_occ(a);
+
+            // Add PNO to list
+            a_curr.push_back(a);
+            nvir_ij_final++;
+        }
+    }
+
+    // Make sure there is at least one PNO per pair :)
+    nvir_ij_final = std::max(1, nvir_ij_final);
+
+    // This transformation gives orbitals that are orthonormal but not canonical
+    X_pno_ij = tensor_subcols(X_pno_ij, static_cast<size_t>(nvir_ij_final), "X_pno_trunc");
+
+    // Only baseline columns are eigenvectors of D. Report their cutoff and the augmented trace.
+    const int baseline = nvir_ij_final;
+    if (parent && baseline < static_cast<int>(nvir_ij)) {
+        // One simultaneous Jacobi step of Pinski Eq. (13) in the untruncated parent.
+        // Visit existing kj and ik only. The reverse pair has the same frame and T_ji = T_ij^T.
+        Tensor<double, 2> dT("Occupied Fock response", nvir_ij, nvir_ij);
+        dT.zero();
+        bool coupled = false;
+        for (const bool left : {true, false}) {
+            const int p = left ? j : i;
+            for (const int k : parent->partners[p]) {
+                const double f = left ? F_lmo_(i, k) : F_lmo_(k, j);
+                if (k == (left ? i : j) || std::fabs(f) <= parent->cutoff) continue;
+                const bool reverse = left ? k > p : p > k;
+                const int mn = i_j_to_ij_[std::min(k, p)][std::max(k, p)];
+                const auto& X = *parent->orbitals[mn].first;
+                const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[mn]);
+                const auto S = tensor_overlap(X_pao_ij, S_uv, X, "S_ij_mn");
+                const auto& T = parent->amplitudes[mn];
+                const auto ST = reverse ? tensor_gemm<false, true>(S, T) : tensor_gemm<false, false>(S, T);
+                cg::gemm<false, true>(-f, ST, S, 1.0, &dT);
+                coupled = true;
+            }
+        }
+        if (coupled) {
+            const double f_occ = F_lmo_(i, i) + F_lmo_(j, j);
+            for (size_t a = 0; a < nvir_ij; ++a)
+                for (size_t b = 0; b < nvir_ij; ++b)
+                    dT(a, b) /= f_occ - e_pao_ij(a) - e_pao_ij(b);
+            double tail = 0.0;
+            augment_delta_pnos(i, j, T_pao_ij, Tt_pao_ij, dT, t_cut_scale * parent->budget,
+                               parent->guard, X_pno_ij, nvir_ij_final, tail, D_ij, occ_pno);
+        }
+    }
+
+    Tensor<double, 2> F_pao_ij("F_pao_diag", nvir_ij, nvir_ij);
+    F_pao_ij.zero();
+    for (size_t a = 0; a < nvir_ij; ++a) F_pao_ij(a, a) = e_pao_ij(a);
+    auto [pno_canon, e_pno_ij] = canonicalizer_tensor(X_pno_ij, F_pao_ij);
+
+    // This transformation gives orbitals that are orthonormal and canonical
+    X_pno_ij = tensor_gemm<false, false>(X_pno_ij, pno_canon, "X_pno_can");
+
+    if (nsomo_ij) T_iajS_[ij] = tensor_gemm<true, false>(X_pno_ij, T_iajS_[ij], "T_iajS");
+    auto K_pno_ij = tensor_project(X_pno_ij, K_pao_ij, true, "K_pno_ij");
+    auto T_pno_ij = tensor_project(X_pno_ij, T_pao_ij, true, "T_pno_ij");
+    auto Tt_pno_ij = tensor_project(X_pno_ij, Tt_pao_ij, true, "Tt_pno_ij");
+
+    X_pno_ij = tensor_gemm<false, false>(X_pao_ij, X_pno_ij, "X_pno");
+
+    // MP2 energy after PNO truncation. The singles term is recomputed
+    // in the canonical retained PNO subspace, following the same
+    // semicanonical treatment used by the ROHF implementation.
+    const double e_ij_doubles_trunc = cg::dot(K_pno_ij, Tt_pno_ij);
+    const double e_ij_singles_trunc =
+        (i == j) ? compute_mp2_singles_energy(i, X_pno_ij, e_pno_ij) : 0.0;
+    const double e_ij_trunc = e_ij_doubles_trunc + e_ij_singles_trunc;
+
+    // Manuscript Eq. 20: the lost F_ia energy contributes to the PNO
+    // truncation correction only for diagonal pairs.
+    const double de_pno_ij = e_ij_initial - e_ij_trunc;
+    singles_loss = e_ij_singles_initial - e_ij_singles_trunc;
+
+    // Set values for relevant PNO-related quantities
+    K_iajb_[ij] = std::move(K_pno_ij);
+    T_iajb_[ij] = std::move(T_pno_ij);
+    Tt_iajb_[ij] = std::move(Tt_pno_ij);
+    X_pno_[ij] = std::move(X_pno_ij);
+    e_pno_[ij] = std::move(e_pno_ij);
+    n_pno_[ij] = nvir_ij_final;
+    occ_pno_[ij] = pno_occ(baseline - 1);
+    trace_pno_[ij] = occ_pno / occ_total;
+    e_ratio_pno_[ij] =
+        std::fabs(e_ij_initial) > 1.0e-16 ? e_ij_trunc / e_ij_initial : 1.0;
+    de_pno_[ij] = de_pno_ij;
+
+    // account for symmetry
+    if (i < j) {
+        K_iajb_[ji] = transpose_tensor(K_iajb_[ij], "K_iajb");
+        T_iajb_[ji] = transpose_tensor(T_iajb_[ij], "T_iajb");
+        Tt_iajb_[ji] = transpose_tensor(Tt_iajb_[ij], "Tt_iajb");
+        X_pno_[ji] = X_pno_[ij];
+        e_pno_[ji] = e_pno_[ij];
+        n_pno_[ji] = n_pno_[ij];
+        occ_pno_[ji] = occ_pno_[ij];
+        trace_pno_[ji] = trace_pno_[ij];
+        e_ratio_pno_[ji] = e_ratio_pno_[ij];
+        de_pno_[ji] = de_pno_ij;
+    }
+    return nvir_ij_final - baseline;
+}
+
 template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     /*
         If crude, runs semicanonical (non-iterative) MP2
@@ -617,8 +904,6 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 
     const int nbf = basisset_->nbf();
     const int n_lmo_pairs = ij_to_i_j_.size();
-
-    const int MIN_PNOS = options_.get_int("MIN_PNOS");
 
     std::vector<double> e_ijs(n_lmo_pairs);
     std::vector<double> de_pno_singles(n_lmo_pairs, 0.0);
@@ -651,6 +936,44 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = T_iajS_.empty() ? 0 : nalpha_ - nbeta_;
     auto canonical_pao_ij = pair_pao_cache();
+
+    const bool use_delta = !crude && T_CUT_PNO_MP2_ > 0.0 &&
+                           delta_pno_enabled(options_) && options_.get_bool("DLPNO_DELTA_PNO_TWO_STAGE");
+    MP2Parent parent{canonical_pao_ij, {}, {}};
+    if (use_delta) {
+        parent.budget = delta_pno_cutoff(options_);
+        parent.guard = options_.get_bool("DLPNO_DELTA_PNO_GUARD");
+        parent.cutoff = options_.get_double("F_CUT");
+        parent.amplitudes.resize(n_lmo_pairs);
+        parent.partners.resize(i_j_to_ij_.size());
+        // Bound the additional shared parent by raw PAO sizes before forming K and T.
+        // A repeated domain already owns its PAO frame. No edge stores an overlap.
+        size_t shared = 0, max_square = 0;
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto [i, j] = ij_to_i_j_[ij];
+            parent.partners[i].push_back(j);
+            if (i > j) continue;
+            const size_t p = lmopair_to_paos_[ij].size();
+            const size_t pp = checked_mul_size(p, p);
+            max_square = std::max(max_square, pp);
+            shared = checked_add_size(shared, checked_mul_size(2, pp));
+            if (!canonical_pao_ij[ij].first) shared = checked_add_size(shared, checked_add_size(pp, p));
+        }
+        // Pair projection, density, two eigensystems and orthogonalization are worker-local.
+        const size_t scratch = checked_mul_size(16, max_square);
+        size_t workers = 1;
+#ifdef _OPENMP
+        workers = Process::environment.get_n_threads();
+#endif
+        print_memory_line("Delta-PNO MP2 parent (upper bound)", shared);
+        print_memory_line("Delta-PNO selection scratch per worker (estimate)", scratch);
+        const size_t storage = checked_add_size(shared, checked_mul_size(workers, scratch));
+        if (checked_add_size(df_memory(), storage) > static_cast<size_t>(0.9 * memory_ / sizeof(double))) {
+            if (toggle_memory_ || is_post_ccsd_t())
+                throw PSIEXCEPTION("Delta-PNO MP2 parent estimate exceeds available memory.");
+            outfile->Printf("    Warning: Delta-PNO MP2 parent estimate exceeds 90%% of available memory.\n");
+        }
+    }
 
     // Step 1: compute SC-LMP2 pair energies
     std::vector<std::string> solve_errors(n_lmo_pairs);
@@ -747,7 +1070,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
             }
             if (!solve_errors[ij].empty()) continue;
         }
-        const auto K_pao_ij = pair_exchange(i_qa, j_qa, X_pao_ij);
+        auto K_pao_ij = pair_exchange(i_qa, j_qa, X_pao_ij);
 
         // number of PAOs in the domain after removing linear dependencies
         const size_t npao_can_ij = X_pao_ij.dim(1);
@@ -785,124 +1108,54 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
             }
         }
 
-        // Compute PNOs in the non-crude prescreening step :)
         if constexpr (!crude) {
-            //                                           //
-            // ==> Canonical PAOs  to Canonical PNOs <== //
-            //                                           //
-
-            // PNOs defined in (DOI: 10.1063/1.3086717), EQ 17 through EQ 24
-
-            // Construct pair density from amplitudes
-            auto D_ij = tensor_gemm<false, true>(Tt_pao_ij, T_pao_ij, "D_ij");
-            const auto D_ij_t = tensor_gemm<true, false>(Tt_pao_ij, T_pao_ij);
-            cg::axpy(1.0, D_ij_t, &D_ij);
-            if (i == j) cg::scale(0.5, &D_ij);
-            if (nsomo_ij) cg::einsum("ab <- ap ; bp", 1.0, &D_ij, 1.0, T_iajS_[ij], T_iajS_[ij]);
-
-            // Diagonalization of pair density gives PNOs (in basis of the LMO's virtual domain) and PNO occ numbers
-            Tensor<double, 1> pno_occ;
-            auto X_pno_ij = tensor_syev_descending(D_ij, pno_occ);
-
-            double t_cut_scale = 1.0;
-            if (i == j) t_cut_scale *= T_CUT_PNO_DIAG_SCALE_;
-            if (i < ncore_ || j < ncore_) t_cut_scale *= T_CUT_PNO_CORE_SCALE_;
-
-            double occ_total = 0.0;
-            for (size_t a = 0; a < nvir_ij; ++a) {
-                occ_total += pno_occ(a);
-            }
-
-            double e_pno = 0.0;
-            double occ_pno = 0.0;
-
-            int nvir_ij_final = 0;
-            std::vector<int> a_curr;
-            Tensor<double, 2> K_pno_init, Tt_pno_init;
-            double de_pno = 0.0;
-
-            for (size_t a = 0; a < nvir_ij; ++a) {
-                if (fabs(pno_occ(a)) >= t_cut_scale * T_CUT_PNO_MP2_ || occ_pno / occ_total < T_CUT_TRACE_MP2_ ||
-                        std::fabs(e_pno) < T_CUT_ENERGY_MP2_ * std::fabs(e_ij_doubles_initial) ||
-                        static_cast<int>(a) < MIN_PNOS) {
-                    // The initial selector tests the energy one retained orbital behind.
-                    e_pno += de_pno;
-                    de_pno = pno_energy_increment(a, a_curr, X_pno_ij, K_pao_ij, Tt_pao_ij, K_pno_init, Tt_pno_init);
-
-                    // Trace criteria
-                    occ_pno += pno_occ(a);
-
-                    // Add PNO to list
-                    a_curr.push_back(a);
-                    nvir_ij_final++;
+            if (use_delta) {
+                // Preserve immutable sources only once per unordered pair until the Jacobi step ends.
+                if (!canonical_pao_ij[ij].first) {
+                    canonical_pao_ij[ij] = {std::make_shared<const Tensor<double, 2>>(std::move(local_pao_ij.first)),
+                                            std::make_shared<const Tensor<double, 1>>(std::move(local_pao_ij.second))};
                 }
-            }
-
-            // Make sure there is at least one PNO per pair :)
-            nvir_ij_final = std::max(1, nvir_ij_final);
-
-            // This transformation gives orbitals that are orthonormal but not canonical
-            X_pno_ij = tensor_subcols(X_pno_ij, static_cast<size_t>(nvir_ij_final), "X_pno_trunc");
-
-            Tensor<double, 2> F_pao_ij("F_pao_diag", nvir_ij, nvir_ij);
-            F_pao_ij.zero();
-            for (size_t a = 0; a < nvir_ij; ++a) F_pao_ij(a, a) = e_pao_ij(a);
-            auto [pno_canon, e_pno_ij] = canonicalizer_tensor(X_pno_ij, F_pao_ij);
-
-            // This transformation gives orbitals that are orthonormal and canonical
-            X_pno_ij = tensor_gemm<false, false>(X_pno_ij, pno_canon, "X_pno_can");
-
-            if (nsomo_ij) T_iajS_[ij] = tensor_gemm<true, false>(X_pno_ij, T_iajS_[ij], "T_iajS");
-            auto K_pno_ij = tensor_project(X_pno_ij, K_pao_ij, true, "K_pno_ij");
-            auto T_pno_ij = tensor_project(X_pno_ij, T_pao_ij, true, "T_pno_ij");
-            auto Tt_pno_ij = tensor_project(X_pno_ij, Tt_pao_ij, true, "Tt_pno_ij");
-
-            X_pno_ij = tensor_gemm<false, false>(X_pao_ij, X_pno_ij, "X_pno");
-
-            // MP2 energy after PNO truncation. The singles term is recomputed
-            // in the canonical retained PNO subspace, following the same
-            // semicanonical treatment used by the ROHF implementation.
-            const double e_ij_doubles_trunc = cg::dot(K_pno_ij, Tt_pno_ij);
-            const double e_ij_singles_trunc =
-                (i == j) ? compute_mp2_singles_energy(i, X_pno_ij, e_pno_ij) : 0.0;
-            const double e_ij_trunc = e_ij_doubles_trunc + e_ij_singles_trunc;
-
-            // Manuscript Eq. 20: the lost F_ia energy contributes to the PNO
-            // truncation correction only for diagonal pairs.
-            const double de_pno_ij = e_ij_initial - e_ij_trunc;
-            de_pno_singles[ij] = e_ij_singles_initial - e_ij_singles_trunc;
-
-            // Set values for relevant PNO-related quantities
-            K_iajb_[ij] = std::move(K_pno_ij);
-            T_iajb_[ij] = std::move(T_pno_ij);
-            Tt_iajb_[ij] = std::move(Tt_pno_ij);
-            X_pno_[ij] = std::move(X_pno_ij);
-            e_pno_[ij] = std::move(e_pno_ij);
-            n_pno_[ij] = nvir_ij_final;
-            occ_pno_[ij] = pno_occ(n_pno_[ij] - 1);
-            trace_pno_[ij] = occ_pno / occ_total;
-            e_ratio_pno_[ij] =
-                std::fabs(e_ij_initial) > 1.0e-16 ? e_ij_trunc / e_ij_initial : 1.0;
-            de_pno_[ij] = de_pno_ij;
-
-            // account for symmetry
-            if (i < j) {
-                K_iajb_[ji] = transpose_tensor(K_iajb_[ij], "K_iajb");
-                T_iajb_[ji] = transpose_tensor(T_iajb_[ij], "T_iajb");
-                Tt_iajb_[ji] = transpose_tensor(Tt_iajb_[ij], "Tt_iajb");
-                X_pno_[ji] = X_pno_[ij];
-                e_pno_[ji] = e_pno_[ij];
-                n_pno_[ji] = n_pno_[ij];
-                occ_pno_[ji] = occ_pno_[ij];
-                trace_pno_[ji] = trace_pno_[ij];
-                e_ratio_pno_[ji] = e_ratio_pno_[ij];
-                de_pno_[ji] = de_pno_ij;
+                K_iajb_[ij] = std::move(K_pao_ij);
+                parent.amplitudes[ij] = std::move(T_pao_ij);
+                de_pno_singles[ij] = e_ij_singles_initial;
+            } else {
+                select_mp2_pnos(ij, X_pao_ij, e_pao_ij, K_pao_ij, T_pao_ij, Tt_pao_ij, e_ij_initial,
+                                e_ij_singles_initial, de_pno_singles[ij], nullptr);
             }
         }
     } // end for (ij pairs)
     check_parallel_errors(solve_errors);
 
     if constexpr (!crude) {
+        if (use_delta) {
+            timer_on("Delta-PNO MP2 selection");
+            prime_tensor_liveness_tokens(parent.amplitudes);
+            for (const auto& [X, eps] : canonical_pao_ij)
+                if (X) (void)X->liveness_token();
+            size_t added = 0;
+            OmpFirstError error;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : added)
+            for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                const auto [i, j] = ij_to_i_j_[ij];
+                if (i > j || error.has_error()) continue;
+                try {
+                    const auto& [X, eps] = canonical_pao_ij[ij];
+                    const auto& T = parent.amplitudes[ij];
+                    const auto K = std::move(K_iajb_[ij]);
+                    const double singles = de_pno_singles[ij];
+                    const int extra = select_mp2_pnos(ij, *X, *eps, K, T, spin_adapt_pair(T), e_ijs[ij],
+                                                      singles, de_pno_singles[ij], &parent);
+                    added += (i == j ? 1 : 2) * extra;
+                } catch (const std::exception& e) {
+                    error.record("Delta-PNO MP2 pair " + std::to_string(ij), e);
+                } catch (...) {
+                    error.record_unknown("Delta-PNO MP2");
+                }
+            }
+            timer_off("Delta-PNO MP2 selection");
+            error.rethrow_if_failed();
+            outfile->Printf("    Delta-PNO MP2 added %zu directions (ordered pairs, tau = %.4e)\n", added, parent.budget);
+        }
         // Print out PNO domain information
         int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
         double occ_number_total = 0.0, occ_number_min = 2.0, occ_number_max = 0.0;
@@ -1330,8 +1583,8 @@ void DLPNOCCSD::recompute_pnos() {
     const std::string pno_metric = options_.get_str("DLPNO_PNO_METRIC");
     const double t_cut_abs_trace = options_.get_double("T_CUT_PNO_ABS_TRACE");
     const double residual_weight = options_.get_double("DLPNO_PNO_RESIDUAL_WEIGHT");
-    const bool use_delta_pno = options_.get_bool("DLPNO_DELTA_PNO") || (pno_metric == "DELTA_PNO");
-    const double t_cut_delta_pno = options_.get_double("T_CUT_DELTA_PNO");
+    const bool use_delta_pno = delta_pno_enabled(options_);
+    const double t_cut_delta_pno = delta_pno_cutoff(options_);
     const bool delta_pno_guard = options_.get_bool("DLPNO_DELTA_PNO_GUARD");
 
     outfile->Printf("\n  ==> Forming Pair Natural Orbitals (for LCCSD) <==\n");
@@ -1345,18 +1598,87 @@ void DLPNOCCSD::recompute_pnos() {
     double delta_pno_disc_tail = 0.0;
     std::vector<double> de_pno_singles(n_lmo_pairs, 0.0);
 
-    // Precompute parent-space beyond-MP2 residual response delta T_ij when opt-in
-    // DLPNO_PNO_METRIC == "RESIDUAL" (Project 2, Metric C) or Delta-PNO augmentation is enabled.
-    std::vector<Tensor<double, 2>> X_pno_parent_snap;
-    std::vector<Tensor<double, 2>> T_parent_snap, Tt_parent_snap, K_parent_snap;
-    if (pno_metric == "RESIDUAL" || use_delta_pno) {
-        X_pno_parent_snap = copy_tensor_vec(X_pno_);
-        T_parent_snap = copy_tensor_vec(T_iajb_);
-        Tt_parent_snap = copy_tensor_vec(Tt_iajb_);
-        K_parent_snap = copy_tensor_vec(K_iajb_);
+    // Complete all reads before rotating any parent. Only dT for i <= j crosses the barrier.
+    const bool occupation = pno_metric == "OCCUPATION" || pno_metric == "DELTA_PNO";
+    const bool need_response = pno_metric == "RESIDUAL" || (use_delta_pno && (!occupation || T_CUT_PNO_ > 0.0));
+    std::vector<Tensor<double, 2>> response;
+    if (need_response) {
+        size_t response_words = 0;
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto [i, j] = ij_to_i_j_[ij];
+            if (i <= j && (!occupation || n_pno_[ij] > MIN_PNOS))
+                response_words = checked_add_size(response_words, T_iajb_[ij].size());
+        }
+        print_memory_line("PNO selection response (unordered pairs)", response_words);
+        const size_t stored = checked_add_size(retained_pair_memory(), df_memory());
+        if (checked_add_size(stored, response_words) > static_cast<size_t>(0.9 * memory_ / sizeof(double))) {
+            if (toggle_memory_ || is_post_ccsd_t())
+                throw PSIEXCEPTION("PNO selection response exceeds available memory.");
+            outfile->Printf("    Warning: PNO selection response exceeds 90%% of available memory.\n");
+        }
+        prime_tensor_liveness_tokens(X_pno_);
+        prime_tensor_liveness_tokens(T_iajb_);
+        prime_tensor_liveness_tokens(Tt_iajb_);
+        prime_tensor_liveness_tokens(K_iajb_);
+        response.resize(n_lmo_pairs);
+#pragma omp parallel for schedule(dynamic, 1) reduction(max : adaptive_max_fock_coupling)
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto [i, j] = ij_to_i_j_[ij];
+            if (i > j || (occupation && n_pno_[ij] <= MIN_PNOS)) continue;
+            const size_t nvir_ij = T_iajb_[ij].dim(0);
+            Tensor<double, 2> dR_ij("dR_ij", nvir_ij, nvir_ij);
+            dR_ij.zero();
+            const auto& paos_ij = lmopair_to_paos_[ij];
+            const auto& lmos_ij = lmopair_to_lmos_[ij];
+            for (const int k : lmos_ij) {
+                const int ik = i_j_to_ij_[i][k];
+                const int kj = i_j_to_ij_[k][j];
+                if (ik != -1 && kj != -1) {
+                    const auto S_ij_ik = tensor_overlap(
+                        X_pno_[ij],
+                        subtensor_rows_and_cols(S_pao_, paos_ij, lmopair_to_paos_[ik]),
+                        X_pno_[ik], "S_ij_ik");
+                    const auto S_ik_kj = tensor_overlap(
+                        X_pno_[ik],
+                        subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ik], lmopair_to_paos_[kj]),
+                        X_pno_[kj], "S_ik_kj");
+                    const auto S_kj_ij = tensor_overlap(
+                        X_pno_[kj],
+                        subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[kj], paos_ij),
+                        X_pno_[ij], "S_kj_ij");
+                    // Linearized CCSD ring channel in parent space: S_ij_ik * (U_ik * S_ik_kj * K_kj) * S_kj_ij
+                    auto U_S = tensor_gemm<false, false>(Tt_iajb_[ik], S_ik_kj, "U_S");
+                    auto ring_mid = tensor_gemm<false, false>(U_S, K_iajb_[kj], "ring_mid");
+                    auto ring_right = tensor_gemm<false, false>(ring_mid, S_kj_ij, "ring_right");
+                    auto ring_ij = tensor_gemm<false, false>(S_ij_ik, ring_right, "ring_ij");
+                    cg::axpy(0.5, ring_ij, &dR_ij);
+                    const auto ring_ij_t = transpose_tensor(ring_ij, "ring_ij_t");
+                    cg::axpy(0.5, ring_ij_t, &dR_ij);
+                    // Coupling-aware occupied-Fock bound |f_ik| ||S_ij_kj||_2^2 ||T_kj||_F
+                    if (k != i && !occupation) {
+                        const double fik = std::fabs(F_lmo_(i, k));
+                        const double t_norm = linear_algebra::vec_norm(T_iajb_[kj]);
+                        adaptive_max_fock_coupling = std::max(adaptive_max_fock_coupling, fik * t_norm);
+                    }
+                }
+            }
+            // Quadratic pair-amplitude term T_ij * K_ij^T * T_ij
+            auto TK = tensor_gemm<false, true>(T_iajb_[ij], K_iajb_[ij], "TK");
+            cg::gemm<false, false>(1.0, TK, T_iajb_[ij], 1.0, &dR_ij);
+
+            auto& dT_ij = response[ij];
+            dT_ij = Tensor<double, 2>("dT_ij", nvir_ij, nvir_ij);
+            const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j);
+            for (size_t a = 0; a < nvir_ij; ++a) {
+                for (size_t b = 0; b < nvir_ij; ++b) {
+                    const double denom = std::max(1.0e-4, e_pno_[ij](a) + e_pno_[ij](b) - f_occ_sum);
+                    dT_ij(a, b) = -dR_ij(a, b) / denom;
+                }
+            }
+        }
     }
 
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : weak_doubles, adaptive_disc_trace_total, delta_pno_added_total, delta_pno_pairs, delta_pno_disc_tail) reduction(max : adaptive_max_fock_coupling, delta_pno_added_max)
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : weak_doubles, adaptive_disc_trace_total, delta_pno_added_total, delta_pno_pairs, delta_pno_disc_tail) reduction(max : delta_pno_added_max)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
@@ -1368,58 +1690,8 @@ void DLPNOCCSD::recompute_pnos() {
 
         const size_t nvir_ij = F_pno_ij_init.dim(0);
 
-        // Parent-space beyond-MP2 amplitude response dT_ij (shared by Metric C and Delta-PNOs).
         Tensor<double, 2> dT_ij;
-        if (pno_metric == "RESIDUAL" || use_delta_pno) {
-            Tensor<double, 2> dR_ij("dR_ij", nvir_ij, nvir_ij);
-            dR_ij.zero();
-            const auto& paos_ij = lmopair_to_paos_[ij];
-            const auto& lmos_ij = lmopair_to_lmos_[ij];
-            for (const int k : lmos_ij) {
-                const int ik = i_j_to_ij_[i][k];
-                const int kj = i_j_to_ij_[k][j];
-                if (ik != -1 && kj != -1) {
-                    const auto S_ij_ik = tensor_overlap(
-                        X_pno_parent_snap[ij],
-                        subtensor_rows_and_cols(S_pao_, paos_ij, lmopair_to_paos_[ik]),
-                        X_pno_parent_snap[ik], "S_ij_ik");
-                    const auto S_ik_kj = tensor_overlap(
-                        X_pno_parent_snap[ik],
-                        subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ik], lmopair_to_paos_[kj]),
-                        X_pno_parent_snap[kj], "S_ik_kj");
-                    const auto S_kj_ij = tensor_overlap(
-                        X_pno_parent_snap[kj],
-                        subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[kj], paos_ij),
-                        X_pno_parent_snap[ij], "S_kj_ij");
-                    // Linearized CCSD ring channel in parent space: S_ij_ik * (U_ik * S_ik_kj * K_kj) * S_kj_ij
-                    auto U_S = tensor_gemm<false, false>(Tt_parent_snap[ik], S_ik_kj, "U_S");
-                    auto ring_mid = tensor_gemm<false, false>(U_S, K_parent_snap[kj], "ring_mid");
-                    auto ring_right = tensor_gemm<false, false>(ring_mid, S_kj_ij, "ring_right");
-                    auto ring_ij = tensor_gemm<false, false>(S_ij_ik, ring_right, "ring_ij");
-                    cg::axpy(0.5, ring_ij, &dR_ij);
-                    const auto ring_ij_t = transpose_tensor(ring_ij, "ring_ij_t");
-                    cg::axpy(0.5, ring_ij_t, &dR_ij);
-                    // Coupling-aware occupied-Fock bound |f_ik| ||S_ij_kj||_2^2 ||T_kj||_F
-                    if (k != i) {
-                        const double fik = std::fabs(F_lmo_(i, k));
-                        const double t_norm = linear_algebra::vec_norm(T_parent_snap[kj]);
-                        adaptive_max_fock_coupling = std::max(adaptive_max_fock_coupling, fik * t_norm);
-                    }
-                }
-            }
-            // Quadratic pair-amplitude term T_ij * K_ij^T * T_ij
-            auto TK = tensor_gemm<false, true>(T_iajb_[ij], K_iajb_[ij], "TK");
-            cg::gemm<false, false>(1.0, TK, T_iajb_[ij], 1.0, &dR_ij);
-
-            dT_ij = Tensor<double, 2>("dT_ij", nvir_ij, nvir_ij);
-            const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j);
-            for (size_t a = 0; a < nvir_ij; ++a) {
-                for (size_t b = 0; b < nvir_ij; ++b) {
-                    const double denom = std::max(1.0e-4, e_pno_[ij](a) + e_pno_[ij](b) - f_occ_sum);
-                    dT_ij(a, b) = -dR_ij(a, b) / denom;
-                }
-            }
-        }
+        if (need_response && response[ij].size()) dT_ij = std::move(response[ij]);
 
         // Construct pair density from amplitudes (or opt-in Project 2 adaptive density)
         Tensor<double, 2> D_ij;
@@ -1469,7 +1741,7 @@ void DLPNOCCSD::recompute_pnos() {
         std::vector<int> a_curr;
         Tensor<double, 2> K_pno_init, Tt_pno_init;
 
-        if (pno_metric == "OCCUPATION" || pno_metric == "DELTA_PNO") {
+        if (occupation) {
             for (size_t a = 0; a < nvir_ij; ++a) {
                 if (fabs(pno_occ(a)) >= t_cut_scale * T_CUT_PNO_ || occ_pno / occ_total < T_CUT_TRACE_ ||
                         std::fabs(e_pno) < T_CUT_ENERGY_ * std::fabs(e_ij_doubles_total) ||
@@ -1512,116 +1784,16 @@ void DLPNOCCSD::recompute_pnos() {
         // This transformation gives orbitals that are orthonormal but not canonical
         X_pno_ij = tensor_subcols(X_pno_ij, static_cast<size_t>(nvir_ij_final), "X_pno_trunc");
 
-        // Opt-in experimental Delta-PNO augmentation (Jiang & Gyori, Delta-PNOs, Secs. 2--4):
-        // Exact spin-adapted RHF pair-density difference:
-        //   T = T_0 + dT,  U = U_0 + dU,  dU = 2 dT - dT^T,
-        //   Delta D_RHF = c_ij [ (U dT^T + dU T^T - dU dT^T) + (U^T dT + dU^T T - dU^T dT) ]
-        //               = c_ij [ (U_0 dT^T + dU T_0^T + dU dT^T) + (U_0^T dT + dU^T T_0 + dU^T dT) ],
-        // where c_ij = 1/2 (i == j) or 1 (i != j). Select signed eigenvectors by |lambda_a|
-        // under an absolute nuclear-norm tail budget, optionally guarded by M(dT), and
-        // augment the retained orthonormal baseline subspace via two-pass Modified Gram-Schmidt.
-        if (use_delta_pno && nvir_ij_final < static_cast<int>(nvir_ij)) {
-            Tensor<double, 2> dU_ij("dU_ij", nvir_ij, nvir_ij);
-            cg::permute("ab <- ab", 0.0, &dU_ij,  2.0, dT_ij);
-            cg::permute("ab <- ba", 1.0, &dU_ij, -1.0, dT_ij);
-
-            Tensor<double, 2> Delta_D("Delta_D_RHF", nvir_ij, nvir_ij);
-            cg::gemm<false, true>(1.0, Tt_iajb_[ij], dT_ij, 0.0, &Delta_D);
-            cg::gemm<false, true>(1.0, dU_ij, T_iajb_[ij], 1.0, &Delta_D);
-            cg::gemm<false, true>(1.0, dU_ij, dT_ij, 1.0, &Delta_D);
-            cg::gemm<true, false>(1.0, Tt_iajb_[ij], dT_ij, 1.0, &Delta_D);
-            cg::gemm<true, false>(1.0, dU_ij, T_iajb_[ij], 1.0, &Delta_D);
-            cg::gemm<true, false>(1.0, dU_ij, dT_ij, 1.0, &Delta_D);
-            if (i == j) cg::scale(0.5, &Delta_D);
-            // Symmetrize to eliminate floating-point asymmetry before eigendecomposition.
-            const auto Delta_D_t = transpose_tensor(Delta_D, "Delta_D_t");
-            cg::axpby(0.5, Delta_D_t, 0.5, &Delta_D);
-
-            Tensor<double, 1> delta_evals;
-            const auto V_delta = tensor_syev_descending(Delta_D, delta_evals);
-            std::vector<size_t> abs_order(nvir_ij);
-            std::iota(abs_order.begin(), abs_order.end(), 0);
-            std::sort(abs_order.begin(), abs_order.end(), [&](size_t a, size_t b) {
-                return std::fabs(delta_evals(a)) > std::fabs(delta_evals(b));
-            });
-
-            const double tau_delta = t_cut_scale * t_cut_delta_pno;
-            double disc_delta = 0.0;
-            size_t r_delta = nvir_ij;
-            for (size_t idx = nvir_ij; idx-- > 0;) {
-                const double w = std::fabs(delta_evals(abs_order[idx]));
-                if (disc_delta + w <= tau_delta) {
-                    disc_delta += w;
-                    r_delta = idx;
-                } else {
-                    break;
-                }
-            }
-            delta_pno_disc_tail += (i == j ? 1.0 : 2.0) * disc_delta;
-
-            Tensor<double, 2> V_guard;
-            size_t r_guard = 0;
-            if (delta_pno_guard) {
-                auto M_dT = tensor_gemm<false, true>(dT_ij, dT_ij, "M_dT");
-                const auto M_dT_t = tensor_gemm<true, false>(dT_ij, dT_ij);
-                cg::axpy(1.0, M_dT_t, &M_dT);
-                Tensor<double, 1> guard_evals;
-                V_guard = tensor_syev_descending(M_dT, guard_evals);
-                double disc_guard = 0.0;
-                r_guard = nvir_ij;
-                for (size_t idx = nvir_ij; idx-- > 0;) {
-                    const double w = std::fabs(guard_evals(idx));
-                    if (disc_guard + w <= tau_delta) {
-                        disc_guard += w;
-                        r_guard = idx;
-                    } else {
-                        break;
-                    }
-                }
-            }
-
-            if (r_delta > 0 || r_guard > 0) {
-                const size_t baseline_rank = static_cast<size_t>(nvir_ij_final);
-                Tensor<double, 2> X_aug("X_pno_delta_aug", nvir_ij, nvir_ij);
-                for (size_t row = 0; row < nvir_ij; ++row) {
-                    for (size_t col = 0; col < baseline_rank; ++col) {
-                        X_aug(row, col) = X_pno_ij(row, col);
-                    }
-                }
-                size_t ncols = baseline_rank;
-                std::vector<double> cand(nvir_ij);
-
-                auto try_append_col = [&](const Tensor<double, 2>& V_src, size_t src_col) {
-                    if (ncols >= nvir_ij) return;
-                    for (size_t row = 0; row < nvir_ij; ++row) cand[row] = V_src(row, src_col);
-                    for (int pass = 0; pass < 2; ++pass) {
-                        for (size_t col = 0; col < ncols; ++col) {
-                            double proj = 0.0;
-                            for (size_t row = 0; row < nvir_ij; ++row) proj += X_aug(row, col) * cand[row];
-                            for (size_t row = 0; row < nvir_ij; ++row) cand[row] -= proj * X_aug(row, col);
-                        }
-                    }
-                    double norm2 = 0.0;
-                    for (size_t row = 0; row < nvir_ij; ++row) norm2 += cand[row] * cand[row];
-                    if (norm2 > 1.0e-12) {
-                        const double inv_norm = 1.0 / std::sqrt(norm2);
-                        for (size_t row = 0; row < nvir_ij; ++row) X_aug(row, ncols) = cand[row] * inv_norm;
-                        ++ncols;
-                    }
-                };
-
-                for (size_t idx = 0; idx < r_delta; ++idx) try_append_col(V_delta, abs_order[idx]);
-                for (size_t idx = 0; idx < r_guard; ++idx) try_append_col(V_guard, idx);
-
-                const int added = static_cast<int>(ncols - baseline_rank);
-                if (added > 0) {
-                    X_pno_ij = tensor_subcols(X_aug, ncols, "X_pno_delta_trunc");
-                    nvir_ij_final = static_cast<int>(ncols);
-                    delta_pno_added_total += (i == j ? 1 : 2) * added;
-                    delta_pno_added_max = std::max(delta_pno_added_max, added);
-                }
-            }
-            delta_pno_pairs += (i == j ? 1 : 2);
+        const int baseline = nvir_ij_final;
+        if (use_delta_pno && dT_ij.size() && baseline < static_cast<int>(nvir_ij)) {
+            double tail = 0.0;
+            augment_delta_pnos(i, j, T_iajb_[ij], Tt_iajb_[ij], dT_ij, t_cut_scale * t_cut_delta_pno,
+                               delta_pno_guard, X_pno_ij, nvir_ij_final, tail, D_ij, occ_pno);
+            const int added = nvir_ij_final - baseline;
+            delta_pno_added_total += (i == j ? 1 : 2) * added;
+            delta_pno_added_max = std::max(delta_pno_added_max, added);
+            delta_pno_disc_tail += (i == j ? 1 : 2) * tail;
+            delta_pno_pairs += i == j ? 1 : 2;
         }
 
         auto [pno_canon, e_pno_ij] = canonicalizer_tensor(X_pno_ij, F_pno_ij_init);
@@ -1660,7 +1832,7 @@ void DLPNOCCSD::recompute_pnos() {
         X_pno_[ij] = std::move(X_pno_ij);
         e_pno_[ij] = std::move(e_pno_ij);
         n_pno_[ij] = nvir_ij_final;
-        occ_pno_[ij] = pno_occ(n_pno_[ij] - 1);
+        occ_pno_[ij] = pno_occ(baseline - 1);
         trace_pno_[ij] = occ_pno / occ_total;
         const double e_ij_total = e_ij_doubles_total + e_ij_singles_total;
         const double e_ij_trunc = e_ij_doubles_trunc + e_ij_singles_trunc;
@@ -1747,7 +1919,7 @@ void DLPNOCCSD::recompute_pnos() {
         const double avg_added = delta_pno_pairs > 0
                                      ? static_cast<double>(delta_pno_added_total) / delta_pno_pairs
                                      : 0.0;
-        outfile->Printf("    Delta-PNO Augmentation (opt-in)  = ON (tau_Delta = %.3e, M(dT) guard = %s)\n",
+        outfile->Printf("    Delta-PNO Augmentation           = ON (tau_Delta = %.3e, M(dT) guard = %s)\n",
                         t_cut_delta_pno, delta_pno_guard ? "ON" : "OFF");
         outfile->Printf("      Orbitals added per pair        = avg +%.2f, max +%d (nuclear-norm tail: %.3e)\n",
                         avg_added, delta_pno_added_max, delta_pno_disc_tail);
@@ -4760,6 +4932,13 @@ void DLPNOCCSD::print_integral_sparsity() {
 void DLPNOCCSD::print_ccsd_thresholds() {
     outfile->Printf("  Detailed DLPNO thresholds and cutoffs:\n");
     if (schur_) outfile->Printf("    DLPNO_SCHUR      = true (experimental frozen pair sources)\n");
+    const bool delta = delta_pno_enabled(options_);
+    outfile->Printf("    DLPNO_DELTA_PNO  = %s\n", delta ? "true" : "false");
+    if (delta) {
+        outfile->Printf("    DLPNO_DELTA_PNO_TWO_STAGE = %s\n",
+                        options_.get_bool("DLPNO_DELTA_PNO_TWO_STAGE") ? "true" : "false");
+        outfile->Printf("    T_CUT_DELTA_PNO  = %6.4e\n", delta_pno_cutoff(options_));
+    }
     outfile->Printf("    T_CUT_PNO        = %6.4e \n", T_CUT_PNO_);
     outfile->Printf("    T_DIAG_SCALE     = %6.4e \n", T_CUT_PNO_DIAG_SCALE_);
     outfile->Printf("    T_CORE_SCALE     = %6.4e \n", T_CUT_PNO_CORE_SCALE_);

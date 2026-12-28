@@ -331,6 +331,7 @@ void DLPNO::common_init() {
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.9;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.9;
             if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1e-3;
+            if (!T_CUT_PRE_changed) T_CUT_PRE_ = 1.0e-7;
 
             if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1e-8;
             if (!T_CUT_TRACE_MP2_changed) T_CUT_TRACE_MP2_ = 0.99;
@@ -344,8 +345,9 @@ void DLPNO::common_init() {
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.99;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.99;
             if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1e-4;
+            if (!T_CUT_PRE_changed) T_CUT_PRE_ = 1.0e-7;
 
-            if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 3.33e-9;
+            if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1.0e-9;
             if (!T_CUT_TRACE_MP2_changed) T_CUT_TRACE_MP2_ = 0.999;
             if (!T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.997;
 
@@ -357,8 +359,9 @@ void DLPNO::common_init() {
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.999;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.997;
             if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1e-5;
+            if (!T_CUT_PRE_changed) T_CUT_PRE_ = 1.0e-8;
 
-            if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1e-9;
+            if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1e-10;
             if (!T_CUT_TRACE_MP2_changed) T_CUT_TRACE_MP2_ = 0.9999;
             if (!T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.999;
 
@@ -370,8 +373,9 @@ void DLPNO::common_init() {
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.999;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.997;
             if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1e-6;
+            if (!T_CUT_PRE_changed) T_CUT_PRE_ = 1.0e-9;
 
-            if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1e-10;
+            if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1e-12;
             if (!T_CUT_TRACE_MP2_changed) T_CUT_TRACE_MP2_ = 0.9999;
             if (!T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.999;
 
@@ -382,6 +386,7 @@ void DLPNO::common_init() {
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.9999;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.999;
             if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1e-8;
+            if (!T_CUT_PRE_changed) T_CUT_PRE_ = 1.0e-9;
 
             if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1e-12;
             if (!T_CUT_TRACE_MP2_changed) T_CUT_TRACE_MP2_ = 0.9999;
@@ -404,18 +409,12 @@ void DLPNO::common_init() {
     T_CUT_MKN_PRE_ = options_["T_CUT_MKN_PRE"].has_changed() ? options_.get_double("T_CUT_MKN_PRE")
                                                             : 100.0 * T_CUT_MKN_;
 
-    // Preserve tighter Brueckner starting spaces for orbital stability.
-    if (brueckner_orbs_ && (is_post_ccsd_t() || options_.get_str("PNO_CONVERGENCE") != "GLACIER")) {
-        if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1.0e-11;
-        if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1.0e-9;
-    }
-
     if (!options_["T_CUT_PAIRS_MP2"].has_changed()) {
         T_CUT_PAIRS_MP2_ = std::min(1.0e-6, T_CUT_PAIRS_ * 0.1);
     }
 
-    // Derive dipole prescreening from the resolved pair cutoff.
-    if (algorithm_ != DLPNOMethod::MP2 && !T_CUT_PRE_changed) {
+    // Only an explicit pair cutoff caps the preset dipole screen. An explicit screen wins.
+    if (algorithm_ != DLPNOMethod::MP2 && T_CUT_PAIRS_changed && !T_CUT_PRE_changed) {
         T_CUT_PRE_ = std::min(T_CUT_PRE_, 0.01 * T_CUT_PAIRS_);
     }
 
