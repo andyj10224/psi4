@@ -2754,8 +2754,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Auxiliary basis set for density-fitted coupled cluster computations.
         :ref:`Defaults <apdx:basisFamily>` to a RI basis. -*/
         options.add_str("DF_BASIS_CC", "");
-        /*- General convergence criteria for DLPNO methods. CCSDT and higher use fixed
-            defaults and honor individual threshold overrides independently of this preset. -*/
+        /*- Domain and pair thresholds for all DLPNO ranks. Explicit thresholds take precedence. -*/
         options.add_str("PNO_CONVERGENCE", "NORMAL", "LOOSE NORMAL TIGHT VERY_TIGHT GLACIER");
         /*- Relative objective convergence criterion for orbital localization -*/
         options.add_double("LOCAL_CONVERGENCE", 1.0E-12);
@@ -2876,8 +2875,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_DO_UV", 1e-5);
         /*- Pair energy threshold (dipole approximation) for treating LMOs (i, j) as interacting !expert -*/
         options.add_double("T_CUT_PRE", 1e-6); 
-        /*- DOI threshold for including PAO (u) in domain of LMO (i) during pre-screening !expert -*/
+        /*- DOI threshold for including PAO (u) in domain of LMO (i) during pre-screening. Coupled cluster defaults to twice T_CUT_DO. !expert -*/
         options.add_double("T_CUT_DO_PRE", 3e-2);
+        /*- Auxiliary cutoff for preliminary pair, triplet and quadruplet domains.
+            Defaults to 100 times the selected T_CUT_MKN. !expert -*/
+        options.add_double("T_CUT_MKN_PRE", 1e-1);
         /*- Basis set coefficient threshold for including basis function (m) in domain of LMO (i) !expert -*/
         options.add_double("T_CUT_CLMO", 1e-4);
         /*- Basis set coefficient threshold for including basis function (n) in domain of PAO (u) !expert -*/
@@ -2904,8 +2906,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- MP2 pair energy tolerance for removing PNOs !expert -*/
         options.add_double("T_CUT_ENERGY", 0.997);
         /*- The tolerance to decide between "Weak Pairs" and "SC-MP2 Pairs" after dipole screening.
-            For DLPNO-CCSDT and higher methods, this value is overridden by T_CUT_PAIRS so that
-            no separate weak-pair interval remains unless DLPNO_SCHUR is enabled. !expert -*/
+            This threshold also applies to CCSDT and higher ranks. !expert -*/
         options.add_double("T_CUT_PAIRS_MP2", 1e-6);
         /*- Occupation number threshold for removing PNOs (for preceding DLPNO-MP2 computation) !expert -*/
         options.add_double("T_CUT_PNO_MP2", 1e-10);
@@ -2922,17 +2923,14 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Add the experimental mixed PAO/TNO direct correction to DLPNO-(T0) and (T)
             for RHF and ROHF, including asymmetric triples for both references. !expert -*/
         options.add_bool("DLPNO_TNO_CORRECTION", false);
-        /*- Experimental one-way dipole and screened pair couplings with
-            MP2-completed doubles in the first-stage PNO space. -*/
-        options.add_bool("DLPNO_SCHUR", false);
-        /*- Maximum number of weak occupied pair positions in a retained
-            quadruplet when DLPNO_SCHUR is enabled (automatically set to 6 under DLPNO_SCHUR
-            unless explicitly overridden). -*/
+        /*- Enable experimental pair completion and coupling of frozen triplet and
+            quadruplet amplitudes into active residuals. Both settings include eligible
+            weak (T0) and (Q0) energies. OPDM calculations default to false. -*/
+        options.add_bool("DLPNO_SCHUR", true);
+        /*- Maximum weak pair occurrences in a retained quadruplet (0 to 6). !expert -*/
         options.add_int("QUADS_MAX_WEAK_PAIRS", 6);
-
-        /*- Maximum number of weak pairs in (ij, jk, ik) to consider when forming triplet ijk.
-            Automatically set to 3 when DLPNO_SCHUR is enabled unless explicitly overridden. !expert -*/
-        options.add_int("TRIPLES_MAX_WEAK_PAIRS", 1);
+        /*- Maximum weak pair occurrences in a retained triplet (0 to 3). !expert -*/
+        options.add_int("TRIPLES_MAX_WEAK_PAIRS", 3);
         /*- Legacy multiplier that sets the strong-triplet iterative-(T) cutoff relative to
             T_CUT_TNO when T_CUT_TNO_STRONG is not explicitly set. Prefer the absolute option
             for new inputs. !expert -*/
@@ -2941,26 +2939,16 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             T_CUT_TNO when T_CUT_TNO_WEAK is not explicitly set. Prefer the absolute option
             for new inputs. !expert -*/
         options.add_double("T_CUT_TNO_WEAK_SCALE", 100.0);
-        /*- Absolute TNO occupation cutoff for strong triplets in an iterative DLPNO-CCSD(T)
+        /*- Absolute TNO occupation cutoff for leading active triplets in an iterative DLPNO-CCSD(T)
             calculation. Takes precedence over T_CUT_TNO_STRONG_SCALE when explicitly set and
             is ignored when full triples are requested. !expert -*/
         options.add_double("T_CUT_TNO_STRONG", 1.0e-8);
-        /*- Absolute TNO occupation cutoff for weak triplets in an iterative DLPNO-CCSD(T)
+        /*- Absolute TNO occupation cutoff for lower-energy active triplets in an iterative DLPNO-CCSD(T)
             calculation. Takes precedence over T_CUT_TNO_WEAK_SCALE when explicitly set and
             is ignored when full triples are requested. !expert -*/
         options.add_double("T_CUT_TNO_WEAK", 1.0e-7);
-        /*- Occupation number threshold used in the prescreening step !expert -*/
-        options.add_double("T_CUT_TNO_PRE", 1e-7);
-        /*- Local density fitting tolerance for the prescreening portion of the (T) algorithm !expert -*/
-        options.add_double("T_CUT_MKN_TRIPLES_PRE", 0.1);
-        /*- LMO/PAO threshold for the prescreening portion of the (T) algorithm !expert -*/
-        options.add_double("T_CUT_DO_TRIPLES_PRE", 2e-2);
-        /*- Triples energy threshold for a triplet (ijk) to not be further considered !expert -*/
-        options.add_double("T_CUT_TRIPLES_WEAK", 1e-8);
-        /*- Local density fitting tolerance for the (T) algorithm !expert -*/
-        options.add_double("T_CUT_MKN_TRIPLES", 1e-2);
-        /*- LMO/PAO threshold for the (T) algorithm !expert -*/
-        options.add_double("T_CUT_DO_TRIPLES", 1e-2);
+        /*- Occupation cutoff for frozen triplets in the preliminary TNO space. !expert -*/
+        options.add_double("T_CUT_TNO_PRE", 1e-8);
         /*- Fock matrix threshold for treating amplitudes as coupled during local (T) iterations !expert -*/
         options.add_double("F_CUT_T", 1e-3);
         /*- Energy-change threshold for removing converged triplets from iterative (T) updates !expert -*/
@@ -2988,24 +2976,14 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_QNO", 3.33e-7);
         /*- How much to scale T_CUT_QNO by for quadruplets containing two of the same orbitals (iijk) !expert -*/
         options.add_double("T_CUT_QNO_DIAG_SCALE", 1.0);
-        /*- Absolute QNO occupation cutoff for strong quadruplets in an iterative
+        /*- Absolute QNO occupation cutoff for leading active quadruplets in an iterative
             DLPNO-CCSDT(Q) calculation. Ignored when full quadruples are requested. !expert -*/
         options.add_double("T_CUT_QNO_STRONG", 3.33e-6);
-        /*- Absolute QNO occupation cutoff for weak quadruplets in an iterative
+        /*- Absolute QNO occupation cutoff for lower-energy active quadruplets in an iterative
             DLPNO-CCSDT(Q) calculation. Ignored when full quadruples are requested. !expert -*/
         options.add_double("T_CUT_QNO_WEAK", 3.33e-6);
-        /*- Occupation number threshold used in the quadruples prescreening step !expert -*/
+        /*- Occupation cutoff for frozen quadruplets in the preliminary QNO space. !expert -*/
         options.add_double("T_CUT_QNO_PRE", 3.33e-6);
-        /*- Local density fitting tolerance for the prescreening portion of the (Q) algorithm !expert -*/
-        options.add_double("T_CUT_MKN_QUADS_PRE", 1.0e-1);
-        /*- LMO/PAO threshold for the prescreening portion of the (Q) algorithm !expert -*/
-        options.add_double("T_CUT_DO_QUADS_PRE", 2.0e-2);
-        /*- Quadruples energy threshold for a quadruplet (ijkl) to not be further considered !expert -*/
-        options.add_double("T_CUT_QUADS_WEAK", 1.0e-8);
-        /*- Local density fitting tolerance for the (Q) algorithm !expert -*/
-        options.add_double("T_CUT_MKN_QUADS", 1.0e-2);
-        /*- LMO/PAO threshold for the (Q) algorithm !expert -*/
-        options.add_double("T_CUT_DO_QUADS", 1.0e-2);
         /*- Fock matrix threshold for treating amplitudes as coupled during local (Q) iterations !expert -*/
         options.add_double("F_CUT_Q", 1.0e-3);
         /*- Energy-change threshold for removing converged quadruplets from iterative (Q) updates !expert -*/

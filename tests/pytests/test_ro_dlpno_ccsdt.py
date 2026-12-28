@@ -21,11 +21,6 @@ ZERO_CUTOFFS = {
     "t_cut_tno": 0.0,
     "t_cut_tno_full": 0.0,
     "t_cut_tno_pre": 0.0,
-    "t_cut_triples_weak": 0.0,
-    "t_cut_do_triples": 0.0,
-    "t_cut_do_triples_pre": 0.0,
-    "t_cut_mkn_triples": 0.0,
-    "t_cut_mkn_triples_pre": 0.0,
     "f_cut_t": 0.0,
     "t_cut_iter": 0.0,
     "t_cut_pre": 0.0,
@@ -306,7 +301,7 @@ def test_dlpno_ccsdt_lambda_all_electron_core_triplets(ref):
     mol = psi4.geometry("0 1\nB 0 0 0\nH 0 0 1.232\nsymmetry c1")
     psi4.set_options(dict(ZERO_CUTOFFS, reference=ref, basis="6-31g", scf_type="direct",
                           freeze_core=False, dlpno_schur=True, dlpno_maxiter=60,
-                          t_cut_qno=0., t_cut_quads_weak=0., t_cut_do_quads=0., t_cut_mkn_quads=0.))
+                          t_cut_qno=0.))
     energy, wfn = psi4.energy("dlpno-ccsdt(q)_l", molecule=mol, return_wfn=True)
     for rank in (1, 2, 3):
         assert wfn.variable(f"DLPNO LAMBDA{rank} MAX RMS") < 1.e-9

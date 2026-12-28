@@ -299,9 +299,7 @@ size_t DLPNOCCSD::retained_pair_memory() const {
 // A frozen right-hand block can still be a source for the transpose
 // equations (Toth Eqs. 75 and 86-91) and for the higher-rank residuals.
 bool DLPNOCCSD::need_pair_integrals(int i, int j) const {
-    return i_j_to_ij_strong_[i][j] != -1 ||
-           (schur_ && (lambda_requested_ || algorithm_ == DLPNOMethod::CCSDT ||
-                       algorithm_ == DLPNOMethod::CCSDT_Q || algorithm_ == DLPNOMethod::CCSDTQ));
+    return i_j_to_ij_strong_[i][j] != -1 || lambda_requested_ || is_post_ccsd_t();
 }
 
 void DLPNOCCSD::estimate_memory() {
@@ -1923,14 +1921,12 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
 
         double delta_e_weak = 0.0;
 
-        // The present Lambda residuals (Toth Eqs. 58, 67--75, and 86--91)
-        // require the integral/amplitude tensors allocated for strong pairs.
-        // Only the original algorithm promotes weak pairs for Lambda and Brueckner.
+        // Property calculations still need complete pairs for the OPDM.
         // Opt-in Project 2 (DLPNO_ADAPTIVE_ALL_PAIRS) also promotes all retained
         // nondistant pairs to CCSD at their adaptive per-pair rank.
         const bool adaptive_all = options_.get_bool("DLPNO_ADAPTIVE_ALL_PAIRS") &&
                                   options_.get_str("DLPNO_PNO_METRIC") != "OCCUPATION";
-        const bool force_strong = (!schur_ && (is_post_ccsd_t() || lambda_requested_ || brueckner_orbs_)) || adaptive_all;
+        const bool force_strong = onepdm_requested_ || adaptive_all;
         int ij_strong = 0, ij_weak = 0;
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
@@ -4094,8 +4090,9 @@ double DLPNOCCSD::compute_dlpno_ccsd_energy() {
     timer_off("Compute Metric");
 
     // Adjust parameters for "crude" prescreening
-    T_CUT_MKN_ *= 100;
-    T_CUT_DO_ *= 2;
+    const double final_mkn = T_CUT_MKN_, final_do = T_CUT_DO_;
+    T_CUT_MKN_ = T_CUT_MKN_PRE_;
+    T_CUT_DO_ = T_CUT_DO_PRE_;
 
     outfile->Printf("  ==> Crude Prescreening (Determines Semicanonical-MP2 Pairs) <==\n\n");
     outfile->Printf("    T_CUT_MKN set to %6.3e\n", T_CUT_MKN_);
@@ -4114,8 +4111,8 @@ double DLPNOCCSD::compute_dlpno_ccsd_energy() {
     timer_off("Initial Pair Prescreening");
 
     // Reset Sparsity After
-    T_CUT_MKN_ *= 0.01;
-    T_CUT_DO_ *= 0.5;
+    T_CUT_MKN_ = final_mkn;
+    T_CUT_DO_ = final_do;
 
     outfile->Printf("  ==> Refined Prescreening (Determines Strong and Weak Pairs) <==\n\n");
     outfile->Printf("    T_CUT_MKN reset to %6.3e\n", T_CUT_MKN_);
@@ -4707,7 +4704,7 @@ void DLPNOCCSD::print_ccsd_thresholds() {
     outfile->Printf("    T_CUT_PAIRS      = %6.4e \n", T_CUT_PAIRS_);
     outfile->Printf("    T_CUT_PAIRS_MP2  = %6.4e \n", T_CUT_PAIRS_MP2_);
     outfile->Printf("    T_CUT_PRE        = %6.4e \n", T_CUT_PRE_);
-    outfile->Printf("    T_CUT_DO_PRE     = %6.4e \n", options_.get_double("T_CUT_DO_PRE"));
+    outfile->Printf("    T_CUT_DO_PRE     = %6.4e \n", T_CUT_DO_PRE_);
     outfile->Printf("    T_CUT_MKN        = %6.4e \n", T_CUT_MKN_);
     outfile->Printf("    T_CUT_PNO_MP2    = %6.4e \n", T_CUT_PNO_MP2_);
     outfile->Printf("    T_CUT_TRACE_MP2  = %6.4e \n", T_CUT_TRACE_MP2_);
@@ -4731,13 +4728,6 @@ void DLPNOCCSD::print_header() {
     outfile->Printf("   --------------------------------------------\n\n");
     print_pno_convergence();
     print_ccsd_thresholds();
-    if (is_post_ccsd_t() && !schur_ && options_["T_CUT_PAIRS_MP2"].has_changed()) {
-        outfile->Printf(
-            "\n    WARNING: T_CUT_PAIRS_MP2 does not define a separate weak-pair interval for\n"
-            "             DLPNO-CCSDT and higher methods. Its value is overridden by\n"
-            "             T_CUT_PAIRS = %6.4e, and every retained pair is treated as strong.\n",
-            T_CUT_PAIRS_);
-    }
     outfile->Printf("\n\n");
 
     outfile->Printf("  ==> RHF Orbital-Space Information <==\n\n");
@@ -5162,7 +5152,7 @@ double RO_DLPNOCCSD::filter_pairs(const std::vector<double>& e_ijs) {
     std::vector<bool> keep_pair(n_lmo_pairs);
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        keep_pair[ij] = i == j || (!crude && !schur_ && (is_post_ccsd_t() || brueckner_orbs_ || lambda_requested_));
+        keep_pair[ij] = i == j || (!crude && onepdm_requested_);
         const int ji = ij_to_ji_[ij];
         // A spatial pair is discarded if and only if AA, AB/BA, and BB all
         // fail.  Inspecting both ordered orientations makes the decision
@@ -7536,8 +7526,9 @@ double RO_DLPNOCCSD::compute_dlpno_ccsd_energy() {
     timer_off("Compute Metric");
 
     // Adjust parameters for "crude" prescreening
-    T_CUT_MKN_ *= 100;
-    T_CUT_DO_ *= 2;
+    const double final_mkn = T_CUT_MKN_, final_do = T_CUT_DO_;
+    T_CUT_MKN_ = T_CUT_MKN_PRE_;
+    T_CUT_DO_ = T_CUT_DO_PRE_;
 
     outfile->Printf("  ==> Crude Prescreening (Determines Semicanonical-MP2 Pairs) <==\n\n");
     outfile->Printf("    T_CUT_MKN set to %6.3e\n", T_CUT_MKN_);
@@ -7556,8 +7547,8 @@ double RO_DLPNOCCSD::compute_dlpno_ccsd_energy() {
     timer_off("Initial Pair Prescreening");
 
     // Reset Sparsity After
-    T_CUT_MKN_ *= 0.01;
-    T_CUT_DO_ *= 0.5;
+    T_CUT_MKN_ = final_mkn;
+    T_CUT_DO_ = final_do;
 
     outfile->Printf("  ==> Refined Prescreening (Determines Strong and Weak Pairs) <==\n\n");
     outfile->Printf("    T_CUT_MKN reset to %6.3e\n", T_CUT_MKN_);

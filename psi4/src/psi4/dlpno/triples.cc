@@ -74,8 +74,6 @@ using einsums::TensorView;
 namespace cg = einsums::compute_graph;
 namespace linear_algebra = einsums::linear_algebra;
 
-namespace {
-
 double iterative_tno_cutoff(Options& options, const char* absolute_option,
                             const char* legacy_scale_option) {
     if (options[absolute_option].has_changed()) {
@@ -84,7 +82,6 @@ double iterative_tno_cutoff(Options& options, const char* absolute_option,
     return options.get_double("T_CUT_TNO") * options.get_double(legacy_scale_option);
 }
 
-}  // namespace
 // The right-hand W/V/T construction follows Jiang et al., J. Chem. Phys. 161,
 // 082502 (2024), DOI: 10.1063/5.0219963. The left moment and asymmetric energy
 // contraction follow Toth, Jiang, and Schaefer, J. Chem. Theory Comput. 22,
@@ -124,12 +121,11 @@ void DLPNOCCSD_T::print_header(DLPNOCCSDPhase phase) {
     outfile->Printf("  Detailed DLPNO thresholds and cutoffs:\n");
     outfile->Printf("    ALGORITHM    = %6s   \n", triples_algorithm.c_str());
     outfile->Printf("    T_CUT_TNO (T0)             = %6.3e \n", t_cut_tno);
-    outfile->Printf("    T_CUT_DO_TRIPLES (T0)      = %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES"));
-    outfile->Printf("    T_CUT_MKN_TRIPLES (T0)     = %6.3e \n", options_.get_double("T_CUT_MKN_TRIPLES"));
-    outfile->Printf("    T_CUT_TRIPLES_WEAK (T0)    = %6.3e \n", options_.get_double("T_CUT_TRIPLES_WEAK"));
+    outfile->Printf("    T_CUT_DO (T0)      = %6.3e \n", T_CUT_DO_);
+    outfile->Printf("    T_CUT_MKN (T0)     = %6.3e \n", T_CUT_MKN_);
     outfile->Printf("    T_CUT_TNO_PRE (T0)         = %6.3e \n", options_.get_double("T_CUT_TNO_PRE"));
-    outfile->Printf("    T_CUT_DO_TRIPLES_PRE (T0)  = %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES_PRE"));
-    outfile->Printf("    T_CUT_MKN_TRIPLES_PRE (T0) = %6.3e \n", options_.get_double("T_CUT_MKN_TRIPLES_PRE"));
+    outfile->Printf("    T_CUT_DO_PRE (T0)  = %6.3e \n", T_CUT_DO_PRE_);
+    outfile->Printf("    T_CUT_MKN_PRE (T0) = %6.3e \n", T_CUT_MKN_PRE_);
     if (!t0_only) {
         outfile->Printf("    T_CUT_TNO_STRONG (T)       = %6.3e \n", t_cut_tno_strong);
         outfile->Printf("    T_CUT_TNO_WEAK (T)         = %6.3e \n", t_cut_tno_weak);
@@ -551,97 +547,41 @@ Tensor<double, 3> DLPNOCCSD::matmul_3d_permuted(const Tensor<double, 3>& A, cons
     return output;
 }
 
-void DLPNOCCSD_T::triples_sparsity(bool prescreening) {
-    /*
-    In the prescreening step, this generates the initial list of triplets from
-    strong and weak pairs ijk from strong and weak pairs ij, jk, and ik
-    (weak pairs set by TRIPLES_MAX_WEAK_PAIRS).
-
-    In the second prescreening step, screened triplets are determined and removed
-    from the rest of the computation. Ordinary and asymmetric screened energies are
-    accumulated separately.
-    */
-
+void DLPNOCCSD_T::triples_sparsity() {
     timer_on("Triples Sparsity");
 
     const int naocc = nalpha_ - nfrzc();
     const int n_lmo_pairs = ij_to_i_j_.size();
     const int MAX_WEAK_PAIRS = options_.get_int("TRIPLES_MAX_WEAK_PAIRS");
 
-    if (prescreening) {
-        int ijk = 0;
-        for (int ij = 0; ij < n_lmo_pairs; ij++) {
-            const auto& [i, j] = ij_to_i_j_[ij];
-            if (i > j) continue;
-            for (const int k : lmopair_to_lmos_[ij]) {
-                if (i > k || j > k) continue;
-                if (i == j && j == k) continue;
-                int ij_weak = i_j_to_ij_weak_[i][j], ik_weak = i_j_to_ij_weak_[i][k], kj_weak = i_j_to_ij_weak_[k][j];
+    weak_triplets_.clear();
+    for (int ij = 0; ij < n_lmo_pairs; ij++) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        if (i > j) continue;
+        for (const int k : lmopair_to_lmos_[ij]) {
+            if (i > k || j > k) continue;
+            if (i == j && j == k) continue;
+            const int weak = triplet_weak_pairs(i, j, k);
+            if (weak > MAX_WEAK_PAIRS) continue;
 
-                int weak_pair_count = 0;
-                if (ij_weak != -1) weak_pair_count += 1;
-                if (ik_weak != -1) weak_pair_count += 1;
-                if (kj_weak != -1) weak_pair_count += 1;
-
-                if (weak_pair_count > MAX_WEAK_PAIRS) continue;
-
-                ijk_to_i_j_k_.push_back(std::make_tuple(i, j, k));
-                i_j_k_to_ijk_[triplet_key(i, j, k, naocc)] = ijk;
-                i_j_k_to_ijk_[triplet_key(i, k, j, naocc)] = ijk;
-                i_j_k_to_ijk_[triplet_key(j, i, k, naocc)] = ijk;
-                i_j_k_to_ijk_[triplet_key(j, k, i, naocc)] = ijk;
-                i_j_k_to_ijk_[triplet_key(k, i, j, naocc)] = ijk;
-                i_j_k_to_ijk_[triplet_key(k, j, i, naocc)] = ijk;
-                ++ijk;
-            }
+            const int ijk = ijk_to_i_j_k_.size();
+            ijk_to_i_j_k_.emplace_back(i, j, k);
+            weak_triplets_.push_back(weak != 0);
+            if (!triplet_source(ijk)) continue;
+            i_j_k_to_ijk_[triplet_key(i, j, k, naocc)] = ijk;
+            i_j_k_to_ijk_[triplet_key(i, k, j, naocc)] = ijk;
+            i_j_k_to_ijk_[triplet_key(j, i, k, naocc)] = ijk;
+            i_j_k_to_ijk_[triplet_key(j, k, i, naocc)] = ijk;
+            i_j_k_to_ijk_[triplet_key(k, i, j, naocc)] = ijk;
+            i_j_k_to_ijk_[triplet_key(k, j, i, naocc)] = ijk;
         }
-    } else {
-        std::unordered_map<size_t, int> i_j_k_to_ijk_new;
-        std::vector<std::tuple<int, int, int>> ijk_to_i_j_k_new;
-
-        const double t_cut_triples_weak = options_.get_double("T_CUT_TRIPLES_WEAK");
-        de_lccsd_t_screened_ = 0.0;
-        de_lccsd_t_l_screened_ = 0.0;
-
-        int ijk_new = 0;
-        for (int ijk = 0; ijk < ijk_to_i_j_k_.size(); ++ijk) {
-            const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
-
-            const bool right_significant = std::fabs(e_ijk_right_[ijk]) >= t_cut_triples_weak;
-            const bool target_significant = std::fabs(e_ijk_[ijk]) >= t_cut_triples_weak;
-            // For an asymmetric calculation retain the union of triplets
-            // significant to ordinary (T) and (T)_L. This lets one run publish
-            // both corrections without biasing either screened contribution.
-            if (right_significant || target_significant) {
-                ijk_to_i_j_k_new.push_back(std::make_tuple(i, j, k));
-                i_j_k_to_ijk_new[triplet_key(i, j, k, naocc)] = ijk_new;
-                i_j_k_to_ijk_new[triplet_key(i, k, j, naocc)] = ijk_new;
-                i_j_k_to_ijk_new[triplet_key(j, i, k, naocc)] = ijk_new;
-                i_j_k_to_ijk_new[triplet_key(j, k, i, naocc)] = ijk_new;
-                i_j_k_to_ijk_new[triplet_key(k, i, j, naocc)] = ijk_new;
-                i_j_k_to_ijk_new[triplet_key(k, j, i, naocc)] = ijk_new;
-                ++ijk_new;
-            } else {
-                de_lccsd_t_screened_ += e_ijk_right_[ijk];
-                if (lambda_requested_) de_lccsd_t_l_screened_ += e_ijk_[ijk];
-            }
-        }
-        i_j_k_to_ijk_ = std::move(i_j_k_to_ijk_new);
-        ijk_to_i_j_k_ = std::move(ijk_to_i_j_k_new);
     }
-
     const int n_lmo_triplets = ijk_to_i_j_k_.size();
-    const double t_cut_mkn = options_.get_double(prescreening ? "T_CUT_MKN_TRIPLES_PRE" : "T_CUT_MKN_TRIPLES");
-    const double t_cut_do = options_.get_double(prescreening ? "T_CUT_DO_TRIPLES_PRE" : "T_CUT_DO_TRIPLES");
-    const auto lmo_doms = lmo_domains(t_cut_mkn, t_cut_do);
-    const SparseMap& lmo_to_ribfs = lmo_doms.first;
-    const SparseMap& lmo_to_paos = lmo_doms.second;
-
-    if (!prescreening) {
-        lmotriplet_to_ribfs_.clear();
-        lmotriplet_to_lmos_.clear();
-        lmotriplet_to_paos_.clear();
-    }
+    const size_t frozen = std::count(weak_triplets_.begin(), weak_triplets_.end(), 1);
+    outfile->Printf("    Triplet domains: %zu active, %zu frozen\n", weak_triplets_.size() - frozen, frozen);
+    set_scalar_variable("DLPNO FROZEN TRIPLETS", frozen);
+    const auto final_domains = lmo_domains(T_CUT_MKN_, T_CUT_DO_);
+    const auto preliminary = frozen ? lmo_domains(T_CUT_MKN_PRE_, T_CUT_DO_PRE_) : std::pair<SparseMap, SparseMap>{};
 
     lmotriplet_to_ribfs_.resize(n_lmo_triplets);
     lmotriplet_to_lmos_.resize(n_lmo_triplets);
@@ -650,6 +590,7 @@ void DLPNOCCSD_T::triples_sparsity(bool prescreening) {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
+        const auto& [lmo_to_ribfs, lmo_to_paos] = weak_triplets_[ijk] ? preliminary : final_domains;
 
         lmotriplet_to_ribfs_[ijk] = merge_lists(lmo_to_ribfs[i], merge_lists(lmo_to_ribfs[j], lmo_to_ribfs[k]));
         for (const int l : lmopair_to_lmos_[i_j_to_ij_[i][j]]) {
@@ -697,19 +638,18 @@ void DLPNOCCSD_T::sort_triplets(double e_total) {
         full_triples_follow
             ? t_cut_tno_full
             : iterative_tno_cutoff(options_, "T_CUT_TNO_WEAK", "T_CUT_TNO_WEAK_SCALE");
-    is_strong_triplet_.assign(n_lmo_triplets, false);
     tno_cutoff_.assign(n_lmo_triplets, weak_cutoff);
 
     int strong_count = 0;
     for (const auto& [ijk, energy] : ijk_e_pairs) {
-        is_strong_triplet_[ijk] = true;
+        if (weak_triplets_[ijk]) continue;
         tno_cutoff_[ijk] = strong_cutoff;
         e_curr += energy;
         ++strong_count;
         if (std::fabs(e_total) > 0.0 && std::fabs(e_curr / e_total) > 0.9) break;
     }
 
-    outfile->Printf("    Number of Strong Triplets: %6d, Total Triplets: %6d, Ratio: %.4f\n\n", strong_count, n_lmo_triplets,
+    outfile->Printf("    Triplets in leading energy class: %6d, Total Triplets: %6d, Ratio: %.4f\n\n", strong_count, n_lmo_triplets,
                             (double) strong_count / n_lmo_triplets);
 
     timer_off("Sort Triplets");
@@ -922,10 +862,12 @@ void DLPNOCCSD_T::tno_transform(double t_cut_tno, bool use_tuple_cutoffs, Tensor
         throw PSIEXCEPTION("Triplet-specific TNO cutoffs were not initialized before the iterative (T) transform.");
     }
 
-    std::vector<double> cutoffs;
-    if (!use_tuple_cutoffs) cutoffs.assign(n_lmo_triplets, t_cut_tno);
+    std::vector<double> cutoffs = use_tuple_cutoffs ? tno_cutoff_ : std::vector<double>(n_lmo_triplets, t_cut_tno);
+    const double preliminary = options_.get_double("T_CUT_TNO_PRE");
+    for (int ijk = 0; ijk < n_lmo_triplets; ++ijk)
+        if (weak_triplets_[ijk]) cutoffs[ijk] = preliminary;
     build_tnos(ijk_to_i_j_k_, lmotriplet_to_paos_, F_pao_, 0, memory_ / (20 * sizeof(double)),
-               use_tuple_cutoffs ? tno_cutoff_ : cutoffs, tno_cache, X_tno_, e_tno_);
+               cutoffs, tno_cache, X_tno_, e_tno_);
     n_tno_.resize(n_lmo_triplets);
 
     if (n_lmo_triplets == 0) {
@@ -1365,6 +1307,9 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
     const int n_lmo_triplets = ijk_to_i_j_k_.size();
 
     double E_T0 = 0.0, E_T_L0 = 0.0, de_tno = 0.0, de_tno_l = 0.0;
+    // Construct a frozen source exactly once, alongside the iterative seed.
+    // A standalone (T0) has no subsequent seed pass.
+    const bool defer_frozen = !save_memory && !options_.get_bool("T0_APPROXIMATION") && has_active_triplets();
 
     if (save_memory) {
         W_iajbkc_.clear();
@@ -1469,6 +1414,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         // Triplets assigned to threads dynamically, sorted in descending order of cost
         // This maximizes parallel efficiency
         const int ijk = ijk_cost_tuple[ijk_idx].first;
+        if (defer_frozen && weak_triplets_[ijk]) continue;
 
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
         int ij = i_j_to_ij_[i][j], jk = i_j_to_ij_[j][k], ik = i_j_to_ij_[i][k];
@@ -1524,7 +1470,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
 
         auto A_solve = subtensor_rows_and_cols(full_metric_, lmotriplet_to_ribfs_[ijk], lmotriplet_to_ribfs_[ijk]);
         CoulombTNO coulomb;
-        if (correct_tno) {
+        if (correct_tno && !weak_triplets_[ijk]) {
             coulomb = prepare_coulomb_tno(lmotriplet_to_paos_[ijk], X_tno_[ijk], A_solve,
                                           {q_iv_pao, q_jv_pao, q_kv_pao}, {q_io_raw, q_jo_raw, q_ko_raw}, q_vv, false);
             if (!coulomb.error.empty()) {
@@ -1874,7 +1820,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
 
         // Step 4: Save Tensors (if doing full (T))
 
-        if (save_memory) {
+        if (save_memory && !weak_triplets_[ijk]) {
             if (write_intermediates_) save_triples_tensor(W_ijk, "W", ijk);
             else W_iajbkc_[ijk] = std::move(W_ijk);
 
@@ -1893,10 +1839,9 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             }
         }
 
-        if (save_memory && !write_amplitudes_) {
-            T_iajbkc_[ijk] = std::move(T_ijk);
-        } else if (save_memory && write_amplitudes_) {
-            save_triples_tensor(T_ijk, "T", ijk);
+        if (save_memory && triplet_source(ijk)) {
+            if (write_amplitudes_) save_triples_tensor(T_ijk, "T", ijk);
+            else T_iajbkc_[ijk] = std::move(T_ijk);
         }
 
         if (thread == 0) {
@@ -1919,6 +1864,18 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         "    (Relevant) Semicanonical LCCSD(T0) Computation Complete!!! Time Elapsed: %.2f seconds\n\n",
         time_elapsed);
 
+    // Keep frozen amplitudes in the source graph, but remove their scalar
+    // contributions from the strong-only iterative difference and energy ranking.
+    for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+        if (!weak_triplets_[ijk]) continue;
+        de_lccsd_t_screened_ += e_ijk_right_[ijk];
+        E_T0 -= e_ijk_right_[ijk];
+        if (lambda_requested_) {
+            de_lccsd_t_l_screened_ += e_ijk_[ijk];
+            E_T_L0 -= e_ijk_[ijk];
+        }
+        e_ijk_[ijk] = e_ijk_right_[ijk] = 0.0;
+    }
     if (correct_tno) {
         de_tno_ = de_tno;
         de_tno_l_ = de_tno_l;
@@ -1945,6 +1902,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_t_iteration_energy() {
 
 #pragma omp parallel for schedule(dynamic) reduction(+ : E_T, E_T_L)
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+        if (weak_triplets_[ijk]) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
 
         const int ntno_ijk = n_tno_[ijk];
@@ -2018,6 +1976,10 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
 #pragma omp parallel for
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
+        if (weak_triplets_[ijk]) {
+            ijk_cost_tuple[ijk] = {ijk, 0};
+            continue;
+        }
 
         size_t cost = 0;
 
@@ -2060,6 +2022,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
     // Thus all triplets of one color can update T3 in place (Eq. 112).
     SparseMap triplets_by_color(naocc);
     for (const auto& [ijk, cost] : ijk_cost_tuple) {
+        if (weak_triplets_[ijk]) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
         triplets_by_color[(i + j + k) % naocc].push_back(ijk);
     }
@@ -2297,6 +2260,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
             for (int ijk_rank = 0; ijk_rank < n_lmo_triplets; ++ijk_rank) {
                 if (check_err.has_error()) continue;
                 const int ijk = ijk_cost_tuple[ijk_rank].first;
+                if (weak_triplets_[ijk]) continue;
                 const int ntno_ijk = n_tno_[ijk];
                 try {
                     Tensor<double, 3> T_disk;
@@ -2323,6 +2287,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
             int worst_ijk = 0;
             int reactivated = 0;
             for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+                if (weak_triplets_[ijk]) continue;
                 if (R_check_rms[ijk] > max_checked_rms) {
                     max_checked_rms = R_check_rms[ijk];
                     worst_ijk = ijk;
@@ -2451,7 +2416,6 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     e_ijk_.clear();
     e_ijk_right_.clear();
     tno_cutoff_.clear();
-    is_strong_triplet_.clear();
     de_lccsd_t_screened_ = 0.0;
     de_lccsd_t_l_screened_ = 0.0;
     e_lccsd_t_ = 0.0;
@@ -2461,29 +2425,8 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
 
     ScopedPsioFile triples_psio(psio_, PSIF_DLPNO_TRIPLES, PSIO_OPEN_NEW, false);
 
-    const double t_cut_tno_pre = options_.get_double("T_CUT_TNO_PRE");
     const double t_cut_tno = options_.get_double("T_CUT_TNO");
-
-    // Step 1: Perform triplet prescreening.
-    outfile->Printf("\n   Starting Triplet Prescreening...\n");
-    outfile->Printf("     T_CUT_TNO set to %6.3e \n", t_cut_tno_pre);
-    outfile->Printf("     T_CUT_DO  set to %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES_PRE"));
-    outfile->Printf("     T_CUT_MKN set to %6.3e \n\n", options_.get_double("T_CUT_MKN_TRIPLES_PRE"));
-
-    triples_sparsity(true);
-    tno_transform(t_cut_tno_pre);
-    compute_lccsd_t0();
-
-    // Step 2: Compute DLPNO-CCSD(T0) with the surviving triplets.
-    outfile->Printf("\n   Continuing computation with surviving triplets...\n");
-    outfile->Printf("     Eliminated all triples with energy less than %6.3e Eh... \n\n",
-                    options_.get_double("T_CUT_TRIPLES_WEAK"));
-    triples_sparsity(false);
-    outfile->Printf("    * Ordinary Energy From Screened Triplets:   %.12f \n", de_lccsd_t_screened_);
-    if (lambda_requested_) {
-        outfile->Printf("    * Asymmetric Energy From Screened Triplets: %.12f \n", de_lccsd_t_l_screened_);
-    }
-    outfile->Printf("\n");
+    triples_sparsity();
 
     const bool full_triples_follow = algorithm_ != DLPNOMethod::CCSD_T;
     const bool correct_tno = !full_triples_follow && options_.get_bool("DLPNO_TNO_CORRECTION");
@@ -2498,11 +2441,10 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         const double t_cut_tno_full = options_.get_double("T_CUT_TNO_FULL");
         outfile->Printf("\n\n  ==> Computing Iterative (T) Initial Guess for Full Triples <==\n\n");
         outfile->Printf("     T_CUT_TNO set to %6.3e \n", t_cut_tno_full);
-        outfile->Printf("     T_CUT_DO  set to %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES"));
-        outfile->Printf("     T_CUT_MKN set to %6.3e \n\n", options_.get_double("T_CUT_MKN_TRIPLES"));
+        outfile->Printf("     T_CUT_DO  set to %6.3e \n", T_CUT_DO_);
+        outfile->Printf("     T_CUT_MKN set to %6.3e \n\n", T_CUT_MKN_);
 
         const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
-        is_strong_triplet_.assign(n_lmo_triplets, true);
         tno_cutoff_.assign(n_lmo_triplets, t_cut_tno_full);
         tno_transform(t_cut_tno_full, false);
         timer_on("DLPNO-CCSDT : Estimate Memory");
@@ -2527,8 +2469,8 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         outfile->Printf("    * Net Iterative (T) contribution:          %16.12f\n\n", E_T_ - E_T0);
     } else {
         outfile->Printf("     T_CUT_TNO (re)set to %6.3e \n", t_cut_tno);
-        outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES"));
-        outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", options_.get_double("T_CUT_MKN_TRIPLES"));
+        outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", T_CUT_DO_);
+        outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", T_CUT_MKN_);
 
         TensorOrbitalEigenpairs tno_cache;
         tno_transform(t_cut_tno, false, t0_only ? nullptr : &tno_cache);
@@ -2536,21 +2478,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         std::tie(E_T0, E_T_L0) = compute_lccsd_t0(false, correct_tno);
         e_lccsd_t_ = e_lccsd_ + E_T0 + de_lccsd_t_screened_;
         if (lambda_requested_) e_lccsd_t_l_ = e_lccsd_ + E_T_L0 + de_lccsd_t_l_screened_;
-
-        outfile->Printf("    DLPNO-%s(T0) Correlation Energy: %16.12f \n", reference_method.c_str(), e_lccsd_t_);
-        outfile->Printf("    * DLPNO-%s Contribution:         %16.12f \n", reference_method.c_str(), e_lccsd_);
-        outfile->Printf("    * DLPNO-(T0) Contribution:       %16.12f \n", E_T0);
-        outfile->Printf("    * Screened Triplets Contribution:%16.12f \n\n", de_lccsd_t_screened_);
-
-        if (lambda_requested_) {
-            outfile->Printf("    DLPNO-%s(T0)_L Correlation Energy: %16.12f \n", reference_method.c_str(), e_lccsd_t_l_);
-            outfile->Printf("    * DLPNO-%s Contribution:           %16.12f \n", reference_method.c_str(), e_lccsd_);
-            outfile->Printf("    * DLPNO-(T0)_L Contribution:       %16.12f \n", E_T_L0);
-            outfile->Printf("    * Screened Triplets Contribution:  %16.12f \n\n", de_lccsd_t_l_screened_);
-        }
-
-        // Step 3: Compute full DLPNO-CCSD(T) energy if NOT using T0 approximation
-        if (!t0_only) {
+        if (!t0_only && has_active_triplets()) {
             outfile->Printf("\n\n  ==> Computing Full Iterative (T) <==\n\n");
 
             sort_triplets(lambda_requested_ ? E_T_L0 : E_T0);
@@ -2566,6 +2494,8 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
             estimate_triples_memory();
 
             auto [E_T0_crude, E_T_L0_crude] = compute_lccsd_t0(true);
+            e_lccsd_t_ += de_lccsd_t_screened_;
+            if (lambda_requested_) e_lccsd_t_l_ += de_lccsd_t_l_screened_;
             release_df_integrals();
             auto [E_T, E_T_L] = lccsd_t_iterations();
             E_T_ = E_T;
@@ -2801,11 +2731,10 @@ void DLPNOCCSDT::print_header() {
     outfile->Printf("    T_CUT_TNO_STRONG           = %6.3e \n", t_cut_tno_full);
     outfile->Printf("    T_CUT_TNO_WEAK             = %6.3e \n", t_cut_tno_full);
     outfile->Printf("    T_CUT_TNO_PRE              = %6.3e \n", options_.get_double("T_CUT_TNO_PRE"));
-    outfile->Printf("    T_CUT_TRIPLES_WEAK         = %6.3e \n", options_.get_double("T_CUT_TRIPLES_WEAK"));
-    outfile->Printf("    T_CUT_DO_TRIPLES           = %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES"));
-    outfile->Printf("    T_CUT_DO_TRIPLES_PRE       = %6.3e \n", options_.get_double("T_CUT_DO_TRIPLES_PRE"));
-    outfile->Printf("    T_CUT_MKN_TRIPLES          = %6.3e \n", options_.get_double("T_CUT_MKN_TRIPLES"));
-    outfile->Printf("    T_CUT_MKN_TRIPLES_PRE      = %6.3e \n", options_.get_double("T_CUT_MKN_TRIPLES_PRE"));
+    outfile->Printf("    T_CUT_DO           = %6.3e \n", T_CUT_DO_);
+    outfile->Printf("    T_CUT_DO_PRE       = %6.3e \n", T_CUT_DO_PRE_);
+    outfile->Printf("    T_CUT_MKN          = %6.3e \n", T_CUT_MKN_);
+    outfile->Printf("    T_CUT_MKN_PRE      = %6.3e \n", T_CUT_MKN_PRE_);
     outfile->Printf("    F_CUT_T                    = %6.3e \n", options_.get_double("F_CUT_T"));
     outfile->Printf("    T_CUT_ITER                 = %6.3e \n", options_.get_double("T_CUT_ITER"));
     outfile->Printf("    MIN_TNOS                   = %6d   \n", options_.get_int("MIN_TNOS"));
@@ -2914,7 +2843,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
         const size_t npno = rank[ij];
         doubles_words += npno * npno;
         const auto& [i, j] = ij_to_i_j_[ij];
-        if (!schur_ || i_j_to_ij_weak_[i][j] == -1) doubles_diis_words += npno * npno;
+        if (i_j_to_ij_weak_[i][j] == -1) doubles_diis_words += npno * npno;
         projected_pair_singles_memory += lmopair_to_lmos_[ij].size() * npno;
     }
 
@@ -3092,6 +3021,7 @@ void DLPNOCCSDT::compute_integrals() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
         int ijk = sorted_triplets_[ijk_sorted];
+        if (!triplet_source(ijk)) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
 
         const int ntno_ijk = n_tno_[ijk];
@@ -3302,6 +3232,7 @@ TriplesStripedLocks& triples_striped_locks() {
 #endif
 
 void DLPNOCCSDT::accumulate_lambda3_local(Tensor<double, 3>& Z, const Tensor<double, 3>& contribution, double scale) {
+    if (!Z.size()) return;
 #ifdef _OPENMP
     omp_lock_t* lock = triples_striped_locks().for_ptr(Z.data());
     omp_set_lock(lock);
@@ -3315,6 +3246,7 @@ void DLPNOCCSDT::accumulate_lambda3_local(Tensor<double, 3>& Z, const Tensor<dou
 void DLPNOCCSDT::accumulate_lambda3(Tensor<double, 3>& Z, const Tensor<double, 3>& density,
                                     const Tensor<double, 2>& overlap, int i, int j, int k, double scale,
                                     bool mixed_spin) {
+    if (!Z.size()) return;
     const int n = static_cast<int>(Z.dim(0));
     const int dim_old = static_cast<int>(density.dim(0));
     if (n == 0 || dim_old == 0) return;
@@ -3603,6 +3535,7 @@ void DLPNOCCSDT::compute_lambda3(const std::vector<Tensor<double, 1>>& lambda_ia
     // j == k) so reverse-mode accumulation on unique triplets stays exact.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_.size()); ++ijk) {
+        if (weak_triplets_[ijk]) continue;
         const auto [i, j, k] = ijk_to_i_j_k_[ijk];
         const int n = n_tno_[ijk];
         Tensor<double, 3>& Z = Z_iajbkc[ijk];
@@ -3647,6 +3580,8 @@ void DLPNOCCSDT::compute_R_ia_triples(std::vector<Tensor<double, 1>>& R_ia,
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
         int ijk = sorted_triplets_[ijk_sorted];
+        // The damping trial substitutes D3^-1 R3[T4] for U3 and has no frozen rows.
+        if (!U_iajbkc_[ijk].size()) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
 
         const int ntno_ijk = n_tno_[ijk];
@@ -3721,6 +3656,8 @@ void DLPNOCCSDT::compute_R_iajb_triples(std::vector<Tensor<double, 2>>& R_iajb, 
     // the canonical permutation operator in Eq. (34), while flushing the buffers.
 #pragma omp parallel for
     for (int ij = 0; ij < static_cast<int>(n_lmo_pairs); ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        if (i_j_to_ij_weak_[i][j] != -1) continue;
         const int ji = ij_to_ji_[ij];
         for (int thread = 0; thread < nthread_; ++thread) {
             cg::permute("ab <- ab", 1.0, &R_iajb[ij], 2.0 / 3.0, R_iajb_buffer[thread][ij]);
@@ -3754,6 +3691,8 @@ void DLPNOCCSDT::contract_triples_doubles(std::vector<std::vector<Tensor<double,
 #pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
         int ijk = sorted_triplets_[ijk_sorted];
+        // The damping trial substitutes D3^-1 R3[T4] for U3 and has no frozen rows.
+        if (!U_iajbkc_[ijk].size()) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
         int ij = i_j_to_ij_[i][j], jk = i_j_to_ij_[j][k], ik = i_j_to_ij_[i][k];
 
@@ -3867,6 +3806,7 @@ void DLPNOCCSDT::contract_triples_doubles(std::vector<std::vector<Tensor<double,
             auto &[pi, pj, pk] = P_S[idx];
             int p_ij = i_j_to_ij_[pi][pj];
 
+            if (i_j_to_ij_weak_[pi][pj] != -1) continue;
             // F_kc = f_kc + [2(kc|ld) - (kd|lc)] t_l^d, including the bare
             // occupied-virtual term required away from Hartree-Fock orbitals.
             Tensor<double, 1> Fkc("Fkc", ntno_ijk);
@@ -3997,13 +3937,14 @@ void DLPNOCCSDT::contract_triples_doubles(std::vector<std::vector<Tensor<double,
                        &U_al, U_iajbkc_[ijk], *K_kvov_list[idx]);
             cg::gemm<false, false>(-prefactor, U_al, T_n_ijk_[ijk], 1.0, &R_iajb_cont_a);
 
-            {
+            if (i_j_to_ij_strong_[pi][pj] != -1) {
                 auto proj_ij = tensor_project(S_ij, R_iajb_cont_a, true, "proj_ij");
                 cg::axpy(1.0, proj_ij, &(*R_iajb_buffer)[thread][p_ij]);
             }
 
             for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
                 int l = lmotriplet_to_lmos_[ijk][l_ijk];
+                if (i_j_to_ij_weak_[pi][l] != -1) continue;
                 int il = i_j_to_ij_[pi][l];
                 auto it_il = tno_to_pno_overlap.find(il);
                 if (it_il == tno_to_pno_overlap.end()) {
@@ -4016,7 +3957,7 @@ void DLPNOCCSDT::contract_triples_doubles(std::vector<std::vector<Tensor<double,
             } // end l_ijk
         } // end perms
 
-        if (Z_iajbkc) {
+        if (Z_iajbkc && !weak_triplets_[ijk]) {
             cg::einsum("cab <- Qab ; Qc", 1.0, &L_ijk, 1.0, U_q[0], q_iv_[ijk]);
             cg::einsum("acb <- Qab ; Qc", 1.0, &L_ijk, 1.0, U_q[1], q_jv_[ijk]);
             cg::einsum("abc <- Qab ; Qc", 1.0, &L_ijk, 1.0, U_q[2], q_kv_[ijk]);
@@ -4076,7 +4017,7 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
                 int l = lmopair_to_lmos_[kk][l_k];
 
                 const int mlk = domain_index(i_j_k_to_ijk_, triplet_key(m, l, k, naocc));
-                if (mlk == -1) continue;
+                if (mlk == -1 || (Z_iajbkc && weak_triplets_[mlk])) continue;
 
                 // S_k_mlk has shape (npno_k, n_tno_[mlk])
                 auto S_k_mlk = tensor_overlap(
@@ -4177,6 +4118,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
                 if (omp_err.has_error()) continue;
                 const int ijk = sorted_triplets_[ijk_sorted];
+                if (weak_triplets_[ijk]) continue;
                 const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
                 const std::array<int, 3> ijk_idx = {i, j, k};
                 const int ntno_ijk = n_tno_[ijk];
@@ -4513,6 +4455,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
         if (adj_err.has_error()) continue;
         int ijk = sorted_triplets_[ijk_sorted];
+        if (weak_triplets_[ijk]) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
         int ij = i_j_to_ij_[i][j], jk = i_j_to_ij_[j][k], ik = i_j_to_ij_[i][k];
 
@@ -5086,7 +5029,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             for (int l = 0; l < nlmo_ijk; ++l) {
                 for (int m = 0; m < nlmo_ijk; ++m) {
                     const int lm = i_j_to_ij_[lmos_ijk[l]][lmos_ijk[m]];
-                    if (lm == -1) continue;
+                    if (lm == -1 || i_j_to_ij_weak_[lmos_ijk[l]][lmos_ijk[m]] != -1) continue;
                     const auto& S = pno_overlap_cache.at(lm);
                     auto Z_lm = tensor_project(S, D.dT[0](l, m, All, All), true, "Z_lm");
 #ifdef _OPENMP
@@ -5138,6 +5081,7 @@ void DLPNOCCSDT::project_triples_amplitudes(bool project_t3) {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
         int ijk = sorted_triplets_[ijk_sorted];
+        if (!triplet_source(ijk)) continue;
         const int nlmo_ijk = lmotriplet_to_lmos_[ijk].size();
         const int ntno_ijk = n_tno_[ijk];
 
@@ -5157,6 +5101,10 @@ void DLPNOCCSDT::project_triples_amplitudes(bool project_t3) {
 
         // Only DIIS can invalidate U3 between Jacobi updates. T1 changes every microiteration.
         if (!project_t3) continue;
+        if (weak_triplets_[ijk]) {
+            if (!U_iajbkc_[ijk].size()) U_iajbkc_[ijk] = triples_spin_summation(T_iajbkc_[ijk]);
+            continue;
+        }
         // Project the orbital triples tensor through the spin-summed representation
         // using Matthews and Stanton's spin-summation procedure and Eq. (27) (in-place for DIIS buffer stability).
         auto T_proj = triples_spin_desummation(triples_spin_summation(T_iajbkc_[ijk]));
@@ -5181,6 +5129,7 @@ void DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 1>*>& amplitudes,
     Z_iajbkc_.resize(ntriplets);
     Z3_packed_.resize(ntriplets);
     for (int ijk = 0; ijk < ntriplets; ++ijk) {
+        if (weak_triplets_[ijk]) continue;
         const int n = n_tno_[ijk];
         const auto [i, j, k] = ijk_to_i_j_k_[ijk];
         const size_t count = RHFSpinSpace<3>::size(n, i == j ? 0 : j == k ? 1 : -1);
@@ -5213,6 +5162,7 @@ double DLPNOCCSDT::update_lambda3(double step, std::vector<Tensor<double, 1>>* i
         DlpnoTripletUpdateGraph upd_tpl;
 #pragma omp for schedule(dynamic, 1)
         for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_.size()); ++ijk) {
+            if (weak_triplets_[ijk]) continue;
             const auto [i, j, k] = ijk_to_i_j_k_[ijk];
             const int n = n_tno_[ijk];
             auto& Z = Z_iajbkc_[ijk];
@@ -5299,6 +5249,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
 #pragma omp parallel for
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
         int ijk = sorted_triplets_[ijk_sorted];
+        if (weak_triplets_[ijk]) continue;
         R_iajbkc[ijk] = Tensor<double, 3>("R_ijk", n_tno_[ijk], n_tno_[ijk], n_tno_[ijk]);
     }
 
@@ -5356,9 +5307,9 @@ void DLPNOCCSDT::lccsdt_iterations() {
     }
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        if (schur_ && i_j_to_ij_weak_[i][j] != -1) continue;
+        if (i_j_to_ij_weak_[i][j] != -1) continue;
         const int ji = ij_to_ji_[ij];
-        if (ji < 0 || (schur_ && i_j_to_ij_weak_[j][i] != -1))
+        if (ji < 0 || (i_j_to_ij_weak_[j][i] != -1))
             diis.add_pair(T_iajb_[ij], R_iajb[ij]);
         else if (i <= j)
             diis.add_doubles(T_iajb_[ij], R_iajb[ij], T_iajb_[ji], R_iajb[ji]);
@@ -5366,6 +5317,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
     // Matthews, Mol. Phys. (2020), Sec. 2.4: lower-rank DIIS leaves the full equations intact.
     if (diis_max_rank_ >= 3) {
         for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+            if (weak_triplets_[ijk]) continue;
             diis.add_prefix(T_iajbkc_[ijk], R_iajbkc[ijk], RHFSpinSpace<3>::size(n_tno_[ijk]));
         }
     }
@@ -5416,6 +5368,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
         #pragma omp parallel for schedule(dynamic, 1)
                 for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
                     int ijk = sorted_triplets_[ijk_sorted];
+                    if (weak_triplets_[ijk]) continue;
                     auto R_proj = triples_spin_desummation(triples_spin_summation(R_iajbkc[ijk]));
                     cg::axpby(1.0, R_proj, 0.0, &R_iajbkc[ijk]);
                 }
@@ -5449,6 +5402,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
     #pragma omp for schedule(dynamic, 1)
                         for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
                             const int ijk = sorted_triplets_[ijk_sorted];
+                            if (weak_triplets_[ijk]) continue;
                             const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
                             const double r3_rms = tensor_rms(R_iajbkc[ijk]);
                             if (verify) {
@@ -5505,8 +5459,10 @@ void DLPNOCCSDT::lccsdt_iterations() {
                     R_iajb.swap(R_iajb_buffer[0]);
                     DLPNOCCSD::compute_R_iajb(R_iajb, Rn_iajb);
                     R_iajb.swap(R_iajb_buffer[0]);
-                    for (int ij = 0; ij < n_lmo_pairs; ++ij)
+                    for (const auto& [i, j] : ij_to_i_j_strong_) {
+                        const int ij = i_j_to_ij_[i][j];
                         cg::axpy(1.0, R_iajb_buffer[0][ij], &R_iajb[ij]);
+                    }
                 } else {
                     compute_R_iajb_triples(R_iajb, Rn_iajb, R_iajb_buffer);
                 }
@@ -5517,7 +5473,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
                 for (int ij = 0; ij < n_lmo_pairs; ++ij) {
                     const auto& [i, j] = ij_to_i_j_[ij];
                     // Higher-rank feedback relaxes only the strong small-space doubles.
-                    if (schur_ && i_j_to_ij_weak_[i][j] != -1) {
+                    if (i_j_to_ij_weak_[i][j] != -1) {
                         R_iajb[ij].zero();
                         continue;
                     }
@@ -5594,6 +5550,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
         if (diis_max_rank_ >= 3) {
 #pragma omp parallel for schedule(dynamic, 1)
             for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+                if (weak_triplets_[ijk]) continue;
                 RHFSpinSpace<3>::in_place(T_iajbkc_[ijk], false);
                 RHFSpinSpace<3>::in_place(R_iajbkc[ijk], false);
             }
@@ -5604,7 +5561,8 @@ void DLPNOCCSDT::lccsdt_iterations() {
             diis.step();
         if (diis_max_rank_ >= 3) {
 #pragma omp parallel for schedule(dynamic, 1)
-            for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) RHFSpinSpace<3>::in_place(T_iajbkc_[ijk], true);
+            for (int ijk = 0; ijk < n_lmo_triplets; ++ijk)
+                if (!weak_triplets_[ijk]) RHFSpinSpace<3>::in_place(T_iajbkc_[ijk], true);
         }
         if (schur_) lift_doubles(T_iajb_, T_iajb_large_);
 

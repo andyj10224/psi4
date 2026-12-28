@@ -273,7 +273,6 @@ def test_dlpno_molden_quadruples(reference, geometry, tmp_path, monkeypatch):
                       'dlpno_write_orbitals': True,
                       't_cut_pno': 0.0, 't_cut_pno_mp2': 0.0, 't_cut_pairs': 0.0,
                       't_cut_tno': 0.0, 't_cut_tno_pre': 0.0, 't_cut_tno_full': 0.0,
-                      't_cut_qno': 0.0, 't_cut_qno_pre': 0.0, 't_cut_qno_full': 0.0,
-                      't_cut_triples_weak': 0.0, 't_cut_quads_weak': 0.0})
+                      't_cut_qno': 0.0, 't_cut_qno_pre': 0.0, 't_cut_qno_full': 0.0})
     _, wfn = psi4.energy('dlpno-ccsdtq', molecule=mol, return_wfn=True)
     _check_export(Path('dlpno_info'), wfn, ['LMO', 'PNO', 'TNO', 'QNO'])

@@ -36,8 +36,6 @@ set f_cut 0.0
 set t_cut_do 0.0
 set t_cut_mkn 0.0
 set t_cut_tno 0.0
-set t_cut_do_triples 0.0
-set t_cut_mkn_triples 0.0
 set dlpno_toggle_memory false
 set reference rohf
 

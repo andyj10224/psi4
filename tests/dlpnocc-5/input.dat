@@ -29,10 +29,11 @@ set scf_type df
 set mp2_type df
 set cc_type  df
 set nat_orbs False
-# DLPNO-CCSDT and higher ignore PNO_CONVERGENCE and always start from the same
-# default thresholds. A deliberately LOOSE preset here must not change the
-# reference energies below.
-set pno_convergence loose
+# Reproduce the pair and domain thresholds used for the stored energies.
+set pno_convergence very_tight
+set t_cut_pairs 1.0e-8
+set t_cut_pairs_mp2 1.0e-8
+set dlpno_schur false
 # Preserve the historical high-order regression dipole-prescreening domain.
 set t_cut_pre 1.0e-8
 set write_quadruples_intermediates false

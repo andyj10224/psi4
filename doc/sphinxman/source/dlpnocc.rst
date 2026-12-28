@@ -113,59 +113,50 @@ used for DLPNO-CCSD(T) are applied to full triples, perturbative quadruples, and
 quadruples, with local natural-orbital spaces constructed for each significant occupied
 orbital tuple.
 
-DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ do not use |dlpno__pno_convergence|.
-These methods are intended for benchmark-quality calculations, so every higher-order
-computation starts from the same PNO, domain, and pair thresholds, listed in
-:ref:`the table below <table:dlpno_post_ccsdt_defaults>`. They correspond to the
-``VERY_TIGHT`` coupled-cluster preset with |dlpno__t_cut_pairs| tightened to ``1.0e-8``.
-If |dlpno__pno_convergence| is set, it has no effect on these calculations and a warning is
-printed in the output. To tighten or loosen a threshold, set the corresponding
-option directly (for example, ``set t_cut_pno 1.0e-9``).
+Pair screening at higher ranks
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
-.. _`table:dlpno_post_ccsdt_defaults`:
+|dlpno__pno_convergence| selects the pair and domain thresholds through
+DLPNO-CCSDTQ, including the available Lambda variants. Explicit cutoffs
+take precedence. The final PAO and auxiliary domains use |dlpno__t_cut_do|
+and |dlpno__t_cut_mkn| at every rank. The preliminary domains use
+|dlpno__t_cut_do_pre| and |dlpno__t_cut_mkn_pre|, defaulting to twice the
+final overlap cutoff and 100 times the final population cutoff, respectively.
 
-.. table:: Default PNO thresholds for DLPNO-CCSDT and higher methods
+After the initial pair screen, the MP2 pair energy determines which retained
+pairs are strong. Diagonal pairs stay strong. A triplet or quadruplet is active
+only if every constituent pair is strong. For example, a weak :math:`ij` pair
+makes :math:`iij` a frozen triplet with two weak pair occurrences. Permutations
+and spin cases share the spatial classification.
 
-   +-----------+-------------+--------------+----------+-----------+-------------+---------------+
-   | T_CUT_PNO | T_CUT_TRACE | T_CUT_ENERGY | T_CUT_DO | T_CUT_MKN | T_CUT_PAIRS | T_CUT_PNO_MP2 |
-   +===========+=============+==============+==========+===========+=============+===============+
-   | 1.0e-8    | 0.999       | 0.997        | 5e-3     | 1e-4      | 1.0e-8      | 1.0e-10       |
-   +-----------+-------------+--------------+----------+-----------+-------------+---------------+
+|dlpno__triples_max_weak_pairs| and |dlpno__quads_max_weak_pairs| limit
+the weak occurrences admitted at each rank. The defaults of 3 and 6
+retain all eligible tuples. A limit of zero excludes frozen tuples and
+their energies at that rank. Pair exclusions and spin restrictions still apply.
 
-.. note::
+In both modes, frozen triplets and quadruplets contribute their preliminary
+:math:`(T_0)` and :math:`(Q_0)` energies once through the screened sums.
+Their orbital cutoffs are |dlpno__t_cut_tno_pre| (default 1.0e-8) and
+|dlpno__t_cut_qno_pre|. The residuals, updates, Pulay histories and
+convergence checks use only active targets at each rank.
 
-   By default, for DLPNO-CCSDT and higher methods, |PSIfour| sets
-   |dlpno__t_cut_pairs_mp2| equal to |dlpno__t_cut_pairs|. Every pair surviving
-   the semicanonical MP2 prescreen is treated as strong, even if its iterated
-   PNO-LMP2 energy subsequently falls below that threshold.
-   Triplets and quadruplets in these post-CCSD(T) methods are therefore
-   constructed only from retained strong pairs, and quadruplet construction has no
-   weak-pair selection step. The experimental ``DLPNO_SCHUR`` option
-   retains a distinct MP2 pair space and permits weak pairs according to
-   ``TRIPLES_MAX_WEAK_PAIRS`` and ``QUADS_MAX_WEAK_PAIRS``.
+* With |dlpno__dlpno_schur| true (the experimental default for coupled
+  cluster energies), the solver keeps the frozen amplitudes as sources.
+  A frozen :math:`T_4` can contribute to strong :math:`R_2`, :math:`R_3`
+  and :math:`R_4` blocks. Frozen triples enter the quadruples correction.
+  They have no independent Lambda3 variable, so the asymmetric quadruples
+  correction uses their unrelaxed bra.
+* With |dlpno__dlpno_schur| false, the solver uses the original pair treatment
+  and discards frozen triples and quadruples after evaluating their energies.
+  The higher-rank equations use the same active targets in both modes.
 
-Strong and Weak Pairs Versus Occupied Tuples
-~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+Standalone MP2 is unchanged. One-particle density calculations default to
+the complete pair space and reject an explicit request for Schur response.
+The explicit adaptive all-pair mode retains its complete pair space.
 
-The words *strong* and *weak* describe two different screening concepts in the
-DLPNO implementation:
-
-* **Strong and weak pairs** refer to individual occupied-orbital pairs
-  :math:`ij`, classified from their estimated pair-correlation energies. This
-  distinction controls whether a pair is treated at the coupled-cluster level,
-  retained only through a lower-level correction, or eliminated. As noted above,
-  by default the separate weak-pair interval is collapsed for DLPNO-CCSDT and higher methods,
-  so every pair retained by those methods is a strong pair.
-
-* **Strong and weak triplets or quadruplets** refer instead to energy-ranked
-  occupied-orbital tuples :math:`ijk` or :math:`ijkl`. After the semicanonical
-  :math:`(T0)` or :math:`(Q0)` contributions are evaluated, tuples are sorted by
-  the magnitudes of those contributions. Triplets are classified by the leading
-  contribution to their signed total, while quadruplets are classified by the
-  leading 90% of the summed absolute contribution so cancellation cannot make
-  the running criterion non-monotonic. The remainder are labeled weak. These
-  labels can select independently configurable TNO or QNO truncation thresholds;
-  they do **not** imply that a tuple contains any weak occupied-orbital pairs.
+Within the active tuples, the energy ranking selects orbital cutoffs.
+The STRONG and WEAK suffixes on those cutoffs refer to the energy
+ranking alone. Both classes iterate.
 
 For an iterative DLPNO-CCSD(T) calculation that is the final requested method,
 |dlpno__t_cut_tno_strong| (default ``1.0e-8``) and
@@ -207,7 +198,7 @@ require additional iterations even when the average residual is small.
 
 During iterative :math:`(T)` and :math:`(Q)`, ``T_CUT_ITER`` and ``T_CUT_ITER_Q``
 allow updates to be skipped when the relative change in a tuple's energy is small.
-On tentative convergence, |PSIfour| checks every surviving tuple at fixed
+On tentative convergence, |PSIfour| checks every active tuple at fixed
 amplitudes. A failed check reactivates the affected tuples and their coupled
 neighbors and resumes the iterations.
 Setting the corresponding threshold to zero disables this screening.
@@ -821,7 +812,7 @@ disabled the requested layout is retained and an over-budget estimate
 produces a warning.
 
 **Experimental frozen pair sources and MP2 completion.**
-Set |dlpno__dlpno_schur| to true to enable the following energy model.
+The following model applies when |dlpno__dlpno_schur| is true.
 For each screened semicanonical pair :math:`C`, reconstruct neighboring
 dipole amplitudes from signed transition dipoles. Retain the original
 screening decision. With :math:`I` denoting all iterative MP2 pairs,
@@ -857,9 +848,7 @@ loss remains in the MP2 correction. For ROHF the MP2 complement covers
 external orbitals and the RCCSD solver supplies the semi-internal blocks.
 
 The perturbative triples and quadruples stages use completed doubles.
-To allow every retained pair position to be weak, set
-|dlpno__triples_max_weak_pairs| to 3 and |dlpno__quads_max_weak_pairs| to 6.
-The usual tuple screens still apply. In the ROHF CCSDT iterations, the
+The default limits admit up to three and six weak pair occurrences, respectively. In the ROHF CCSDT iterations, the
 triples contribution to the doubles residual stays in the smaller PNO
 space. The three spin blocks of the updated doubles use the same MP2
 completion, DIIS and correlation energy expression as in ROHF CCSD.
@@ -1129,8 +1118,7 @@ moment per active spin triplet, which follows |dlpno__write_triples_intermediate
 The Coulomb correction is reported separately as
 ``DLPNO ASYMMETRIC TNO TRUNCATION ERROR`` when requested.
 
-Without |dlpno__dlpno_schur|, Lambda promotes surviving weak pairs to strong
-pairs. With the option enabled the RO solver freezes the Level I MP2 inputs.
+With |dlpno__dlpno_schur| enabled the RO solver freezes the Level I MP2 inputs.
 The triples step uses the first-order spin amplitudes for weak pairs and the
 external MP2 complement. Only the retained strong-pair correction to the
 left doubles is lifted. The RHF MP2 adjoint and screened-source diagnostics
@@ -1303,7 +1291,7 @@ their usual spin restrictions. Both implementations keep one extra triples
 tensor per active block and reuse the existing projected doubles cache.
 There is no left quadruples tensor.
 
-Screening and the strong/weak classification use the asymmetric energies.
+The pair classification sets the active list. Asymmetric energies rank its members.
 Add the screened contribution to the tight surviving (Q0) energy, then add
 the difference between iterative and semicanonical energies evaluated in
 the same iteration domains. With Schur Level I the external pair component
@@ -1681,9 +1669,7 @@ as well as the percentage energy recovery of the PNOs compared to the non-trunca
    | Very_Tight               | 1.0e-8     | 0.999       | 0.997        | 5e-3     | 1e-4      | 1e-6        | Benchmarking, Focal Point |
    +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
 
-These presets apply to DLPNO-CCSD and DLPNO-CCSD(T). DLPNO-CCSDT and higher methods ignore
-|dlpno__pno_convergence|. Their defaults are given in
-:ref:`the post-CCSD(T) defaults table <table:dlpno_post_ccsdt_defaults>`.
+The same presets apply from DLPNO-CCSD through DLPNO-CCSDTQ.
 
 Iteration controls and Pulay storage
 -------------------------------------
@@ -1835,10 +1821,8 @@ Practical Advice
   Einsums 2.0 tensor library enabled (``ENABLE_Einsums=ON``). DLPNO-MP2, DLPNO-CCSD,
   and DLPNO-CCSD(T) remain available when Einsums support is disabled.
 
-* Higher-order calculations ignore |dlpno__pno_convergence| and always start from the
-  thresholds in :ref:`the post-CCSD(T) defaults table <table:dlpno_post_ccsdt_defaults>`.
-  Individual thresholds can be tightened by setting the corresponding options explicitly.
-  Custom thresholds should be validated carefully for the intended application.
+* For higher-order calculations, check convergence against a tighter
+  |dlpno__pno_convergence| preset for representative systems.
 
 * DLPNO-CCSDT(Q) is particularly useful in composite or focal-point schemes, where the
   higher-order correction is formed as the difference between DLPNO-CCSDT(Q) and a canonical

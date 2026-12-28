@@ -1,0 +1,76 @@
+#! Separate the accurate (T0) domain from the iterative (T) increment.
+#! In quartet H3, all three off-diagonal pairs are deliberately weak.
+#! With no strong triplet, the full correction must equal the AAA (T0) term.
+
+molecule h3 {
+0 4
+H 0.00 0.00000 0
+H 2.70 0.00000 0
+H 1.35 2.33827 0
+symmetry c1
+no_reorient
+no_com
+}
+
+set {
+  reference rohf
+  basis cc-pvdz
+  df_basis_cc cc-pvdz-ri
+  df_basis_scf cc-pvdz-jkfit
+  freeze_core true
+  scf_type df
+  t_cut_pre 0
+  t_cut_pairs_mp2 0
+  t_cut_pairs 1.0
+  dlpno_local_orbitals pipek_mezey
+  dlpno_somo_orbitals localized
+  dlpno_local_fock_weight 1.0
+  e_convergence 1e-8
+  r_convergence 1e-8
+}
+set scf {
+  e_convergence 1e-10
+  d_convergence 1e-8
+}
+
+energy('dlpno-ccsd(t)')
+compare_values(-7.73077e-9, variable('AAA (T) CORRECTION ENERGY'), 10, 'Three weak pairs in (T0)')  #TEST
+compare_values(variable('DLPNO SEMICANONICAL (T0) ENERGY'), variable('(T) CORRECTION ENERGY'), 12,
+               'Empty iterative domain')  #TEST
+compare_values(1, variable('DLPNO FROZEN TRIPLETS'), 10, 'One frozen AAA block')  #TEST
+compare_values(variable('DLPNO SCREENED TRIPLETS ENERGY'), variable('(T) CORRECTION ENERGY'), 12,
+               'Frozen term enters exactly once')  #TEST
+clean()
+
+# The strong list is identical in both runs. Allowing weak sources changes
+# the iterative increment even after removing all screened energy.
+molecule h8 {
+0 1
+H 0.00 0.00000 -0.37
+H 0.00 0.00000  0.37
+H 1.30 0.00000 -0.37
+H 1.30 0.00000  0.37
+H 0.65 1.12583 -0.37
+H 0.65 1.12583  0.37
+H 3.90 0.00000 -0.37
+H 3.90 0.00000  0.37
+symmetry c1
+no_reorient
+no_com
+}
+set reference rhf
+set t_cut_pairs 1e-4
+set triples_max_weak_pairs 0
+energy('dlpno-ccsd(t)')
+strong_t0 = variable('DLPNO SEMICANONICAL (T0) ENERGY')
+increment = variable('(T) CORRECTION ENERGY') - strong_t0
+clean()
+
+set triples_max_weak_pairs 3
+energy('dlpno-ccsd(t)')
+all_t0 = variable('DLPNO SEMICANONICAL (T0) ENERGY')
+compare_values(7, variable('DLPNO FROZEN TRIPLETS'), 10, 'Seven frozen triplets')  #TEST
+compare_values(variable('DLPNO SCREENED TRIPLETS ENERGY'), all_t0 - strong_t0, 11,
+               'Frozen contribution in the semicanonical sum')  #TEST
+compare_values(-3.025496e-7, variable('(T) CORRECTION ENERGY') - all_t0 - increment, 9,
+               'Frozen T3 feeds back into the strong equations')  #TEST

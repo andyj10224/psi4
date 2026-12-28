@@ -102,17 +102,16 @@ void RO_DLPNOCCSD_T::ro_print_header() {
     outfile->Printf("  Detailed DLPNO triples thresholds and cutoffs:\n");
     outfile->Printf("    ALGORITHM                    = %6s\n", triples_algorithm.c_str());
     outfile->Printf("    T_CUT_TNO (T0)              = %6.3e\n", t_cut_tno);
-    outfile->Printf("    T_CUT_DO_TRIPLES (T0)       = %6.3e\n", options_.get_double("T_CUT_DO_TRIPLES"));
-    outfile->Printf("    T_CUT_MKN_TRIPLES (T0)      = %6.3e\n", options_.get_double("T_CUT_MKN_TRIPLES"));
-    outfile->Printf("    T_CUT_TRIPLES_WEAK (T0)     = %6.3e\n", options_.get_double("T_CUT_TRIPLES_WEAK"));
+    outfile->Printf("    T_CUT_DO (T0)       = %6.3e\n", T_CUT_DO_);
+    outfile->Printf("    T_CUT_MKN (T0)      = %6.3e\n", T_CUT_MKN_);
     outfile->Printf("    T_CUT_TNO_PRE (T0)          = %6.3e\n", options_.get_double("T_CUT_TNO_PRE"));
-    outfile->Printf("    T_CUT_DO_TRIPLES_PRE (T0)   = %6.3e\n", options_.get_double("T_CUT_DO_TRIPLES_PRE"));
-    outfile->Printf("    T_CUT_MKN_TRIPLES_PRE (T0)  = %6.3e\n", options_.get_double("T_CUT_MKN_TRIPLES_PRE"));
+    outfile->Printf("    T_CUT_DO_PRE (T0)   = %6.3e\n", T_CUT_DO_PRE_);
+    outfile->Printf("    T_CUT_MKN_PRE (T0)  = %6.3e\n", T_CUT_MKN_PRE_);
     if (!t0_only) {
         outfile->Printf("    T_CUT_TNO_STRONG (T)        = %6.3e\n",
-                        t_cut_tno * options_.get_double("T_CUT_TNO_STRONG_SCALE"));
+                        iterative_tno_cutoff(options_, "T_CUT_TNO_STRONG", "T_CUT_TNO_STRONG_SCALE"));
         outfile->Printf("    T_CUT_TNO_WEAK (T)          = %6.3e\n",
-                        t_cut_tno * options_.get_double("T_CUT_TNO_WEAK_SCALE"));
+                        iterative_tno_cutoff(options_, "T_CUT_TNO_WEAK", "T_CUT_TNO_WEAK_SCALE"));
         outfile->Printf("    F_CUT_T (T)                 = %6.3e\n", options_.get_double("F_CUT_T"));
         outfile->Printf("    T_CUT_ITER (T)              = %6.3e\n", options_.get_double("T_CUT_ITER"));
     }
@@ -173,72 +172,45 @@ void RO_DLPNOCCSD_T::triples_spin_enforcer(Tensor<double, 3>& X, TripleSpinCase 
     }
 }
 
-void RO_DLPNOCCSD_T::ro_triples_sparsity(bool prescreening) {
+void RO_DLPNOCCSD_T::ro_triples_sparsity() {
     timer_on("RO Triples Sparsity");
 
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
 
-    if (prescreening) {
-        ijk_to_i_j_k_ro_.clear();
-        for (auto& active : active_ijk_spin_) active.clear();
+    ijk_to_i_j_k_ro_.clear();
+    weak_triplets_.clear();
+    for (auto& active : active_ijk_spin_) active.clear();
 
-        const int max_weak_pairs = options_.get_int("TRIPLES_MAX_WEAK_PAIRS");
-        for (int i = 0; i < naocc; ++i) {
-            for (int j = i + 1; j < naocc; ++j) {
-                const int ij = i_j_to_ij_[i][j];
-                if (ij == -1) continue;
-                for (const int k : lmopair_to_lmos_[ij]) {
-                    const int ik = i_j_to_ij_[i][k];
-                    const int jk = i_j_to_ij_[j][k];
-                    if (ik == -1 || jk == -1) continue;
+    const int max_weak_pairs = options_.get_int("TRIPLES_MAX_WEAK_PAIRS");
+    for (int i = 0; i < naocc; ++i) {
+        for (int j = i + 1; j < naocc; ++j) {
+            const int ij = i_j_to_ij_[i][j];
+            if (ij == -1) continue;
+            for (const int k : lmopair_to_lmos_[ij]) {
+                const int ik = i_j_to_ij_[i][k];
+                const int jk = i_j_to_ij_[j][k];
+                if (ik == -1 || jk == -1) continue;
 
-                    int weak_pair_count = 0;
-                    if (i_j_to_ij_weak_[i][j] != -1) ++weak_pair_count;
-                    if (i_j_to_ij_weak_[i][k] != -1) ++weak_pair_count;
-                    if (i_j_to_ij_weak_[j][k] != -1) ++weak_pair_count;
-                    if (weak_pair_count > max_weak_pairs) continue;
+                const int weak = triplet_weak_pairs(i, j, k);
+                if (weak > max_weak_pairs) continue;
 
-                    std::array<bool, 4> active = {j < k,                   // AAA: i < j < k
-                                                  k < nbocc,               // AAB: i < j, k beta occupied
-                                                  i < nbocc && j < nbocc,  // BBA: i < j beta occupied, k alpha occupied
-                                                  j < k && k < nbocc};     // BBB: i < j < k beta occupied
+                std::array<bool, 4> active = {j < k,                   // AAA: i < j < k
+                                              k < nbocc,               // AAB: i < j, k beta occupied
+                                              i < nbocc && j < nbocc,  // BBA: i < j beta occupied, k alpha occupied
+                                              j < k && k < nbocc};     // BBB: i < j < k beta occupied
 
-                    if (std::find(active.begin(), active.end(), true) == active.end()) continue;
-                    ijk_to_i_j_k_ro_.emplace_back(i, j, k);
-                    for (int ts = 0; ts < 4; ++ts) active_ijk_spin_[ts].push_back(active[ts]);
-                }
+                if (std::find(active.begin(), active.end(), true) == active.end()) continue;
+                ijk_to_i_j_k_ro_.emplace_back(i, j, k);
+                weak_triplets_.push_back(weak != 0);
+                for (int ts = 0; ts < 4; ++ts) active_ijk_spin_[ts].push_back(active[ts]);
             }
         }
-    } else {
-        const double t_cut_triples_weak = options_.get_double("T_CUT_TRIPLES_WEAK");
-        de_lccsd_t_screened_ro_ = de_screened_lambda_ = 0.0;
-        de_lccsd_t_screened_spin_ro_.fill(0.0);
-
-        std::vector<std::tuple<int, int, int>> retained_triplets;
-        std::array<std::vector<bool>, 4> retained_active;
-        for (int old_ijk = 0; old_ijk < static_cast<int>(ijk_to_i_j_k_ro_.size()); ++old_ijk) {
-            if (std::fabs(e_ijk_ro_[old_ijk]) < t_cut_triples_weak &&
-                (!lambda_requested_ || std::fabs(e_ijk_lambda_[old_ijk]) < t_cut_triples_weak)) {
-                if (lambda_requested_) de_screened_lambda_ += e_ijk_lambda_[old_ijk];
-                for (const TripleSpinCase spin : kTripleSpins) {
-                    const int ts = static_cast<int>(spin);
-                    if (!active_ijk_spin_[ts][old_ijk]) continue;
-                    de_lccsd_t_screened_ro_ += e_ijk_spin_[ts][old_ijk];
-                    de_lccsd_t_screened_spin_ro_[ts] += e_ijk_spin_[ts][old_ijk];
-                }
-                continue;
-            }
-
-            retained_triplets.push_back(ijk_to_i_j_k_ro_[old_ijk]);
-            for (int ts = 0; ts < 4; ++ts) retained_active[ts].push_back(active_ijk_spin_[ts][old_ijk]);
-        }
-        ijk_to_i_j_k_ro_ = std::move(retained_triplets);
-        active_ijk_spin_ = std::move(retained_active);
     }
 
     for (auto& ijk_map : i_j_k_to_ijk_spin_) ijk_map.clear();
     for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_ro_.size()); ++ijk) {
+        if (!triplet_source(ijk)) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         for (const TripleSpinCase spin : kTripleSpins) {
             const int ts = static_cast<int>(spin);
@@ -257,15 +229,14 @@ void RO_DLPNOCCSD_T::ro_triples_sparsity(bool prescreening) {
     }
 
     const int ntriplets = ijk_to_i_j_k_ro_.size();
-    tno_scale_ro_.assign(ntriplets, 1.0);
+    tno_cutoff_ro_.clear();
 
-    const double t_cut_mkn = options_.get_double(prescreening ? "T_CUT_MKN_TRIPLES_PRE" : "T_CUT_MKN_TRIPLES");
-    const double t_cut_do = options_.get_double(prescreening ? "T_CUT_DO_TRIPLES_PRE" : "T_CUT_DO_TRIPLES");
-
-    if (prescreening) lmo_populations_ = lmo_populations(true);
-    const auto lmo_doms = lmo_domains(t_cut_mkn, t_cut_do);
-    const SparseMap& lmo_to_ribfs = lmo_doms.first;
-    const SparseMap& lmo_to_paos = lmo_doms.second;
+    lmo_populations_ = lmo_populations(true);
+    const size_t frozen = std::count(weak_triplets_.begin(), weak_triplets_.end(), 1);
+    outfile->Printf("    Triplet domains: %zu active, %zu frozen\n", weak_triplets_.size() - frozen, frozen);
+    set_scalar_variable("DLPNO FROZEN TRIPLETS", frozen);
+    const auto final_domains = lmo_domains(T_CUT_MKN_, T_CUT_DO_);
+    const auto preliminary = frozen ? lmo_domains(T_CUT_MKN_PRE_, T_CUT_DO_PRE_) : std::pair<SparseMap, SparseMap>{};
 
     lmotriplet_to_ribfs_ro_.assign(ntriplets, {});
     lmotriplet_to_lmos_ro_.assign(ntriplets, {});
@@ -274,6 +245,7 @@ void RO_DLPNOCCSD_T::ro_triples_sparsity(bool prescreening) {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < ntriplets; ++ijk) {
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
+        const auto& [lmo_to_ribfs, lmo_to_paos] = weak_triplets_[ijk] ? preliminary : final_domains;
         lmotriplet_to_ribfs_ro_[ijk] = merge_lists(lmo_to_ribfs[i], merge_lists(lmo_to_ribfs[j], lmo_to_ribfs[k]));
         lmotriplet_to_paos_ro_[ijk] = merge_lists(lmo_to_paos[i], merge_lists(lmo_to_paos[j], lmo_to_paos[k]));
         for (const int l : lmopair_to_lmos_[i_j_to_ij_[i][j]]) {
@@ -298,22 +270,21 @@ void RO_DLPNOCCSD_T::ro_sort_triplets(double E_T0) {
     for (int ijk = 0; ijk < ntriplets; ++ijk) ijk_e_pairs[ijk] = {ijk, e_ijk_ro_[ijk]};
     std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(), compare_pair_energy);
 
-    const double strong_scale = options_.get_double("T_CUT_TNO_STRONG_SCALE");
-    const double weak_scale = options_.get_double("T_CUT_TNO_WEAK_SCALE");
-    is_strong_triplet_ro_.assign(ntriplets, false);
-    tno_scale_ro_.assign(ntriplets, weak_scale);
+    const double strong_cutoff = iterative_tno_cutoff(options_, "T_CUT_TNO_STRONG", "T_CUT_TNO_STRONG_SCALE");
+    const double weak_cutoff = iterative_tno_cutoff(options_, "T_CUT_TNO_WEAK", "T_CUT_TNO_WEAK_SCALE");
+    tno_cutoff_ro_.assign(ntriplets, weak_cutoff);
 
     double e_curr = 0.0;
     int nstrong = 0;
     const double e_target = 0.9 * std::fabs(E_T0);
     for (const auto& [ijk, energy] : ijk_e_pairs) {
-        is_strong_triplet_ro_[ijk] = true;
-        tno_scale_ro_[ijk] = strong_scale;
+        if (weak_triplets_[ijk]) continue;
+        tno_cutoff_ro_[ijk] = strong_cutoff;
         e_curr += std::fabs(energy);
         ++nstrong;
         if (e_curr >= e_target) break;
     }
-    outfile->Printf("    Number of strong RO triplet domains: %d of %d\n\n", nstrong, ntriplets);
+    outfile->Printf("    RO triplets in leading energy class: %d of %d\n\n", nstrong, ntriplets);
     timer_off("RO Sort Triplets");
 }
 
@@ -363,8 +334,12 @@ void RO_DLPNOCCSD_T::ro_tno_transform(double tno_tolerance, TensorOrbitalEigenpa
     cg::axpy(1.0, F_pao_b_, &F_pao_avg);
     cg::scale(0.5, &F_pao_avg);
 
+    const double preliminary = options_.get_double("T_CUT_TNO_PRE");
     std::vector<double> tno_cutoff(ntriplets);
-    for (int ijk = 0; ijk < ntriplets; ++ijk) tno_cutoff[ijk] = tno_scale_ro_[ijk] * tno_tolerance;
+    for (int ijk = 0; ijk < ntriplets; ++ijk) {
+        const double cutoff = tno_cutoff_ro_.empty() ? tno_tolerance : tno_cutoff_ro_[ijk];
+        tno_cutoff[ijk] = weak_triplets_[ijk] ? preliminary : cutoff;
+    }
     std::vector<Tensor<double, 1>> e_tno;
     prime_tensor_liveness_tokens(T_iajb_spin_);
     build_tnos(ijk_to_i_j_k_ro_, lmotriplet_to_paos_ro_, F_pao_avg, nsomo, cache_budget, tno_cutoff,
@@ -482,6 +457,9 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
     }
     e_ijk_ro_.assign(ntriplets, 0.0);
     if (lambda_requested_) e_ijk_lambda_.assign(ntriplets, 0.0);
+    // Construct a frozen source exactly once, alongside the iterative seed.
+    // A standalone (T0) has no subsequent seed pass.
+    const bool defer_frozen = !save_memory && !options_.get_bool("T0_APPROXIMATION") && has_active_triplets();
     std::vector<double> de_tno_left(de_tno_spin && lambda_requested_ ? ntriplets : 0);
     std::vector<std::array<double, 4>> de_tno_ijk(de_tno_spin ? ntriplets : 0);
 
@@ -651,6 +629,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
 #pragma omp for schedule(dynamic, 1)
     for (int rank = 0; rank < ntriplets; ++rank) {
         const int ijk = ijk_cost_tuple[rank].first;
+        if (defer_frozen && weak_triplets_[ijk]) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         const std::array<int, 3> occ = {i, j, k};
         const int ntno = n_tno_ro_[ijk];
@@ -686,7 +665,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
         }
         auto J_PQ = subtensor_rows_and_cols(full_metric_, lmotriplet_to_ribfs_ro_[ijk], lmotriplet_to_ribfs_ro_[ijk]);
         CoulombTNO coulomb;
-        if (de_tno_spin) {
+        if (de_tno_spin && !weak_triplets_[ijk]) {
             coulomb = prepare_coulomb_tno(lmotriplet_to_paos_ro_[ijk], X_tno_ro_[ijk], J_PQ, q_ov_pao, q_oo, q_vv, true);
             if (!coulomb.error.empty()) {
                 solve_errors[ijk] = "RO_DLPNOCCSD_T::compute_ro_lccsd_t0 failed for triplet (" + std::to_string(i) + "," +
@@ -1017,12 +996,12 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
             E_T0 += e_ijk_spin_[ts][ijk];
             if (lambda_requested_) e_ijk_lambda_[ijk] += prefactor * cg::dot(L_ijk, T_ijk);
 
-            if (!save_memory) continue;
+            if (!save_memory || !triplet_source(ijk)) continue;
             // Jiang Eqs. (109)-(110) and the asymmetric left moment. Verify
             // W, V and L separately after SOMO masking, before releasing the cubes.
             const ROTriplesSpace space(ts, ntno, nsomo);
             const std::array<Tensor<double, 3>*, 3> moments = {&W_ijk, &V_ijk, &L_ijk};
-            for (int m = 0; m < 2 + lambda_requested_; ++m) {
+            for (int m = 0; !weak_triplets_[ijk] && m < 2 + lambda_requested_; ++m) {
                 auto& X = *moments[m];
                 Tensor<double, 1> packed(X.name(), space.size());
                 space.transform<false, true>(X, packed);
@@ -1051,6 +1030,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
         size_t words = 0, dense = 0, total = 0;
         for (int ts = 0; ts < 4; ++ts) {
             for (int ijk = 0; ijk < ntriplets; ++ijk) {
+                if (weak_triplets_[ijk]) continue;
                 if (!active_ijk_spin_[ts][ijk]) continue;
                 const size_t n = n_tno_ro_[ijk];
                 for (int m = 0; m < 2 + lambda_requested_; ++m) {
@@ -1066,6 +1046,22 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
         outfile->Printf("    RO iterative triples initialization completed in %.2f s\n\n", elapsed);
     } else {
         outfile->Printf("    RO semicanonical (T0) completed in %.2f s\n\n", elapsed);
+    }
+    // Frozen blocks enter the energy once. Their right amplitudes remain available
+    // to every spin permutation, but they have no iterative energy moment.
+    for (int ijk = 0; ijk < ntriplets; ++ijk) {
+        if (!weak_triplets_[ijk]) continue;
+        de_lccsd_t_screened_ro_ += e_ijk_ro_[ijk];
+        E_T0 -= e_ijk_ro_[ijk];
+        e_ijk_ro_[ijk] = 0.0;
+        for (int ts = 0; ts < 4; ++ts) {
+            de_lccsd_t_screened_spin_ro_[ts] += e_ijk_spin_[ts][ijk];
+            e_ijk_spin_[ts][ijk] = 0.0;
+        }
+        if (lambda_requested_) {
+            de_screened_lambda_ += e_ijk_lambda_[ijk];
+            e_ijk_lambda_[ijk] = 0.0;
+        }
     }
     if (de_tno_spin) {
         de_tno_lambda_ = std::accumulate(de_tno_left.begin(), de_tno_left.end(), 0.0);
@@ -1250,6 +1246,7 @@ double RO_DLPNOCCSD_T::compute_ro_t_iteration_energy() {
     double E_T = 0.0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : E_T)
     for (int ijk = 0; ijk < ntriplets; ++ijk) {
+        if (weak_triplets_[ijk]) continue;
         const int ntno = n_tno_ro_[ijk];
         for (const TripleSpinCase spin : kTripleSpins) {
             const int ts = static_cast<int>(spin);
@@ -1321,6 +1318,7 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
     // changes the color even after permuting like-spin indices.
     SparseMap triplets_by_color(naocc);
     for (int ijk = 0; ijk < ntriplets; ++ijk) {
+        if (weak_triplets_[ijk]) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         triplets_by_color[(i + j + k) % naocc].push_back(ijk);
     }
@@ -1608,6 +1606,7 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
                 std::array<std::unique_ptr<RoTripletFockActionGraph>, 4> fock_tpls;
 #pragma omp for schedule(dynamic, 1)
                 for (int ijk = 0; ijk < ntriplets; ++ijk) {
+                    if (weak_triplets_[ijk]) continue;
                     if (check_err.has_error()) continue;
                     const int ntno = n_tno_ro_[ijk];
                     for (const TripleSpinCase spin : kTripleSpins) {
@@ -1657,6 +1656,7 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
                 const int ts = static_cast<int>(spin);
                 const auto spins = get_spin_triple(spin);
                 for (int ijk = 0; ijk < ntriplets; ++ijk) {
+                    if (weak_triplets_[ijk]) continue;
                     if (!active_ijk_spin_[ts][ijk]) continue;
                     if (R_check_rms[ts][ijk] > max_checked_rms) {
                         max_checked_rms = R_check_rms[ts][ijk];
@@ -1791,17 +1791,10 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
     ScopedPsioFile triples_psio(psio_, PSIF_DLPNO_TRIPLES, PSIO_OPEN_NEW, false);
     ro_print_header();
 
-    const double t_cut_tno_pre = options_.get_double("T_CUT_TNO_PRE");
     const double t_cut_tno = options_.get_double("T_CUT_TNO");
-
-    outfile->Printf("\n   Starting spin-resolved RO triplet prescreening...\n");
-    ro_triples_sparsity(true);
-    ro_tno_transform(t_cut_tno_pre);
-    compute_ro_lccsd_t0();
-
-    outfile->Printf("\n   Continuing with RO triplets above %6.3e Eh...\n", options_.get_double("T_CUT_TRIPLES_WEAK"));
-    ro_triples_sparsity(false);
-    outfile->Printf("    Screened RO triplet contribution: %.12f\n\n", de_lccsd_t_screened_ro_);
+    de_lccsd_t_screened_ro_ = de_screened_lambda_ = 0.0;
+    de_lccsd_t_screened_spin_ro_.fill(0.0);
+    ro_triples_sparsity();
     const bool t0_only = !full_triples_follow && options_.get_bool("T0_APPROXIMATION");
     const bool correct_tno = !full_triples_follow && options_.get_bool("DLPNO_TNO_CORRECTION");
     std::array<double, 4> de_tno_spin{};
@@ -1815,7 +1808,6 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
         const double t_cut_tno_full = options_.get_double("T_CUT_TNO_FULL");
         outfile->Printf("\n  ==> Computing Iterative RO-DLPNO-(T) Initial Guess for Full Triples <==\n\n");
         outfile->Printf("     T_CUT_TNO set to %6.3e for iterative RO-CCSDT triplets\n\n", t_cut_tno_full);
-        tno_scale_ro_.assign(ijk_to_i_j_k_ro_.size(), 1.0);
         ro_tno_transform(t_cut_tno_full);
         timer_on("RO-DLPNO-CCSDT : Estimate Memory");
         estimate_ccsdt_memory();
@@ -1824,6 +1816,8 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
 
         E_T0 = compute_ro_lccsd_t0(true);
         E_T_ro_ = ro_lccsd_t_iterations();
+        if (lambda_requested_)
+            E_lambda = de_screened_lambda_ + std::accumulate(e_ijk_lambda_.begin(), e_ijk_lambda_.end(), 0.0);
         e_lccsd_t_ro_ = e_lccsd_ + E_T_ro_ + de_lccsd_t_screened_ro_;
         for (int ts = 0; ts < 4; ++ts) {
             E_T_final_spin[ts] = de_lccsd_t_screened_spin_ro_[ts];
@@ -1847,18 +1841,16 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
         }
         e_lccsd_t_ro_ = e_lccsd_ + E_T0 + de_lccsd_t_screened_ro_;
 
-        outfile->Printf("    RO-DLPNO-CCSD(T0) correlation energy: %16.12f\n", e_lccsd_t_ro_);
-        outfile->Printf("      DLPNO-CCSD contribution:            %16.12f\n", e_lccsd_);
-        outfile->Printf("      RO-DLPNO-(T0) contribution:         %16.12f\n", E_T0);
-        outfile->Printf("      Screened triplet contribution:      %16.12f\n\n", de_lccsd_t_screened_ro_);
-
-        if (!t0_only) {
+        if (!t0_only && has_active_triplets()) {
             outfile->Printf("\n  ==> Computing Full Iterative RO-DLPNO-(T) <==\n\n");
             ro_sort_triplets(E_T0);
             ro_tno_transform(t_cut_tno, &tno_cache);
             ro_estimate_memory();
 
             const double E_T0_crude = compute_ro_lccsd_t0(true);
+            e_lccsd_t_ro_ += de_lccsd_t_screened_ro_;
+            E_lambda += de_screened_lambda_;
+            for (int ts = 0; ts < 4; ++ts) E_T_final_spin[ts] += de_lccsd_t_screened_spin_ro_[ts];
             std::array<double, 4> E_T0_crude_spin{};
             for (int ts = 0; ts < 4; ++ts)
                 for (const double energy : e_ijk_spin_[ts]) E_T0_crude_spin[ts] += energy;
@@ -2233,9 +2225,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_print_header() {
     outfile->Printf("    T_CUT_TNO                  = %6.3e\n", t_cut_tno);
     outfile->Printf("    T_CUT_TNO_FULL             = %6.3e\n", t_cut_tno_full);
     outfile->Printf("    T_CUT_TNO_PRE              = %6.3e\n", options_.get_double("T_CUT_TNO_PRE"));
-    outfile->Printf("    T_CUT_TRIPLES_WEAK         = %6.3e\n", options_.get_double("T_CUT_TRIPLES_WEAK"));
-    outfile->Printf("    T_CUT_DO_TRIPLES           = %6.3e\n", options_.get_double("T_CUT_DO_TRIPLES"));
-    outfile->Printf("    T_CUT_MKN_TRIPLES          = %6.3e\n", options_.get_double("T_CUT_MKN_TRIPLES"));
+    outfile->Printf("    T_CUT_DO           = %6.3e\n", T_CUT_DO_);
+    outfile->Printf("    T_CUT_MKN          = %6.3e\n", T_CUT_MKN_);
     outfile->Printf("    TRIPLES_MICROITERATIONS    = %6d\n", ccsdt_microiterations_);
     outfile->Printf("    DLPNO_CCSDT_DAMPING      = %6.3e\n", ccsdt_damping_);
     outfile->Printf("    E_CONVERGENCE              = %6.3e\n", options_.get_double("E_CONVERGENCE"));
@@ -2465,6 +2456,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
+        if (!triplet_source(ijk)) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         const int ntno_ijk = n_tno_ro_[ijk];
 
@@ -2641,6 +2633,8 @@ void RO_DLPNOCCSDT::load_qab_tno_ro(int ijk) {
 // dual: the energy expression already contains the 1/3! or 1/2! prefactor.
 Tensor<double, 3> RO_DLPNOCCSDT::ro_triples_block(int ts, int ijk, bool left) const {
     const ROTriplesSpace space(ts, n_tno_ro_[ijk], nalpha_ - nbeta_);
+    // Frozen triples supply the unrelaxed bra for (Q)_L. They have no Lambda3 unknown.
+    if (weak_triplets_[ijk]) left = false;
     auto X = space.expand(left ? lambda_iajbkc_[ts][ijk] : T3_packed_[ts][ijk]);
     if (left) X *= space.same ? 6.0 : 2.0;
     return X;
@@ -2689,6 +2683,9 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_ia(std::array<std::vector<Tensor<double, 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
+        // The damping trial supplies only the active D3^-1 R3[T4] rows.
+        if (weak_triplets_[ijk] && !T3_packed_[0][ijk].size() && !T3_packed_[1][ijk].size() &&
+            !T3_packed_[2][ijk].size() && !T3_packed_[3][ijk].size()) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         const int ntno_ijk = n_tno_ro_[ijk];
 
@@ -2783,6 +2780,7 @@ void RO_DLPNOCCSDT::compute_lambda3(const std::array<Tensor<double, 2>, 2>& F_lm
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_ro_.size()); ++ijk) {
+        if (weak_triplets_[ijk]) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         for (const auto spin : kTripleSpins) {
             const int ts = static_cast<int>(spin);
@@ -2880,6 +2878,9 @@ void RO_DLPNOCCSDT::contract_triples_doubles(const std::array<Tensor<double, 2>,
 #pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
+        // The damping trial supplies only the active D3^-1 R3[T4] rows.
+        if (weak_triplets_[ijk] && !T3_packed_[0][ijk].size() && !T3_packed_[1][ijk].size() &&
+            !T3_packed_[2][ijk].size() && !T3_packed_[3][ijk].size()) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         const int ntno_ijk = n_tno_ro_[ijk];
 
@@ -3060,7 +3061,8 @@ void RO_DLPNOCCSDT::contract_triples_doubles(const std::array<Tensor<double, 2>,
                 if (!active_ijk_spin_[ts][ijk]) continue;
                 const auto spins = get_spin_triple(spin);
                 const auto T3 = ro_triples_block(ts, ijk);
-                Tensor<double, 3>& Z = (*Z_iajbkc)[ts][ijk];
+                Tensor<double, 3> scratch;
+                auto& Z = weak_triplets_[ijk] ? scratch : (*Z_iajbkc)[ts][ijk];
                 Z = Tensor<double, 3>("RO Z3", ntno_ijk, ntno_ijk, ntno_ijk);
                 for (int p = 0; p < 3; ++p) {
                     const int o = occ[p], s = static_cast<int>(spins[p]);
@@ -3434,6 +3436,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
                 Tensor<double, 3> T_buf("RO T_rho_buf", npno_k, npno_k, npno_k);
                 if (Z_iajbkc) {
                     for (const auto& ch : channels) {
+                        if (weak_triplets_[ch.idx]) continue;
                         cg::einsum(cg::EinsumFormatString(ch.adj_spec), &T_buf, g_de, rho_cont[ch.s1][ch.s2][k]);
                         auto& Z = (*Z_iajbkc)[static_cast<int>(ch.spin)][ch.idx];
                         DLPNOCCSDT::accumulate_lambda3(Z, T_buf, get_S_kk_lmn(ch.idx), ch.o0, ch.o1, ch.o2, ch.alpha, ch.mixed);
@@ -3607,6 +3610,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
 #pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
+        if (weak_triplets_[ijk]) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         const int ntno_ijk = n_tno_ro_[ijk];
 
@@ -5109,6 +5113,7 @@ void RO_DLPNOCCSDT::project_triples_amplitudes() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
+        if (!triplet_source(ijk)) continue;
         const int ntno_ijk = n_tno_ro_[ijk];
         const int nlmo_ijk = lmotriplet_to_lmos_ro_[ijk].size();
 
@@ -5158,6 +5163,7 @@ void RO_DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 1>*>& amplitud
         Z_iajbkc_[ts].resize(ntriplets);
         Z3_packed_[ts].resize(ntriplets);
         for (int ijk = 0; ijk < ntriplets; ++ijk) {
+            if (weak_triplets_[ijk]) continue;
             const int n = n_tno_ro_[ijk];
             if (!active_ijk_spin_[ts][ijk]) continue;
             const size_t count = ROTriplesSpace(ts, n, nalpha_ - nbeta_).size();
@@ -5197,6 +5203,7 @@ double RO_DLPNOCCSDT::update_lambda3(double step, std::array<std::vector<Tensor<
         DlpnoRoTripletUpdateGraph upd_tpl;
 #pragma omp for schedule(dynamic, 1)
         for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_ro_.size()); ++ijk) {
+            if (weak_triplets_[ijk]) continue;
             const auto [i, j, k] = ijk_to_i_j_k_ro_[ijk];
             const int n = n_tno_ro_[ijk];
             if (increment)
@@ -5389,7 +5396,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
     for (const TripleSpinCase spin : kTripleSpins) {
         const int ts = static_cast<int>(spin);
         for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
-            if (!active_ijk_spin_[ts][ijk]) continue;
+            if (!active_ijk_spin_[ts][ijk] || !triplet_source(ijk)) continue;
             const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
             antisymmetrize_ro_t3(T_iajbkc_spin_[ts][ijk], spin);
             triples_spin_enforcer(T_iajbkc_spin_[ts][ijk], spin, i, j, k);
@@ -5397,7 +5404,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             // share the resulting T3/R3 layout throughout the CCSDT iterations.
             const ROTriplesSpace space(ts, n_tno_ro_[ijk], nsomo);
             T3_packed_[ts][ijk] = Tensor<double, 1>("T3", space.size());
-            R3_packed_[ts][ijk] = Tensor<double, 1>("R3", space.size());
+            if (!weak_triplets_[ijk]) R3_packed_[ts][ijk] = Tensor<double, 1>("R3", space.size());
             space.transform<false>(T_iajbkc_spin_[ts][ijk], T3_packed_[ts][ijk]);
             T_iajbkc_spin_[ts][ijk] = Tensor<double, 3>();
         }
@@ -5418,6 +5425,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
     if (diis_max_rank_ >= 3) {
         for (int ts = 0; ts < 4; ++ts) {
             for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
+                if (weak_triplets_[ijk]) continue;
                 if (!active_ijk_spin_[ts][ijk]) continue;
                 diis.add_pair(T3_packed_[ts][ijk], R3_packed_[ts][ijk]);
             }
@@ -5499,6 +5507,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
     #pragma omp for schedule(dynamic, 1)
                     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
                         const int ijk = sorted_triplets_ro_[ijk_sorted];
+                        if (weak_triplets_[ijk]) continue;
                         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
                         const int ntno = n_tno_ro_[ijk];
                         const int ntno_alpha = ntno - nsomo;

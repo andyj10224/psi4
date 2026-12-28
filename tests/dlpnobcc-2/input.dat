@@ -49,21 +49,11 @@ set {
     t_cut_tno 0.0
     t_cut_tno_pre 0.0
     t_cut_tno_full 0.0
-    t_cut_triples_weak 0.0
-    t_cut_do_triples 0.0
-    t_cut_do_triples_pre 0.0
-    t_cut_mkn_triples 0.0
-    t_cut_mkn_triples_pre 0.0
     f_cut_t 0.0
     t_cut_iter 0.0
     t_cut_qno 0.0
     t_cut_qno_pre 0.0
     t_cut_qno_full 0.0
-    t_cut_quads_weak 0.0
-    t_cut_do_quads 0.0
-    t_cut_do_quads_pre 0.0
-    t_cut_mkn_quads 0.0
-    t_cut_mkn_quads_pre 0.0
     f_cut_q 0.0
     t_cut_iter_q 0.0
     t_cut_xpno 0.0

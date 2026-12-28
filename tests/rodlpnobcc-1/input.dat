@@ -43,11 +43,6 @@ set {
     f_cut 0.0
     t_cut_tno 0.0
     t_cut_tno_pre 0.0
-    t_cut_triples_weak 0.0
-    t_cut_do_triples 0.0
-    t_cut_do_triples_pre 0.0
-    t_cut_mkn_triples 0.0
-    t_cut_mkn_triples_pre 0.0
     f_cut_t 0.0
     t_cut_iter 0.0
 }

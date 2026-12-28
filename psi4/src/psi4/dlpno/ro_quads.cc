@@ -659,11 +659,10 @@ void RO_DLPNOCCSDT_Q::ro_q_print_header() {
     outfile->Printf("    T_CUT_QNO_STRONG                = %6.3e \n", options_.get_double("T_CUT_QNO_STRONG"));
     outfile->Printf("    T_CUT_QNO_WEAK                  = %6.3e \n", options_.get_double("T_CUT_QNO_WEAK"));
     outfile->Printf("    T_CUT_QNO_PRE                   = %6.3e \n", options_.get_double("T_CUT_QNO_PRE"));
-    outfile->Printf("    T_CUT_QUADS_WEAK                = %6.3e \n", options_.get_double("T_CUT_QUADS_WEAK"));
-    outfile->Printf("    T_CUT_DO_QUADS                  = %6.3e \n", options_.get_double("T_CUT_DO_QUADS"));
-    outfile->Printf("    T_CUT_DO_QUADS_PRE              = %6.3e \n", options_.get_double("T_CUT_DO_QUADS_PRE"));
-    outfile->Printf("    T_CUT_MKN_QUADS                 = %6.3e \n", options_.get_double("T_CUT_MKN_QUADS"));
-    outfile->Printf("    T_CUT_MKN_QUADS_PRE             = %6.3e \n", options_.get_double("T_CUT_MKN_QUADS_PRE"));
+    outfile->Printf("    T_CUT_DO                  = %6.3e \n", T_CUT_DO_);
+    outfile->Printf("    T_CUT_DO_PRE              = %6.3e \n", T_CUT_DO_PRE_);
+    outfile->Printf("    T_CUT_MKN                 = %6.3e \n", T_CUT_MKN_);
+    outfile->Printf("    T_CUT_MKN_PRE             = %6.3e \n", T_CUT_MKN_PRE_);
     outfile->Printf("    F_CUT_Q                         = %6.3e \n", options_.get_double("F_CUT_Q"));
     outfile->Printf("    T_CUT_ITER_Q                    = %6.3e \n", options_.get_double("T_CUT_ITER_Q"));
     outfile->Printf("    MIN_QNOS                        = %6d   \n", options_.get_int("MIN_QNOS"));
@@ -734,73 +733,44 @@ RO_DLPNOCCSDT_Q::ROQuadrupletEnergyIntermediates RO_DLPNOCCSDT_Q::load_ro_quadru
     return intermediates;
 }
 
-void RO_DLPNOCCSDT_Q::ro_quadruples_sparsity(bool prescreening) {
+void RO_DLPNOCCSDT_Q::ro_quadruples_sparsity() {
     timer_on("RO Quadruples Sparsity");
-
-    if (!schur_ && !ij_to_i_j_weak_.empty()) {
-        throw PSIEXCEPTION(
-            "Post-CCSD(T) RO quadruplet construction requires all retained LMO pairs to be strong.");
-    }
 
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int n_lmo_pairs = static_cast<int>(ij_to_i_j_.size());
 
-    if (prescreening) {
-        ijkl_to_i_j_k_l_ro_.clear();
-        i_j_k_l_to_ijkl_ro_.clear();
-        lmoquadruplet_to_ribfs_ro_.clear();
-        lmoquadruplet_to_lmos_ro_.clear();
-        lmoquadruplet_to_paos_ro_.clear();
+    ijkl_to_i_j_k_l_ro_.clear();
+    weak_quadruplets_.clear();
+    i_j_k_l_to_ijkl_ro_.clear();
+    lmoquadruplet_to_ribfs_ro_.clear();
+    lmoquadruplet_to_lmos_ro_.clear();
+    lmoquadruplet_to_paos_ro_.clear();
 
-        const int max_weak = options_.get_int("QUADS_MAX_WEAK_PAIRS");
-        // Build unique canonical spatial quadruplet domains (p <= q <= r <= s) from the
-        // retained-pair connectivity graph, mirroring closed-shell DLPNOCCSDT_Q::quadruples_sparsity.
-        // Skip spatial multisets with no valid spin-oriented quadruplet (e.g. a repeated SOMO).
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            const auto [i, j] = ij_to_i_j_[ij];
-            if (i > j) continue;
-            for (const int k : lmopair_to_lmos_[ij]) {
-                if (i > k || j > k) continue;
-                if (i == j && j == k) continue;
-                for (const int l : lmopair_to_lmos_[ij]) {
-                    if (i_j_to_ij_[k][l] == -1) continue;
-                    if (i > l || j > l || k > l) continue;
-                    if ((i == j && j == l) || (j == k && k == l) || (i == k && k == l)) continue;
+    const int max_weak = options_.get_int("QUADS_MAX_WEAK_PAIRS");
+    // Build unique canonical spatial quadruplet domains (p <= q <= r <= s) from the
+    // retained-pair connectivity graph, mirroring closed-shell DLPNOCCSDT_Q::quadruples_sparsity.
+    // Skip spatial multisets with no valid spin-oriented quadruplet (e.g. a repeated SOMO).
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        if (i > j) continue;
+        for (const int k : lmopair_to_lmos_[ij]) {
+            if (i > k || j > k) continue;
+            if (i == j && j == k) continue;
+            for (const int l : lmopair_to_lmos_[ij]) {
+                if (i_j_to_ij_[k][l] == -1) continue;
+                if (i > l || j > l || k > l) continue;
+                if ((i == j && j == l) || (j == k && k == l) || (i == k && k == l)) continue;
 
-                    if (schur_) {
-                        const int weak = (i_j_to_ij_weak_[i][j] >= 0) + (i_j_to_ij_weak_[i][k] >= 0) +
-                                         (i_j_to_ij_weak_[i][l] >= 0) + (i_j_to_ij_weak_[j][k] >= 0) +
-                                         (i_j_to_ij_weak_[j][l] >= 0) + (i_j_to_ij_weak_[k][l] >= 0);
-                        if (weak > max_weak) continue;
-                    }
-                    const std::array<int, 4> dom_occ = {i, j, k, l};
-                    if (enumerate_spin_quads_for_domain(dom_occ, naocc, nbocc).empty()) continue;
+                const int weak = quadruplet_weak_pairs(i, j, k, l);
+                if (weak > max_weak) continue;
+                const std::array<int, 4> dom_occ = {i, j, k, l};
+                if (enumerate_spin_quads_for_domain(dom_occ, naocc, nbocc).empty()) continue;
 
-                    ijkl_to_i_j_k_l_ro_.push_back(std::make_tuple(i, j, k, l));
-                }
+                ijkl_to_i_j_k_l_ro_.emplace_back(i, j, k, l);
+                weak_quadruplets_.push_back(weak != 0);
             }
         }
-    } else {
-        std::vector<std::tuple<int, int, int, int>> ijkl_new;
-        std::vector<double> e_ijkl_new;
-        const double t_cut_quadruples_weak = options_.get_double("T_CUT_QUADS_WEAK");
-        de_lccsdt_q_screened_ro_ = 0.0;
-        de_lccsdt_q_screened_spin_ro_.fill(0.0);
-
-        for (int q_dom = 0; q_dom < static_cast<int>(ijkl_to_i_j_k_l_ro_.size()); ++q_dom) {
-            if (std::fabs(e_ijkl_ro_[q_dom]) >= t_cut_quadruples_weak) {
-                ijkl_new.push_back(ijkl_to_i_j_k_l_ro_[q_dom]);
-                e_ijkl_new.push_back(e_ijkl_ro_[q_dom]);
-            } else {
-                de_lccsdt_q_screened_ro_ += e_ijkl_ro_[q_dom];
-                for (const int sq : domain_to_spin_quads_[q_dom]) {
-                    de_lccsdt_q_screened_spin_ro_[static_cast<int>(spin_quadruplets_[sq].spin)] += e_sq_ro_[sq];
-                }
-            }
-        }
-        ijkl_to_i_j_k_l_ro_ = std::move(ijkl_new);
-        e_ijkl_ro_ = std::move(e_ijkl_new);
     }
 
     // Rebuild shared spatial lookup map and active oriented spin quadruplets across all 5 spin cases.
@@ -813,10 +783,12 @@ void RO_DLPNOCCSDT_Q::ro_quadruples_sparsity(bool prescreening) {
     std::array<int, 5> spin_counts{};
     for (int q_dom = 0; q_dom < n_domains; ++q_dom) {
         const auto [p, q, r, s] = ijkl_to_i_j_k_l_ro_[q_dom];
-        std::array<int, 4> perm = {p, q, r, s};
-        do {
-            i_j_k_l_to_ijkl_ro_[ro_quadruplet_key(perm[0], perm[1], perm[2], perm[3], naocc)] = q_dom;
-        } while (std::next_permutation(perm.begin(), perm.end()));
+        if (quadruplet_source(q_dom)) {
+            std::array<int, 4> perm = {p, q, r, s};
+            do {
+                i_j_k_l_to_ijkl_ro_[ro_quadruplet_key(perm[0], perm[1], perm[2], perm[3], naocc)] = q_dom;
+            } while (std::next_permutation(perm.begin(), perm.end()));
+        }
 
         const std::array<int, 4> dom_occ = {p, q, r, s};
         for (const auto& [qs, occ] : enumerate_spin_quads_for_domain(dom_occ, naocc, nbocc)) {
@@ -824,7 +796,8 @@ void RO_DLPNOCCSDT_Q::ro_quadruples_sparsity(bool prescreening) {
             const std::array<int, 4> dom_pos = match_domain_positions(dom_occ, occ);
             spin_quadruplets_.push_back({qs, q_dom, occ, dom_pos});
             domain_to_spin_quads_[q_dom].push_back(sq);
-            spin_quad_map_[static_cast<int>(qs)][ro_quadruplet_key(occ[0], occ[1], occ[2], occ[3], naocc)] = sq;
+            if (quadruplet_source(q_dom))
+                spin_quad_map_[static_cast<int>(qs)][ro_quadruplet_key(occ[0], occ[1], occ[2], occ[3], naocc)] = sq;
             ++spin_counts[static_cast<int>(qs)];
         }
     }
@@ -838,11 +811,11 @@ void RO_DLPNOCCSDT_Q::ro_quadruples_sparsity(bool prescreening) {
     check_quadruples_memory(checked_add_size(retained_lower_rank_memory_, quadruplet_domain_words_),
                              "DLPNO quadruplet domains");
 
-    const double t_cut_mkn = options_.get_double(prescreening ? "T_CUT_MKN_QUADS_PRE" : "T_CUT_MKN_QUADS");
-    const double t_cut_do = options_.get_double(prescreening ? "T_CUT_DO_QUADS_PRE" : "T_CUT_DO_QUADS");
-    const auto lmo_doms = lmo_domains(t_cut_mkn, t_cut_do);
-    const SparseMap& lmo_to_ribfs = lmo_doms.first;
-    const SparseMap& lmo_to_paos = lmo_doms.second;
+    const size_t frozen = std::count(weak_quadruplets_.begin(), weak_quadruplets_.end(), 1);
+    outfile->Printf("    Quadruplet domains: %zu active, %zu frozen\n", weak_quadruplets_.size() - frozen, frozen);
+    set_scalar_variable("DLPNO FROZEN QUADRUPLETS", frozen);
+    const auto final_domains = lmo_domains(T_CUT_MKN_, T_CUT_DO_);
+    const auto preliminary = frozen ? lmo_domains(T_CUT_MKN_PRE_, T_CUT_DO_PRE_) : std::pair<SparseMap, SparseMap>{};
 
     lmoquadruplet_to_ribfs_ro_.assign(n_domains, {});
     lmoquadruplet_to_lmos_ro_.assign(n_domains, {});
@@ -851,6 +824,7 @@ void RO_DLPNOCCSDT_Q::ro_quadruples_sparsity(bool prescreening) {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int q_dom = 0; q_dom < n_domains; ++q_dom) {
         const auto [i, j, k, l] = ijkl_to_i_j_k_l_ro_[q_dom];
+        const auto& [lmo_to_ribfs, lmo_to_paos] = weak_quadruplets_[q_dom] ? preliminary : final_domains;
         lmoquadruplet_to_ribfs_ro_[q_dom] =
             merge_lists(lmo_to_ribfs[i], merge_lists(lmo_to_ribfs[j], merge_lists(lmo_to_ribfs[k], lmo_to_ribfs[l])));
         for (int m = 0; m < naocc; ++m) {
@@ -878,9 +852,8 @@ void RO_DLPNOCCSDT_Q::ro_sort_quadruplets() {
 
     const int n_domains = static_cast<int>(ijkl_to_i_j_k_l_ro_.size());
     if (n_domains == 0) {
-        is_strong_quadruplet_ro_.clear();
         qno_cutoff_ro_.clear();
-        outfile->Printf("    Number of Strong Quadruplet Domains: %6d, Total Domains: %6d, Ratio: %.4f\n\n",
+        outfile->Printf("    RO quadruplets in leading energy class: %6d, Total Domains: %6d, Ratio: %.4f\n\n",
                         0, 0, 0.0);
         timer_off("RO Sort Quadruplets");
         return;
@@ -897,20 +870,19 @@ void RO_DLPNOCCSDT_Q::ro_sort_quadruplets() {
     const double t_cut_qno_full = options_.get_double("T_CUT_QNO_FULL");
     const double strong_cutoff = full_quadruples_follow ? t_cut_qno_full : options_.get_double("T_CUT_QNO_STRONG");
     const double weak_cutoff = full_quadruples_follow ? t_cut_qno_full : options_.get_double("T_CUT_QNO_WEAK");
-    is_strong_quadruplet_ro_.assign(n_domains, false);
     qno_cutoff_ro_.assign(n_domains, weak_cutoff);
 
     double e_magnitude_curr = 0.0;
     int strong_count = 0;
     for (const auto& [q_dom, energy] : dom_e_pairs) {
-        is_strong_quadruplet_ro_[q_dom] = true;
+        if (weak_quadruplets_[q_dom]) continue;
         qno_cutoff_ro_[q_dom] = strong_cutoff;
         e_magnitude_curr += std::fabs(energy);
         ++strong_count;
         if (e_magnitude_total > 0.0 && e_magnitude_curr / e_magnitude_total >= 0.9) break;
     }
 
-    outfile->Printf("    Number of Strong Quadruplet Domains: %6d, Total Domains: %6d, Ratio: %.4f\n\n",
+    outfile->Printf("    RO quadruplets in leading energy class: %6d, Total Domains: %6d, Ratio: %.4f\n\n",
                     strong_count, n_domains, static_cast<double>(strong_count) / n_domains);
 
     timer_off("RO Sort Quadruplets");
@@ -925,6 +897,7 @@ void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs)
     const int n_lmo_pairs = static_cast<int>(ij_to_i_j_.size());
     const int n_domains = static_cast<int>(ijkl_to_i_j_k_l_ro_.size());
     const int min_qnos_ext = std::max(1, options_.get_int("MIN_QNOS") - nsomo);
+    const double preliminary = options_.get_double("T_CUT_QNO_PRE");
     const double t_cut_qno_diag_scale = options_.get_double("T_CUT_QNO_DIAG_SCALE");
 
     if (use_tuple_cutoffs && static_cast<int>(qno_cutoff_ro_.size()) != n_domains) {
@@ -1016,6 +989,7 @@ void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs)
         for (int a = 0; a < nvir_ext; ++a) occ_total += std::max(0.0, qno_occ(a));
 
         double qno_cutoff = use_tuple_cutoffs ? qno_cutoff_ro_[q_dom] : t_cut_qno;
+        if (weak_quadruplets_[q_dom]) qno_cutoff = preliminary;
         if (i == j || i == k || i == l || j == k || j == l || k == l) qno_cutoff *= t_cut_qno_diag_scale;
 
         const int minimum_ext = std::min(nvir_ext, min_qnos_ext);
@@ -1624,6 +1598,9 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
 }
 
 double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
+    // Evaluate frozen (Q0) just once, when its T4 can be retained as an iterative source.
+    const bool defer_frozen = !store_amplitudes && !options_.get_bool("Q0_APPROXIMATION") &&
+                              has_active_quadruplets();
     if (!store_amplitudes) ro_q_estimate_memory(true);
     timer_on("RO gamma ijkl");
 
@@ -1745,6 +1722,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
 #pragma omp for schedule(dynamic, 1)
     for (int dom_sorted = 0; dom_sorted < n_domains; ++dom_sorted) {
         const int q_dom = sorted_quadruplets_ro_[dom_sorted];
+        if (defer_frozen && weak_quadruplets_[q_dom]) continue;
         const int nqno = n_qno_ro_[q_dom];
 
         int thread = 0;
@@ -2115,8 +2093,9 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
         //         belonging to spatial domain q_dom (3 structural templates).
         // =====================================================================
         const auto& sq_list = domain_to_spin_quads_[q_dom];
+        const bool retain_t4 = store_amplitudes && quadruplet_source(q_dom);
         std::vector<Tensor<double, 4>> local_T4;
-        if (!store_amplitudes || write_t4_to_disk()) {
+        if (!retain_t4 || write_t4_to_disk()) {
             local_T4.reserve(sq_list.size());
         }
 
@@ -2445,14 +2424,16 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
             }
             enforce_qno_t4(T4, qs, nqno, nsomo);
 
-            if (store_amplitudes) {
-                // Jiang et al. (2025), Eq. (19). After the 4, 3+1 or 2+2
-                // antisymmetrizer and SOMO mask, Gamma has the CCSDTQ spin metric.
-                const ROQuadSpace space(qs, nqno, nsomo);
-                Tensor<double, 1> gamma("Gamma", space.size());
-                space.project(G, gamma);
-                if (write_quadruples_intermediates_ro_) save_gamma_record(sq, gamma);
-                else gamma_sq_ro_[sq] = std::move(gamma);
+            if (retain_t4) {
+                if (!weak_quadruplets_[q_dom]) {
+                    // Jiang et al. (2025), Eq. (19). After the 4, 3+1 or 2+2
+                    // antisymmetrizer and SOMO mask, Gamma has the CCSDTQ spin metric.
+                    const ROQuadSpace space(qs, nqno, nsomo);
+                    Tensor<double, 1> gamma("Gamma", space.size());
+                    space.project(G, gamma);
+                    if (write_quadruples_intermediates_ro_) save_gamma_record(sq, gamma);
+                    else gamma_sq_ro_[sq] = std::move(gamma);
+                }
                 if (write_t4_to_disk()) {
                     save_ro_quadruples_tensor(T4, "T4", sq);
                     local_T4.push_back(std::move(T4));
@@ -2476,10 +2457,10 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
         // Evaluate (Q0) energy for all spin quadruplets in q_dom
         const double e_dom = ro_compute_domain_energy(
             q_dom, energy_ints, F_lmo_pao_spin,
-            (!store_amplitudes || write_t4_to_disk()) ? &local_T4 : nullptr);
+            (!retain_t4 || write_t4_to_disk()) ? &local_T4 : nullptr);
         E_Q0 += e_dom;
 
-        if (store_amplitudes) {
+        if (store_amplitudes && !weak_quadruplets_[q_dom]) {
             if (write_quadruples_intermediates_ro_) {
                 save_ro_quadruplet_energy_intermediates(energy_ints, q_dom);
             } else {
@@ -2500,6 +2481,16 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
     }
     } // end omp parallel
 
+    for (size_t q_dom = 0; q_dom < weak_quadruplets_.size(); ++q_dom) {
+        if (!weak_quadruplets_[q_dom]) continue;
+        de_lccsdt_q_screened_ro_ += e_ijkl_ro_[q_dom];
+        E_Q0 -= e_ijkl_ro_[q_dom];
+        e_ijkl_ro_[q_dom] = 0.0;
+        for (const int sq : domain_to_spin_quads_[q_dom]) {
+            de_lccsdt_q_screened_spin_ro_[static_cast<int>(spin_quadruplets_[sq].spin)] += e_sq_ro_[sq];
+            e_sq_ro_[sq] = 0.0;
+        }
+    }
     for (int sq = 0; sq < n_spin_quads; ++sq) {
         e_spin_ro_[static_cast<int>(spin_quadruplets_[sq].spin)] += e_sq_ro_[sq];
     }
@@ -2546,6 +2537,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
     // so coupled spin quadruplets always reside in different colors and never race!
     SparseMap spin_quads_by_color(naocc);
     for (const int q_dom : sorted_quadruplets_ro_) {
+        if (weak_quadruplets_[q_dom]) continue;
         for (const int sq : domain_to_spin_quads_[q_dom]) {
             const auto& occ = spin_quadruplets_[sq].occ;
             spin_quads_by_color[(occ[0] + occ[1] + occ[2] + occ[3]) % naocc].push_back(sq);
@@ -2836,6 +2828,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
         for (int dom_sorted = 0; dom_sorted < n_domains; ++dom_sorted) {
             if (ene_err.has_error()) continue;
             const int q_dom = sorted_quadruplets_ro_[dom_sorted];
+            if (weak_quadruplets_[q_dom]) continue;
             try {
                 if (write_quadruples_intermediates_ro_) {
                     auto energy_ints = load_ro_quadruplet_energy_intermediates(q_dom);
@@ -2874,6 +2867,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
                 DlpnoQuadProj4Graph proj4_tpl;
 #pragma omp for schedule(dynamic, 1)
                 for (int sq = 0; sq < n_spin_quads; ++sq) {
+                    if (weak_quadruplets_[spin_quadruplets_[sq].domain]) continue;
                     if (check_err.has_error()) continue;
                     const int nqno = n_qno_ro_[spin_quadruplets_[sq].domain];
                     try {
@@ -2905,6 +2899,7 @@ double RO_DLPNOCCSDT_Q::ro_lccsdt_q_iterations() {
             int worst_sq = 0;
             int reactivated = 0;
             for (int sq = 0; sq < n_spin_quads; ++sq) {
+                if (weak_quadruplets_[spin_quadruplets_[sq].domain]) continue;
                 if (R_check_rms[sq] > max_checked_rms) {
                     max_checked_rms = R_check_rms[sq];
                     worst_sq = sq;
@@ -3029,27 +3024,10 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
     if (algorithm_ == DLPNOMethod::CCSDTQ)
         retained_lower_rank_memory_ = std::max(retained_lower_rank_memory_, ro_ccsdt_resident_memory_doubles_);
 
-    const double t_cut_qno_pre = options_.get_double("T_CUT_QNO_PRE");
     const double t_cut_qno = options_.get_double("T_CUT_QNO");
-
-    // Step 1: loose-QNO prescreening and screened-quadruplet correction, Eq. (56)
-    outfile->Printf("\n   Starting RO Quadruplet Prescreening...\n");
-    outfile->Printf("     T_CUT_QNO set to %6.3e \n", t_cut_qno_pre);
-    outfile->Printf("     T_CUT_DO  set to %6.3e \n", options_.get_double("T_CUT_DO_QUADS_PRE"));
-    outfile->Printf("     T_CUT_MKN set to %6.3e \n\n", options_.get_double("T_CUT_MKN_QUADS_PRE"));
-
-    ro_quadruples_sparsity(true);
-    ro_qno_transform(t_cut_qno_pre);
-    const double E_Q0_pre = ro_compute_gamma_ijkl(false);
-    outfile->Printf("    (Initial) RO-DLPNO-(Q0)%s Correlation Energy: %16.12f\n\n", left, E_Q0_pre);
-
-    // Step 2: semicanonical (Q0) energy for surviving shared domains, Eq. (57)
-    outfile->Printf("\n   Continuing RO computation with surviving quadruplet domains...\n");
-    outfile->Printf("     Eliminated all domains with energy less than %6.3e Eh...\n\n",
-                    options_.get_double("T_CUT_QUADS_WEAK"));
-    ro_quadruples_sparsity(false);
-    outfile->Printf("    * Energy Contribution From Screened Quadruplets: %.12f \n\n", de_lccsdt_q_screened_ro_);
-
+    de_lccsdt_q_screened_ro_ = 0.0;
+    de_lccsdt_q_screened_spin_ro_.fill(0.0);
+    ro_quadruples_sparsity();
     const bool full_quadruples_follow = (algorithm_ == DLPNOMethod::CCSDTQ);
     const bool q0_only = (algorithm_ == DLPNOMethod::CCSDT_Q) && options_.get_bool("Q0_APPROXIMATION");
     const double lower_rank_corr = scalar_variable("CCSDT CORRELATION ENERGY");
@@ -3065,11 +3043,10 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
         const double t_cut_qno_full = options_.get_double("T_CUT_QNO_FULL");
         outfile->Printf("\n\n  ==> Computing Iterative RO-(Q) Initial Guess for Full Quadruples <==\n\n");
         outfile->Printf("     T_CUT_QNO set to %6.3e \n", t_cut_qno_full);
-        outfile->Printf("     T_CUT_DO  set to %6.3e \n", options_.get_double("T_CUT_DO_QUADS"));
-        outfile->Printf("     T_CUT_MKN set to %6.3e \n\n", options_.get_double("T_CUT_MKN_QUADS"));
+        outfile->Printf("     T_CUT_DO  set to %6.3e \n", T_CUT_DO_);
+        outfile->Printf("     T_CUT_MKN set to %6.3e \n\n", T_CUT_MKN_);
 
         const size_t n_domains = ijkl_to_i_j_k_l_ro_.size();
-        is_strong_quadruplet_ro_.assign(n_domains, true);
         qno_cutoff_ro_.assign(n_domains, t_cut_qno_full);
         ro_qno_transform(t_cut_qno_full, false);
         ro_q_estimate_memory();
@@ -3100,8 +3077,8 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
         outfile->Printf("\n\n  @Total RO-DLPNO-CCSDT(Q)%s Energy: %16.12f\n", left, e_ccsdt_q_total);
     } else {
         outfile->Printf("     T_CUT_QNO (re)set to %6.3e \n", t_cut_qno);
-        outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", options_.get_double("T_CUT_DO_QUADS"));
-        outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", options_.get_double("T_CUT_MKN_QUADS"));
+        outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", T_CUT_DO_);
+        outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", T_CUT_MKN_);
 
         ro_qno_transform(t_cut_qno);
         const double E_Q0 = ro_compute_gamma_ijkl(false);
@@ -3109,15 +3086,14 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
         const std::array<double, 5> e_spin_q0 = e_spin_ro_;
         e_lccsdt_q_ro_ = E_Q0;
 
-        outfile->Printf("    (Total) RO-DLPNO-(Q0)%s Correlation Energy:   %16.12f\n", left, E_Q0 + de_lccsdt_q_screened_ro_);
-        outfile->Printf("    * Screened Quadruplets Contribution:        %16.12f\n", de_lccsdt_q_screened_ro_);
-
         e_ccsdt_q_corr = E_Q0 + de_lccsdt_q_screened_ro_ + lower_rank_corr;
         e_ccsdt_q_total = reference_energy_ + e_ccsdt_q_corr;
-        outfile->Printf("\n\n  @Total RO-DLPNO-CCSDT(Q0)%s Energy: %16.12f\n", left, e_ccsdt_q_total);
+        const bool iterate = !q0_only && has_active_quadruplets();
+        if (!iterate)
+            outfile->Printf("\n\n  @Total RO-DLPNO-CCSDT(Q0)%s Energy: %16.12f\n", left, e_ccsdt_q_total);
 
         e_spin_final = e_spin_q0;
-        if (!q0_only) {
+        if (iterate) {
             // Step 3: iterative non-semicanonical open-shell (Q), Algorithm 5 and Eq. (62)
             const double t_cut_qno_strong = options_.get_double("T_CUT_QNO_STRONG");
             const double t_cut_qno_weak = options_.get_double("T_CUT_QNO_WEAK");
@@ -3282,6 +3258,7 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
     std::vector<double> dom_weight(n_domains, 1.0);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int q_dom = 0; q_dom < n_domains; ++q_dom) {
+        if (!quadruplet_source(q_dom)) continue;
         double norm_sq = 0.0;
         for (const int sq : domain_to_spin_quads_[q_dom]) {
             norm_sq += cg::dot(T_sq_ro_[sq], T_sq_ro_[sq]);
@@ -3472,7 +3449,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
 
     size_t small_qno_ints = 0;
     size_t large_qno_ints = 0;
-    size_t dense_t4 = 0, packed_t4 = 0, frozen_r2 = 0;
+    size_t dense_t4 = 0, packed_t4 = 0, packed_r4 = 0, frozen_r2 = 0;
     std::vector<size_t> triplet_ws(ijk_to_i_j_k_ro_.size());
     size_t delta_lm_memory = 0;
     const size_t max_qno = n_domains ? *std::max_element(n_qno_ro_.begin(), n_qno_ro_.end()) : 0;
@@ -3488,8 +3465,11 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
         const size_t nq2 = checked_mul_size(nq, nq), nq3 = checked_mul_size(nq2, nq), nq4 = checked_mul_size(nq2, nq2);
         const size_t lq = checked_mul_size(nlmo, nq);
         const size_t qov_vv = checked_mul_size(naux, checked_add_size(lq, nq2));
-        small_qno_ints = checked_add_size(small_qno_ints, 4 * naux * (nlmo + nq) + 2 * lq);
-        large_qno_ints = checked_add_size(large_qno_ints, qov_vv);
+        small_qno_ints = checked_add_size(small_qno_ints, 4 * naux * nq);
+        if (!weak_quadruplets_[q_dom] || options_.get_bool("DLPNO_NAF")) {
+            small_qno_ints = checked_add_size(small_qno_ints, 4 * naux * nlmo + 2 * lq);
+            large_qno_ints = checked_add_size(large_qno_ints, qov_vv);
+        }
 
         // A and K share the canonical T3 cache. A needs three panels and the (me|nf) slice over n.
         const size_t rows = ro_t3_panel_rows(nlmo, nq);
@@ -3516,6 +3496,8 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
         dense_t4 = checked_add_size(dense_t4, checked_mul_size(nq * nq, nq * nq));
         const ROQuadSpace space(spin_quadruplets_[sq].spin, nq, nalpha_ - nbeta_);
         packed_t4 = checked_add_size(packed_t4, space.size());
+        if (!weak_quadruplets_[spin_quadruplets_[sq].domain])
+            packed_r4 = checked_add_size(packed_r4, space.size());
         const auto& occ = spin_quadruplets_[sq].occ;
         std::unordered_set<int> seen_kl;
         for (int u = 0; u < 4; ++u) {
@@ -3562,7 +3544,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
     // Convert the iterative (Q) guess one block at a time, before allocating R4.
     const size_t conversion_peak = checked_add_size(checked_add_size(ro_ccsdt_resident_memory_doubles_, orbital_words),
                                                     checked_add_size(dense_t4, ro_xpno_words(max_qno)));
-    const size_t t4_r4_memory = checked_mul_size(2, packed_t4);
+    const size_t t4_r4_memory = checked_add_size(packed_t4, packed_r4);
     const size_t base_resident = checked_add_size(checked_add_size(ro_ccsdt_resident_memory_doubles_, small_qno_ints),
                                                   checked_add_size(t4_r4_memory, orbital_words));
 
@@ -3603,7 +3585,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
     }
     for (size_t ijk = 0; ijk < ijk_to_i_j_k_ro_.size(); ++ijk) {
         for (int ts = 0; ts < 4; ++ts)
-            if (diis_max_rank_ >= 3 && active_ijk_spin_[ts][ijk]) lower_words += T3_packed_[ts][ijk].size();
+            if (diis_max_rank_ >= 3 && !weak_triplets_[ijk] && active_ijk_spin_[ts][ijk]) lower_words += T3_packed_[ts][ijk].size();
     }
 
     const double budget_words = 0.9 * memory_ / sizeof(double);
@@ -3737,6 +3719,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
 #pragma omp parallel for schedule(dynamic, 1)
     for (int dom_sorted = 0; dom_sorted < n_domains; ++dom_sorted) {
         const int q_dom = sorted_quadruplets_ro_[dom_sorted];
+        if (!quadruplet_source(q_dom)) continue;
         const auto [p0, p1, p2, p3] = ijkl_to_i_j_k_l_ro_[q_dom];
         const std::array<int, 4> dom_occ = {p0, p1, p2, p3};
 
@@ -3747,6 +3730,10 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
         const int nlmo = static_cast<int>(lmos_dom.size());
         const int npao = static_cast<int>(paos_dom.size());
         const int nqno = n_qno_ro_[q_dom];
+        if (weak_quadruplets_[q_dom] && !options_.get_bool("DLPNO_NAF")) {
+            frozen_quadruplet_integrals(dom_occ, ribfs_dom, paos_dom, X_qno_ro_[q_dom], q_iv_qno_ro_[q_dom]);
+            continue;
+        }
 
         std::stringstream q_ov_name, q_vv_name;
         q_ov_name << "RO (Q_ijkl | m a) " << q_dom;
@@ -4153,6 +4140,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_doubles_residual(
 #pragma omp parallel for schedule(dynamic, 1)
     for (int dom_sorted = 0; dom_sorted < n_domains; ++dom_sorted) {
         const int q_dom = sorted_quadruplets_ro_[dom_sorted];
+        if (!quadruplet_source(q_dom)) continue;
         const int nqno = n_qno_ro_[q_dom];
 
         int thread = 0;
@@ -4318,6 +4306,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
         if (r3_error.has_error()) continue;
         try {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
+        if (weak_triplets_[ijk]) continue;
         const int ntno = n_tno_ro_[ijk];
 
         bool any_active = false;
@@ -4900,6 +4889,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
     for (int dom_sorted = 0; dom_sorted < n_domains; ++dom_sorted) {
         if (r4_error.has_error()) continue;
         const int q_dom = sorted_quadruplets_ro_[dom_sorted];
+        if (weak_quadruplets_[q_dom]) continue;
         try {
         auto& t1_dress_tpl = *t1_dress;
         const auto [p0, p1, p2, p3] = ijkl_to_i_j_k_l_ro_[q_dom];
@@ -6541,6 +6531,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
         R_iajbkc_spin[ts].resize(n_triplets);
         R3_packed_[ts].resize(n_triplets);
         for (int ijk = 0; ijk < n_triplets; ++ijk) {
+            if (weak_triplets_[ijk]) continue;
             if (!active_ijk_spin_[ts][ijk]) continue;
             const int nt = n_tno_ro_[ijk];
             R3_packed_[ts][ijk] = Tensor<double, 1>("R3", ROTriplesSpace(ts, nt, nalpha_ - nbeta_).size());
@@ -6549,8 +6540,11 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
 
     // The live residual from Eqs. (37)--(50) is also the Pulay error vector.
     std::vector<Tensor<double, 1>> R_sq;
-    R_sq.reserve(n_sq);
-    for (const auto& T : T4_packed_) R_sq.emplace_back("RO R4", T.size());
+    R_sq.resize(n_sq);
+    for (int sq = 0; sq < n_sq; ++sq) {
+        if (weak_quadruplets_[spin_quadruplets_[sq].domain]) continue;
+        R_sq[sq] = Tensor<double, 1>("RO R4", T4_packed_[sq].size());
+    }
 
     for (int s = 0; s < 2; ++s) T_m_qno_spin_[s].resize(n_domains);
 
@@ -6591,6 +6585,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
     if (diis_max_rank_ >= 3) {
         for (int ts = 0; ts < 4; ++ts) {
             for (int ijk = 0; ijk < n_triplets; ++ijk) {
+                if (weak_triplets_[ijk]) continue;
                 if (!active_ijk_spin_[ts][ijk]) continue;
                 diis.add_pair(T3_packed_[ts][ijk], R3_packed_[ts][ijk]);
             }
@@ -6598,7 +6593,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
     }
     if (extrapolate_t4_ro_) {
         for (int sq = 0; sq < n_sq; ++sq)
-            if (T4_packed_[sq].size()) diis.add_pair(T4_packed_[sq], R_sq[sq]);
+            if (R_sq[sq].size()) diis.add_pair(T4_packed_[sq], R_sq[sq]);
     }
     if (in_core_diis_ro_) {
         diis.finalize();
@@ -6645,6 +6640,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
 #pragma omp parallel for schedule(dynamic, 1)
                 for (int dom_sorted = 0; dom_sorted < n_domains; ++dom_sorted) {
                     const int q_dom = sorted_quadruplets_ro_[dom_sorted];
+                    if (weak_quadruplets_[q_dom]) continue;
                     const int nlmo_q = static_cast<int>(lmoquadruplet_to_lmos_ro_[q_dom].size());
                     const int nqno_q = n_qno_ro_[q_dom];
                     for (int s = 0; s < 2; ++s) {
@@ -6702,8 +6698,10 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                             ro_add_t4_to_doubles_residual(R2_from_T4, R_iajb_buffer);
                         }
                         for (int ds = 0; ds < 3; ++ds)
-                            for (int ij = 0; ij < n_pairs; ++ij)
+                            for (const auto& [i, j] : ij_to_i_j_strong_) {
+                                const int ij = i_j_to_ij_[i][j];
                                 cg::axpy(1.0, R2_from_T4[ds][ij], &R_iajb_spin[ds][ij]);
+                            }
                         const double A = partial_energy(R_ia_spin, R_iajb_spin, Fia_energy_spin);
                         if (!trial) {
                             input = A;
@@ -6780,6 +6778,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
 #pragma omp for schedule(dynamic, 1)
                 for (int ijk_sorted = 0; ijk_sorted < n_triplets; ++ijk_sorted) {
                     const int ijk = sorted_triplets_ro_[ijk_sorted];
+                    if (weak_triplets_[ijk]) continue;
                     const auto [i, j, k] = ijk_to_i_j_k_ro_[ijk];
                     const int ntno = n_tno_ro_[ijk];
                     const int ntno_alpha = ntno - nsomo;
@@ -6881,8 +6880,10 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
                 for (const auto spin : kDoubleSpins) {
                     const int ds = static_cast<int>(spin);
 #pragma omp parallel for schedule(static)
-                    for (int ij = 0; ij < n_pairs; ++ij)
+                    for (const auto& [i, j] : ij_to_i_j_strong_) {
+                        const int ij = i_j_to_ij_[i][j];
                         cg::axpy(1.0, R2_from_T4[ds][ij], &R_iajb_spin[ds][ij]);
+                    }
                     double_spin_enforcer(R_iajb_spin[ds], spin);
                 }
 
@@ -7084,7 +7085,8 @@ double RO_DLPNOCCSDTQ::compute_ro_full_quadruples_energy() {
     for (size_t sq = 0; sq < spin_quadruplets_.size(); ++sq) {
         const auto& meta = spin_quadruplets_[sq];
         const ROQuadSpace space(meta.spin, n_qno_ro_[meta.domain], nalpha_ - nbeta_);
-        T4_packed_.emplace_back("RO T4", space.size());
+        T4_packed_.emplace_back("RO T4", quadruplet_source(meta.domain) ? space.size() : 0);
+        if (!quadruplet_source(meta.domain)) continue;
         space.project(T_sq_ro_[sq], T4_packed_.back());
         T_sq_ro_[sq] = Tensor<double, 4>("RO T4", 0, 0, 0, 0);
     }

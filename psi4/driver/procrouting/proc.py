@@ -4668,8 +4668,6 @@ def run_dlpno(name, **kwargs):
         ["DLPNO", "DLPNO_REFERENCE_ORBITALS"],
         ["DLPNO", "DLPNO_DO_LAMBDA"],
         ["DLPNO", "DLPNO_DO_ONEPDM"],
-        ["DLPNO", "TRIPLES_MAX_WEAK_PAIRS"],
-        ["DLPNO", "QUADS_MAX_WEAK_PAIRS"],
     )
 
     timer_started = False
@@ -4708,11 +4706,6 @@ def run_dlpno(name, **kwargs):
         core.set_local_option("DLPNO", "DLPNO_BRUECKNER_ORBS", do_brueckner)
         core.set_local_option("DLPNO", "DLPNO_DO_LAMBDA", do_lambda)
         core.set_local_option("DLPNO", "DLPNO_DO_ONEPDM", do_onepdm)
-        if core.get_option("DLPNO", "DLPNO_SCHUR"):
-            if not core.has_option_changed("DLPNO", "TRIPLES_MAX_WEAK_PAIRS"):
-                core.set_local_option("DLPNO", "TRIPLES_MAX_WEAK_PAIRS", 3)
-            if not core.has_option_changed("DLPNO", "QUADS_MAX_WEAK_PAIRS"):
-                core.set_local_option("DLPNO", "QUADS_MAX_WEAK_PAIRS", 6)
 
         # Every DLPNO implementation currently expects a C1 reference because its sparse
         # orbital, pair, triplet, and quadruplet domains do not carry irrep block structure.

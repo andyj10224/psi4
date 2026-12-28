@@ -280,8 +280,10 @@ def test_complete_high_rank_screening():
             "freeze_core": True,
             "e_convergence": 1.0e-9,
             "r_convergence": 1.0e-8,
-            "t_cut_triples_weak": 1.0,
-            "t_cut_quads_weak": 1.0,
+            "t_cut_pairs": 1.0,
+            "t_cut_pairs_mp2": 0.0,
+            "triples_max_weak_pairs": 0,
+            "quads_max_weak_pairs": 0,
         }
     )
     e_q = psi4.energy("dlpno-ccsdtq")
@@ -331,3 +333,69 @@ def test_dlpno_nested_pulay(reference, geometry, method):
         energies.append(psi4.energy(method, molecule=mol))
     for energy in energies[1:]:
         assert energy == pytest.approx(energies[0], abs=1.e-9, rel=0.0)
+
+
+@pytest.mark.parametrize("reference,charge_spin,last_h,pair_cutoff", [
+    ("rhf", "0 1", "H 3.5 0.47 0.52", 1.e-4),
+    ("rohf", "0 2", "", 3.e-4),
+])
+@pytest.mark.parametrize("method,rank,correction", [
+    ("dlpno-ccsd(t)", "T", "(T) CORRECTION ENERGY"),
+    ("dlpno-ccsd(t)_l", "T", "A-(T) CORRECTION ENERGY"),
+    ("dlpno-ccsdt(q)_l", "Q", "(Q)_L CORRECTION ENERGY"),
+    ("dlpno-ccsdtq", "Q", "DLPNO (Q) STAGE CORRECTION ENERGY"),
+])
+@pytest.mark.parametrize("schur", [True, False])
+def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, rank, correction, schur):
+    """Only the Schur solve couples frozen sources into active equations."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol = psi4.geometry(f"""
+    {charge_spin}
+    H 0 0 -0.37
+    H 0 0 0.37
+    H 1.3 0 -0.37
+    H 1.40 0.15 0.38
+    H 3.35 0.3 -0.19
+    {last_h}
+    symmetry c1
+    no_com
+    no_reorient
+    """)
+    psi4.set_options({
+        "reference": reference, "basis": "6-31g", "scf_type": "df",
+        "df_basis_scf": "cc-pvdz-jkfit", "df_basis_cc": "cc-pvdz-ri",
+        "freeze_core": True, "pno_convergence": "normal", "dlpno_schur": schur,
+        "t_cut_pairs": pair_cutoff, "t_cut_pairs_mp2": 0., "t_cut_pre": 0.,
+        "dlpno_local_orbitals": "pipek_mezey", "dlpno_local_fock_weight": 1.0,
+        "dlpno_somo_orbitals": "localized", "scf__e_convergence": 1.e-10,
+        "scf__d_convergence": 1.e-8, "e_convergence": 1.e-8, "r_convergence": 1.e-8,
+    })
+    # Change just one rank. For (Q) the contributing T3 space must stay fixed.
+    domains = "TRIPLETS" if rank == "T" else "QUADRUPLETS"
+    limit = "triples_max_weak_pairs" if rank == "T" else "quads_max_weak_pairs"
+    preliminary = f"DLPNO SEMICANONICAL ({rank}0) ENERGY"
+    energy = psi4.energy(method, molecule=mol)
+    if rank == "Q":
+        assert psi4.variable("DLPNO FROZEN TRIPLETS") > 0
+    assert psi4.variable(f"DLPNO FROZEN {domains}") > 0
+    screened = psi4.variable(f"DLPNO SCREENED {domains} ENERGY")
+    initial = psi4.variable(preliminary)
+    iterative = psi4.variable(correction)
+    # The (T0) sum is symmetric even in the asymmetric triples calculation.
+    contribution = psi4.variable("DLPNO ASYMMETRIC SCREENED TRIPLETS ENERGY") if method == "dlpno-ccsd(t)_l" else screened
+    psi4.core.clean()
+
+    psi4.set_options({limit: 0})
+    active_energy = psi4.energy(method, molecule=mol)
+    assert psi4.variable(f"DLPNO FROZEN {domains}") == 0
+    assert psi4.variable(f"DLPNO SCREENED {domains} ENERGY") == pytest.approx(0., abs=1.e-13)
+    assert initial - psi4.variable(preliminary) == pytest.approx(screened, abs=1.e-10)
+    assert abs(contribution) > 1.e-9
+    for change in (iterative - psi4.variable(correction), energy - active_energy):
+        if schur:
+            assert abs(change - contribution) > 1.e-9
+        else:
+            assert abs(change - contribution) < 1.e-10
+    psi4.core.clean()
+    psi4.core.clean_options()

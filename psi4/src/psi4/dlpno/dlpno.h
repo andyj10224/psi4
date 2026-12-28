@@ -56,6 +56,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <span>
 #include <string_view>
 #include <tuple>
 #include <unordered_map>
@@ -76,6 +77,9 @@ class DIISManager;
 namespace dlpno {
 
 enum class DLPNOMethod { MP2, CCSD, CCSD_T, CCSDT, CCSDT_Q, CCSDTQ };
+
+/// Resolve absolute and legacy scaled TNO cutoffs identically for both references.
+double iterative_tno_cutoff(Options& options, const char* absolute_option, const char* legacy_scale_option);
 
 inline bool compare_pair_energy(const std::pair<int, double>& a, const std::pair<int, double>& b) {
     return std::fabs(a.second) > std::fabs(b.second);
@@ -2907,6 +2911,7 @@ class DLPNO : public Wavefunction {
     
     /// threshold for PAO domain size
     double T_CUT_DO_;
+    double T_CUT_DO_PRE_, T_CUT_MKN_PRE_; ///< Shared preliminary domains at every rank
     /// threshold for PNO truncation
     double T_CUT_PNO_;
     /// trace threshold for PNO truncation (CC only)
@@ -2997,7 +3002,7 @@ class DLPNO : public Wavefunction {
     // approximate LMO/LMO pair energies from dipole integrals (EQ 17)
     // used to screen out and estimate weakly interacting LMO/LMO pairs
     // One-center data for reconstructing distant amplitudes on demand.
-    bool schur_ = false;
+    bool schur_ = true;
     SparseMap dipole_paos_, fock_neighbors_;
 
     // Pinski Eq. (13). Only retained Fock couplings have a PNO overlap.
@@ -3549,6 +3554,38 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> canonical_paos_tensor(
         const std::vector<int>& paos, const einsums::Tensor<double, 2>& F_pao);
     TensorOrbitalEigenpairs pair_pao_cache();
+
+    /// Count pair occurrences, including both copies of a weak pair for repeated spatial indices.
+    int triplet_weak_pairs(int i, int j, int k) const {
+        return (i_j_to_ij_weak_[i][j] != -1) + (i_j_to_ij_weak_[i][k] != -1) + (i_j_to_ij_weak_[j][k] != -1);
+    }
+
+    int quadruplet_weak_pairs(int i, int j, int k, int l) const {
+        return triplet_weak_pairs(i, j, k) + (i_j_to_ij_weak_[i][l] != -1) +
+               (i_j_to_ij_weak_[j][l] != -1) + (i_j_to_ij_weak_[k][l] != -1);
+    }
+
+    // Shared spatial indices remain valid for frozen sources in every spin map.
+    // These masks are independent of the 90% energy ranking used for TNO/QNO cutoffs.
+    std::vector<uint8_t> weak_triplets_, weak_quadruplets_;
+
+    // All admitted domains contribute to (T0) or (Q0). Only Schur retains
+    // the frozen amplitudes as sources. Neither mode iterates a frozen row.
+    bool triplet_source(size_t ijk) const { return schur_ || !weak_triplets_[ijk]; }
+    bool quadruplet_source(size_t ijkl) const { return schur_ || !weak_quadruplets_[ijkl]; }
+
+    bool has_active_triplets() const {
+        return std::find(weak_triplets_.begin(), weak_triplets_.end(), 0) != weak_triplets_.end();
+    }
+    bool has_active_quadruplets() const {
+        return std::find(weak_quadruplets_.begin(), weak_quadruplets_.end(), 0) != weak_quadruplets_.end();
+    }
+
+    // A frozen T4 enters the direct doubles term through (Q|ia) only.
+    void frozen_quadruplet_integrals(const std::array<int, 4>& occ, const std::vector<int>& ribfs,
+                                     const std::vector<int>& paos, const einsums::Tensor<double, 2>& X,
+                                     std::array<einsums::Tensor<double, 2>, 4>& q_iv) const;
+
     /// Zero-copy (in RAM) or lock-free .etn disk read of (Q_{ij}|m_{ij} a_{ij}) integrals.
     const einsums::Tensor<double, 3>& QIA_PNO(int ij, einsums::Tensor<double, 3>& scratch) const;
     /// Zero-copy (in RAM) or lock-free .etn disk read of (Q_{ij}|a_{ij} b_{ij}) integrals.
@@ -3853,10 +3890,9 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     std::vector<einsums::Tensor<double, 2>> X_tno_; ///< global PAO -> canonical TNO transforms
     std::vector<einsums::Tensor<double, 1>> e_tno_; ///< TNO orbital energies
     std::vector<int> n_tno_; ///< number of tnos per triplet domain
-    std::vector<double> e_ijk_; ///< energy of triplet ijk (used for pre-screening and convergence purposes)
+    std::vector<double> e_ijk_; ///< energy of active triplet ijk for ranking and convergence
     std::vector<double> tno_cutoff_; ///< absolute TNO cutoff for each energy-ranked triplet in iterative (T)
     std::vector<double> e_ijk_right_; ///< ordinary (T) energies for asymmetric screening
-    std::vector<bool> is_strong_triplet_; ///< whether or not triplet is strong
 
     /// Write intermediates (W and V) to disk?
     bool write_intermediates_ = false;
@@ -3875,7 +3911,7 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     double de_tno_l_ = 0.0; ///< asymmetric TNO truncation correction
 
     /// Create sparsity maps for triples
-    void triples_sparsity(bool prescreening);
+    void triples_sparsity();
     /// Create TNOs (Triplet Natural Orbitals) for DLPNO-(T)
     void tno_transform(double tno_tolerance, bool use_tuple_cutoffs = false,
                        TensorOrbitalEigenpairs* tno_cache = nullptr);
@@ -3941,8 +3977,7 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     // Per-spin and spin-summed triplet energies used in screening/iterations.
     std::array<std::vector<double>, 4> e_ijk_spin_;
     std::vector<double> e_ijk_ro_;
-    std::vector<double> tno_scale_ro_;
-    std::vector<bool> is_strong_triplet_ro_;
+    std::vector<double> tno_cutoff_ro_;
 
     bool write_intermediates_ro_ = false;
     bool write_amplitudes_ro_ = false;
@@ -3956,7 +3991,7 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     einsums::Tensor<double, 2> project_T2(int ijk, int p, int q, SpinCase spin_p, SpinCase spin_q,
                                           std::unordered_map<size_t, einsums::Tensor<double, 2>>& T2_tno,
                                           bool left = false);
-    void ro_triples_sparsity(bool prescreening);
+    void ro_triples_sparsity();
     void ro_sort_triplets(double E_T0);
     void ro_tno_transform(double tno_tolerance, TensorOrbitalEigenpairs* tno_cache = nullptr);
     void ro_estimate_memory();
@@ -4333,7 +4368,6 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     std::vector<int> n_qno_ro_;
     std::vector<double> e_ijkl_ro_;            ///< Total (Q0)/(Q) energy per spatial domain (for screening/sorting)
     std::vector<double> qno_cutoff_ro_;        ///< Per-domain QNO cutoff for iterative (Q)
-    std::vector<bool> is_strong_quadruplet_ro_;
 
     // Unique oriented spin quadruplets mapped onto the shared spatial domains
     std::vector<ROSpinQuadruplet> spin_quadruplets_;
@@ -4356,7 +4390,7 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     double e_lccsdt_q_ro_ = 0.0;
 
     /// Build shared spatial quadruplet domains and active oriented spin quadruplets.
-    void ro_quadruples_sparsity(bool prescreening);
+    void ro_quadruples_sparsity();
     /// Partition surviving spatial domains into strong (90% energy) and weak for iterative (Q).
     void ro_sort_quadruplets();
     /// Construct ONE shared SOMO-augmented QNO basis per spatial quadruplet domain.
@@ -4520,10 +4554,9 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     std::vector<einsums::Tensor<double, 2>> X_qno_; ///< PAO -> canonical QNO transforms
     std::vector<einsums::Tensor<double, 1>> e_qno_; ///< QNO orbital energies
     std::vector<int> n_qno_; ///< number of qnos per quadruplet domain
-    std::vector<double> e_ijkl_; ///< energy of quadruplet ijkl (used for pre-screening and convergence purposes)
+    std::vector<double> e_ijkl_; ///< energy of active quadruplet ijkl for ranking and convergence
     std::vector<double> ijkl_scale_; ///< Scaling factor applied to quadruplet energy ijkl based on MP2 scaling
     std::vector<double> qno_cutoff_; ///< absolute QNO cutoff for each energy-ranked quadruplet in iterative (Q)
-    std::vector<bool> is_strong_quadruplet_; ///< whether or not quadruplet is strong
 
     /// Store iterative-(Q) source, amplitudes, and reusable energy intermediates on disk.
     bool write_quadruples_intermediates_ = false;
@@ -4535,7 +4568,7 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     double e_lccsdt_q_; ///< local (Q) correlation energy
 
     /// Create sparsity maps for quadruples
-    void quadruples_sparsity(bool prescreening);
+    void quadruples_sparsity();
     /// Create QNOs (Quadruplet Natural Orbitals) for DLPNO-(Q)
     void qno_transform(double qno_tolerance, bool use_tuple_cutoffs = false);
     /// Sort quadruplets to split between "strong" and "weak" quadruplets (for (Q) iterations)

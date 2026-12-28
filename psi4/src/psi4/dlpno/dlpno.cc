@@ -267,15 +267,10 @@ void DLPNO::common_init() {
     T_CUT_DO_ = options_.get_double("T_CUT_DO");
     T_CUT_MKN_ = options_.get_double("T_CUT_MKN");
     T_CUT_PAIRS_ = options_.get_double("T_CUT_PAIRS");
-    schur_ = options_.get_bool("DLPNO_SCHUR");
-    if (schur_) {
-        if (!options_["TRIPLES_MAX_WEAK_PAIRS"].has_changed()) {
-            options_.set_int("DLPNO", "TRIPLES_MAX_WEAK_PAIRS", 3);
-        }
-        if (!options_["QUADS_MAX_WEAK_PAIRS"].has_changed()) {
-            options_.set_int("DLPNO", "QUADS_MAX_WEAK_PAIRS", 6);
-        }
-    }
+    const int max_triplet = options_.get_int("TRIPLES_MAX_WEAK_PAIRS");
+    const int max_quadruplet = options_.get_int("QUADS_MAX_WEAK_PAIRS");
+    if (max_triplet < 0 || max_triplet > 3 || max_quadruplet < 0 || max_quadruplet > 6)
+        throw PSIEXCEPTION("TRIPLES_MAX_WEAK_PAIRS must be 0 to 3 and QUADS_MAX_WEAK_PAIRS must be 0 to 6.");
     T_CUT_PAIRS_MP2_ = options_.get_double("T_CUT_PAIRS_MP2");
     T_CUT_PRE_ = options_.get_double("T_CUT_PRE");
 
@@ -302,7 +297,6 @@ void DLPNO::common_init() {
     const bool T_CUT_PNO_MP2_changed = options_["T_CUT_PNO_MP2"].has_changed();
     const bool T_CUT_TRACE_MP2_changed = options_["T_CUT_TRACE_MP2"].has_changed();
     const bool T_CUT_ENERGY_MP2_changed = options_["T_CUT_ENERGY_MP2"].has_changed();
-    const bool T_DIAG_SCALE_changed = options_["T_CUT_PNO_DIAG_SCALE"].has_changed();
     const bool T_CUT_DO_changed = options_["T_CUT_DO"].has_changed();
     const bool T_CUT_MKN_changed = options_["T_CUT_MKN"].has_changed();
     const bool T_CUT_PAIRS_changed = options_["T_CUT_PAIRS"].has_changed();
@@ -331,7 +325,7 @@ void DLPNO::common_init() {
             if (!T_CUT_DO_changed) T_CUT_DO_ = 1e-4;
             if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-5;
         }
-    } else if (!is_post_ccsd_t()) { // Coupled-cluster defaults
+    } else { // Common coupled-cluster presets through CCSDTQ
         if (options_.get_str("PNO_CONVERGENCE") == "LOOSE") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-6;
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.9;
@@ -396,32 +390,19 @@ void DLPNO::common_init() {
             if (!T_CUT_DO_changed) T_CUT_DO_ = 1e-4;
             if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-5;
         }
-    } else { // DLPNO-CCSDT, DLPNO-CCSDT(Q), and DLPNO-CCSDTQ defaults
-        // Higher-order DLPNO methods are intended for benchmark-quality work, so every
-        // post-CCSD(T) computation starts from the same thresholds regardless of
-        // PNO_CONVERGENCE. Advanced users can still tighten (or loosen) any of them by
-        // setting the corresponding expert option explicitly.
-        if (options_["PNO_CONVERGENCE"].has_changed()) {
-            outfile->Printf("  Warning: PNO_CONVERGENCE is ignored for DLPNO-CCSDT and higher methods.\n"
-                            "           Set individual thresholds to override the defaults.\n");
-        }
-        if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-8;
-        if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.999;
-        if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.997;
-        if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1e-8;
-        if (!T_DIAG_SCALE_changed) T_CUT_PNO_DIAG_SCALE_ = 3e-2;
-
-        if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1e-10;
-        if (!T_CUT_TRACE_MP2_changed) T_CUT_TRACE_MP2_ = 0.9999;
-        if (!T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.999;
-
-        if (!T_CUT_DO_changed) T_CUT_DO_ = 5e-3;
-        if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-4;
-
-        // Use the requested threshold for the crude screen. filter_pairs<false>
-        // promotes all survivors, since iterated LMP2 can change their energies.
-        if (!schur_) T_CUT_PAIRS_MP2_ = T_CUT_PAIRS_;
     }
+
+    // The OPDM requires the complete pair space. Keep the diagnostic for
+    // an explicitly requested Schur response, which is not implemented.
+    schur_ = algorithm_ != DLPNOMethod::MP2 && options_.get_bool("DLPNO_SCHUR") &&
+             (!options_.get_bool("DLPNO_DO_ONEPDM") || options_["DLPNO_SCHUR"].has_changed());
+
+    // Use the same preliminary domains at each rank. Preserve the original
+    // crude pair multipliers and resolve them only after preset selection.
+    T_CUT_DO_PRE_ = options_["T_CUT_DO_PRE"].has_changed() || algorithm_ == DLPNOMethod::MP2
+                        ? options_.get_double("T_CUT_DO_PRE") : 2.0 * T_CUT_DO_;
+    T_CUT_MKN_PRE_ = options_["T_CUT_MKN_PRE"].has_changed() ? options_.get_double("T_CUT_MKN_PRE")
+                                                            : 100.0 * T_CUT_MKN_;
 
     // Preserve tighter Brueckner starting spaces for orbital stability.
     if (brueckner_orbs_ && (is_post_ccsd_t() || options_.get_str("PNO_CONVERGENCE") != "GLACIER")) {
@@ -429,12 +410,11 @@ void DLPNO::common_init() {
         if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1.0e-9;
     }
 
-    if ((!is_post_ccsd_t() || schur_) && !options_["T_CUT_PAIRS_MP2"].has_changed()) {
+    if (!options_["T_CUT_PAIRS_MP2"].has_changed()) {
         T_CUT_PAIRS_MP2_ = std::min(1.0e-6, T_CUT_PAIRS_ * 0.1);
     }
 
-    // Derive dipole prescreening from the final pair cutoff. In particular,
-    // post-CCSD(T) defaults can tighten T_CUT_PAIRS after the preset block.
+    // Derive dipole prescreening from the resolved pair cutoff.
     if (algorithm_ != DLPNOMethod::MP2 && !T_CUT_PRE_changed) {
         T_CUT_PRE_ = std::min(T_CUT_PRE_, 0.01 * T_CUT_PAIRS_);
     }
@@ -804,7 +784,7 @@ std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNO::orthoca
     if (nmo_final == 0) {
         throw PSIEXCEPTION(
             "DLPNO: PAO orthogonalization removed all virtual orbitals in a local domain "
-            "(check S_CUT or T_CUT_DO / T_CUT_DO_TRIPLES / T_CUT_DO_QUADS).");
+            "(check S_CUT or T_CUT_DO / T_CUT_DO_PRE).");
     }
 
     einsums::Tensor<double, 2> F_orth = tensor_project(X_chol, F, true, "F_orth");
@@ -1509,12 +1489,11 @@ void DLPNO::compute_dipole_ints() {
         dipole_centers_ = Tensor<double, 2>("dipole_centers", ndipole_occ, 3);
         dipole_centers_.zero();
     }
-    const double T_CUT_DO_PRE = options_.get_double("T_CUT_DO_PRE");
 #pragma omp parallel for schedule(dynamic, 1)
     for (int i = 0; i < ndipole_occ; ++i) {
         std::vector<int> pao_inds;
         for (int u = 0; u < nbf; u++) {
-            if (fabs(DOI_iu_(i, u)) > T_CUT_DO_PRE) {
+            if (fabs(DOI_iu_(i, u)) > T_CUT_DO_PRE_) {
                 pao_inds.push_back(u);
             }
         }
@@ -1694,12 +1673,12 @@ std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cu
         if (lmo_to_ribfs[i].empty()) {
             throw PSIEXCEPTION(
                 "DLPNO: empty auxiliary fitting domain for LMO " + std::to_string(i) +
-                " (decrease T_CUT_MKN_TRIPLES / T_CUT_MKN_QUADS).");
+                " (decrease T_CUT_MKN / T_CUT_MKN_PRE).");
         }
         if (static_cast<int>(lmo_to_paos[i].size()) <= (npao - nbf)) {
             throw PSIEXCEPTION(
                 "DLPNO: empty external PAO virtual domain for LMO " + std::to_string(i) +
-                " (decrease T_CUT_DO_TRIPLES / T_CUT_DO_QUADS).");
+                " (decrease T_CUT_DO / T_CUT_DO_PRE).");
         }
     }
     return {std::move(lmo_to_ribfs), std::move(lmo_to_paos)};
@@ -2858,11 +2837,7 @@ void DLPNO::print_pao_pair_domains() {
 }
 
 void DLPNO::print_pno_convergence() const {
-    if (is_post_ccsd_t()) {
-        outfile->Printf("  DLPNO convergence set to post-CCSD(T) defaults with individual overrides.\n\n");
-    } else {
-        outfile->Printf("  DLPNO convergence set to %s.\n\n", options_.get_str("PNO_CONVERGENCE").c_str());
-    }
+    outfile->Printf("  DLPNO convergence set to %s.\n\n", options_.get_str("PNO_CONVERGENCE").c_str());
 }
 
 void DLPNO::timer_on(const std::string& label) {
