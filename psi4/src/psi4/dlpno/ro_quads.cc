@@ -441,14 +441,14 @@ struct ROQuadSpace {
     }
 
     // Only the current source is expanded for dense A--M and Eq. (95) contractions.
-    Tensor<double, 4> expand(const Tensor<double, 1>& packed) const {
+    Tensor<double, 4> expand(const Tensor<double, 1>& packed, double phase = 1.0) const {
         Tensor<double, 4> T("RO T4", n, n, n, n);
         T.zero();
         assert(packed.size() == size());
         if (!packed.size()) return T;
         const auto* values = packed.data();
         images([&](size_t pos, int a, int b, int c, int d, double factor) {
-            element(T, a, b, c, d) = factor * values[pos];
+            element(T, a, b, c, d) = phase * factor * values[pos];
         });
         return T;
     }
@@ -1253,15 +1253,16 @@ static Tensor<double, 3> mask_pno_g_mef(const Tensor<double, 3>& g_raw, const st
     const int npno_ext = npno_ij - nsomo;
     for (int m_loc = 0; m_loc < nlmo_ij; ++m_loc) {
         const int m = lmos_ij[m_loc];
+        auto* slice = g.data() + static_cast<size_t>(m_loc) * npno_ij * npno_ij;
         if (sm == 1 && m >= nbocc) {
-            std::memset(&g(m_loc, 0, 0), 0, static_cast<size_t>(npno_ij) * npno_ij * sizeof(double));
+            std::memset(slice, 0, static_cast<size_t>(npno_ij) * npno_ij * sizeof(double));
             continue;
         }
         for (int e = 0; e < npno_ij; ++e) {
             if (sm == 0 && e >= npno_ext) {
-                std::memset(&g(m_loc, e, 0), 0, static_cast<size_t>(npno_ij) * sizeof(double));
+                std::memset(slice + e * npno_ij, 0, static_cast<size_t>(npno_ij) * sizeof(double));
             } else if (sn == 0) {
-                std::memset(&g(m_loc, e, npno_ext), 0, static_cast<size_t>(nsomo) * sizeof(double));
+                std::memset(slice + e * npno_ij + npno_ext, 0, static_cast<size_t>(nsomo) * sizeof(double));
             }
         }
     }
@@ -1779,22 +1780,13 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
 
             for (int m_idx = 0; m_idx < nlmo; ++m_idx) {
                 const int m_dense = riatom_to_lmos_ext_dense_[centerq][lmos_dom[m_idx]];
-                for (int u_idx = 0; u_idx < npao; ++u_idx) {
-                    q_ov_tmp(m_idx, u_idx) =
-                        qia_[q](m_dense, riatom_to_paos_ext_dense_[centerq][paos_dom[u_idx]]);
-                }
+                gather_df_row(q_ov_tmp, m_idx, qia_[q], m_dense, paos_dom, riatom_to_paos_ext_dense_[centerq]);
             }
             auto q_ov_slice = q_ov_raw(q_idx, All, All);
             cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_ro_[q_dom], 0.0, &q_ov_slice);
 
-            q_vv_tmp.zero();
-            for (int u_idx = 0; u_idx < npao; ++u_idx) {
-                const int u = paos_dom[u_idx];
-                for (int v_idx = 0; v_idx < npao; ++v_idx) {
-                    const int uv = riatom_to_pao_pairs_dense_[centerq][u][paos_dom[v_idx]];
-                    if (uv != -1) q_vv_tmp(u_idx, v_idx) = qab_[q](uv);
-                }
-            }
+            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq],
+                         paos_dom, paos_dom);
             auto q_vv_slice = q_vv_raw(q_idx, All, All);
             cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_ro_[q_dom], 0.0, &q_vv_half);
             cg::gemm<true, false>(1.0, X_qno_ro_[q_dom], q_vv_half, 0.0, &q_vv_slice);
@@ -3532,8 +3524,9 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
         const size_t n_dl = (i < j) ? 6 : 2;
         delta_lm_memory = checked_add_size(delta_lm_memory, checked_mul_size(n_dm, np4));
         delta_lm_memory = checked_add_size(delta_lm_memory, checked_mul_size(n_dl * nlmo * nlmo, np2));
-        pair_ws[ij] = checked_add_size(quad_projection_workspace(max_qno, np), checked_mul_size(nlmo, np4));
-        pair_ws[ij] = checked_add_size(pair_ws[ij], checked_add_size(max_q4, checked_mul_size(5 * nlmo, np2)));
+        const size_t df = checked_mul_size(naux_pno(ij), checked_mul_size(nlmo, np));
+        const size_t slices = checked_mul_size(5 * nlmo, np2);  // spatial + four spin blocks
+        pair_ws[ij] = checked_add_size(delta_lm_workspace_words(nlmo, np, max_qno), checked_add_size(df, slices));
     }
 
     size_t orbital_words = quadruplet_domain_words_;
@@ -3755,7 +3748,6 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
             const int centerq = ribasis_->function_to_center(q);
             const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
             const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
-            const auto& pp_dense = riatom_to_pao_pairs_dense_[centerq];
 
             for (int a = 0; a < 4; ++a) {
                 const int ia_c = lmo_dense[dom_occ[a]];
@@ -3769,21 +3761,13 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
 
             for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
                 const int m_c = lmo_dense[lmos_dom[m_loc]];
-                for (int u_loc = 0; u_loc < npao; ++u_loc) {
-                    q_ov_tmp(m_loc, u_loc) = qia_[q](m_c, pao_dense[paos_dom[u_loc]]);
-                }
+                gather_df_row(q_ov_tmp, m_loc, qia_[q], m_c, paos_dom, riatom_to_paos_ext_dense_[centerq]);
             }
             auto q_ov_slice = q_ov_raw(q_loc, All, All);
             cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_ro_[q_dom], 0.0, &q_ov_slice);
 
-            q_vv_tmp.zero();
-            for (int u_loc = 0; u_loc < npao; ++u_loc) {
-                const int u = paos_dom[u_loc];
-                for (int v_loc = 0; v_loc < npao; ++v_loc) {
-                    const int uv_idx = pp_dense[u][paos_dom[v_loc]];
-                    if (uv_idx != -1) q_vv_tmp(u_loc, v_loc) = qab_[q](uv_idx);
-                }
-            }
+            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq],
+                         paos_dom, paos_dom);
             auto q_vv_slice = q_vv_raw(q_loc, All, All);
             cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_ro_[q_dom], 0.0, &q_vv_half);
             cg::gemm<true, false>(1.0, X_qno_ro_[q_dom], q_vv_half, 0.0, &q_vv_slice);
@@ -3886,14 +3870,23 @@ RO_DLPNOCCSDTQ::RODeltaLM RO_DLPNOCCSDTQ::ro_compute_delta_L_M() {
     OmpFirstError pair_error;
 #pragma omp parallel num_threads(r4_threads_ro_)
     {
-        std::optional<DlpnoQuadProj4Graph> qno_projection;
+        // Eqs. (98)--(102). Use M's occupied ordering for each shared source.
+        // The L factors below include the parity of reordering its occupied
+        // indices to M's ordering. The two AABB layouts exchange spin pairs.
+        QuadDeltaLMGraph same("EFAB <- EFAB", 1., "FABC <- FABC", 1.);
+        QuadDeltaLMGraph ss_31("EFAB <- EABF", 1., "FABC <- ABCF", -1.);
+        QuadDeltaLMGraph sb_31("EFAB <- FABE", 1., "FABC <- FABC", -1.);
+        QuadDeltaLMGraph sb_22[2] = {{"EFAB <- ABEF", 1., "FABC <- ABFC", 1.},
+                                     {"EFAB <- EFAB", 1., "FABC <- FCAB", 1.}};
+        QuadDeltaLMGraph os_31("EFAB <- EFAB", -1., "FABC <- FABC", 1.);
+        QuadDeltaLMGraph os_22[2] = {{"EFAB <- EAFB", -1., "FABC <- ABFC", -1.},
+                                     {"EFAB <- FBEA", -1., "FABC <- FCAB", -1.}};
 #pragma omp for schedule(dynamic, 1)
     for (int ij = 0; ij < n_pairs; ++ij) {
         if (pair_error.has_error()) continue;
         try {
         const auto [i, j] = ij_to_i_j_[ij];
         const int nlmo_ij = static_cast<int>(lmopair_to_lmos_[ij].size());
-        const int naux_ij = static_cast<int>(naux_pno(ij));
         const int npno_ij = n_pno_[ij];
 
         const bool need_ss_0 = (i < j && j < naocc);
@@ -3929,16 +3922,6 @@ RO_DLPNOCCSDTQ::RODeltaLM RO_DLPNOCCSDTQ::ro_compute_delta_L_M() {
 
         // Cache QNO(q_dom) -> PNO(ij) overlaps across all neighbor quadruplets touched by pair ij
         std::unordered_map<int, Tensor<double, 2>> S_pno_qno_cache;
-        auto get_S_pno_qno_view = [&](int q_dom) -> const Tensor<double, 2>& {
-            auto it = S_pno_qno_cache.find(q_dom);
-            if (it != S_pno_qno_cache.end()) return it->second;
-            auto S = tensor_overlap(
-                X_pno_[ij],
-                subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmoquadruplet_to_paos_ro_[q_dom]),
-                X_qno_ro_[q_dom]);
-            return S_pno_qno_cache.emplace(q_dom, std::move(S)).first->second;
-        };
-
         Tensor<double, 3> g_mef_raw("RO g_mef", nlmo_ij, npno_ij, npno_ij);
         for (int n_loc = 0; n_loc < nlmo_ij; ++n_loc) {
             const int n = lmopair_to_lmos_[ij][n_loc];
@@ -3953,150 +3936,61 @@ RO_DLPNOCCSDTQ::RODeltaLM RO_DLPNOCCSDTQ::ro_compute_delta_L_M() {
                 }
             }
 
-            // Deduplicate 4-index T4 projections across all dM/dL contractions for this n_loc
-            std::unordered_map<int, Tensor<double, 4>> proj_t4_cache;
-            auto get_proj_t4 = [&](int sq) -> const Tensor<double, 4>& {
-                auto it = proj_t4_cache.find(sq);
-                if (it != proj_t4_cache.end()) return it->second;
-                const int q_dom = spin_quadruplets_[sq].domain;
-                if (proj_t4_cache.size() >= static_cast<size_t>(nlmo_ij)) proj_t4_cache.clear();
-                // Eqs. (98)--(102) share the PNO projection. Release its QNO source immediately.
-                const ROQuadSpace space(spin_quadruplets_[sq].spin, n_qno_ro_[q_dom], nsomo);
-                return proj_t4_cache.emplace(
-                    sq, ro_project_4d(space.expand(T4_packed_[sq]), get_S_pno_qno_view(q_dom), space.n,
-                                      npno_ij, qno_projection)).first->second;
-            };
-
-            // (A) Same-spin pairs (i < j): dL_s_sss_ss, dL_sb_ssb_ss, dM_s_ss_sss, dM_sb_ss_ssb
-            for (int s = 0; s < 2; ++s) {
-                if (!need_ss[s]) continue;
-                const int sb = 1 - s;
-                const QuadrupleSpinCase qs_same = (s == 0) ? QuadrupleSpinCase::AAAA : QuadrupleSpinCase::BBBB;
-                const QuadrupleSpinCase qs_31 = (s == 0) ? QuadrupleSpinCase::AAAB : QuadrupleSpinCase::BBBA;
-                const int no_s = nocc_spin[s], no_sb = nocc_spin[sb];
-
-                // dM_s_ss_sss and dM_sb_ss_ssb over m_loc
-                for (int m_loc = 0; m_loc < nlmo_ij; ++m_loc) {
-                    const int m = lmopair_to_lmos_[ij][m_loc];
-                    if (m < no_s && n < no_s) {
-                        const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_same, m, n, i, j, naocc);
-                        if (sq != -1) {
-                            cg::einsum("eabc <- ef ; fabc", 1.0, &out.dM_s_ss_sss[s][ij], sgn,
-                                       g_mef_spin[s][s](m_loc, All, All), get_proj_t4(sq));
+            // x is the contracted occupied orbital in M and the external
+            // occupied label in L. Pair the two terms before expanding T4,
+            // so one signed QNO block suffices for each spin contraction.
+            for (int x_loc = 0; x_loc < nlmo_ij; ++x_loc) {
+                const int x = lmopair_to_lmos_[ij][x_loc];
+                for (int s = 0; s < 2; ++s) {
+                    const int sb = 1 - s;
+                    const auto qs_same = s == 0 ? QuadrupleSpinCase::AAAA : QuadrupleSpinCase::BBBB;
+                    const auto qs_31 = s == 0 ? QuadrupleSpinCase::AAAB : QuadrupleSpinCase::BBBA;
+                    const auto aabb = QuadrupleSpinCase::AABB;
+                    const int no_s = nocc_spin[s], no_sb = nocc_spin[sb];
+                    struct Term {
+                        bool allowed;
+                        QuadDeltaLMGraph& graph;
+                        QuadrupleSpinCase spin;
+                        std::array<int, 4> occ;
+                        int sm, sn;
+                        Tensor<double, 4>& L;
+                        Tensor<double, 4>& M;
+                    };
+                    // Same spin: (x,n,i,j) -> (n,i,j,x) is odd, the 31
+                    // cycles are even, and the 22 exchange of x and n is odd.
+                    // Opposite spin: the 31 cycle is even and 22 swaps x and i.
+                    const Term terms[] = {
+                        {need_ss[s] && x < no_s && n < no_s, same, qs_same, {x, n, i, j}, s, s,
+                         out.dL_s_sss_ss[s][ij], out.dM_s_ss_sss[s][ij]},
+                        {need_ss[s] && x < no_s && n < no_sb, ss_31, qs_31, {x, i, j, n}, s, sb,
+                         out.dL_s_sss_ss[s][ij], out.dM_s_ss_sss[s][ij]},
+                        {need_ss[s] && x < no_sb && n < no_s, sb_31, qs_31, {n, i, j, x}, sb, s,
+                         out.dL_sb_ssb_ss[s][ij], out.dM_sb_ss_ssb[s][ij]},
+                        {need_ss[s] && x < no_sb && n < no_sb, sb_22[s], aabb,
+                         s == 0 ? std::array{i, j, x, n} : std::array{x, n, i, j}, sb, sb,
+                         out.dL_sb_ssb_ss[s][ij], out.dM_sb_ss_ssb[s][ij]},
+                        {need_os[s] && x < no_s && n < no_s, os_31, qs_31, {x, n, i, j}, s, s,
+                         out.dL_s_ssb_os[s][ij], out.dM_s_os_ssb[s][ij]},
+                        {need_os[s] && x < no_s && n < no_sb, os_22[s], aabb,
+                         s == 0 ? std::array{x, i, n, j} : std::array{n, j, x, i}, s, sb,
+                         out.dL_s_ssb_os[s][ij], out.dM_s_os_ssb[s][ij]}
+                    };
+                    for (const auto& term : terms) {
+                        if (!term.allowed) continue;
+                        const auto& [u, v, w, z] = term.occ;
+                        const auto [sq, sign] = lookup_spin_quadruplet(spin_quad_map_, term.spin, u, v, w, z, naocc);
+                        if (sq == -1) continue;
+                        const int dom = spin_quadruplets_[sq].domain;
+                        auto [it, inserted] = S_pno_qno_cache.try_emplace(dom);
+                        if (inserted) {
+                            it->second = tensor_overlap(
+                                X_pno_[ij],
+                                subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmoquadruplet_to_paos_ro_[dom]),
+                                X_qno_ro_[dom]);
                         }
-                    }
-                    if (m < no_s && n < no_sb) {
-                        const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_31, m, i, j, n, naocc);
-                        if (sq != -1) {
-                            cg::einsum("eabc <- ef ; abcf", 1.0, &out.dM_s_ss_sss[s][ij], -sgn,
-                                       g_mef_spin[s][sb](m_loc, All, All), get_proj_t4(sq));
-                        }
-                    }
-                    if (m < no_sb && n < no_s) {
-                        const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_31, n, i, j, m, naocc);
-                        if (sq != -1) {
-                            cg::einsum("eabc <- ef ; fabc", 1.0, &out.dM_sb_ss_ssb[s][ij], -sgn,
-                                       g_mef_spin[sb][s](m_loc, All, All), get_proj_t4(sq));
-                        }
-                    }
-                    if (m < no_sb && n < no_sb) {
-                        const auto [sq, sgn] = (s == 0)
-                            ? lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, i, j, m, n, naocc)
-                            : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, m, n, i, j, naocc);
-                        if (sq != -1) {
-                            const char* spec = (s == 0) ? "eabc <- ef ; abfc" : "eabc <- ef ; fcab";
-                            cg::einsum(cg::EinsumFormatString(spec), 1.0, &out.dM_sb_ss_ssb[s][ij], sgn,
-                                       g_mef_spin[sb][sb](m_loc, All, All), get_proj_t4(sq));
-                        }
-                    }
-                }
-
-                // dL_s_sss_ss and dL_sb_ssb_ss over k_loc
-                for (int k_loc = 0; k_loc < nlmo_ij; ++k_loc) {
-                    const int kk = lmopair_to_lmos_[ij][k_loc];
-                    if (kk < no_s) {
-                        auto dL_k = out.dL_s_sss_ss[s][ij](k_loc, All, All, All);
-                        if (n < no_s) {
-                            const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_same, n, i, j, kk, naocc);
-                            if (sq != -1) {
-                                cg::einsum("mab <- mef ; efab", 1.0, &dL_k, -sgn, g_mef_spin[s][s], get_proj_t4(sq));
-                            }
-                        }
-                        if (n < no_sb) {
-                            const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_31, i, j, kk, n, naocc);
-                            if (sq != -1) {
-                                cg::einsum("mab <- mef ; eabf", 1.0, &dL_k, sgn, g_mef_spin[s][sb], get_proj_t4(sq));
-                            }
-                        }
-                    }
-                    if (kk < no_sb) {
-                        auto dL_k = out.dL_sb_ssb_ss[s][ij](k_loc, All, All, All);
-                        if (n < no_s) {
-                            const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_31, n, i, j, kk, naocc);
-                            if (sq != -1) {
-                                cg::einsum("mab <- mef ; fabe", 1.0, &dL_k, sgn, g_mef_spin[sb][s], get_proj_t4(sq));
-                            }
-                        }
-                        if (n < no_sb) {
-                            const auto [sq, sgn] = (s == 0)
-                                ? lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, i, j, n, kk, naocc)
-                                : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, n, kk, i, j, naocc);
-                            if (sq != -1) {
-                                const char* spec = (s == 0) ? "mab <- mef ; abef" : "mab <- mef ; efab";
-                                cg::einsum(cg::EinsumFormatString(spec), 1.0, &dL_k, -sgn, g_mef_spin[sb][sb], get_proj_t4(sq));
-                            }
-                        }
-                    }
-                }
-            }
-
-            // (B) Opposite-spin pairs (i_s, j_sb): dM_s_os_ssb and dL_s_ssb_os
-            for (int s = 0; s < 2; ++s) {
-                if (!need_os[s]) continue;
-                const int sb = 1 - s;
-                const QuadrupleSpinCase qs_31 = (s == 0) ? QuadrupleSpinCase::AAAB : QuadrupleSpinCase::BBBA;
-                const int no_s = nocc_spin[s], no_sb = nocc_spin[sb];
-
-                for (int m_loc = 0; m_loc < nlmo_ij; ++m_loc) {
-                    const int m = lmopair_to_lmos_[ij][m_loc];
-                    if (m < no_s && n < no_s) {
-                        const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_31, m, n, i, j, naocc);
-                        if (sq != -1) {
-                            cg::einsum("eabc <- ef ; fabc", 1.0, &out.dM_s_os_ssb[s][ij], sgn,
-                                       g_mef_spin[s][s](m_loc, All, All), get_proj_t4(sq));
-                        }
-                    }
-                    if (m < no_s && n < no_sb) {
-                        const auto [sq, sgn] = (s == 0)
-                            ? lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, m, i, n, j, naocc)
-                            : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, n, j, m, i, naocc);
-                        if (sq != -1) {
-                            const char* spec = (s == 0) ? "eabc <- ef ; abfc" : "eabc <- ef ; fcab";
-                            cg::einsum(cg::EinsumFormatString(spec), 1.0, &out.dM_s_os_ssb[s][ij], -sgn,
-                                       g_mef_spin[s][sb](m_loc, All, All), get_proj_t4(sq));
-                        }
-                    }
-                }
-
-                // dL_s_ssb_os on pair (i_s, j_sb) indexed by (j2_loc, m_loc, a_s, b_sb)
-                for (int j2_loc = 0; j2_loc < nlmo_ij; ++j2_loc) {
-                    const int j2 = lmopair_to_lmos_[ij][j2_loc];
-                    if (j2 >= no_s) continue;
-                    auto dL_j2 = out.dL_s_ssb_os[s][ij](j2_loc, All, All, All);
-                    if (n < no_s) {
-                        const auto [sq, sgn] = lookup_spin_quadruplet(spin_quad_map_, qs_31, n, i, j2, j, naocc);
-                        if (sq != -1) {
-                            cg::einsum("mab <- mef ; efab", 1.0, &dL_j2, -sgn, g_mef_spin[s][s], get_proj_t4(sq));
-                        }
-                    }
-                    if (n < no_sb) {
-                        const auto [sq, sgn] = (s == 0)
-                            ? lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, i, j2, n, j, naocc)
-                            : lookup_spin_quadruplet(spin_quad_map_, QuadrupleSpinCase::AABB, n, j, i, j2, naocc);
-                        if (sq != -1) {
-                            const char* spec = (s == 0) ? "mab <- mef ; eafb" : "mab <- mef ; fbea";
-                            cg::einsum(cg::EinsumFormatString(spec), 1.0, &dL_j2, sgn, g_mef_spin[s][sb], get_proj_t4(sq));
-                        }
+                        const ROQuadSpace space(term.spin, n_qno_ro_[dom], nsomo);
+                        const auto T = space.expand(T4_packed_[sq], sign);
+                        term.graph.run(T, it->second, g_mef_spin[term.sm][term.sn], x_loc, term.L, term.M);
                     }
                 }
             }

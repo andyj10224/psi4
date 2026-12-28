@@ -2029,23 +2029,13 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                 }
                 for (int m_ijkl = 0; m_ijkl < nlmo; ++m_ijkl) {
                     const int m_dense = riatom_to_lmos_ext_dense_[centerq][lmos_ijkl[m_ijkl]];
-                    for (int u_ijkl = 0; u_ijkl < npao; ++u_ijkl) {
-                        q_ov_tmp(m_ijkl, u_ijkl) =
-                            qia_[q](m_dense, riatom_to_paos_ext_dense_[centerq][lmoquadruplet_to_paos_[ijkl][u_ijkl]]);
-                    }
+                    gather_df_row(q_ov_tmp, m_ijkl, qia_[q], m_dense, lmoquadruplet_to_paos_[ijkl], riatom_to_paos_ext_dense_[centerq]);
                 }
                 auto q_ov_slice = q_ov_raw(q_ijkl, All, All);
                 cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_[ijkl], 0.0, &q_ov_slice);
 
-                q_vv_tmp.zero();
-                for (int u_ijkl = 0; u_ijkl < npao; ++u_ijkl) {
-                    const int u = lmoquadruplet_to_paos_[ijkl][u_ijkl];
-                    for (int v_ijkl = 0; v_ijkl < npao; ++v_ijkl) {
-                        const int v = lmoquadruplet_to_paos_[ijkl][v_ijkl];
-                        const int uv_idx = riatom_to_pao_pairs_dense_[centerq][u][v];
-                        if (uv_idx != -1) q_vv_tmp(u_ijkl, v_ijkl) = qab_[q](uv_idx);
-                    }
-                }
+                gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq],
+                             lmoquadruplet_to_paos_[ijkl], lmoquadruplet_to_paos_[ijkl]);
                 auto q_vv_slice = q_vv_raw(q_ijkl, All, All);
                 cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_[ijkl], 0.0, &q_vv_half);
                 cg::gemm<true, false>(1.0, X_qno_[ijkl], q_vv_half, 0.0, &q_vv_slice);
@@ -3405,15 +3395,9 @@ void DLPNOCCSDTQ::estimate_memory() {
         delta_l_memory += nlmo * nlmo * npno2;
         delta_m_memory += npno4;
         const size_t pair_df_words = naux * nlmo * npno;
-        const size_t old_dim = max_nqno;
-        const size_t new_dim = npno;
-        const size_t new4 = new_dim * new_dim * new_dim * new_dim;
-        const size_t transform_buffers = quad_projection_workspace(old_dim, new_dim);
-        // The fused routine retains one packed DF tensor and one streamed
-        // g_m^{ef} slice. Delta-L and delta-M share both before advancing n.
-        const size_t delta_lm_workspace =
-            pair_df_words + naux * npno + nlmo * npno2 +
-            max_nqno * npno + transform_buffers + 5 * npno4;
+        // Packed DF tensor, strided Qf operand and one shared (me|nf) slice.
+        const size_t delta_lm_workspace = checked_add_size(
+            pair_df_words + naux * npno + nlmo * npno2, delta_lm_workspace_words(nlmo, npno, max_nqno));
         delta_lm_workspace_per_thread =
             std::max(delta_lm_workspace_per_thread, delta_lm_workspace);
 
@@ -3947,23 +3931,13 @@ void DLPNOCCSDTQ::compute_integrals() {
             // More expensive integrals
             for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
                 const int m_dense = riatom_to_lmos_ext_dense_[centerq][lmoquadruplet_to_lmos_[ijkl][m_ijkl]];
-                for (int u_ijkl = 0; u_ijkl < npao_ijkl; ++u_ijkl) {
-                    q_ov_tmp(m_ijkl, u_ijkl) =
-                        qia_[q](m_dense, riatom_to_paos_ext_dense_[centerq][lmoquadruplet_to_paos_[ijkl][u_ijkl]]);
-                }
+                gather_df_row(q_ov_tmp, m_ijkl, qia_[q], m_dense, lmoquadruplet_to_paos_[ijkl], riatom_to_paos_ext_dense_[centerq]);
             }
             auto q_ov_slice = q_ov_raw(q_ijkl, All, All);
             cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_[ijkl], 0.0, &q_ov_slice);
 
-            q_vv_tmp.zero();
-            for (int u_ijkl = 0; u_ijkl < npao_ijkl; ++u_ijkl) {
-                const int u = lmoquadruplet_to_paos_[ijkl][u_ijkl];
-                for (int v_ijkl = 0; v_ijkl < npao_ijkl; ++v_ijkl) {
-                    const int v = lmoquadruplet_to_paos_[ijkl][v_ijkl];
-                    const int uv_idx = riatom_to_pao_pairs_dense_[centerq][u][v];
-                    if (uv_idx != -1) q_vv_tmp(u_ijkl, v_ijkl) = qab_[q](uv_idx);
-                }
-            }
+            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq],
+                         lmoquadruplet_to_paos_[ijkl], lmoquadruplet_to_paos_[ijkl]);
             auto q_vv_slice = q_vv_raw(q_ijkl, All, All);
             cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_[ijkl], 0.0, &q_vv_half);
             cg::gemm<true, false>(1.0, X_qno_[ijkl], q_vv_half, 0.0, &q_vv_slice);
@@ -4534,7 +4508,7 @@ DLPNOCCSDTQ::compute_delta_L_M() {
 
 #pragma omp parallel
     {
-    DlpnoQuadProj4Graph proj4_tpl;
+    QuadDeltaLMGraph delta("EFAB <- FABE", 0.5, "FABC <- FBCA", -0.5);
 #pragma omp for schedule(dynamic, 1)
     for (int ij = 0; ij < static_cast<int>(n_lmo_pairs); ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
@@ -4567,24 +4541,9 @@ DLPNOCCSDTQ::compute_delta_L_M() {
         auto S_ij_ext = tensor_gemm<true, false>(
             X_pno_[ij], subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], ext_paos), "S_ij_ext");
 
-        // Cache canonical T_nijx projected into PNO(ij) per unique quadruplet domain nijx
-        // (since (n, x) and (x, n) hit the exact same canonical quadruplet domain!).
-        std::unordered_map<int, Tensor<double, 4>> T_pno_cache;
-        auto get_t4_in_pno = [&](int nijx) -> const Tensor<double, 4>& {
-            auto it = T_pno_cache.find(nijx);
-            if (it == T_pno_cache.end()) {
-                const auto& q_paos = lmoquadruplet_to_paos_[nijx];
-                Tensor<double, 2> S_ij_q =
-                    (q_paos.size() == ext_paos.size())
-                        ? tensor_gemm<false, false>(S_ij_ext, X_qno_[nijx], "S_ij_q")
-                        : tensor_gemm<false, false>(subtensor_cols(S_ij_ext, index_list(ext_paos, q_paos)),
-                                                    X_qno_[nijx], "S_ij_q");
-                Tensor<double, 4> T_proj("T_nijx_pno", npno_ij, npno_ij, npno_ij, npno_ij);
-                proj4_tpl.run(T_iajbkcld_[nijx], S_ij_q, T_proj);
-                it = T_pno_cache.emplace(nijx, std::move(T_proj)).first;
-            }
-            return it->second;
-        };
+        // (n,x) and (x,n) share the same spatial overlap. Cache only
+        // that rectangular matrix, never a projected fourth-rank tensor.
+        std::unordered_map<int, Tensor<double, 2>> overlaps;
 
         // Pack B_Q^{me} as Q x (m,e), the right operand of every streamed
         // integral GEMM.  For fixed n, B_all^T B_n produces all
@@ -4592,12 +4551,6 @@ DLPNOCCSDTQ::compute_delta_L_M() {
         // delta M consume that slice before the next n is built.
         Tensor<double, 3> q_qme_buf;
         const auto& q_qme = QIA_PNO(ij, q_qme_buf);
-
-        Tensor<double, 4> T_nijx_buf("T_nijx_buf", npno_ij, npno_ij, npno_ij, npno_ij);
-        Tensor<double, 4> alpha_nijx("alpha_nijx", npno_ij, npno_ij, npno_ij, npno_ij);
-        Tensor<double, 4> alpha_efab("alpha_efab", npno_ij, npno_ij, npno_ij, npno_ij);
-        Tensor<double, 4> delta_M_ebca("delta_M_ebca", npno_ij, npno_ij, npno_ij, npno_ij);
-        delta_M_ebca.zero();
 
         for (int n_ij = 0; n_ij < nlmo_ij; ++n_ij) {
             const int n = lmopair_to_lmos_[ij][n_ij];
@@ -4620,29 +4573,32 @@ DLPNOCCSDTQ::compute_delta_L_M() {
             Tensor<double, 3> g_mef("(me|nf)", nlmo_ij, npno_ij, npno_ij);
             cg::einsum("mef <- Qme ; Qf", &g_mef, q_qme, q_n);
 
-            // Fused single pass over x_ij = 0..nlmo_ij-1: quadruplet (n, i, j, x) is the exact
-            // same quadruplet as (n, x, i, j) with virtual permutation alpha_{nxij}(f,e,a,b) = alpha_{nijx}(f,a,b,e),
-            // cutting 4-index projections, alpha_ijkl, and S_pao_ projections in half!
+            // Eq. (30) commutes with the four identical overlap transforms.
+            // alpha_nxij(f,e,a,b) = alpha_nijx(f,a,b,e), so both terms use
+            // the same spin-adapted tensor in the smaller QNO basis.
             for (const auto& ax : active_xs) {
-                const Tensor<double, 4>& T_base = get_t4_in_pno(ax.nijx);
-                const Tensor<double, 4>* T_ptr = &T_base;
-                if (ax.ord != quadruple_perm_labels_[0]) {
-                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ax.ord),
-                                0.0, &T_nijx_buf, 1.0, T_base);
-                    T_ptr = &T_nijx_buf;
+                const int nijx = ax.nijx;
+                auto [it, inserted] = overlaps.try_emplace(nijx);
+                if (inserted) {
+                    const auto& q_paos = lmoquadruplet_to_paos_[nijx];
+                    it->second = q_paos.size() == ext_paos.size()
+                        ? tensor_gemm<false, false>(S_ij_ext, X_qno_[nijx], "S_ij_q")
+                        : tensor_gemm<false, false>(subtensor_cols(S_ij_ext, index_list(ext_paos, q_paos)),
+                                                    X_qno_[nijx], "S_ij_q");
                 }
-                form_alpha_ijkl_into(*T_ptr, alpha_nijx);
-
-                // delta L_ijx^{abm} += 0.5 (me|nf) alpha_nijx^{fabe} (contiguous GEMM layout via alpha_efab).
-                cg::permute("efab <- fabe", 0.0, &alpha_efab, 1.0, alpha_nijx);
-                auto dL_x = delta_L_ijk_abm_list[ij](ax.x_ij, All, All, All);
-                cg::einsum("mab <- mef ; efab", 1.0, &dL_x, 0.5, g_mef, alpha_efab);
-
-                // delta M_eij^{abc} += -0.5 (xe|nf) alpha_nijx^{fbca} (accumulate in ebca, permute ONCE after loop).
-                cg::einsum("ebca <- ef ; fbca", 1.0, &delta_M_ebca, -0.5, g_mef(ax.x_ij, All, All), alpha_nijx);
+                const int nq = n_qno_[nijx];
+                Tensor<double, 4> alpha("alpha_nijx", nq, nq, nq, nq);
+                if (ax.ord == quadruple_perm_labels_[0]) {
+                    form_alpha_ijkl_into(T_iajbkcld_[nijx], alpha);
+                } else {
+                    Tensor<double, 4> T_perm("T_nijx", nq, nq, nq, nq);
+                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ax.ord),
+                                0.0, &T_perm, 1.0, T_iajbkcld_[nijx]);
+                    form_alpha_ijkl_into(T_perm, alpha);
+                }
+                delta.run(alpha, it->second, g_mef, ax.x_ij, delta_L_ijk_abm_list[ij], delta_M_ejk_abc_list[ij]);
             }
         }
-        cg::permute("eabc <- ebca", 0.0, &delta_M_ejk_abc_list[ij], 1.0, delta_M_ebca);
     }
     } // end omp parallel
 

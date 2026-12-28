@@ -452,77 +452,52 @@ struct CcsdGammaLocalGraph : DlpnoSymbolicGraph {
     }
 };
 
-/// Reusable per-thread symbolic ComputeGraph for CCSD gamma singles-ring term
-/// (Jiang 2024 Eq. 83c; Jiang & Toth Eq. 14c):
-///   gamma(a,c) -= (S_ki_ll * T_l)(a) * (S_ki_kl * K_kl * S_kl_ii * T_i)(c).
-struct CcsdGammaSinglesRingGraph : DlpnoSymbolicGraph {
-    einsums::Tensor<double, 2> S_ki_ll{"S_ki_ll", 1, 1};
-    einsums::Tensor<double, 1> T_l{"T_l", 1};
-    einsums::Tensor<double, 2> S_kl_ii{"S_kl_ii", 1, 1};
-    einsums::Tensor<double, 1> T_i{"T_i", 1};
-    einsums::Tensor<double, 2> K_kl{"K_kl", 1, 1};
-    einsums::Tensor<double, 2> S_ki_kl{"S_ki_kl", 1, 1};
-    einsums::Tensor<double, 2> gamma{"gamma", 1, 1};
+/// Jiang 2024 Eqs. 83c, 84c and Jiang & Toth Eqs. 14c, 15c:
+///   gamma(a,c) -= T_l(ki,a) S_ki_kl(c,d) K_kl(b,d) T_i(kl,b)
+///   delta(a,c) -= T_l(ik,a) S_lk_ik(d,c) L_lk(b,d) T_i(lk,b).
+/// Eq. 70 already projected both singles. The same three retained pairs
+/// guarantee l belongs to the target domain and i to the source domain.
+struct CcsdSinglesRingGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 1> T_l{"T_l", 1}, T_i{"T_i", 1};
+    einsums::Tensor<double, 2> K{"K", 1, 1}, S{"S", 1, 1}, result{"result", 1, 1};
 
-    CcsdGammaSinglesRingGraph() : DlpnoSymbolicGraph("ccsd_gamma_singles_ring") {
+    explicit CcsdSinglesRingGraph(bool transpose_overlap)
+        : DlpnoSymbolicGraph(transpose_overlap ? "ccsd_delta_singles_ring" : "ccsd_gamma_singles_ring") {
         namespace cg = einsums::compute_graph;
-        auto& T_l_ki = graph.scratch<double, 1>("T_l_ki", 1);
-        auto& T_i_kl = graph.scratch<double, 1>("T_i_kl", 1);
         auto& K_t = graph.scratch<double, 1>("K_t", 1);
-        auto& K_kl_ki = graph.scratch<double, 1>("K_kl_ki", 1);
+        auto& SK_t = graph.scratch<double, 1>("SK_t", 1);
         {
             cg::CaptureGuard const guard(graph);
-            cg::einsum("a <- ap ; p", 0.0, &T_l_ki, 1.0, S_ki_ll, T_l);
-            cg::einsum("b <- bp ; p", 0.0, &T_i_kl, 1.0, S_kl_ii, T_i);
-            cg::einsum("c <- bc ; b", 0.0, &K_t, 1.0, K_kl, T_i_kl);
-            cg::einsum("c <- cp ; p", 0.0, &K_kl_ki, 1.0, S_ki_kl, K_t);
-            cg::einsum("ac <- a ; c", 1.0, &gamma, -1.0, T_l_ki, K_kl_ki);
+            cg::einsum("d <- bd ; b", 0.0, &K_t, 1.0, K, T_i);
+            if (transpose_overlap)
+                cg::einsum("c <- dc ; d", 0.0, &SK_t, 1.0, S, K_t);
+            else
+                cg::einsum("c <- cd ; d", 0.0, &SK_t, 1.0, S, K_t);
+            cg::einsum("ac <- a ; c", 1.0, &result, -1.0, T_l, SK_t);
         }
-        graph.annotate_dims(S_ki_ll, {"npno_ki", "npno_ll"});
-        graph.annotate_dims(T_l, {"npno_ll"});
-        graph.annotate_dims(S_kl_ii, {"npno_kl", "npno_ii"});
-        graph.annotate_dims(T_i, {"npno_ii"});
-        graph.annotate_dims(K_kl, {"npno_kl", "npno_kl"});
-        graph.annotate_dims(S_ki_kl, {"npno_ki", "npno_kl"});
-        graph.annotate_dims(gamma, {"npno_ki", "npno_ki"});
-        finalize_symbolic(false);
+        graph.annotate_dims(T_l, {"target"});
+        graph.annotate_dims(T_i, {"source"});
+        graph.annotate_dims(K, {"source", "source"});
+        if (transpose_overlap)
+            graph.annotate_dims(S, {"source", "target"});
+        else
+            graph.annotate_dims(S, {"target", "source"});
+        graph.annotate_dims(result, {"target", "target"});
+        finalize_symbolic();
     }
-};
 
-/// Reusable per-thread symbolic ComputeGraph for CCSD delta singles-ring term
-/// (Jiang 2024 Eq. 84c; Jiang & Toth Eq. 15c):
-///   delta(a,c) -= (S_ik_ll * T_l)(a) * (S_lk_ik^T * L_lk * S_lk_ii * T_i)(c).
-struct CcsdDeltaSinglesRingGraph : DlpnoSymbolicGraph {
-    einsums::Tensor<double, 2> S_ik_ll{"S_ik_ll", 1, 1};
-    einsums::Tensor<double, 1> T_l{"T_l", 1};
-    einsums::Tensor<double, 2> S_lk_ii{"S_lk_ii", 1, 1};
-    einsums::Tensor<double, 1> T_i{"T_i", 1};
-    einsums::Tensor<double, 2> L_lk{"L_lk", 1, 1};
-    einsums::Tensor<double, 2> S_lk_ik{"S_lk_ik", 1, 1};
-    einsums::Tensor<double, 2> delta{"delta", 1, 1};
-
-    CcsdDeltaSinglesRingGraph() : DlpnoSymbolicGraph("ccsd_delta_singles_ring") {
-        namespace cg = einsums::compute_graph;
-        auto& T_l_ik = graph.scratch<double, 1>("T_l_ik", 1);
-        auto& T_i_lk = graph.scratch<double, 1>("T_i_lk", 1);
-        auto& t_L = graph.scratch<double, 1>("t_L", 1);
-        auto& L_lk_ik = graph.scratch<double, 1>("L_lk_ik", 1);
-        {
-            cg::CaptureGuard const guard(graph);
-            cg::einsum("a <- ap ; p", 0.0, &T_l_ik, 1.0, S_ik_ll, T_l);
-            cg::einsum("b <- bp ; p", 0.0, &T_i_lk, 1.0, S_lk_ii, T_i);
-            cg::einsum("c <- bc ; b", 0.0, &t_L, 1.0, L_lk, T_i_lk);
-            cg::einsum("c <- pc ; p", 0.0, &L_lk_ik, 1.0, S_lk_ik, t_L);
-            cg::einsum("ac <- a ; c", 1.0, &delta, -1.0, T_l_ik, L_lk_ik);
+    void run(const einsums::Tensor<double, 2>& target, int l, const einsums::Tensor<double, 2>& source, int i,
+             const einsums::Tensor<double, 2>& integral, const einsums::Tensor<double, 2>& overlap,
+             einsums::Tensor<double, 2>& out) {
+        auto t_l = target(l, einsums::All);
+        auto t_i = source(i, einsums::All);
+        // The graph has two independent input slots even when the rows coincide.
+        if (t_l.data() == t_i.data()) {
+            einsums::Tensor<double, 1> copy(t_l);
+            execute_bound("T_l", copy, "T_i", t_i, "K", integral, "S", overlap, "result", out);
+        } else {
+            execute_bound("T_l", t_l, "T_i", t_i, "K", integral, "S", overlap, "result", out);
         }
-        graph.annotate_dims(S_ik_ll, {"npno_ik", "npno_ll"});
-        graph.annotate_dims(T_l, {"npno_ll"});
-        graph.annotate_dims(S_lk_ii, {"npno_lk", "npno_ii"});
-        graph.annotate_dims(T_i, {"npno_ii"});
-        graph.annotate_dims(L_lk, {"npno_lk", "npno_lk"});
-        graph.annotate_dims(S_lk_ik, {"npno_lk", "npno_ik"});
-        graph.annotate_dims(delta, {"npno_ik", "npno_ik"});
-        finalize_symbolic(false);
     }
 };
 
@@ -1272,6 +1247,117 @@ struct QuadT4ToR3ParticleGraph : DlpnoSymbolicGraph {
         graph.annotate_dims(K, {"nt", "nt", "nt"});
         graph.annotate_dims(R, {"nt", "nt", "nt"});
         finalize_symbolic();
+    }
+};
+
+/// Gather one sparse DF row into a contiguous Einsums tensor. Index only
+/// the active domain, without constructing a dynamic index vector per element.
+inline void gather_df_row(einsums::Tensor<double, 2>& dest, size_t row,
+                          const einsums::Tensor<double, 2>& src, int source_row,
+                          const std::vector<int>& domain, const std::vector<int>& dense) {
+    assert(domain.size() == dest.dim(1));
+    const auto* values = src.data() + source_row * src.dim(1);
+    auto* out = dest.data() + row * dest.dim(1);
+    for (size_t u = 0; u < domain.size(); ++u) out[u] = values[dense[domain[u]]];
+}
+
+/// Expand (Q|uv) from the symmetric sparse PAO-pair map. Both triangles
+/// share one lookup. The extended CCSD domain can also be rectangular.
+inline void gather_df_uv(einsums::Tensor<double, 2>& Q_uv, const einsums::Tensor<double, 1>& packed,
+                         const std::vector<std::vector<int>>& pairs, const std::vector<int>& paos_u,
+                         const std::vector<int>& paos_v) {
+    const bool symmetric = &paos_u == &paos_v;
+    const size_t nv = paos_v.size();
+    assert(paos_u.size() == Q_uv.dim(0) && nv == Q_uv.dim(1));
+    const auto* values = packed.data();
+    auto* out = Q_uv.data();
+    for (size_t u = 0; u < paos_u.size(); ++u) {
+        const auto& row = pairs[paos_u[u]];
+        const size_t end = symmetric ? u + 1 : nv;
+        for (size_t v = 0; v < end; ++v) {
+            const int uv = row[paos_v[v]];
+            const double value = uv < 0 ? 0.0 : values[uv];
+            out[u * nv + v] = value;
+            if (symmetric) out[v * nv + u] = value;
+        }
+    }
+}
+
+/// Per-worker upper bound in doubles. Count the source, both QNO
+/// permutations, all symbolic scratch and up to one overlap per (n,x).
+/// The shared L and M banks and the input DF slices are charged separately.
+inline size_t delta_lm_workspace_words(size_t l, size_t p, size_t q) {
+    const size_t pp = checked_mul_size(p, p), qq = checked_mul_size(q, q), pq = checked_mul_size(p, q);
+    const size_t source = checked_mul_size(3, checked_mul_size(qq, qq));
+    const size_t mixed = checked_mul_size(pq, checked_add_size(pp, checked_add_size(pq, qq)));
+    const size_t slices = checked_mul_size(l, checked_mul_size(2, checked_add_size(pp, checked_add_size(pq, qq))));
+    const size_t overlaps = checked_mul_size(checked_add_size(1, checked_mul_size(l, l)), pq);
+    return checked_add_size(checked_add_size(source, mixed), checked_add_size(slices, overlaps));
+}
+
+/// SI Eqs. (S13), (S15) and the corresponding RO spin blocks. Upper-case
+/// virtual indices are QNOs and lower-case indices are pair PNOs. Transform
+/// the contracted legs of (me|nf) instead of expanding T4 to PNO^4. Both
+/// equations consume one QNO source and accumulate directly in their banks.
+struct QuadDeltaLMGraph : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 4> T{"T", 1, 1, 1, 1}, M{"M", 1, 1, 1, 1};
+    einsums::Tensor<double, 3> g{"g", 1, 1, 1}, L{"L", 1, 1, 1};
+    einsums::Tensor<double, 2> S{"S", 1, 1}, gx{"gx", 1, 1};
+
+    QuadDeltaLMGraph(const char* order_L, double factor_L, const char* order_M, double factor_M)
+        : DlpnoSymbolicGraph("ccsdtq_delta_L_M") {
+        namespace cg = einsums::compute_graph;
+        auto& Fme = graph.scratch<double, 3>("Fme", 1, 1, 1);
+        auto& EFm = graph.scratch<double, 3>("EFm", 1, 1, 1);
+        auto& EFAB = graph.scratch<double, 4>("EFAB", 1, 1, 1, 1);
+        auto& mAB = graph.scratch<double, 3>("mAB", 1, 1, 1);
+        auto& bmA = graph.scratch<double, 3>("bmA", 1, 1, 1);
+        auto& abm = graph.scratch<double, 3>("abm", 1, 1, 1);
+        auto& eF = graph.scratch<double, 2>("eF", 1, 1);
+        auto& FABC = graph.scratch<double, 4>("FABC", 1, 1, 1, 1);
+        auto& cFAB = graph.scratch<double, 4>("cFAB", 1, 1, 1, 1);
+        auto& bcFA = graph.scratch<double, 4>("bcFA", 1, 1, 1, 1);
+        auto& abcF = graph.scratch<double, 4>("abcF", 1, 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            // L_xmab += (me|nf) S_eE S_fF T_EFAB S_aA S_bB.
+            cg::einsum("Fme <- fF ; mef", &Fme, S, g);
+            cg::einsum("EFm <- eE ; Fme", &EFm, S, Fme);
+            cg::permute(cg::PermuteFormatString(order_L), 0.0, &EFAB, 1.0, T);
+            cg::einsum("mAB <- EFm ; EFAB", &mAB, EFm, EFAB);
+            cg::einsum("bmA <- bB ; mAB", &bmA, S, mAB);
+            cg::einsum("abm <- aA ; bmA", &abm, S, bmA);
+            cg::permute("mab <- abm", 1.0, &L, factor_L, abm);
+
+            // M_eabc += (xe|nf) S_fF T_FABC S_aA S_bB S_cC.
+            // Each step contracts a trailing contiguous axis. Only the
+            // final multiply touches the PNO^4 destination.
+            cg::einsum("eF <- ef ; fF", &eF, gx, S);
+            cg::permute(cg::PermuteFormatString(order_M), 0.0, &FABC, 1.0, T);
+            cg::einsum("cFAB <- cC ; FABC", &cFAB, S, FABC);
+            cg::einsum("bcFA <- bB ; cFAB", &bcFA, S, cFAB);
+            cg::einsum("abcF <- aA ; bcFA", &abcF, S, bcFA);
+            cg::einsum("eabc <- eF ; abcF", 1.0, &M, factor_M, eF, abcF);
+        }
+        graph.annotate_dims(T, {"q", "q", "q", "q"});
+        graph.annotate_dims(S, {"p", "q"});
+        graph.annotate_dims(g, {"l", "p", "p"});
+        graph.annotate_dims(gx, {"p", "p"});
+        // gx is the read-only x slice of g on every replay.
+        graph.declare_alias(graph.find_tensor_id_by_ptr(&gx), graph.find_tensor_id_by_ptr(&g));
+        graph.annotate_dims(L, {"l", "p", "p"});
+        graph.annotate_dims(M, {"p", "p", "p", "p"});
+        // Keep the two explicit permutations in the small QNO space.
+        graph.apply<cg::passes::Materialization>();
+        graph.apply<cg::passes::FreeInsertion>();
+    }
+
+    void run(const einsums::Tensor<double, 4>& source, const einsums::Tensor<double, 2>& overlap,
+             const einsums::Tensor<double, 3>& integrals, int x, einsums::Tensor<double, 4>& delta_L,
+             einsums::Tensor<double, 4>& delta_M) {
+        auto g_x = integrals(x, einsums::All, einsums::All);
+        auto L_x = delta_L(x, einsums::All, einsums::All, einsums::All);
+        execute_bound("T", source, "S", overlap, "g", integrals, "gx", g_x, "L", L_x, "M", delta_M);
     }
 };
 

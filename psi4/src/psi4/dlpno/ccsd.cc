@@ -2359,56 +2359,37 @@ void DLPNOCCSD::compute_pno_integrals() {
             Q_l_buf = Tensor<double, 2>("Q_l_buf", 2, npao_ij);
             Q_l = Tensor<double, 2>("Q_l", 2, X_pno_large_[ij].dim(1));
         }
-        std::vector<int> sparse_lmo_list, sparse_pao_list;
-        int last_center = -1;
         const int i_ij = lmopair_to_lmos_dense_[ij][i];
         const int j_ij = lmopair_to_lmos_dense_[ij][j];
         for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
             const int q = lmopair_to_ribfs_[ij][q_ij];
             const int centerq = ribasis_->function_to_center(q);
 
-            const int i_sparse = riatom_to_lmos_ext_dense_[centerq][i];
-            const int j_sparse = riatom_to_lmos_ext_dense_[centerq][j];
-            if (centerq != last_center) {
-                sparse_lmo_list = index_list(riatom_to_lmos_ext_[centerq], lmopair_to_lmos_[ij]);
-                sparse_pao_list = index_list(riatom_to_paos_ext_[centerq], lmopair_to_paos_[ij]);
-                last_center = centerq;
-            }
-            q_pair(q_ij) = qij_[q](i_sparse, j_sparse);
-            for (int k = 0; k < nlmo_ij; ++k) {
-                q_io(q_ij, k) = qij_[q](i_sparse, sparse_lmo_list[k]);
-                q_jo(q_ij, k) = qij_[q](j_sparse, sparse_lmo_list[k]);
-            }
+            const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
+            const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
+            const auto& lmos = lmopair_to_lmos_[ij];
+            const auto& paos = lmopair_to_paos_[ij];
+            q_pair.data()[q_ij] = qij_[q].data()[lmo_dense[i] * qij_[q].dim(1) + lmo_dense[j]];
+            gather_df_row(q_io, q_ij, qij_[q], lmo_dense[i], lmos, lmo_dense);
+            gather_df_row(q_jo, q_ij, qij_[q], lmo_dense[j], lmos, lmo_dense);
+            for (int k = 0; k < nlmo_ij; ++k)
+                gather_df_row(Q_ia_buf, k, qia_[q], lmo_dense[lmos[k]], paos, pao_dense);
+
             if (build_large) {
-                for (int u = 0; u < npao_ij; ++u) {
-                    const int su = sparse_pao_list[u];
-                    Q_l_buf(0, u) = qia_[q](i_sparse, su);
-                    Q_l_buf(1, u) = qia_[q](j_sparse, su);
-                }
+                // i and j are already present in the gathered pair block.
+                std::copy_n(Q_ia_buf.data() + i_ij * npao_ij, npao_ij, Q_l_buf.data());
+                std::copy_n(Q_ia_buf.data() + j_ij * npao_ij, npao_ij, Q_l_buf.data() + npao_ij);
                 cg::gemm<false, false>(1.0, Q_l_buf, X_pno_large_[ij], 0.0, &Q_l);
-                for (size_t a = 0; a < Q_l.dim(1); ++a) {
-                    q_iv_large(q_ij, a) = Q_l(0, a);
-                    q_jv_large(q_ij, a) = Q_l(1, a);
-                }
-            }
-            for (int k = 0; k < nlmo_ij; ++k) {
-                const int sk = sparse_lmo_list[k];
-                for (int u = 0; u < npao_ij; ++u) {
-                    Q_ia_buf(k, u) = qia_[q](sk, sparse_pao_list[u]);
-                }
+                const size_t nlarge = Q_l.dim(1);
+                std::copy_n(Q_l.data(), nlarge, q_iv_large.data() + q_ij * nlarge);
+                std::copy_n(Q_l.data() + nlarge, nlarge, q_jv_large.data() + q_ij * nlarge);
             }
             cg::gemm<false, false>(1.0, Q_ia_buf, X_pno_[ij], 0.0, &Q_ma);
             ::memcpy(&q_ov(q_ij, 0, 0), Q_ma.data(), static_cast<size_t>(nlmo_ij) * npno_ij * sizeof(double));
             ::memcpy(&q_iv(q_ij, 0), &Q_ma(i_ij, 0), static_cast<size_t>(npno_ij) * sizeof(double));
             ::memcpy(&q_jv(q_ij, 0), &Q_ma(j_ij, 0), static_cast<size_t>(npno_ij) * sizeof(double));
 
-            for (int u = 0; u < npao_ij; ++u) {
-                const auto& row = riatom_to_pao_pairs_dense_[centerq][lmopair_to_paos_[ij][u]];
-                for (int v = 0; v < npao_v; ++v) {
-                    const int uv = row[pao_v[v]];
-                    Q_uv(u, v) = uv < 0 ? 0.0 : qab_[q](uv);
-                }
-            }
+            gather_df_uv(Q_uv, qab_[q], riatom_to_pao_pairs_dense_[centerq], paos, pao_v);
             cg::gemm<true, false>(1.0, X_pno_[ij], Q_uv, 0.0, &Q_av);
             if (is_strong_pair) {
                 ::memcpy(&q_vv_partial(q_ij, 0, 0), Q_av.data(),
@@ -2419,7 +2400,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             } else {
                 for (int a = 0; a < npno_ij; ++a) {
                     for (int u = 0; u < npao_ij; ++u) {
-                        Q_av_ij(a, u) = Q_av(a, pao_ij_idx[u]);
+                        Q_av_ij.data()[a * npao_ij + u] = Q_av.data()[a * npao_v + pao_ij_idx[u]];
                     }
                 }
                 cg::gemm<false, false>(1.0, Q_av_ij, X_pno_[ij], 0.0, &Q_ab);
@@ -3020,7 +3001,7 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_gamma() {
 #pragma omp parallel
     {
     CcsdGammaLocalGraph gamma_local_tpl;
-    CcsdGammaSinglesRingGraph gamma_sring_tpl;
+    CcsdSinglesRingGraph gamma_sring_tpl(false);
     CcsdGammaDoublesRingGraph gamma_dring_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ki = 0; ki < n_lmo_pairs; ++ki) {
@@ -3042,17 +3023,11 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_gamma() {
 
         // Jiang Eq. 83c \gamma_{ki}^{ac} -= t_{i}^{b} (kb|lc) t_{l}^{a}
         for (const int l : lmopair_to_lmos_[ki]) {
-            const int kl = i_j_to_ij_[k][l], ll = i_j_to_ij_[l][l];
-
-            auto S_ki_ll = S_PNO(ki, ll);
-            auto S_kl_ii = S_PNO(kl, ii);
+            const int kl = i_j_to_ij_[k][l];
             auto S_ki_kl = S_PNO(ki, kl);
-            Tensor<double, 1> T_l_copy;
-            if (l == i) T_l_copy = Tensor<double, 1>(T_ia_[l]);
-            gamma_sring_tpl.execute_bound("S_ki_ll", S_ki_ll, "T_l", (l == i) ? T_l_copy : T_ia_[l],
-                                          "S_kl_ii", S_kl_ii, "T_i", T_ia_[i],
-                                          "K_kl", K_iajb_[kl], "S_ki_kl", S_ki_kl,
-                                          "gamma", gamma[ki]);
+            gamma_sring_tpl.run(T_n_ij_[ki], lmopair_to_lmos_dense_[ki][l],
+                                T_n_ij_[kl], lmopair_to_lmos_dense_[kl][i],
+                                K_iajb_[kl], S_ki_kl, gamma[ki]);
         }
 
         // Jiang Eq. 83d \gamma_{ki}^{ac} -= 0.5 t_{li}^{ad} (kd|lc)
@@ -3093,7 +3068,7 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_delta() {
 #pragma omp parallel
     {
     CcsdDeltaLocalGraph delta_local_tpl(2.0, -1.0, 2.0, -1.0);
-    CcsdDeltaSinglesRingGraph delta_sring_tpl;
+    CcsdSinglesRingGraph delta_sring_tpl(true);
     CcsdDeltaDoublesRingGraph delta_dring_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ik = 0; ik < n_lmo_pairs; ++ik) {
@@ -3117,17 +3092,11 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_delta() {
         // Jiang Eq. 84c \delta_{ik}^{ac} -= t_{l}^{a} [2(lb|kc) - (lc|kb)] t_{i}^{b}
         // => t_{i}^{b} L_{lk}^{bc} t_{l}^{a}
         for (const int l : lmopair_to_lmos_[ik]) {
-            const int ll = i_j_to_ij_[l][l], lk = i_j_to_ij_[l][k];
-
-            auto S_ik_ll = S_PNO(ik, ll);
-            auto S_lk_ii = S_PNO(lk, ii);
+            const int lk = i_j_to_ij_[l][k];
             auto S_lk_ik = S_PNO(lk, ik);
-            Tensor<double, 1> T_l_copy;
-            if (l == i) T_l_copy = Tensor<double, 1>(T_ia_[l]);
-            delta_sring_tpl.execute_bound("S_ik_ll", S_ik_ll, "T_l", (l == i) ? T_l_copy : T_ia_[l],
-                                          "S_lk_ii", S_lk_ii, "T_i", T_ia_[i],
-                                          "L_lk", L_iajb_[lk], "S_lk_ik", S_lk_ik,
-                                          "delta", delta[ik]);
+            delta_sring_tpl.run(T_n_ij_[ik], lmopair_to_lmos_dense_[ik][l],
+                                T_n_ij_[lk], lmopair_to_lmos_dense_[lk][i],
+                                L_iajb_[lk], S_lk_ik, delta[ik]);
         }
 
         // Jiang Eq. 84d \delta_{ik}^{ac} += 0.5 u_{il}^{ad} [2(kc|ld) - (kd|lc)]
@@ -6079,7 +6048,7 @@ RO_DLPNOCCSD::SpinPairTensorBlocks RO_DLPNOCCSD::compute_gamma() {
 #pragma omp parallel
     {
     CcsdGammaLocalGraph gamma_local_tpl;
-    CcsdGammaSinglesRingGraph gamma_sring_tpl;
+    CcsdSinglesRingGraph gamma_sring_tpl(false);
     CcsdGammaDoublesRingGraph gamma_dring_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ki = 0; ki < n_lmo_pairs; ++ki) {
@@ -6114,17 +6083,10 @@ RO_DLPNOCCSD::SpinPairTensorBlocks RO_DLPNOCCSD::compute_gamma() {
                     const int ll = i_j_to_ij_[l][l];
                     if (kl == -1 || ll == -1) continue;
 
-                    auto S_ki_ll_s2 = spin_pno_overlap(ki, ll, sigma2);
-                    auto S_kl_ii_s1 = spin_pno_overlap(kl, ii, sigma1);
                     auto S_ki_kl_s2 = spin_pno_overlap(ki, kl, sigma2);
-                    Tensor<double, 1> T_l_copy;
-                    const bool same_t = (l == i && s1 == s2);
-                    if (same_t) T_l_copy = Tensor<double, 1>(T_ia_spin_[s2][l]);
-                    gamma_sring_tpl.execute_bound("S_ki_ll", S_ki_ll_s2,
-                                                  "T_l", same_t ? T_l_copy : T_ia_spin_[s2][l],
-                                                  "S_kl_ii", S_kl_ii_s1, "T_i", T_ia_spin_[s1][i],
-                                                  "K_kl", K_iajb_[kl], "S_ki_kl", S_ki_kl_s2,
-                                                  "gamma", gamma[s1][s2][ki]);
+                    gamma_sring_tpl.run(T_n_ij_spin_[s2][ki], lmopair_to_lmos_dense_[ki][l],
+                                        T_n_ij_spin_[s1][kl], lmopair_to_lmos_dense_[kl][i],
+                                        K_iajb_[kl], S_ki_kl_s2, gamma[s1][s2][ki]);
                 }
 
                 // Eq. 14d (analogous to Jiang 2024 Eq. 83d): -1/2 t_li(s2,s1) (kd|lc).
@@ -6186,7 +6148,7 @@ std::array<RO_DLPNOCCSD::SpinPairTensorBlocks, 2> RO_DLPNOCCSD::compute_delta() 
     {
     CcsdDeltaLocalGraph delta_ss_local_tpl(1.0, -1.0, 1.0, -1.0);
     CcsdDeltaLocalGraph delta_os_local_tpl(1.0, 0.0, 1.0, 0.0);
-    CcsdDeltaSinglesRingGraph delta_sring_tpl;
+    CcsdSinglesRingGraph delta_sring_tpl(true);
     CcsdDeltaDoublesRingGraph delta_dring_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ik = 0; ik < n_lmo_pairs; ++ik) {
@@ -6235,19 +6197,12 @@ std::array<RO_DLPNOCCSD::SpinPairTensorBlocks, 2> RO_DLPNOCCSD::compute_delta() 
                     const int lk = i_j_to_ij_[l][k];
                     if (ll == -1 || lk == -1) continue;
 
-                    auto S_ik_ll_s1 = spin_pno_overlap(ik, ll, sigma1);
-                    auto S_lk_ii_s1 = spin_pno_overlap(lk, ii, sigma1);
                     Tensor<double, 2> L_lk(K_iajb_[lk]);
                     if (s1 == s2) cg::axpy(-1.0, transpose_tensor(K_iajb_[lk]), &L_lk);
                     auto S_lk_ik_s2 = spin_pno_overlap(lk, ik, sigma2);
-
-                    Tensor<double, 1> T_l_copy;
-                    if (l == i) T_l_copy = Tensor<double, 1>(T_ia_spin_[s1][l]);
-                    delta_sring_tpl.execute_bound("S_ik_ll", S_ik_ll_s1,
-                                                  "T_l", (l == i) ? T_l_copy : T_ia_spin_[s1][l],
-                                                  "S_lk_ii", S_lk_ii_s1, "T_i", T_ia_spin_[s1][i],
-                                                  "L_lk", L_lk, "S_lk_ik", S_lk_ik_s2,
-                                                  "delta", delta[s1][s2][ik]);
+                    delta_sring_tpl.run(T_n_ij_spin_[s1][ik], lmopair_to_lmos_dense_[ik][l],
+                                        T_n_ij_spin_[s1][lk], lmopair_to_lmos_dense_[lk][i],
+                                        L_lk, S_lk_ik_s2, delta[s1][s2][ik]);
                 }
 
                 // Eq. 16 (analogous to Jiang 2024 Eq. 84d):

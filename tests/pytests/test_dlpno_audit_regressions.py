@@ -376,6 +376,16 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
     limit = "triples_max_weak_pairs" if rank == "T" else "quads_max_weak_pairs"
     preliminary = f"DLPNO SEMICANONICAL ({rank}0) ENERGY"
     energy = psi4.energy(method, molecule=mol)
+    if method == "dlpno-ccsdtq":
+        # Full four-leg PNO projection before the QNO contraction reorder
+        # (ae07a2b). Check both the spin recoupling and the final R4 solve.
+        reference_energy = {
+            ("rhf", True): -3.35237054887303,
+            ("rhf", False): -3.35236771628719,
+            ("rohf", True): -2.70311337641199,
+            ("rohf", False): -2.70311091763330,
+        }
+        assert energy == pytest.approx(reference_energy[reference, schur], abs=1.e-9, rel=0.)
     if rank == "Q":
         assert psi4.variable("DLPNO FROZEN TRIPLETS") > 0
     assert psi4.variable(f"DLPNO FROZEN {domains}") > 0

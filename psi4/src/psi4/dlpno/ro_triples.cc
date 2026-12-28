@@ -648,19 +648,11 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
         for (int q_ijk = 0; q_ijk < naux; ++q_ijk) {
             const int q = lmotriplet_to_ribfs_ro_[ijk][q_ijk];
             const int centerq = ribasis_->function_to_center(q);
-            for (int l_ijk = 0; l_ijk < nlmo; ++l_ijk) {
-                const int l = lmotriplet_to_lmos_ro_[ijk][l_ijk];
-                for (int p = 0; p < 3; ++p) {
-                    q_oo[p](q_ijk, l_ijk) = qij_[q](riatom_to_lmos_ext_dense_[centerq][occ[p]],
-                                                    riatom_to_lmos_ext_dense_[centerq][l]);
-                }
-            }
-            for (int u_ijk = 0; u_ijk < npao; ++u_ijk) {
-                const int u = lmotriplet_to_paos_ro_[ijk][u_ijk];
-                for (int p = 0; p < 3; ++p) {
-                    q_ov_pao[p](q_ijk, u_ijk) = qia_[q](riatom_to_lmos_ext_dense_[centerq][occ[p]],
-                                                        riatom_to_paos_ext_dense_[centerq][u]);
-                }
+            const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
+            const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
+            for (int p = 0; p < 3; ++p) {
+                gather_df_row(q_oo[p], q_ijk, qij_[q], lmo_dense[occ[p]], lmotriplet_to_lmos_ro_[ijk], lmo_dense);
+                gather_df_row(q_ov_pao[p], q_ijk, qia_[q], lmo_dense[occ[p]], lmotriplet_to_paos_ro_[ijk], pao_dense);
             }
         }
         auto J_PQ = subtensor_rows_and_cols(full_metric_, lmotriplet_to_ribfs_ro_[ijk], lmotriplet_to_ribfs_ro_[ijk]);
@@ -2487,41 +2479,25 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
             const int q = lmotriplet_to_ribfs_ro_[ijk][q_ijk];
             const int centerq = ribasis_->function_to_center(q);
 
+            const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
+            const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
+            gather_df_row(q_io_raw, q_ijk, qij_[q], lmo_dense[i], lmotriplet_to_lmos_ro_[ijk], lmo_dense);
+            gather_df_row(q_iv_pao, q_ijk, qia_[q], lmo_dense[i], lmotriplet_to_paos_ro_[ijk], pao_dense);
+            gather_df_row(q_jo_raw, q_ijk, qij_[q], lmo_dense[j], lmotriplet_to_lmos_ro_[ijk], lmo_dense);
+            gather_df_row(q_jv_pao, q_ijk, qia_[q], lmo_dense[j], lmotriplet_to_paos_ro_[ijk], pao_dense);
+            gather_df_row(q_ko_raw, q_ijk, qij_[q], lmo_dense[k], lmotriplet_to_lmos_ro_[ijk], lmo_dense);
+            gather_df_row(q_kv_pao, q_ijk, qia_[q], lmo_dense[k], lmotriplet_to_paos_ro_[ijk], pao_dense);
+
+            // More expensive integrals
             for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
                 const int l = lmotriplet_to_lmos_ro_[ijk][l_ijk];
-                q_io_raw(q_ijk, l_ijk) = qij_[q](riatom_to_lmos_ext_dense_[centerq][i], riatom_to_lmos_ext_dense_[centerq][l]);
-                q_jo_raw(q_ijk, l_ijk) = qij_[q](riatom_to_lmos_ext_dense_[centerq][j], riatom_to_lmos_ext_dense_[centerq][l]);
-                q_ko_raw(q_ijk, l_ijk) = qij_[q](riatom_to_lmos_ext_dense_[centerq][k], riatom_to_lmos_ext_dense_[centerq][l]);
-            }
-
-            for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
-                const int u = lmotriplet_to_paos_ro_[ijk][u_ijk];
-                q_iv_pao(q_ijk, u_ijk) = qia_[q](riatom_to_lmos_ext_dense_[centerq][i], riatom_to_paos_ext_dense_[centerq][u]);
-                q_jv_pao(q_ijk, u_ijk) = qia_[q](riatom_to_lmos_ext_dense_[centerq][j], riatom_to_paos_ext_dense_[centerq][u]);
-                q_kv_pao(q_ijk, u_ijk) = qia_[q](riatom_to_lmos_ext_dense_[centerq][k], riatom_to_paos_ext_dense_[centerq][u]);
-            }
-
-            for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
-                const int l = lmotriplet_to_lmos_ro_[ijk][l_ijk];
-                for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
-                    const int u = lmotriplet_to_paos_ro_[ijk][u_ijk];
-                    q_ov_tmp(l_ijk, u_ijk) =
-                        qia_[q](riatom_to_lmos_ext_dense_[centerq][l], riatom_to_paos_ext_dense_[centerq][u]);
-                }
+                gather_df_row(q_ov_tmp, l_ijk, qia_[q], lmo_dense[l], lmotriplet_to_paos_ro_[ijk], pao_dense);
             }
             auto q_ov_tno = tensor_gemm<false, false>(q_ov_tmp, X_tno_ro_[ijk], "RO q_ov_tno");
             ::memcpy(&q_ov_raw(q_ijk, 0, 0), q_ov_tno.data(), ov_slice_bytes);
 
-            const auto& pao_pairs = riatom_to_pao_pairs_dense_[centerq];
-            for (int u_ijk = 0; u_ijk < npao_ijk; ++u_ijk) {
-                const int u = lmotriplet_to_paos_ro_[ijk][u_ijk];
-                const auto& row = pao_pairs[u];
-                for (int v_ijk = 0; v_ijk < npao_ijk; ++v_ijk) {
-                    const int v = lmotriplet_to_paos_ro_[ijk][v_ijk];
-                    const int uv_idx = row[v];
-                    q_vv_tmp(u_ijk, v_ijk) = (uv_idx == -1) ? 0.0 : qab_[q](uv_idx);
-                }
-            }
+            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq],
+                         lmotriplet_to_paos_ro_[ijk], lmotriplet_to_paos_ro_[ijk]);
             auto q_vv_tno = tensor_overlap(X_tno_ro_[ijk], q_vv_tmp, X_tno_ro_[ijk], "RO q_vv_tno");
             ::memcpy(&q_vv_raw(q_ijk, 0, 0), q_vv_tno.data(), vv_slice_bytes);
         }
