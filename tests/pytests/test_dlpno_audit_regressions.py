@@ -380,11 +380,12 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
     energy = psi4.energy(method, molecule=mol)
     if method == "dlpno-ccsdtq":
         # Mixed active/frozen domains. Check both the spin recoupling and the full R4 solve.
+        # H5 references use the atomic Mulliken RI screen, checked with packed and factorized densities.
         reference_energy = {
             ("rhf", True): -3.35237730980356,
             ("rhf", False): -3.35237438590856,
-            ("rohf", True): -2.70311327060564,
-            ("rohf", False): -2.70311078830197,
+            ("rohf", True): -2.70311589029437,
+            ("rohf", False): -2.70311340035099,
         }
         assert energy == pytest.approx(reference_energy[reference, schur], abs=1.e-9, rel=0.)
     if rank == "Q":
@@ -392,7 +393,7 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
     if schur and method == "dlpno-ccsdt(q)_l":
         # Frozen T3 enters the dressed doubles residual. Its T1 derivative
         # affects the left solution much more than the final (Q)_L energy.
-        pseudo = {"rhf": -0.080104854874, "rohf": -0.054868432360}
+        pseudo = {"rhf": -0.080104854874, "rohf": -0.054871088383}
         assert psi4.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY") == pytest.approx(
             pseudo[reference], abs=1.e-9, rel=0.)
     assert psi4.variable(f"DLPNO FROZEN {domains}") > 0
@@ -598,3 +599,56 @@ def test_xpno_diagonal_ladder(reference, element, geometry, reduced):
         psi4.core.clean()
         psi4.core.clean_options()
     assert energies[0] == pytest.approx(energies[1], abs=1.e-8, rel=0.)
+
+
+def test_dlpno_mulliken_rotation():
+    """At fixed PAO/PNO coverage, a rigid rotation must preserve the screened RI domains."""
+    import numpy as np
+
+    xyz = np.array([[0., 0., 0.], [.96, 0., 0.], [-.242, .93, 0.],
+                    [2.90, .20, 0.], [3.25, .30, .90], [3.24, .90, -.55]])
+    energies = []
+    for angle in (0., 37.):
+        psi4.core.clean()
+        c, s = math.cos(math.radians(angle)), math.sin(math.radians(angle))
+        rotated = xyz @ np.array([[c, s, 0.], [-s, c, 0.], [0., 0., 1.]])
+        geometry = "\n".join(f"{a} {x:.14f} {y:.14f} {z:.14f}" for a, (x, y, z) in zip("OHHOHH", rotated))
+        mol = psi4.geometry(geometry + "\nsymmetry c1\nno_com\nno_reorient")
+        psi4.set_options(dict(reference="rhf", basis="6-31g", scf_type="df", freeze_core=True,
+                              df_basis_scf="cc-pvdz-jkfit", df_basis_cc="cc-pvdz-ri", df_basis_mp2="cc-pvdz-ri",
+                              pno_convergence="normal", e_convergence=1.e-10, d_convergence=1.e-10, r_convergence=1.e-10,
+                              t_cut_pre=0., t_cut_do=0., t_cut_do_pre=0., t_cut_do_ij=0., t_cut_do_uv=0.,
+                              t_cut_pno=0., t_cut_clmo=0., t_cut_cpao=0., t_cut_mkn=5.e-4))
+        energies.append(psi4.energy("dlpno-ccsd", molecule=mol))
+    assert energies[1] == pytest.approx(energies[0], abs=1.e-9, rel=0.)
+
+
+def test_dlpno_sparse_coulomb_sources(tmp_path):
+    """Replicate separated fragments. The dense product quadruples while the source rows only double."""
+    import re
+
+    counts = []
+    original = psi4.core.get_output_file()
+    for n in (2, 4):
+        psi4.core.clean()
+        geometry = []
+        for i in range(n):
+            for atom, x, y in (("O", 0., 0.), ("H", .96, 0.), ("H", -.242, .93)):
+                geometry.append(f"{atom} {9 * i + x} {.02 * i + y} {.1 * i}")
+        mol = psi4.geometry("\n".join(geometry) + "\nsymmetry c1\nno_com\nno_reorient")
+        psi4.set_options(dict(reference="rhf", basis="sto-3g", scf_type="df", freeze_core=True,
+                              df_basis_scf="cc-pvdz-jkfit", df_basis_cc="cc-pvdz-ri", df_basis_mp2="cc-pvdz-ri",
+                              pno_convergence="normal", dlpno_fock_diagonal_singles="coulomb"))
+        output = tmp_path / f"water{n}.out"
+        try:
+            psi4.core.set_output_file(str(output), False)
+            assert math.isfinite(psi4.energy("dlpno-ccsd", molecule=mol))
+        finally:
+            psi4.core.set_output_file(original, True)
+        match = re.search(r"Rank 2 Coulomb sources: (\d+) of (\d+)", output.read_text())
+        assert match
+        counts.append(tuple(map(int, match.groups())))
+    (rows, dense), (rows2, dense2) = counts
+    assert 0 < rows < dense
+    assert dense2 == 4 * dense
+    assert rows2 == 2 * rows

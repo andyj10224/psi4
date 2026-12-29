@@ -231,7 +231,6 @@ void RO_DLPNOCCSD_T::ro_triples_sparsity() {
     const int ntriplets = ijk_to_i_j_k_ro_.size();
     tno_cutoff_ro_.clear();
 
-    lmo_populations_ = lmo_populations(true);
     const size_t frozen = std::count(weak_triplets_.begin(), weak_triplets_.end(), 1);
     outfile->Printf("    Triplet domains: %zu active, %zu frozen\n", weak_triplets_.size() - frozen, frozen);
     set_scalar_variable("DLPNO FROZEN TRIPLETS", frozen);
@@ -1748,6 +1747,7 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
         Qma_ij_.clear();
         Qab_ij_.clear();
         diagonal_fock_.clear();
+        diagonal_sources_.clear();
         rho_Q_.clear();
         triplet_density_.clear();
         quadruplet_density_.clear();
@@ -2421,6 +2421,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
 }
 
 void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
+    build_density_sources();
     const size_t n_lmo_triplets = ijk_to_i_j_k_ro_.size();
 
     q_io_ro_.clear();
@@ -2513,7 +2514,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
         auto* df = tuple_density_block(3, ijk);
         if (metric_mode == MetricSolveMode::Spectral) {
             const auto metric_inverse_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
-            if (df) df->Qme = tensor_gemm<false, false>(metric_inverse_sqrt, df->Qme);
+            if (df && df->metric) df->metric->factor = metric_inverse_sqrt;
             q_io_ro_[ijk] = Tensor<double, 2>("RO (Q_ijk | m i)", naux_ijk, nlmo_ijk);
             q_jo_ro_[ijk] = Tensor<double, 2>("RO (Q_ijk | m j)", naux_ijk, nlmo_ijk);
             q_ko_ro_[ijk] = Tensor<double, 2>("RO (Q_ijk | m k)", naux_ijk, nlmo_ijk);
@@ -2553,7 +2554,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
             fac.whiten_2d_inplace(q_iv_tno);
             fac.whiten_2d_inplace(q_jv_tno);
             fac.whiten_2d_inplace(q_kv_tno);
-            if (df) fac.whiten_2d_inplace(df->Qme);
+            if (df && df->metric) *df->metric = fac;
             fac.whiten_3d_inplace(q_ov_raw);
             fac.whiten_3d_inplace(q_vv_raw);
             q_io_ro_[ijk] = std::move(q_io_raw);
@@ -2573,7 +2574,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
             std::vector<Tensor<double, 3>*> b3 = {&q_ov_ro_[ijk], &q_vv_ro_[ijk]};
             Tensor<double, 2> retained;
             (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
-            if (df) df->Qme = tensor_gemm<true, false>(retained, df->Qme);
+            if (df) df->naf = std::move(retained);
         }
 
         // Shared spatial exchange matrices (ia|jb), (ia|kb), (ja|kb)
@@ -3479,7 +3480,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                                               std::array<std::vector<Tensor<double, 3>>, 4>& R_iajbkc,
                                               const SpinFockNeighbors& weak_fock,
                                               const std::array<std::vector<Tensor<double, 1>>, 4>* lambda_iajbkc) {
-    auto drho = lambda_iajbkc ? diagonal_density() : SinglesList{};
+    auto drho = lambda_iajbkc && !triplet_density_.empty() ? diagonal_density() : SinglesList{};
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;

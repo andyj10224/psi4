@@ -2437,23 +2437,25 @@ struct LocalMetricFactor {
         }
     }
 
-    /// Whiten a length-naux vector in place.
-    void whiten_1d_inplace(einsums::Tensor<double, 1>& v) const {
+    /// Apply W or its Lambda transpose to a length-naux vector in place.
+    void whiten_1d_inplace(einsums::Tensor<double, 1>& v, bool transpose = false) const {
         const size_t naux = v.dim(0);
         if (naux == 0) return;
         if (!use_cholesky) {
             einsums::Tensor<double, 1> tmp(v.name(), naux);
-            einsums::compute_graph::einsum("P <- PQ ; Q", 0.0, &tmp, 1.0, factor, v);
+            if (transpose) einsums::compute_graph::einsum("P <- QP ; Q", 0.0, &tmp, 1.0, factor, v);
+            else einsums::compute_graph::einsum("P <- PQ ; Q", 0.0, &tmp, 1.0, factor, v);
             v = std::move(tmp);
             return;
         }
         if (!use_einsums_trtrs) {
-            einsums::blas::trsm<double>('R', 'U', 'N', 'N', 1,
+            einsums::blas::trsm<double>('R', 'U', transpose ? 'T' : 'N', 'N', 1,
                                         static_cast<einsums::blas::int_t>(naux),
                                         1.0, factor.data(), static_cast<einsums::blas::int_t>(naux),
                                         v.data(), 1);
         } else {
-            (void)einsums::compute_graph::trtrs(factor, &v, true, einsums::linear_algebra::Transpose::N, false);
+            using einsums::linear_algebra::Transpose;
+            (void)einsums::compute_graph::trtrs(factor, &v, true, transpose ? Transpose::T : Transpose::N, false);
         }
     }
 
@@ -3296,7 +3298,7 @@ class DLPNO : public Wavefunction {
     void compute_dipole_ints();
 
     einsums::Tensor<double, 2> lmo_populations_;  ///< Rebuilt with each new set of localized orbitals
-    einsums::Tensor<double, 2> lmo_populations(bool ro_triples = false) const;
+    einsums::Tensor<double, 2> lmo_populations() const;
     /// LMO fitting and PAO domains for triples and quadruples.
     std::pair<SparseMap, SparseMap> lmo_domains(double t_cut_mkn, double t_cut_do) const;
 
@@ -3551,14 +3553,27 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::vector<einsums::Tensor<double, 3>> Qma_ij_; // (Q_{ij}, m_{ij}, a_{ij})
     std::vector<einsums::Tensor<double, 3>> Qab_ij_; // (Q_{ij}, a_{ij}, b_{ij})
 
-    // Jiang Eqs. 98--101. Only the representative of each identical (Q, m) domain
-    // owns the packed columns (m, e_mm). NAF rotations are specific to each target.
+    // Contiguous segments of the sparse gather and its transpose. The neighbor
+    // is an orbital in the forward list and a density owner in the reverse list.
+    struct DensityRange {
+        int neighbor, orbital_row, domain_row, length;
+    };
+    struct DiagonalSource {
+        std::vector<int> auxiliary;
+        std::vector<DensityRange> domains;
+        einsums::Tensor<double, 2> Qe;  // Raw (Q | m e_mm), shared across ranks
+    };
+    std::vector<DiagonalSource> diagonal_sources_;
+
+    // Jiang Eqs. 98--101. Ordered (Q,m) lists determine density sharing.
+    // Only Q determines metric sharing. NAF rotations remain target-specific.
     struct DiagonalFock {
-        int owner = -1;
+        int owner = -1, metric_owner = -1;
         int rank = 2, target = -1;
         std::vector<int> auxiliary, occupied;  // Only for domains absent at lower ranks
-        size_t columns = 0;
-        einsums::Tensor<double, 2> Qme;
+        std::vector<DensityRange> sources;
+        std::unique_ptr<LocalMetricFactor> metric;
+        einsums::Tensor<double, 2> naf;
         einsums::Tensor<double, 1> Qij;  // Eq. 98, specific to i <= j even when rho is shared
     };
     using SinglesList = std::vector<einsums::Tensor<double, 1>>;
@@ -3566,7 +3581,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::vector<int> triplet_density_, quadruplet_density_;
     SinglesList rho_Q_;  // Spin sum for the current singles, refreshed by the CCSD Fock pass
     size_t plan_densities(int rank, const SparseMap& aux, const SparseMap& occupied);
-    void pack_density(DiagonalFock& df, const std::vector<int>& aux, const std::vector<int>& occupied);
+    size_t plan_density_sources(int rank);
+    void build_density_sources();
     DiagonalFock* tuple_density_block(int rank, int target);
     void add_triplet_density_adjoint(int ijk, const einsums::Tensor<double, 1>& seed, SinglesList& drho,
                                       double scale) const;
@@ -3577,7 +3593,6 @@ class PSI_API DLPNOCCSD : public DLPNO {
                                      SinglesList& Z) const;
     bool diagonal_singles() const;
     std::vector<int> density_owners() const;
-    const einsums::Tensor<double, 2>& density_integrals(int owner, einsums::Tensor<double, 2>& buffer) const;
     SinglesList diagonal_density(const SinglesList* alpha = nullptr, const SinglesList* beta = nullptr) const;
     void diagonal_density_adjoint(const SinglesList& drho, SinglesList& alpha, SinglesList* beta = nullptr) const;
 
@@ -3781,6 +3796,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     struct CCSDTimings;
     struct CCSDGraphs;
     std::vector<std::unique_ptr<CCSDGraphs>> ccsd_graphs_;
+    void ensure_worker_graphs();
     CCSDGraphs& worker_graphs();
 
     // Cache only over an unchanged set of amplitudes (Jiang Eqs. 83c, 84c, 86, 88, 89).

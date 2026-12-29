@@ -222,7 +222,7 @@ def test_iterative_triples_threads(reference, first_monomer):
         symmetry c1
     """)
     psi4.set_options(dict(basis="6-31g", reference=reference, freeze_core=True, scf_type="df",
-                          t_cut_iter=0.0, t_cut_tno=1.e-7, t_cut_tno_strong_scale=1.0,
+                          dlpno_maxiter=80, t_cut_iter=0.0, t_cut_tno=1.e-7, t_cut_tno_strong_scale=1.0,
                           t_cut_tno_weak_scale=1.0, e_convergence=1.e-8,
                           r_convergence=1.e-8, d_convergence=1.e-9))
     nthreads = psi4.get_num_threads()
@@ -325,16 +325,15 @@ def test_schur_pairs(reference, first_monomer):
     keys = ["DLPNO DIPOLE TO SC-LMP2 ENERGY", "DLPNO SC-LMP2 SOURCE NORM", "DLPNO SCREENED R2 SOURCE NORM",
             "DLPNO LMP2 WEAK PAIR ENERGY", "(T) CORRECTION ENERGY"]
     if rhf:
-        # Centered CCSD energy differences at fixed domains, h = 0.1. For the
+        # Centered CCSD differences at fixed atomic Mulliken domains, h = 0.1. For the
         # weak-only directions displace the sole independent weak pair by
         # -h D_w^{-1} U^T b U. For the full directions re-solve all MP2 pairs
         # and vary the fixed CC R2 source along with the explicit energy terms.
         derivatives = {
-            "DLPNO WEAK LAMBDA SC-LMP2 RESPONSE": -5.93630503e-6,
-            "DLPNO WEAK LAMBDA DIPOLE RESPONSE": -3.36142136e-8,
-            "DLPNO LAMBDA SC-LMP2 RESPONSE": -4.69347235e-4,
-            # Subtract the extra ordered-pair copy in the original finite difference.
-            "DLPNO LAMBDA DIPOLE RESPONSE": -1.10600884e-4,
+            "DLPNO WEAK LAMBDA SC-LMP2 RESPONSE": -5.93715034e-6,
+            "DLPNO WEAK LAMBDA DIPOLE RESPONSE": -3.33094555e-8,
+            "DLPNO LAMBDA SC-LMP2 RESPONSE": -4.69354837e-4,
+            "DLPNO LAMBDA DIPOLE RESPONSE": -1.10593810e-4,
         }
         keys += [*derivatives, "A-(T) CORRECTION ENERGY"]
     for disk in (False, True):

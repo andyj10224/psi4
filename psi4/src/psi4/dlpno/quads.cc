@@ -2965,6 +2965,7 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
         Qma_ij_.clear();
         Qab_ij_.clear();
         diagonal_fock_.clear();
+        diagonal_sources_.clear();
         rho_Q_.clear();
         triplet_density_.clear();
         quadruplet_density_.clear();
@@ -3854,6 +3855,7 @@ void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
 }
 
 void DLPNOCCSDTQ::compute_integrals() {
+    build_density_sources();
 
     const size_t n_lmo_quadruplets = ijkl_to_i_j_k_l_.size();
 
@@ -3936,7 +3938,7 @@ void DLPNOCCSDTQ::compute_integrals() {
         auto* df = tuple_density_block(4, ijkl);
         if (metric_mode == MetricSolveMode::Spectral) {
             const auto metric_inverse_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
-            if (df) df->Qme = tensor_gemm<false, false>(metric_inverse_sqrt, df->Qme);
+            if (df && df->metric) df->metric->factor = metric_inverse_sqrt;
             for (int p = 0; p < 4; ++p) {
                 q_io_list_[ijkl][p] = tensor_gemm<false, false>(metric_inverse_sqrt, q_io_raw[p], "(Q_ijkl | m o)");
                 auto q_iv_qno = tensor_gemm<false, false>(q_iv_pao[p], X_qno_[ijkl], "q_iv_qno");
@@ -3965,7 +3967,7 @@ void DLPNOCCSDTQ::compute_integrals() {
                 fac.whiten_2d_inplace(q_iv_qno);
                 q_iv_list_[ijkl][p] = std::move(q_iv_qno);
             }
-            if (df) fac.whiten_2d_inplace(df->Qme);
+            if (df && df->metric) *df->metric = fac;
             fac.whiten_3d_inplace(q_ov_raw);
             fac.whiten_3d_inplace(q_vv_raw);
             q_ov_ijkl_[ijkl] = std::move(q_ov_raw);
@@ -3980,7 +3982,7 @@ void DLPNOCCSDTQ::compute_integrals() {
             std::vector<Tensor<double, 3>*> b3 = {&q_ov_ijkl_[ijkl], &q_vv_ijkl_[ijkl]};
             Tensor<double, 2> retained;
             (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
-            if (df) df->Qme = tensor_gemm<true, false>(retained, df->Qme);
+            if (df) df->naf = std::move(retained);
         }
 
         if (disk_qno_integrals_) {

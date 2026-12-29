@@ -2382,6 +2382,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         Qma_ij_.clear();
         Qab_ij_.clear();
         diagonal_fock_.clear();
+        diagonal_sources_.clear();
         rho_Q_.clear();
         triplet_density_.clear();
         quadruplet_density_.clear();
@@ -2993,6 +2994,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
 }
 
 void DLPNOCCSDT::compute_integrals() {
+    build_density_sources();
 
     const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
 
@@ -3097,7 +3099,7 @@ void DLPNOCCSDT::compute_integrals() {
         auto* df = tuple_density_block(3, ijk);
         if (metric_mode == MetricSolveMode::Spectral) {
             const auto metric_inverse_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
-            if (df) df->Qme = tensor_gemm<false, false>(metric_inverse_sqrt, df->Qme);
+            if (df && df->metric) df->metric->factor = metric_inverse_sqrt;
             q_io_[ijk] = Tensor<double, 2>("(Q_ijk | m i)", naux_ijk, nlmo_ijk);
             q_jo_[ijk] = Tensor<double, 2>("(Q_ijk | m j)", naux_ijk, nlmo_ijk);
             q_ko_[ijk] = Tensor<double, 2>("(Q_ijk | m k)", naux_ijk, nlmo_ijk);
@@ -3137,7 +3139,7 @@ void DLPNOCCSDT::compute_integrals() {
             fac.whiten_2d_inplace(q_iv_tno);
             fac.whiten_2d_inplace(q_jv_tno);
             fac.whiten_2d_inplace(q_kv_tno);
-            if (df) fac.whiten_2d_inplace(df->Qme);
+            if (df && df->metric) *df->metric = fac;
             fac.whiten_3d_inplace(q_ov_raw);
             fac.whiten_3d_inplace(q_vv_raw);
             q_io_[ijk] = std::move(q_io_raw);
@@ -3157,7 +3159,7 @@ void DLPNOCCSDT::compute_integrals() {
             std::vector<Tensor<double, 3>*> b3 = {&q_ov_[ijk], &q_vv_[ijk]};
             Tensor<double, 2> retained;
             (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
-            if (df) df->Qme = tensor_gemm<true, false>(retained, df->Qme);
+            if (df) df->naf = std::move(retained);
         }
 
         // These three exchange matrices are used independently by the T3 -> R1
@@ -4491,7 +4493,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
     }
 
     // === Adjoint Lambda3 path ===
-    auto drho = diagonal_density();
+    auto drho = triplet_density_.empty() ? SinglesList{} : diagonal_density();
     OmpFirstError adj_err;
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {

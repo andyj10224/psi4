@@ -1559,6 +1559,12 @@ void DLPNO::compute_dipole_ints() {
 
             const auto R_ij = R_i[i] - R_i[j];
             const double r_ij = R_ij.norm();
+            // A coincident centroid has no dipole axis. Retain this pair for
+            // the PAO energy screen and leave its dipole correction at zero.
+            if (!std::isfinite(r_ij) || r_ij <= 1.e-12) {
+                dipole_pair_e_bound_(i, j) = dipole_pair_e_bound_(j, i) = std::numeric_limits<double>::infinity();
+                continue;
+            }
             const auto Rh_ij = R_ij / r_ij;
             const double F_ii_jj = (*F_lmo_dipole)(i, i) + (*F_lmo_dipole)(j, j);
 
@@ -1605,38 +1611,22 @@ void DLPNO::compute_dipole_ints() {
 }
 
 
-// Jiang Eqs. 63-64. Scale the smaller AO index first, as in the row/column scaling of S.
-einsums::Tensor<double, 2> DLPNO::lmo_populations(bool ro_triples) const {
+// Atomic Mulliken populations for the RI domain screen (Jiang Eqs. 63-64).
+// Sum C_ui (SC)_ui over each center. Splitting overlap by individual AO
+// component weights makes the selection depend on the laboratory axes.
+einsums::Tensor<double, 2> DLPNO::lmo_populations() const {
     const int nbf = basisset_->nbf(), naocc = nalpha_ - nfrzc();
-    const int natom = molecule_->natom();
-    einsums::Tensor<double, 2> mkn_pop_ia("lmo_populations", naocc, natom);
+    const auto S = matrix_to_tensor(*reference_wavefunction_->S(), "S");
+    const auto SC = tensor_gemm<false, false>(S, C_lmo_);
+    einsums::Tensor<double, 2> mkn_pop_ia("lmo_populations", naocc, molecule_->natom());
     mkn_pop_ia.zero();
-    const auto S = reference_wavefunction_->S();
     std::vector<int> atom(nbf);
     for (int u = 0; u < nbf; ++u) atom[u] = basisset_->function_to_center(u);
 
 #pragma omp parallel for schedule(static)
     for (int i = 0; i < naocc; ++i) {
-        std::vector<double> C_i(nbf), p_diag(nbf);
-        for (int u = 0; u < nbf; ++u) {
-            C_i[u] = C_lmo_(u, i);
-            p_diag[u] = (*S)(u, u) * C_i[u] * C_i[u];
-        }
         double* mkn_pop = &mkn_pop_ia(i, 0);
-        for (int u = 0; u < nbf; ++u) {
-            for (int v = 0; v < nbf; ++v) {
-                // Split p_uv between u and v in proportion to p_uu and p_vv.
-                // Symmetry-exact orbitals can have C_ui = C_vi = 0. In that
-                // case p_uv is also zero and the limiting contribution is
-                // zero; avoid contaminating the atomic population with 0/0.
-                const double p_diag_sum = p_diag[u] + p_diag[v];
-                if (p_diag_sum == 0.0 || (ro_triples && std::fabs(p_diag_sum) < 1.e-16)) continue;
-                const double p_uv = (*S)(u, v) * C_i[std::min(u, v)] * C_i[std::max(u, v)];
-                // Preserve the RO triples division order at screening boundaries.
-                mkn_pop[atom[u]] += ro_triples ? p_uv * p_diag[u] / p_diag_sum : p_uv * (p_diag[u] / p_diag_sum);
-                mkn_pop[atom[v]] += ro_triples ? p_uv * p_diag[v] / p_diag_sum : p_uv * (p_diag[v] / p_diag_sum);
-            }
-        }
+        for (int u = 0; u < nbf; ++u) mkn_pop[atom[u]] += C_lmo_(u, i) * SC(u, i);
     }
     return mkn_pop_ia;
 }
@@ -2646,7 +2636,7 @@ void DLPNO::pno_transform() {
             n_pno_[ji] = n_pno_[ij];
             de_pno_[ji] = de_pno_ij;
             de_pno_os_[ji] = de_pno_ij_os;
-            de_pno_ss_[ji] = de_pno_ij_os;
+            de_pno_ss_[ji] = de_pno_ij_ss;
         }
     }
     check_parallel_errors(solve_errors);

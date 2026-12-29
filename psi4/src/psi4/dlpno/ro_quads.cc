@@ -3698,6 +3698,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
 }
 
 void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
+    build_density_sources();
     const int n_domains = static_cast<int>(ijkl_to_i_j_k_l_ro_.size());
 
     q_io_qno_ro_.clear();
@@ -3781,7 +3782,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
         auto* df = tuple_density_block(4, q_dom);
         if (metric_mode == MetricSolveMode::Spectral) {
             const auto metric_inv_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
-            if (df) df->Qme = tensor_gemm<false, false>(metric_inv_sqrt, df->Qme);
+            if (df && df->metric) df->metric->factor = metric_inv_sqrt;
             for (int a = 0; a < 4; ++a) {
                 q_io_qno_ro_[q_dom][a] = Tensor<double, 2>("RO (Q | m i)", naux, nlmo);
                 q_iv_qno_ro_[q_dom][a] = Tensor<double, 2>("RO (Q | i a)", naux, nqno);
@@ -3817,7 +3818,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
                 fac.whiten_2d_inplace(q_iv_qno);
                 q_iv_qno_ro_[q_dom][a] = std::move(q_iv_qno);
             }
-            if (df) fac.whiten_2d_inplace(df->Qme);
+            if (df && df->metric) *df->metric = fac;
             fac.whiten_3d_inplace(q_ov_raw);
             fac.whiten_3d_inplace(q_vv_raw);
             q_ov_t = std::move(q_ov_raw);
@@ -3832,7 +3833,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
             std::vector<Tensor<double, 3>*> b3 = {&q_ov_t, &q_vv_t};
             Tensor<double, 2> retained;
             (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
-            if (df) df->Qme = tensor_gemm<true, false>(retained, df->Qme);
+            if (df) df->naf = std::move(retained);
         }
 
         if (disk_qno_integrals_ro_) {

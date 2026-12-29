@@ -1783,27 +1783,42 @@ void DLPNOCCSD::add_triplet_density_adjoint(int ijk, const Tensor<double, 1>& se
 // Transpose the spin-summed density once after all Eqs. 98--101 consumers
 // (including the other orientation and the occupied Fock pass) have contributed.
 void DLPNOCCSD::diagonal_density_adjoint(const SinglesList& drho, SinglesList& alpha, SinglesList* beta) const {
+    if (drho.empty()) return;
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = nalpha_ - nbeta_;
+    SinglesList raw(drho.size());
 #pragma omp parallel for schedule(dynamic, 1)
-    for (int ij = 0; ij < drho.size(); ++ij) {
-        const auto& df = diagonal_fock_[ij];
-        // Only one rank may have seeded this pass. Skip zero domains before disk reads.
-        if (df.owner != ij || tensor_absmax(drho[ij]) == 0.0) continue;
-        Tensor<double, 2> buffer;
-        const auto& Qme = density_integrals(ij, buffer);
-        Tensor<double, 1> dt("dT_m_e_mm", df.columns);
-        cg::einsum("x <- Qx ; Q", 0.0, &dt, beta ? 1.0 : 2.0, Qme, drho[ij]);
-        size_t offset = 0;
-        for (const int m : (df.rank == 2 ? lmopair_to_lmos_[ij] : df.occupied)) {
-            const int v = n_pno_[i_j_to_ij_[m][m]];
-            Tensor<double, 1> term("dT_m", v);
-            std::copy_n(dt.data() + offset, v, term.data());
-            if (beta && m < nbocc) add_adjoint_v((*beta)[m], term);
-            std::fill_n(term.data() + v - nsomo, nsomo, 0.0);
-            add_adjoint_v(alpha[m], term);
-            offset += v;
+    for (int p = 0; p < drho.size(); ++p) {
+        const auto& df = diagonal_fock_[p];
+        if (df.owner != p || tensor_absmax(drho[p]) == 0.0) continue;
+        const auto& metric = *diagonal_fock_[df.metric_owner].metric;
+        // Adjoint of the domain projection: W_D^T U_D drho_D.
+        if (df.naf.size()) {
+            raw[p] = Tensor<double, 1>("drho_raw", df.naf.dim(0));
+            cg::einsum("Q <- QP ; P", 0.0, &raw[p], 1.0, df.naf, drho[p]);
+        } else {
+            raw[p] = drho[p];
         }
+        metric.whiten_1d_inplace(raw[p], true);
+    }
+
+    // Gather by m so a single worker owns both spin contributions to dT_m.
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int m = 0; m < diagonal_sources_.size(); ++m) {
+        const auto& src = diagonal_sources_[m];
+        if (src.auxiliary.empty()) continue;
+        Tensor<double, 1> dv("dv_m", src.auxiliary.size());
+        dv.zero();
+        for (const auto& [p, row, d, length] : src.domains) {
+            if (!raw[p].size()) continue;
+            for (int k = 0; k < length; ++k) dv.data()[row + k] += raw[p].data()[d + k];
+        }
+        const int v = src.Qe.dim(1);
+        Tensor<double, 1> dt("dT_m", v);
+        cg::einsum("e <- Qe ; Q", 0.0, &dt, beta ? 1.0 : 2.0, src.Qe, dv);
+        if (beta && m < nbocc) add_adjoint_v((*beta)[m], dt);
+        std::fill_n(dt.data() + v - nsomo, nsomo, 0.0);
+        add_adjoint_v(alpha[m], dt);
     }
 }
 
