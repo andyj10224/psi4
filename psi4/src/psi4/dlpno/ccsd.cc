@@ -3666,6 +3666,7 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_gamma(const PairMatrices& sing
     prime_tensor_liveness_tokens(T_n_ij_);
     prime_tensor_liveness_tokens(J_ijmb_);
     prime_tensor_liveness_tokens(K_ivvv_);
+    prime_tensor_liveness_tokens(T_iajb_);
     prime_tensor_liveness_tokens(T_ia_);
 
     // Jiang Eq. 83
@@ -3739,6 +3740,7 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_delta(const PairMatrices& sing
     prime_tensor_liveness_tokens(K_mibj_);
     prime_tensor_liveness_tokens(J_ijmb_);
     prime_tensor_liveness_tokens(K_ivvv_);
+    prime_tensor_liveness_tokens(Tt_iajb_);
     prime_tensor_liveness_tokens(T_ia_);
 
     // Jiang Eq. 84 (This term is a doozy)
@@ -4264,7 +4266,7 @@ double DLPNOCCSD::partial_energy(const std::vector<Tensor<double, 1>>& R1,
         const auto [i, j] = ij_to_i_j_[ij];
         const int n = n_pno_[ij];
         if (!n) continue;
-        const bool active = left ? i_j_to_ij_strong_[i][j] >= 0 : !schur_ || i_j_to_ij_weak_[i][j] < 0;
+        const bool active = i_j_to_ij_strong_[i][j] >= 0;
         Tensor<double, 1> Qi("Qi", n), Qj("Qj", n);
         cg::einsum("a <- ap ; p", &Qi, stored_pno_overlap(ij, i_j_to_ij_[i][i]), Q1[i]);
         cg::einsum("b <- bp ; p", &Qj, stored_pno_overlap(ij, i_j_to_ij_[j][j]), Q1[j]);

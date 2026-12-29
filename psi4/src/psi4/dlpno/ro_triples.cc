@@ -3110,6 +3110,15 @@ void RO_DLPNOCCSDT::contract_triples_doubles(const std::array<Tensor<double, 2>,
                     }
                 }
             }
+            if (weak_triplets_[ijk]) {
+                const auto& lmos = lmotriplet_to_lmos_ro_[ijk];
+                for (int s = 0; s < 2; ++s) {
+                    auto& dT_n = dT_n_ijk_[s][ijk];
+                    const auto sigma = static_cast<SpinCase>(s);
+                    enforce_tno_mat_ov(dT_n, lmos, sigma, sigma, nbocc, ntno_ijk, nsomo);
+                    add_frozen_triplet_singles(lmos, lmotriplet_to_paos_ro_[ijk], X_tno_ro_[ijk], dT_n, Z_ia_[s]);
+                }
+            }
             if (disk_ints_ro_) {
                 q_ov_ro_[ijk] = Tensor<double, 3>(q_ov_ro_[ijk].name(), 0, 0, 0);
                 q_vv_ro_[ijk] = Tensor<double, 3>(q_vv_ro_[ijk].name(), 0, 0, 0);
@@ -4704,18 +4713,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     if (s == 1 && u >= nbocc) continue;
                     const int uu = i_j_to_ij_[u][u];
                     const auto& S_uu = get_S_pno(uu);
-                    Tensor<double, 1> z1("RO z1", n_pno_[uu]);
-                    cg::einsum("p <- ap ; a", &z1, S_uu, dT_n(l, All));
-#ifdef _OPENMP
-                    {
-                        omp_lock_t* lock = ro_triples_striped_locks().for_ptr(Z_ia_[s][u].data());
-                        omp_set_lock(lock);
-                        cg::axpy(1.0, z1, &Z_ia_[s][u]);
-                        omp_unset_lock(lock);
-                    }
-#else
-                    cg::axpy(1.0, z1, &Z_ia_[s][u]);
-#endif
+                    add_triplet_singles_row(S_uu, dT_n, l, Z_ia_[s][u]);
                     for (int m = 0; m < nlmo_ijk; ++m) {
                         const int v = lmos_ijk[m], lm = connected_pair(u, v);
                         if (lm == -1) continue;

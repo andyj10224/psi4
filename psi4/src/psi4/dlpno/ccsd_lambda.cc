@@ -2447,7 +2447,11 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     std::vector<Tensor<double, 2>> weak_lambda2;
     std::vector<Tensor<double, 2>*> lambda2(n_lmo_pairs);
     for (int ij = 0; ij < n_lmo_pairs; ++ij) lambda2[ij] = &lambda_iajb_[ij];
-    if (schur_ && !triples) {
+    // In the transpose solver only Schur CCSD has weak MP2 equations.
+    // Register and iterate exactly the same rows, in the full pair index space.
+    const bool solve_weak = schur_ && !triples;
+    const auto& lambda_pairs = !transpose || solve_weak ? ij_to_i_j_ : ij_to_i_j_strong_;
+    if (solve_weak) {
         weak_lambda2.resize(n_lmo_pairs);
         for (const auto& [i, j] : ij_to_i_j_weak_) {
             const int ij = i_j_to_ij_[i][j];
@@ -2496,7 +2500,8 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     if (include_singles) {
         for (int i = 0; i < naocc; ++i) diis.add_pair(lambda_ia_[i], L_ia[i]);
     }
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+    for (const auto& [i, j] : lambda_pairs) {
+        const int ij = i_j_to_ij_[i][j];
         const int ji = ij_to_ji_[ij];
         if (ji < 0)
             diis.add_pair(*lambda2[ij], L_iajb[ij]);
@@ -2537,7 +2542,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 
             // Add A_ww^T Lambda_w. The real symmetric Fock matrix and the two
             // transposed overlaps give the same action as the PNO-LMP2 residual.
-            if (update_lambda2 && schur_ && !triples) {
+            if (update_lambda2 && solve_weak) {
 #pragma omp parallel for schedule(dynamic, 1)
                 for (int w = 0; w < static_cast<int>(ij_to_i_j_weak_.size()); ++w) {
                     const auto& [i, j] = ij_to_i_j_weak_[w];
@@ -2641,16 +2646,19 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
             if (update_lambda2) {
                 // Track the largest pair RMS as the Lambda2 convergence metric.
 #pragma omp parallel for schedule(dynamic, 1)
-                for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                for (int row = 0; row < static_cast<int>(lambda_pairs.size()); ++row) {
+                    const auto& [i, j] = lambda_pairs[row];
+                    const int ij = i_j_to_ij_[i][j];
                     L_iajb_rms[ij] = tensor_rms(L_iajb[ij]);
                 }
 
                 // Jacobi update of Lambda2 with the diagonal semicanonical PNO
                 // denominator; damping is applied before DIIS extrapolation.
 #pragma omp parallel for schedule(dynamic, 1)
-                for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+                for (int row = 0; row < static_cast<int>(lambda_pairs.size()); ++row) {
                     if (verify) continue;
-                    const auto& [i, j] = ij_to_i_j_[ij];
+                    const auto& [i, j] = lambda_pairs[row];
+                    const int ij = i_j_to_ij_[i][j];
 
                     // Matthews (2020), Sec. 2.3, using the pair pseudoenergy for Lambda-CCSD.
                     double pair_damping = damping;

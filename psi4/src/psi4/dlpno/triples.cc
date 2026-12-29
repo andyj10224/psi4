@@ -3220,6 +3220,35 @@ TriplesStripedLocks& triples_striped_locks() {
 }  // namespace
 #endif
 
+// Transpose of t_l^a(ijk) = sum_p S_{ap}(ijk,ll) t_l^p(ll).
+void DLPNOCCSD::add_triplet_singles_row(const Tensor<double, 2>& S, const Tensor<double, 2>& dT_n,
+                                         int l, Tensor<double, 1>& Z) const {
+    Tensor<double, 1> z1("z1", Z.dim(0));
+    cg::einsum("p <- ap ; a", &z1, S, dT_n(l, All));
+#ifdef _OPENMP
+    omp_lock_t* lock = triples_striped_locks().for_ptr(Z.data());
+    omp_set_lock(lock);
+#endif
+    cg::axpy(1.0, z1, &Z);
+#ifdef _OPENMP
+    omp_unset_lock(lock);
+#endif
+}
+
+// Eqs. (87)-(90) still depend on T1 for a fixed T3. Return that derivative
+// here, once per doubles adjoint. Frozen triplets have no Lambda3 row.
+void DLPNOCCSD::add_frozen_triplet_singles(const std::vector<int>& lmos, const std::vector<int>& paos,
+                                           const Tensor<double, 2>& X, const Tensor<double, 2>& dT_n,
+                                           SinglesList& Z) const {
+    for (int l = 0; l < static_cast<int>(lmos.size()); ++l) {
+        const int u = lmos[l];
+        if (!Z[u].size()) continue;
+        const int uu = i_j_to_ij_[u][u];
+        const auto S = tensor_overlap(X, subtensor_rows_and_cols(S_pao_, paos, lmopair_to_paos_[uu]), X_pno_[uu]);
+        add_triplet_singles_row(S, dT_n, l, Z[u]);
+    }
+}
+
 void DLPNOCCSDT::accumulate_lambda3_local(Tensor<double, 3>& Z, const Tensor<double, 3>& contribution, double scale) {
     if (!Z.size()) return;
 #ifdef _OPENMP
@@ -3946,7 +3975,10 @@ void DLPNOCCSDT::contract_triples_doubles(std::vector<std::vector<Tensor<double,
             } // end l_ijk
         } // end perms
 
-        if (Z_iajbkc && !weak_triplets_[ijk]) {
+        if (Z_iajbkc && weak_triplets_[ijk]) {
+            add_frozen_triplet_singles(lmotriplet_to_lmos_[ijk], lmotriplet_to_paos_[ijk], X_tno_[ijk],
+                                       dT_n_ijk_[ijk], Z_ia_);
+        } else if (Z_iajbkc) {
             cg::einsum("cab <- Qab ; Qc", 1.0, &L_ijk, 1.0, U_q[0], q_iv_[ijk]);
             cg::einsum("acb <- Qab ; Qc", 1.0, &L_ijk, 1.0, U_q[1], q_jv_[ijk]);
             cg::einsum("abc <- Qab ; Qc", 1.0, &L_ijk, 1.0, U_q[2], q_kv_[ijk]);
@@ -5056,20 +5088,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     cg::axpy(1.0, Z_lm, &Z_iajb_[lm]);
 #endif
                     if (l == m) {
-                        const int occ_l = lmos_ijk[l];
-                        Tensor<double, 1> z1("z1", n_pno_[lm]);
-                        auto dT_n_row = dT_n(l, All);
-                        cg::einsum("p <- ap ; a", &z1, S, dT_n_row);
-#ifdef _OPENMP
-                        {
-                            omp_lock_t* lock = triples_striped_locks().for_ptr(Z_ia_[occ_l].data());
-                            omp_set_lock(lock);
-                            cg::axpy(1.0, z1, &Z_ia_[occ_l]);
-                            omp_unset_lock(lock);
-                        }
-#else
-                        cg::axpy(1.0, z1, &Z_ia_[occ_l]);
-#endif
+                        add_triplet_singles_row(S, dT_n, l, Z_ia_[lmos_ijk[l]]);
                     }
                 }
             }

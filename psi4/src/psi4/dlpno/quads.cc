@@ -134,8 +134,7 @@ void DLPNOCCSD::frozen_quadruplet_integrals(const std::array<int, 4>& occ, const
             const int q = ribfs[a];
             const int center = ribasis_->function_to_center(q);
             const int i = riatom_to_lmos_ext_dense_[center][occ[p]];
-            for (size_t u = 0; u < paos.size(); ++u)
-                B(a, u) = qia_[q](i, riatom_to_paos_ext_dense_[center][paos[u]]);
+            gather_df_row(B, a, qia_[q], i, paos, riatom_to_paos_ext_dense_[center]);
         }
         q_iv[p] = tensor_gemm<false, false>(B, X, "q_iv_qno");
     }

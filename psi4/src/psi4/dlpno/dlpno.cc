@@ -1492,7 +1492,7 @@ void DLPNO::compute_dipole_ints() {
     for (int i = 0; i < ndipole_occ; ++i) {
         std::vector<int> pao_inds;
         for (int u = 0; u < nbf; u++) {
-            if (fabs(DOI_iu_(i, u)) > T_CUT_DO_PRE_) {
+            if (T_CUT_DO_PRE_ <= 0.0 || fabs(DOI_iu_(i, u)) > T_CUT_DO_PRE_) {
                 pao_inds.push_back(u);
             }
         }
@@ -1652,7 +1652,7 @@ std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cu
         const double* mkn_pop = &lmo_populations_(i, 0);
         for (int a = 0; a < natom; ++a) {
             // If the population passes the cutoff, take all auxiliary functions on the atom.
-            if (std::fabs(mkn_pop[a]) > t_cut_mkn) {
+            if (t_cut_mkn <= 0.0 || std::fabs(mkn_pop[a]) > t_cut_mkn) {
                 const auto& ribfs = atom_to_ribf_[a];
                 lmo_to_ribfs[i].insert(lmo_to_ribfs[i].end(), ribfs.begin(), ribfs.end());
             }
@@ -1661,7 +1661,7 @@ std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cu
         // PAO domains determined by differential overlap integral
         std::vector<int> paos_i;
         for (int u = 0; u < nbf; ++u) {
-            if (std::fabs(DOI_iu_(i, u)) > t_cut_do) paos_i.push_back(u);
+            if (t_cut_do <= 0.0 || std::fabs(DOI_iu_(i, u)) > t_cut_do) paos_i.push_back(u);
         }
         // if any PAO on an atom is in the list, we take all of the PAOs on that atom
         lmo_to_paos[i] = contract_lists(paos_i, atom_to_bf_);
@@ -1722,7 +1722,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
             const double* mkn_pop = &lmo_populations_(i, 0);
             // if non-zero mulliken pop on atom, include atom in the LMO's fitting domain
             for (int a = 0; a < natom; a++) {
-                if (fabs(mkn_pop[a]) > T_CUT_MKN_) {
+                if (T_CUT_MKN_ <= 0.0 || fabs(mkn_pop[a]) > T_CUT_MKN_) {
                     lmo_to_riatoms_[i].push_back(a);
 
                     // each atom's aux orbitals are all-or-nothing for each LMO
@@ -1744,7 +1744,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         // PAO domains determined by differential overlap integral
         std::vector<int> lmo_to_paos_temp;
         for (int u = 0; u < nbf; ++u) {
-            if (fabs(DOI_iu_(i, u)) > T_CUT_DO_) {
+            if (T_CUT_DO_ <= 0.0 || fabs(DOI_iu_(i, u)) > T_CUT_DO_) {
                 lmo_to_paos_temp.push_back(u);
             }
         }
@@ -2310,7 +2310,7 @@ void DLPNO::compute_qab() {
                 int v_idx = riatom_to_paos_ext_dense_[Qatom][v];
                 if (v_idx == -1) continue;
 
-                if (u >= nbf || v >= nbf || fabs(DOI_uv_(u, v)) > T_CUT_DO_UV) {
+                if (u >= nbf || v >= nbf || T_CUT_DO_UV <= 0.0 || fabs(DOI_uv_(u, v)) > T_CUT_DO_UV) {
                     riatom_to_pao_pairs_[Qatom].push_back(std::make_pair(u, v));
                     riatom_to_pao_pairs_dense_[Qatom][u][v] = uv_idx;
                     riatom_to_pao_pairs_dense_[Qatom][v][u] = uv_idx;

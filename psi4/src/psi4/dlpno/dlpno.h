@@ -1222,9 +1222,17 @@ inline void gather_df_row(einsums::Tensor<double, 2>& dest, size_t row,
                           const einsums::Tensor<double, 2>& src, int source_row,
                           const std::vector<int>& domain, const std::vector<int>& dense) {
     assert(domain.size() == dest.dim(1));
-    const auto* values = src.data() + source_row * src.dim(1);
     auto* out = dest.data() + row * dest.dim(1);
-    for (size_t u = 0; u < domain.size(); ++u) out[u] = values[dense[domain[u]]];
+    // A screened row or column is a structural zero, as in gather_df_uv.
+    if (source_row < 0) {
+        std::fill_n(out, domain.size(), 0.0);
+        return;
+    }
+    const auto* values = src.data() + source_row * src.dim(1);
+    for (size_t u = 0; u < domain.size(); ++u) {
+        const int col = dense[domain[u]];
+        out[u] = col < 0 ? 0.0 : values[col];
+    }
 }
 
 /// Expand (Q|uv) from the symmetric sparse PAO-pair map. Both triangles
@@ -3562,6 +3570,11 @@ class PSI_API DLPNOCCSD : public DLPNO {
     DiagonalFock* tuple_density_block(int rank, int target);
     void add_triplet_density_adjoint(int ijk, const einsums::Tensor<double, 1>& seed, SinglesList& drho,
                                       double scale) const;
+    void add_triplet_singles_row(const einsums::Tensor<double, 2>& S, const einsums::Tensor<double, 2>& dT_n,
+                                 int l, einsums::Tensor<double, 1>& Z) const;
+    void add_frozen_triplet_singles(const std::vector<int>& lmos, const std::vector<int>& paos,
+                                     const einsums::Tensor<double, 2>& X, const einsums::Tensor<double, 2>& dT_n,
+                                     SinglesList& Z) const;
     bool diagonal_singles() const;
     std::vector<int> density_owners() const;
     const einsums::Tensor<double, 2>& density_integrals(int owner, einsums::Tensor<double, 2>& buffer) const;
@@ -3670,7 +3683,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     // Connected R3/R4 contractions and their transposes use only active sources.
     // Keep the complete maps for the moments, R1/R2 feedback and bare Fock action.
     int connected_pair(int i, int j) const {
-        return schur_ && i_j_to_ij_weak_[i][j] != -1 ? -1 : i_j_to_ij_[i][j];
+        return i_j_to_ij_strong_[i][j] >= 0 ? i_j_to_ij_[i][j] : -1;
     }
 
     int connected_triplet(const std::unordered_map<size_t, int>& domains, size_t key) const {
