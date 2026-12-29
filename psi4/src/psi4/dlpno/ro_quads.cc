@@ -1758,24 +1758,13 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
             const int q = ribfs_dom[q_idx];
             const int centerq = ribasis_->function_to_center(q);
 
-            for (int m_idx = 0; m_idx < nlmo; ++m_idx) {
-                const int m = lmos_dom[m_idx];
-                const int m_dense = riatom_to_lmos_ext_dense_[centerq][m];
-                for (int p = 0; p < 4; ++p) {
-                    q_io_raw[p](q_idx, m_idx) =
-                        qij_[q](riatom_to_lmos_ext_dense_[centerq][dom_occ[p]], m_dense);
-                }
+            const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
+            const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
+            for (int p = 0; p < 4; ++p) {
+                const int i = lmo_dense[dom_occ[p]];
+                gather_df_row(q_io_raw[p], q_idx, qij_[q], i, lmos_dom, lmo_dense);
+                gather_df_row(q_iv_pao[p], q_idx, qia_[q], i, paos_dom, pao_dense);
             }
-
-            for (int u_idx = 0; u_idx < npao; ++u_idx) {
-                const int u = paos_dom[u_idx];
-                const int u_dense = riatom_to_paos_ext_dense_[centerq][u];
-                for (int p = 0; p < 4; ++p) {
-                    q_iv_pao[p](q_idx, u_idx) =
-                        qia_[q](riatom_to_lmos_ext_dense_[centerq][dom_occ[p]], u_dense);
-                }
-            }
-
             for (int m_idx = 0; m_idx < nlmo; ++m_idx) {
                 const int m_dense = riatom_to_lmos_ext_dense_[centerq][lmos_dom[m_idx]];
                 gather_df_row(q_ov_tmp, m_idx, qia_[q], m_dense, paos_dom, riatom_to_paos_ext_dense_[centerq]);
@@ -3766,12 +3755,8 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
 
             for (int a = 0; a < 4; ++a) {
                 const int ia_c = lmo_dense[dom_occ[a]];
-                for (int m_loc = 0; m_loc < nlmo; ++m_loc) {
-                    q_io_raw[a](q_loc, m_loc) = qij_[q](ia_c, lmo_dense[lmos_dom[m_loc]]);
-                }
-                for (int u_loc = 0; u_loc < npao; ++u_loc) {
-                    q_iv_pao[a](q_loc, u_loc) = qia_[q](ia_c, pao_dense[paos_dom[u_loc]]);
-                }
+                gather_df_row(q_io_raw[a], q_loc, qij_[q], ia_c, lmos_dom, lmo_dense);
+                gather_df_row(q_iv_pao[a], q_loc, qia_[q], ia_c, paos_dom, pao_dense);
             }
 
             for (int m_loc = 0; m_loc < nlmo; ++m_loc) {

@@ -2016,21 +2016,12 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                 const int q = lmoquadruplet_to_ribfs_[ijkl][q_ijkl];
                 const int centerq = ribasis_->function_to_center(q);
 
-                for (int m_ijkl = 0; m_ijkl < nlmo; ++m_ijkl) {
-                    const int m = lmos_ijkl[m_ijkl];
-                    const int m_dense = riatom_to_lmos_ext_dense_[centerq][m];
-                    for (int p = 0; p < 4; ++p) {
-                        q_io_raw[p](q_ijkl, m_ijkl) =
-                            qij_[q](riatom_to_lmos_ext_dense_[centerq][ijkl_list[p]], m_dense);
-                    }
-                }
-                for (int u_ijkl = 0; u_ijkl < npao; ++u_ijkl) {
-                    const int u = lmoquadruplet_to_paos_[ijkl][u_ijkl];
-                    const int u_dense = riatom_to_paos_ext_dense_[centerq][u];
-                    for (int p = 0; p < 4; ++p) {
-                        q_iv_pao[p](q_ijkl, u_ijkl) =
-                            qia_[q](riatom_to_lmos_ext_dense_[centerq][ijkl_list[p]], u_dense);
-                    }
+                const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
+                const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
+                for (int p = 0; p < 4; ++p) {
+                    const int i = lmo_dense[ijkl_list[p]];
+                    gather_df_row(q_io_raw[p], q_ijkl, qij_[q], i, lmos_ijkl, lmo_dense);
+                    gather_df_row(q_iv_pao[p], q_ijkl, qia_[q], i, lmoquadruplet_to_paos_[ijkl], pao_dense);
                 }
                 for (int m_ijkl = 0; m_ijkl < nlmo; ++m_ijkl) {
                     const int m_dense = riatom_to_lmos_ext_dense_[centerq][lmos_ijkl[m_ijkl]];
@@ -3916,21 +3907,13 @@ void DLPNOCCSDTQ::compute_integrals() {
             const int centerq = ribasis_->function_to_center(q);
 
             // Cheaper integrals
-            for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
-                const int m_dense = riatom_to_lmos_ext_dense_[centerq][lmoquadruplet_to_lmos_[ijkl][m_ijkl]];
-                for (int p = 0; p < 4; ++p) {
-                    q_io_raw[p](q_ijkl, m_ijkl) = qij_[q](riatom_to_lmos_ext_dense_[centerq][ijkl_occ[p]], m_dense);
-                }
+            const auto& lmo_dense = riatom_to_lmos_ext_dense_[centerq];
+            const auto& pao_dense = riatom_to_paos_ext_dense_[centerq];
+            for (int p = 0; p < 4; ++p) {
+                const int i = lmo_dense[ijkl_occ[p]];
+                gather_df_row(q_io_raw[p], q_ijkl, qij_[q], i, lmoquadruplet_to_lmos_[ijkl], lmo_dense);
+                gather_df_row(q_iv_pao[p], q_ijkl, qia_[q], i, lmoquadruplet_to_paos_[ijkl], pao_dense);
             }
-
-            for (int u_ijkl = 0; u_ijkl < npao_ijkl; ++u_ijkl) {
-                const int u_dense = riatom_to_paos_ext_dense_[centerq][lmoquadruplet_to_paos_[ijkl][u_ijkl]];
-                for (int p = 0; p < 4; ++p) {
-                    q_iv_pao[p](q_ijkl, u_ijkl) = qia_[q](riatom_to_lmos_ext_dense_[centerq][ijkl_occ[p]], u_dense);
-                }
-            }
-
-            // More expensive integrals
             for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
                 const int m_dense = riatom_to_lmos_ext_dense_[centerq][lmoquadruplet_to_lmos_[ijkl][m_ijkl]];
                 gather_df_row(q_ov_tmp, m_ijkl, qia_[q], m_dense, lmoquadruplet_to_paos_[ijkl], riatom_to_paos_ext_dense_[centerq]);
