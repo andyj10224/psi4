@@ -189,7 +189,7 @@ the weak occurrences admitted at each rank. The defaults of 3 and 6
 retain all eligible tuples. A limit of zero excludes frozen tuples and
 their energies at that rank. Pair exclusions and spin restrictions still apply.
 
-In both modes, frozen triplets and quadruplets contribute their preliminary
+In both modes, perturbative increments include frozen triplet and quadruplet
 :math:`(T_0)` and :math:`(Q_0)` energies once through the screened sums.
 Their orbital cutoffs are |dlpno__t_cut_tno_pre| (default 1.0e-8) and
 |dlpno__t_cut_qno_pre|. The residuals, updates, Pulay histories and
@@ -233,32 +233,57 @@ With |dlpno__dlpno_schur| false, the solver uses the original pair treatment
 and discards frozen triples and quadruples after evaluating their energies.
 The higher-rank equations use the same active targets in both modes.
 
+The experimental |dlpno__dlpno_frozen_cc_energy| option defaults to false.
+With this option and |dlpno__dlpno_schur| enabled, the projected energy
+of the coupled solve is used for frozen higher ranks. For a two-body
+Hamiltonian the spin-orbital CC correlation energy is
+
+.. math::
+
+   E_{\mathrm{CC}} = \sum_{ia} f_{ia} t_i^a
+   + \frac14 \sum_{ijab}\langle ij\Vert ab\rangle
+     (t_{ij}^{ab} + t_i^a t_j^b - t_i^b t_j^a).
+
+Frozen sources affect this energy through the active equations.
+DLPNO-CCSDT omits the additive screened triples estimate. DLPNO-CCSDT(Q)
+uses that parent energy and retains its full perturbative increment,
+including screened quadruplets. DLPNO-CCSDTQ omits both additive estimates.
+The same rule applies to Lambda corrections. Perturbative stage variables
+and the raw screened estimates remain available. The pair corrections
+are unchanged. This model does not estimate the response of frozen doubles.
+With Schur coupling disabled, frozen tuples are discarded and their
+additive energies are retained regardless of this option.
+
 Standalone MP2 is unchanged. One-particle density calculations default to
 the complete pair space and reject an explicit request for Schur response.
 The explicit adaptive all-pair mode retains its complete pair space.
 
 Within the active tuples, the energy ranking selects orbital cutoffs.
-The STRONG and WEAK suffixes on those cutoffs refer to the energy
-ranking alone. Both classes iterate.
+The LEADING and TAIL suffixes refer to the two classes selected by
+the 90% energy rule. Both classes iterate. The old STRONG and WEAK
+spellings remain aliases for these cutoffs and the two TNO scales.
+For the same quantity an explicit new spelling takes precedence over
+the alias. An explicit absolute cutoff in either spelling takes
+precedence over either scale. The weak-pair limits keep their names.
 
 For an iterative DLPNO-CCSD(T) calculation that is the final requested method,
-|dlpno__t_cut_tno_strong| (default ``1.0e-8``) and
-|dlpno__t_cut_tno_weak| (default ``1.0e-7``) are the absolute TNO occupation
+|dlpno__t_cut_tno_leading| (default ``1.0e-8``) and
+|dlpno__t_cut_tno_tail| (default ``1.0e-7``) are the absolute TNO occupation
 cutoffs for the two energy-ranked triplet classes. If DLPNO-CCSDT or a still
 higher method is requested, both values are superseded by
 |dlpno__t_cut_tno_full| (default ``1.0e-7``) while constructing the iterative
 :math:`(T)` amplitudes that precede the full-:math:`T_3` calculation.
-For backward compatibility, ``T_CUT_TNO_STRONG_SCALE`` and
-``T_CUT_TNO_WEAK_SCALE`` remain available: unless the corresponding absolute
-cutoff is explicitly set, the effective cutoff is that scale multiplied by
+The multipliers ``T_CUT_TNO_LEADING_SCALE`` and
+``T_CUT_TNO_TAIL_SCALE`` apply unless the corresponding absolute
+cutoff is explicitly set. The effective cutoff is that scale multiplied by
 |dlpno__t_cut_tno|. An explicitly set absolute cutoff takes precedence.
 
 Analogously, when iterative DLPNO-CCSDT(Q) is the final requested method,
-|dlpno__t_cut_qno_strong| (default ``3.33e-6``) and
-|dlpno__t_cut_qno_weak| (default ``3.33e-6``) are the absolute QNO occupation
+|dlpno__t_cut_qno_leading| (default ``3.33e-6``) and
+|dlpno__t_cut_qno_tail| (default ``3.33e-6``) are the absolute QNO occupation
 cutoffs for the energy-ranked quadruplet classes. The defaults are equal because
-numerical tests found no meaningful accuracy benefit from tightening the strong
-class alone; the separate options remain available for explicit tuning. If
+numerical tests found no meaningful accuracy benefit from tightening the leading
+class alone. The separate options remain available for explicit tuning. If
 DLPNO-CCSDTQ is requested, both are superseded by |dlpno__t_cut_qno_full|
 (default ``3.33e-6``) while constructing the iterative :math:`(Q)` amplitudes
 that precede the full-:math:`T_4` calculation. The semicanonical
@@ -317,12 +342,11 @@ Standalone semicanonical calculations use ``CCSD(T0) TOTAL ENERGY`` and
 
 .. warning::
 
-   User-specified ``T_CUT_TNO_STRONG`` or ``T_CUT_TNO_WEAK`` values are ignored
-   when DLPNO-CCSDT or higher is requested; ``T_CUT_TNO_FULL`` controls both
-   triplet classes instead. Likewise, user-specified ``T_CUT_QNO_STRONG`` or
-   ``T_CUT_QNO_WEAK`` values are ignored for DLPNO-CCSDTQ, where
-   ``T_CUT_QNO_FULL`` controls both quadruplet classes. |PSIfour| prints a runtime
-   warning when explicitly set values are superseded in this way.
+   User-specified ``T_CUT_TNO_LEADING`` or ``T_CUT_TNO_TAIL`` values are ignored
+   when DLPNO-CCSDT or higher is requested. ``T_CUT_TNO_FULL`` controls both
+   triplet classes instead. Likewise, user-specified ``T_CUT_QNO_LEADING`` or
+   ``T_CUT_QNO_TAIL`` values are ignored for DLPNO-CCSDTQ, where
+   ``T_CUT_QNO_FULL`` controls both quadruplet classes.
 
 DLPNO-CCSDT
 ~~~~~~~~~~~
@@ -466,7 +490,7 @@ numbers of retained natural orbitals.
    * - Retained triplets
      - 1520 of 1520
      - 1520 of 1520
-   * - Strong triplets
+   * - Leading triplets
      - 619 (40.7%)
      - 672 (44.2%)
    * - Full-:math:`T_3` TNOs per triplet, average (range)
@@ -475,7 +499,7 @@ numbers of retained natural orbitals.
    * - Retained quadruplets after energy screening
      - 6670 of 8455 (78.9%)
      - 7048 of 8455 (83.4%)
-   * - Strong quadruplets among retained quadruplets
+   * - Leading quadruplets among retained quadruplets
      - 2055 (30.8%)
      - 2603 (36.9%)
    * - :math:`(Q0)` QNOs per quadruplet, average (range)
@@ -745,7 +769,7 @@ integrals to disk.
      - 4132 of 4930
      - 665 of 665
      - 665 of 665
-   * - Strong triplets
+   * - Leading triplets
      - 568 (13.7%)
      - 270 (40.6%)
      - 270 (40.6%)
@@ -753,7 +777,7 @@ integrals to disk.
      - 8652 of 40020
      - 2552 of 2835
      - 2550 of 2835
-   * - Strong quadruplets
+   * - Leading quadruplets
      - 1625 (18.8%)
      - 752 (29.5%)
      - 752 (29.5%)

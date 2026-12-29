@@ -74,12 +74,28 @@ using einsums::TensorView;
 namespace cg = einsums::compute_graph;
 namespace linear_algebra = einsums::linear_algebra;
 
-double iterative_tno_cutoff(Options& options, const char* absolute_option,
-                            const char* legacy_scale_option) {
-    if (options[absolute_option].has_changed()) {
-        return options.get_double(absolute_option);
-    }
-    return options.get_double("T_CUT_TNO") * options.get_double(legacy_scale_option);
+// For a two-body Hamiltonian, <0|(H_N exp(T))_C|0> depends directly only on
+// T1 and T2. Frozen T3/T4 sources already enter their projected equations.
+// Call only for a rank included in the coupled solve, never for (T) or (Q).
+double DLPNO::screened_cc_contribution(double screened) const {
+    return schur_ && options_.get_bool("DLPNO_FROZEN_CC_ENERGY") ? 0.0 : screened;
+}
+
+double DLPNO::iterative_no_cutoff(const std::string& prefix, EnergyClass group) const {
+    if (prefix == "T_CUT_TNO" && is_post_ccsd_t()) return options_.get_double("T_CUT_TNO_FULL");
+    if (prefix == "T_CUT_QNO" && algorithm_ == DLPNOMethod::CCSDTQ) return options_.get_double("T_CUT_QNO_FULL");
+
+    const bool leading = group == EnergyClass::Leading;
+    const std::string cutoff = prefix + (leading ? "_LEADING" : "_TAIL");
+    const std::string alias = prefix + (leading ? "_STRONG" : "_WEAK");
+    if (options_[cutoff].has_changed()) return options_.get_double(cutoff);
+    if (options_[alias].has_changed()) return options_.get_double(alias);
+    if (prefix == "T_CUT_QNO") return options_.get_double(cutoff);
+
+    // Only iterative (T) has a relative cutoff. Either absolute spelling wins.
+    const bool legacy_scale = !options_[cutoff + "_SCALE"].has_changed() && options_[alias + "_SCALE"].has_changed();
+    const std::string scale = (legacy_scale ? alias : cutoff) + "_SCALE";
+    return options_.get_double(prefix) * options_.get_double(scale);
 }
 
 // The right-hand W/V/T construction follows Jiang et al., J. Chem. Phys. 161,
@@ -100,14 +116,8 @@ void DLPNOCCSD_T::print_header(DLPNOCCSDPhase phase) {
     method += t0_only ? "(T0)" : (lambda_requested_ ? "(T)_L" : "(T)");
     const double t_cut_tno = options_.get_double("T_CUT_TNO");
     const double t_cut_tno_full = options_.get_double("T_CUT_TNO_FULL");
-    const double t_cut_tno_strong =
-        full_triples_follow
-            ? t_cut_tno_full
-            : iterative_tno_cutoff(options_, "T_CUT_TNO_STRONG", "T_CUT_TNO_STRONG_SCALE");
-    const double t_cut_tno_weak =
-        full_triples_follow
-            ? t_cut_tno_full
-            : iterative_tno_cutoff(options_, "T_CUT_TNO_WEAK", "T_CUT_TNO_WEAK_SCALE");
+    const double t_cut_tno_leading = iterative_no_cutoff("T_CUT_TNO", EnergyClass::Leading);
+    const double t_cut_tno_tail = iterative_no_cutoff("T_CUT_TNO", EnergyClass::Tail);
 
     outfile->Printf("   --------------------------------------------\n");
     outfile->Printf("                 %-27s\n", method.c_str());
@@ -127,18 +137,20 @@ void DLPNOCCSD_T::print_header(DLPNOCCSDPhase phase) {
     outfile->Printf("    T_CUT_DO_PRE (T0)  = %6.3e \n", T_CUT_DO_PRE_);
     outfile->Printf("    T_CUT_MKN_PRE (T0) = %6.3e \n", T_CUT_MKN_PRE_);
     if (!t0_only) {
-        outfile->Printf("    T_CUT_TNO_STRONG (T)       = %6.3e \n", t_cut_tno_strong);
-        outfile->Printf("    T_CUT_TNO_WEAK (T)         = %6.3e \n", t_cut_tno_weak);
+        outfile->Printf("    T_CUT_TNO_LEADING (T)      = %6.3e \n", t_cut_tno_leading);
+        outfile->Printf("    T_CUT_TNO_TAIL (T)         = %6.3e \n", t_cut_tno_tail);
         outfile->Printf("    F_CUT_T (T)                = %6.3e \n", options_.get_double("F_CUT_T"));
         outfile->Printf("    T_CUT_ITER (T)             = %6.3e \n", options_.get_double("T_CUT_ITER"));
     }
     outfile->Printf("    MIN_TNOS                   = %6d   \n", options_.get_int("MIN_TNOS"));
     outfile->Printf("    TRIPLES_MAX_WEAK_PAIRS     = %6d   \n", options_.get_int("TRIPLES_MAX_WEAK_PAIRS"));
     if (full_triples_follow &&
-        (options_["T_CUT_TNO_STRONG"].has_changed() || options_["T_CUT_TNO_WEAK"].has_changed() ||
+        (options_["T_CUT_TNO_LEADING"].has_changed() || options_["T_CUT_TNO_TAIL"].has_changed() ||
+         options_["T_CUT_TNO_LEADING_SCALE"].has_changed() || options_["T_CUT_TNO_TAIL_SCALE"].has_changed() ||
+         options_["T_CUT_TNO_STRONG"].has_changed() || options_["T_CUT_TNO_WEAK"].has_changed() ||
          options_["T_CUT_TNO_STRONG_SCALE"].has_changed() || options_["T_CUT_TNO_WEAK_SCALE"].has_changed())) {
         outfile->Printf(
-            "\n    WARNING: Iterative-(T) strong/weak TNO cutoff options apply only when DLPNO-CCSD(T)\n"
+            "\n    WARNING: Iterative-(T) leading/tail TNO cutoff options apply only when DLPNO-CCSD(T)\n"
             "             is the final method. Full triples were requested, so both iterative-(T)\n"
             "             cutoffs are overridden by T_CUT_TNO_FULL = %6.3e.\n",
             t_cut_tno_full);
@@ -628,29 +640,21 @@ void DLPNOCCSD_T::sort_triplets(double e_total) {
     std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(), compare_pair_energy);
 
     double e_curr = 0.0;
-    const bool full_triples_follow = algorithm_ != DLPNOMethod::CCSD_T;
-    const double t_cut_tno_full = options_.get_double("T_CUT_TNO_FULL");
-    const double strong_cutoff =
-        full_triples_follow
-            ? t_cut_tno_full
-            : iterative_tno_cutoff(options_, "T_CUT_TNO_STRONG", "T_CUT_TNO_STRONG_SCALE");
-    const double weak_cutoff =
-        full_triples_follow
-            ? t_cut_tno_full
-            : iterative_tno_cutoff(options_, "T_CUT_TNO_WEAK", "T_CUT_TNO_WEAK_SCALE");
-    tno_cutoff_.assign(n_lmo_triplets, weak_cutoff);
+    const double leading_cutoff = iterative_no_cutoff("T_CUT_TNO", EnergyClass::Leading);
+    const double tail_cutoff = iterative_no_cutoff("T_CUT_TNO", EnergyClass::Tail);
+    tno_cutoff_.assign(n_lmo_triplets, tail_cutoff);
 
-    int strong_count = 0;
+    int leading_count = 0;
     for (const auto& [ijk, energy] : ijk_e_pairs) {
         if (weak_triplets_[ijk]) continue;
-        tno_cutoff_[ijk] = strong_cutoff;
+        tno_cutoff_[ijk] = leading_cutoff;
         e_curr += energy;
-        ++strong_count;
+        ++leading_count;
         if (std::fabs(e_total) > 0.0 && std::fabs(e_curr / e_total) > 0.9) break;
     }
 
-    outfile->Printf("    Triplets in leading energy class: %6d, Total Triplets: %6d, Ratio: %.4f\n\n", strong_count, n_lmo_triplets,
-                            (double) strong_count / n_lmo_triplets);
+    outfile->Printf("    Triplets in leading energy class: %6d, Total Triplets: %6d, Ratio: %.4f\n\n", leading_count, n_lmo_triplets,
+                            (double) leading_count / n_lmo_triplets);
 
     timer_off("Sort Triplets");
 }
@@ -2472,12 +2476,12 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
 
             sort_triplets(lambda_requested_ ? E_T_L0 : E_T0);
 
-            const double t_cut_tno_strong =
-                iterative_tno_cutoff(options_, "T_CUT_TNO_STRONG", "T_CUT_TNO_STRONG_SCALE");
-            const double t_cut_tno_weak =
-                iterative_tno_cutoff(options_, "T_CUT_TNO_WEAK", "T_CUT_TNO_WEAK_SCALE");
-            outfile->Printf("     T_CUT_TNO set to %6.3e for strong triplets \n", t_cut_tno_strong);
-            outfile->Printf("     T_CUT_TNO set to %6.3e for weak triplets   \n\n", t_cut_tno_weak);
+            const double t_cut_tno_leading =
+                iterative_no_cutoff("T_CUT_TNO", EnergyClass::Leading);
+            const double t_cut_tno_tail =
+                iterative_no_cutoff("T_CUT_TNO", EnergyClass::Tail);
+            outfile->Printf("     T_CUT_TNO set to %6.3e for leading triplets \n", t_cut_tno_leading);
+            outfile->Printf("     T_CUT_TNO set to %6.3e for tail triplets   \n\n", t_cut_tno_tail);
 
             tno_transform(t_cut_tno, true, tno_cache.empty() ? nullptr : &tno_cache);
             estimate_triples_memory();
@@ -2717,8 +2721,8 @@ void DLPNOCCSDT::print_header() {
     outfile->Printf("  Full-triples and inherited triples parameters:\n");
     outfile->Printf("    T_CUT_TNO                  = %6.3e \n", t_cut_tno);
     outfile->Printf("    T_CUT_TNO_FULL             = %6.3e \n", t_cut_tno_full);
-    outfile->Printf("    T_CUT_TNO_STRONG           = %6.3e \n", t_cut_tno_full);
-    outfile->Printf("    T_CUT_TNO_WEAK             = %6.3e \n", t_cut_tno_full);
+    outfile->Printf("    T_CUT_TNO_LEADING          = %6.3e \n", t_cut_tno_full);
+    outfile->Printf("    T_CUT_TNO_TAIL             = %6.3e \n", t_cut_tno_full);
     outfile->Printf("    T_CUT_TNO_PRE              = %6.3e \n", options_.get_double("T_CUT_TNO_PRE"));
     outfile->Printf("    T_CUT_DO           = %6.3e \n", T_CUT_DO_);
     outfile->Printf("    T_CUT_DO_PRE       = %6.3e \n", T_CUT_DO_PRE_);
@@ -5723,10 +5727,8 @@ double DLPNOCCSDT::compute_full_triples_energy() {
 
     timer_off("DLPNO-CCSDT");
 
-    // de_lccsd_t_screened_ is the screened-triplet component carried forward from the
-    // preceding DLPNO-(T) calculation.
     double e_scf = reference_energy_;
-    double e_ccsdt_corr = e_lccsdt_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ +
+    double e_ccsdt_corr = e_lccsdt_ + screened_cc_contribution(de_lccsd_t_screened_) + de_weak_ + de_lmp2_eliminated_ +
                           de_dipole_ + de_pno_total_;
     double e_ccsdt_total = e_scf + e_ccsdt_corr;
 
@@ -5764,9 +5766,8 @@ void DLPNOCCSDT::print_results() {
     }
     set_scalar_variable("CC T1 DIAGNOSTIC", t1diag);
 
-    double e_total = e_lccsdt_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ +
-                     de_pno_total_;
-    const double e_ccsdt_total = reference_energy_ + e_total;
+    const double e_total = variables_.at("CCSDT CORRELATION ENERGY");
+    const double e_ccsdt_total = variables_.at("CCSDT TOTAL ENERGY");
     const double ccsdt_minus_ccsd = e_ccsdt_total - variables_.at("CCSD TOTAL ENERGY");
     // The weak-pair T1 T1 energy changes when the singles relax in CCSDT.
     const double ccsdt_minus_ccsd_t = e_ccsdt_total - variables_.at("CCSD(T) TOTAL ENERGY");
@@ -5774,7 +5775,7 @@ void DLPNOCCSDT::print_results() {
     outfile->Printf("  \n");
     outfile->Printf("  Total DLPNO-CCSDT Correlation Energy: %16.12f \n", e_total);
     outfile->Printf("    LCCSDT Correlation Energy:          %16.12f \n", e_lccsdt_);
-    outfile->Printf("    Screened Triplets Contribution:     %16.12f \n", de_lccsd_t_screened_);
+    outfile->Printf("    Applied screened triplets:         %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_));
     outfile->Printf("    CCSDT - CCSD Energy:                %16.12f \n", ccsdt_minus_ccsd);
     outfile->Printf("    CCSDT - CCSD(T) Energy:             %16.12f \n", ccsdt_minus_ccsd_t);
     outfile->Printf("\n\n  @Total DLPNO-CCSDT Energy: %16.12f \n", e_ccsdt_total);

@@ -310,10 +310,8 @@ void DLPNOCCSDT_Q::print_header() {
     const bool full_quadruples_follow = algorithm_ == DLPNOMethod::CCSDTQ;
     const bool q0_only = !full_quadruples_follow && options_.get_bool("Q0_APPROXIMATION");
     const double t_cut_qno_full = options_.get_double("T_CUT_QNO_FULL");
-    const double t_cut_qno_strong =
-        full_quadruples_follow ? t_cut_qno_full : options_.get_double("T_CUT_QNO_STRONG");
-    const double t_cut_qno_weak =
-        full_quadruples_follow ? t_cut_qno_full : options_.get_double("T_CUT_QNO_WEAK");
+    const double t_cut_qno_leading = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Leading);
+    const double t_cut_qno_tail = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Tail);
 
     outfile->Printf("   --------------------------------------------\n");
     outfile->Printf("                  DLPNO-CCSDT(Q)%s              \n", lambda_requested_ ? "_L" : "");
@@ -326,8 +324,8 @@ void DLPNOCCSDT_Q::print_header() {
     outfile->Printf("    T_CUT_QNO                       = %6.3e \n", t_cut_qno);
     outfile->Printf("    T_CUT_QNO_DIAG_SCALE            = %6.3e \n",
                     options_.get_double("T_CUT_QNO_DIAG_SCALE"));
-    outfile->Printf("    T_CUT_QNO_STRONG                = %6.3e \n", t_cut_qno_strong);
-    outfile->Printf("    T_CUT_QNO_WEAK                  = %6.3e \n", t_cut_qno_weak);
+    outfile->Printf("    T_CUT_QNO_LEADING               = %6.3e \n", t_cut_qno_leading);
+    outfile->Printf("    T_CUT_QNO_TAIL                  = %6.3e \n", t_cut_qno_tail);
     outfile->Printf("    T_CUT_QNO_PRE                   = %6.3e \n",
                     options_.get_double("T_CUT_QNO_PRE"));
     outfile->Printf("    T_CUT_DO                  = %6.3e \n",
@@ -357,9 +355,10 @@ void DLPNOCCSDT_Q::print_header() {
     outfile->Printf("    WRITE_QUADRUPLES_INTERMEDIATES  = %6s   \n\n",
                     write_quadruples_intermediates_ ? "TRUE" : "FALSE");
     if (full_quadruples_follow &&
-        (options_["T_CUT_QNO_STRONG"].has_changed() || options_["T_CUT_QNO_WEAK"].has_changed())) {
+        (options_["T_CUT_QNO_LEADING"].has_changed() || options_["T_CUT_QNO_TAIL"].has_changed() ||
+         options_["T_CUT_QNO_STRONG"].has_changed() || options_["T_CUT_QNO_WEAK"].has_changed())) {
         outfile->Printf(
-            "    WARNING: T_CUT_QNO_STRONG/T_CUT_QNO_WEAK apply only when DLPNO-CCSDT(Q)\n"
+            "    WARNING: T_CUT_QNO_LEADING/T_CUT_QNO_TAIL apply only when DLPNO-CCSDT(Q)\n"
             "             is the final method. Full quadruples were requested, so both iterative-(Q)\n"
             "             cutoffs are overridden by T_CUT_QNO_FULL = %6.3e.\n\n",
             t_cut_qno_full);
@@ -1442,27 +1441,23 @@ void DLPNOCCSDT_Q::sort_quadruplets() {
     }
 
     double e_magnitude_curr = 0.0;
-    const bool full_quadruples_follow = algorithm_ == DLPNOMethod::CCSDTQ;
-    const double t_cut_qno_full = options_.get_double("T_CUT_QNO_FULL");
-    const double strong_cutoff =
-        full_quadruples_follow ? t_cut_qno_full : options_.get_double("T_CUT_QNO_STRONG");
-    const double weak_cutoff =
-        full_quadruples_follow ? t_cut_qno_full : options_.get_double("T_CUT_QNO_WEAK");
-    qno_cutoff_.assign(n_lmo_quadruplets, weak_cutoff);
+    const double leading_cutoff = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Leading);
+    const double tail_cutoff = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Tail);
+    qno_cutoff_.assign(n_lmo_quadruplets, tail_cutoff);
 
-    int strong_count = 0;
+    int leading_count = 0;
     for (const auto& [ijkl, energy] : ijkl_e_pairs) {
         if (weak_quadruplets_[ijkl]) continue;
-        qno_cutoff_[ijkl] = strong_cutoff;
+        qno_cutoff_[ijkl] = leading_cutoff;
         e_magnitude_curr += std::fabs(energy);
-        ++strong_count;
+        ++leading_count;
         // For an exactly zero energy distribution, retain the previous
-        // conservative behavior and classify every quadruplet as strong.
+        // conservative behavior and retain every active quadruplet in the leading class.
         if (e_magnitude_total > 0.0 && e_magnitude_curr / e_magnitude_total >= 0.9) break;
     }
 
-    outfile->Printf("    Quadruplets in leading energy class: %6d, Total Quadruplets: %6d, Ratio: %.4f\n\n", strong_count, n_lmo_quadruplets,
-                            (double) strong_count / n_lmo_quadruplets);
+    outfile->Printf("    Quadruplets in leading energy class: %6d, Total Quadruplets: %6d, Ratio: %.4f\n\n", leading_count, n_lmo_quadruplets,
+                            (double) leading_count / n_lmo_quadruplets);
 
     timer_off("Sort Quadruplets");
 }
@@ -3097,7 +3092,7 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
     const bool full_quadruples_follow = algorithm_ == DLPNOMethod::CCSDTQ;
     const bool q0_only = algorithm_ == DLPNOMethod::CCSDT_Q && options_.get_bool("Q0_APPROXIMATION");
     const double e_scf = reference_energy_;
-    const double lower_rank_corr = e_lccsdt_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
+    const double lower_rank_corr = variables_.at("CCSDT CORRELATION ENERGY");
     double q0_energy = 0.0;
     double e_ccsdt_q_corr = 0.0;
     double e_ccsdt_q_total = 0.0;
@@ -3164,10 +3159,10 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
             // Step 3: iterative non-semicanonical (Q), Algorithm 5 and Eq. (62).
             outfile->Printf("\n\n  ==> Computing Full Iterative (Q) <==\n\n");
 
-            const double t_cut_qno_strong = options_.get_double("T_CUT_QNO_STRONG");
-            const double t_cut_qno_weak = options_.get_double("T_CUT_QNO_WEAK");
-            outfile->Printf("     T_CUT_QNO set to %6.3e for strong quadruplets \n", t_cut_qno_strong);
-            outfile->Printf("     T_CUT_QNO set to %6.3e for weak quadruplets   \n\n", t_cut_qno_weak);
+            const double t_cut_qno_leading = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Leading);
+            const double t_cut_qno_tail = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Tail);
+            outfile->Printf("     T_CUT_QNO set to %6.3e for leading quadruplets \n", t_cut_qno_leading);
+            outfile->Printf("     T_CUT_QNO set to %6.3e for tail quadruplets   \n\n", t_cut_qno_tail);
 
             // Sort quadruplets into "strong" and "weak" quadruplets
             sort_quadruplets();
@@ -3248,9 +3243,7 @@ void DLPNOCCSDT_Q::print_results() {
         algorithm_ == DLPNOMethod::CCSDT_Q && options_.get_bool("Q0_APPROXIMATION");
     const std::string suffix = std::string(q0_approximation ? "(Q0)" : "(Q)") + (lambda_requested_ ? "_L" : "");
     const std::string quadruples_label = "DLPNO-" + suffix + " Contribution";
-    const double lower_rank_correlation =
-        e_lccsdt_ + de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ +
-        de_pno_total_;
+    const double lower_rank_correlation = variables_.at("CCSDT CORRELATION ENERGY");
     const double quadruples_correlation = e_lccsdt_q_ + de_lccsdt_q_screened_;
     const double total_correlation = lower_rank_correlation + quadruples_correlation;
     const double total_energy = reference_energy_ + total_correlation;
@@ -3261,7 +3254,7 @@ void DLPNOCCSDT_Q::print_results() {
     outfile->Printf("    LCCSDT Correlation Energy:             %16.12f \n", e_lccsdt_);
     outfile->Printf("    %-38s %16.12f \n", quadruples_label.c_str(), e_lccsdt_q_);
     outfile->Printf("    Screened Quadruplets Contribution:     %16.12f \n", de_lccsdt_q_screened_);
-    outfile->Printf("    Screened Triplets Contribution:        %16.12f \n", de_lccsd_t_screened_);
+    outfile->Printf("    Applied screened triplets:            %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_));
     outfile->Printf("    Weak Pair Contribution:                %16.12f \n", de_weak_);
     outfile->Printf("    Eliminated Pair MP2 Correction:        %16.12f \n", de_lmp2_eliminated_);
     outfile->Printf("    Dipole Pair Correction:                %16.12f \n", de_dipole_);
@@ -3287,8 +3280,8 @@ void DLPNOCCSDTQ::print_header() {
     print_pno_convergence();
     outfile->Printf("  Full-quadruples orbital thresholds:\n");
     outfile->Printf("    T_CUT_QNO_FULL              = %6.3e \n", options_.get_double("T_CUT_QNO_FULL"));
-    outfile->Printf("    T_CUT_QNO_STRONG            = %6.3e \n", options_.get_double("T_CUT_QNO_FULL"));
-    outfile->Printf("    T_CUT_QNO_WEAK              = %6.3e \n", options_.get_double("T_CUT_QNO_FULL"));
+    outfile->Printf("    T_CUT_QNO_LEADING           = %6.3e \n", options_.get_double("T_CUT_QNO_FULL"));
+    outfile->Printf("    T_CUT_QNO_TAIL              = %6.3e \n", options_.get_double("T_CUT_QNO_FULL"));
     outfile->Printf("    MIN_QNOS                    = %6d   \n", options_.get_int("MIN_QNOS"));
     outfile->Printf("    T_CUT_XPNO                  = %6.3e \n", options_.get_double("T_CUT_XPNO"));
     outfile->Printf("    T_CUT_XPNO_DIAG_SCALE       = %6.3e \n", options_.get_double("T_CUT_XPNO_DIAG_SCALE"));
@@ -6338,9 +6331,10 @@ double DLPNOCCSDTQ::compute_full_quadruples_energy() {
     timer_off("DLPNO-CCSDTQ");
 
     double e_scf = reference_energy_;
-    double e_ccsdtq_corr = e_lccsdtq_ + de_lccsdt_q_screened_ +
-                           de_lccsd_t_screened_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
-    double e_ccsdtq_total = e_scf + e_ccsdtq_corr;
+    const double e_ccsdtq_corr =
+        e_lccsdtq_ + screened_cc_contribution(de_lccsdt_q_screened_) +
+        screened_cc_contribution(de_lccsd_t_screened_) + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
+    const double e_ccsdtq_total = e_scf + e_ccsdtq_corr;
 
     if (schur_) set_scalar_variable("DLPNO LMP2 WEAK PAIR ENERGY", de_weak_);
     set_scalar_variable("CCSDTQ CORRELATION ENERGY", e_ccsdtq_corr);
@@ -6366,18 +6360,16 @@ void DLPNOCCSDTQ::print_results() {
     outfile->Printf("\n  T1 Diagnostic: %8.8f \n", t1_diagnostic);
     set_scalar_variable("CC T1 DIAGNOSTIC", t1_diagnostic);
 
-    const double total_correlation =
-        e_lccsdtq_ + de_lccsdt_q_screened_ + de_lccsd_t_screened_ + de_weak_ +
-        de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
-    const double total_energy = reference_energy_ + total_correlation;
+    const double total_correlation = variables_.at("CCSDTQ CORRELATION ENERGY");
+    const double total_energy = variables_.at("CCSDTQ TOTAL ENERGY");
     const double ccsdtq_minus_ccsdt = total_energy - variables_.at("CCSDT TOTAL ENERGY");
     const double ccsdtq_minus_ccsdt_q = total_energy - variables_.at("CCSDT(Q) TOTAL ENERGY");
 
     outfile->Printf("  \n");
     outfile->Printf("  Total DLPNO-CCSDTQ Correlation Energy: %16.12f \n", total_correlation);
     outfile->Printf("    LCCSDTQ Correlation Energy:           %16.12f \n", e_lccsdtq_);
-    outfile->Printf("    Screened Triplets Contribution:       %16.12f \n", de_lccsd_t_screened_);
-    outfile->Printf("    Screened Quadruplets Contribution:    %16.12f \n", de_lccsdt_q_screened_);
+    outfile->Printf("    Applied screened triplets:           %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_));
+    outfile->Printf("    Applied screened quadruplets:        %16.12f \n", screened_cc_contribution(de_lccsdt_q_screened_));
     outfile->Printf("    CCSDTQ - CCSDT Energy:                %16.12f \n", ccsdtq_minus_ccsdt);
     outfile->Printf("    CCSDTQ - CCSDT(Q) Energy:             %16.12f \n", ccsdtq_minus_ccsdt_q);
     outfile->Printf("\n\n  @Total DLPNO-CCSDTQ Energy: %16.12f \n", total_energy);

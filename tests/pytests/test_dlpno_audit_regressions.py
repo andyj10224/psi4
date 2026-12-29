@@ -395,7 +395,24 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
     iterative = psi4.variable(correction)
     # The (T0) sum is symmetric even in the asymmetric triples calculation.
     contribution = psi4.variable("DLPNO ASYMMETRIC SCREENED TRIPLETS ENERGY") if method == "dlpno-ccsd(t)_l" else screened
+
+    # Keep the same domains and amplitudes. Only solved ranks lose their additive
+    # estimate. In particular, (Q) and (Q)_L still include screened quadruplets.
+    shift = 0.0
+    if schur and (rank == "Q" or method == "dlpno-ccsdt"):
+        shift = psi4.variable("DLPNO SCREENED TRIPLETS ENERGY")
+        if method == "dlpno-ccsdtq":
+            shift += screened
     psi4.core.clean()
+    psi4.set_options({"dlpno_frozen_cc_energy": True})
+    projected = psi4.energy(method, molecule=mol)
+    assert projected - energy == pytest.approx(-shift, abs=1.e-10)
+    assert psi4.variable("CURRENT ENERGY") == pytest.approx(projected, abs=1.e-11, rel=0.)
+    assert psi4.variable(preliminary) == pytest.approx(initial, abs=1.e-10, rel=0.)
+    assert psi4.variable(correction) == pytest.approx(iterative, abs=1.e-10, rel=0.)
+    assert psi4.variable(f"DLPNO SCREENED {domains} ENERGY") == pytest.approx(screened, abs=1.e-11, rel=0.)
+    psi4.core.clean()
+    psi4.set_options({"dlpno_frozen_cc_energy": False})
 
     psi4.set_options({limit: 0})
     active_energy = psi4.energy(method, molecule=mol)

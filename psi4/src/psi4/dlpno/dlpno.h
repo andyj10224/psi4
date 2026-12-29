@@ -78,9 +78,6 @@ namespace dlpno {
 
 enum class DLPNOMethod { MP2, CCSD, CCSD_T, CCSDT, CCSDT_Q, CCSDTQ };
 
-/// Resolve absolute and legacy scaled TNO cutoffs identically for both references.
-double iterative_tno_cutoff(Options& options, const char* absolute_option, const char* legacy_scale_option);
-
 inline bool compare_pair_energy(const std::pair<int, double>& a, const std::pair<int, double>& b) {
     return std::fabs(a.second) > std::fabs(b.second);
 }
@@ -2987,6 +2984,12 @@ class DLPNO : public Wavefunction {
         return algorithm_ == DLPNOMethod::CCSDT || algorithm_ == DLPNOMethod::CCSDT_Q ||
                algorithm_ == DLPNOMethod::CCSDTQ;
     }
+
+    /// Energy classes of active domains are independent of the weak-pair mask.
+    enum class EnergyClass { Leading, Tail };
+    double iterative_no_cutoff(const std::string& prefix, EnergyClass group) const;
+    double screened_cc_contribution(double screened) const;
+
     int ccsdt_microiterations_, ccsdtq_microiterations_;
     int t1_per_t2_, t3_per_t4_, lambda1_per_lambda2_, lambda2_per_lambda3_;
     int diis_max_rank_, lambda_diis_max_rank_;

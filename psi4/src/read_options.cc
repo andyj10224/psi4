@@ -2934,25 +2934,37 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             occupied Fock matrix. Both settings include eligible weak (T0) and (Q0)
             energies. OPDM calculations default to false. -*/
         options.add_bool("DLPNO_SCHUR", true);
+        /*- Use the projected CC energy for frozen amplitudes coupled by DLPNO_SCHUR.
+            Omit the additive screened (T0) estimate after full triples and the screened
+            (Q0) estimate after full quadruples. Perturbative increments are unchanged. !expert -*/
+        options.add_bool("DLPNO_FROZEN_CC_ENERGY", false);
         /*- Maximum weak pair occurrences in a retained quadruplet (0 to 6). !expert -*/
         options.add_int("QUADS_MAX_WEAK_PAIRS", 6);
         /*- Maximum weak pair occurrences in a retained triplet (0 to 3). !expert -*/
         options.add_int("TRIPLES_MAX_WEAK_PAIRS", 3);
-        /*- Legacy multiplier that sets the strong-triplet iterative-(T) cutoff relative to
-            T_CUT_TNO when T_CUT_TNO_STRONG is not explicitly set. Prefer the absolute option
+        /*- Multiplier that sets the leading-class iterative-(T) cutoff relative to
+            T_CUT_TNO when T_CUT_TNO_LEADING is not explicitly set. Prefer the absolute option
             for new inputs. !expert -*/
+        options.add_double("T_CUT_TNO_LEADING_SCALE", 10.0);
+        /*- Compatibility alias for T_CUT_TNO_LEADING_SCALE. !expert -*/
         options.add_double("T_CUT_TNO_STRONG_SCALE", 10.0);
-        /*- Legacy multiplier that sets the weak-triplet iterative-(T) cutoff relative to
-            T_CUT_TNO when T_CUT_TNO_WEAK is not explicitly set. Prefer the absolute option
+        /*- Multiplier that sets the tail-class iterative-(T) cutoff relative to
+            T_CUT_TNO when T_CUT_TNO_TAIL is not explicitly set. Prefer the absolute option
             for new inputs. !expert -*/
+        options.add_double("T_CUT_TNO_TAIL_SCALE", 100.0);
+        /*- Compatibility alias for T_CUT_TNO_TAIL_SCALE. !expert -*/
         options.add_double("T_CUT_TNO_WEAK_SCALE", 100.0);
         /*- Absolute TNO occupation cutoff for leading active triplets in an iterative DLPNO-CCSD(T)
-            calculation. Takes precedence over T_CUT_TNO_STRONG_SCALE when explicitly set and
+            calculation. Takes precedence over T_CUT_TNO_LEADING_SCALE when explicitly set and
             is ignored when full triples are requested. !expert -*/
+        options.add_double("T_CUT_TNO_LEADING", 1.0e-8);
+        /*- Compatibility alias for T_CUT_TNO_LEADING. !expert -*/
         options.add_double("T_CUT_TNO_STRONG", 1.0e-8);
         /*- Absolute TNO occupation cutoff for lower-energy active triplets in an iterative DLPNO-CCSD(T)
-            calculation. Takes precedence over T_CUT_TNO_WEAK_SCALE when explicitly set and
+            calculation. Takes precedence over T_CUT_TNO_TAIL_SCALE when explicitly set and
             is ignored when full triples are requested. !expert -*/
+        options.add_double("T_CUT_TNO_TAIL", 1.0e-7);
+        /*- Compatibility alias for T_CUT_TNO_TAIL. !expert -*/
         options.add_double("T_CUT_TNO_WEAK", 1.0e-7);
         /*- Occupation cutoff for frozen triplets in the preliminary TNO space. !expert -*/
         options.add_double("T_CUT_TNO_PRE", 1e-8);
@@ -2986,9 +2998,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_QNO_DIAG_SCALE", 1.0);
         /*- Absolute QNO occupation cutoff for leading active quadruplets in an iterative
             DLPNO-CCSDT(Q) calculation. Ignored when full quadruples are requested. !expert -*/
+        options.add_double("T_CUT_QNO_LEADING", 3.33e-6);
+        /*- Compatibility alias for T_CUT_QNO_LEADING. !expert -*/
         options.add_double("T_CUT_QNO_STRONG", 3.33e-6);
         /*- Absolute QNO occupation cutoff for lower-energy active quadruplets in an iterative
             DLPNO-CCSDT(Q) calculation. Ignored when full quadruples are requested. !expert -*/
+        options.add_double("T_CUT_QNO_TAIL", 3.33e-6);
+        /*- Compatibility alias for T_CUT_QNO_TAIL. !expert -*/
         options.add_double("T_CUT_QNO_WEAK", 3.33e-6);
         /*- Occupation cutoff for frozen quadruplets in the preliminary QNO space. !expert -*/
         options.add_double("T_CUT_QNO_PRE", 3.33e-6);

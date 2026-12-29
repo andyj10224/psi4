@@ -656,8 +656,8 @@ void RO_DLPNOCCSDT_Q::ro_q_print_header() {
     outfile->Printf("  Quadruples parameters:\n");
     outfile->Printf("    T_CUT_QNO                       = %6.3e \n", t_cut_qno);
     outfile->Printf("    T_CUT_QNO_DIAG_SCALE            = %6.3e \n", options_.get_double("T_CUT_QNO_DIAG_SCALE"));
-    outfile->Printf("    T_CUT_QNO_STRONG                = %6.3e \n", options_.get_double("T_CUT_QNO_STRONG"));
-    outfile->Printf("    T_CUT_QNO_WEAK                  = %6.3e \n", options_.get_double("T_CUT_QNO_WEAK"));
+    outfile->Printf("    T_CUT_QNO_LEADING               = %6.3e \n", iterative_no_cutoff("T_CUT_QNO", EnergyClass::Leading));
+    outfile->Printf("    T_CUT_QNO_TAIL                  = %6.3e \n", iterative_no_cutoff("T_CUT_QNO", EnergyClass::Tail));
     outfile->Printf("    T_CUT_QNO_PRE                   = %6.3e \n", options_.get_double("T_CUT_QNO_PRE"));
     outfile->Printf("    T_CUT_DO                  = %6.3e \n", T_CUT_DO_);
     outfile->Printf("    T_CUT_DO_PRE              = %6.3e \n", T_CUT_DO_PRE_);
@@ -866,24 +866,22 @@ void RO_DLPNOCCSDT_Q::ro_sort_quadruplets() {
     double e_magnitude_total = 0.0;
     for (const auto& [q_dom, energy] : dom_e_pairs) e_magnitude_total += std::fabs(energy);
 
-    const bool full_quadruples_follow = (algorithm_ == DLPNOMethod::CCSDTQ);
-    const double t_cut_qno_full = options_.get_double("T_CUT_QNO_FULL");
-    const double strong_cutoff = full_quadruples_follow ? t_cut_qno_full : options_.get_double("T_CUT_QNO_STRONG");
-    const double weak_cutoff = full_quadruples_follow ? t_cut_qno_full : options_.get_double("T_CUT_QNO_WEAK");
-    qno_cutoff_ro_.assign(n_domains, weak_cutoff);
+    const double leading_cutoff = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Leading);
+    const double tail_cutoff = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Tail);
+    qno_cutoff_ro_.assign(n_domains, tail_cutoff);
 
     double e_magnitude_curr = 0.0;
-    int strong_count = 0;
+    int leading_count = 0;
     for (const auto& [q_dom, energy] : dom_e_pairs) {
         if (weak_quadruplets_[q_dom]) continue;
-        qno_cutoff_ro_[q_dom] = strong_cutoff;
+        qno_cutoff_ro_[q_dom] = leading_cutoff;
         e_magnitude_curr += std::fabs(energy);
-        ++strong_count;
+        ++leading_count;
         if (e_magnitude_total > 0.0 && e_magnitude_curr / e_magnitude_total >= 0.9) break;
     }
 
     outfile->Printf("    RO quadruplets in leading energy class: %6d, Total Domains: %6d, Ratio: %.4f\n\n",
-                    strong_count, n_domains, static_cast<double>(strong_count) / n_domains);
+                    leading_count, n_domains, static_cast<double>(leading_count) / n_domains);
 
     timer_off("RO Sort Quadruplets");
 }
@@ -3084,11 +3082,11 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
         e_spin_final = e_spin_q0;
         if (iterate) {
             // Step 3: iterative non-semicanonical open-shell (Q), Algorithm 5 and Eq. (62)
-            const double t_cut_qno_strong = options_.get_double("T_CUT_QNO_STRONG");
-            const double t_cut_qno_weak = options_.get_double("T_CUT_QNO_WEAK");
+            const double t_cut_qno_leading = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Leading);
+            const double t_cut_qno_tail = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Tail);
             outfile->Printf("\n\n  ==> Computing Full Iterative RO-(Q) <==\n\n");
-            outfile->Printf("     T_CUT_QNO set to %6.3e for strong quadruplet domains \n", t_cut_qno_strong);
-            outfile->Printf("     T_CUT_QNO set to %6.3e for weak quadruplet domains   \n\n", t_cut_qno_weak);
+            outfile->Printf("     T_CUT_QNO set to %6.3e for leading quadruplet domains \n", t_cut_qno_leading);
+            outfile->Printf("     T_CUT_QNO set to %6.3e for tail quadruplet domains   \n\n", t_cut_qno_tail);
 
             ro_sort_quadruplets();
             ro_qno_transform(t_cut_qno, true);
@@ -3172,7 +3170,7 @@ void RO_DLPNOCCSDT_Q::ro_q_print_results() {
     for (const auto spin : kQuadSpins)
         outfile->Printf("      %s %-4s Contribution:                  %16.12f \n", quad_spin_label(spin), suffix,
                         e_spin_ro_[static_cast<int>(spin)]);
-    outfile->Printf("    Screened Triplets Contribution:           %16.12f \n", de_lccsd_t_screened_ro_);
+    outfile->Printf("    Applied screened triplets:               %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_ro_));
     outfile->Printf("    Weak Pair Contribution:                   %16.12f \n", de_weak_);
     outfile->Printf("    Eliminated Pair MP2 Correction:           %16.12f \n", de_lmp2_eliminated_);
     outfile->Printf("    Dipole Pair Correction:                   %16.12f \n", de_dipole_);
@@ -7060,8 +7058,9 @@ double RO_DLPNOCCSDTQ::compute_ro_full_quadruples_energy() {
 
     timer_off("RO-DLPNO-CCSDTQ");
 
-    const double e_ccsdtq_corr = e_lccsdtq_ro_ + de_lccsdt_q_screened_ro_ +
-                                 de_lccsd_t_screened_ro_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
+    const double e_ccsdtq_corr =
+        e_lccsdtq_ro_ + screened_cc_contribution(de_lccsdt_q_screened_ro_) +
+        screened_cc_contribution(de_lccsd_t_screened_ro_) + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     const double e_ccsdtq_total = reference_energy_ + e_ccsdtq_corr;
 
     set_scalar_variable("CURRENT REFERENCE ENERGY", reference_energy_);
@@ -7086,17 +7085,15 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_print_results() {
     }
     set_scalar_variable("CC T1 DIAGNOSTIC", t1diag);
 
-    const double total_correlation = e_lccsdtq_ro_ + de_lccsdt_q_screened_ro_ +
-                                     de_lccsd_t_screened_ro_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ +
-                                     de_pno_total_;
-    const double total_energy = reference_energy_ + total_correlation;
+    const double total_correlation = variables_.at("CCSDTQ CORRELATION ENERGY");
+    const double total_energy = variables_.at("CCSDTQ TOTAL ENERGY");
     const double ccsdtq_minus_ccsdt = total_energy - variables_.at("CCSDT TOTAL ENERGY");
     const double ccsdtq_minus_ccsdt_q = total_energy - variables_.at("CCSDT(Q) TOTAL ENERGY");
 
     outfile->Printf("\n  Total RO-DLPNO-CCSDTQ Correlation Energy: %16.12f \n", total_correlation);
     outfile->Printf("    RO-LCCSDTQ Correlation Energy:            %16.12f \n", e_lccsdtq_ro_);
-    outfile->Printf("    Screened Triplets Contribution:           %16.12f \n", de_lccsd_t_screened_ro_);
-    outfile->Printf("    Screened Quadruplets Contribution:        %16.12f \n", de_lccsdt_q_screened_ro_);
+    outfile->Printf("    Applied screened triplets:               %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_ro_));
+    outfile->Printf("    Applied screened quadruplets:            %16.12f \n", screened_cc_contribution(de_lccsdt_q_screened_ro_));
     outfile->Printf("    Weak Pair Contribution:                   %16.12f \n", de_weak_);
     outfile->Printf("    Eliminated Pair MP2 Correction:           %16.12f \n", de_lmp2_eliminated_);
     outfile->Printf("    Dipole Pair Correction:                   %16.12f \n", de_dipole_);

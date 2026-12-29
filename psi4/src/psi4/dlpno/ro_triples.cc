@@ -108,10 +108,10 @@ void RO_DLPNOCCSD_T::ro_print_header() {
     outfile->Printf("    T_CUT_DO_PRE (T0)   = %6.3e\n", T_CUT_DO_PRE_);
     outfile->Printf("    T_CUT_MKN_PRE (T0)  = %6.3e\n", T_CUT_MKN_PRE_);
     if (!t0_only) {
-        outfile->Printf("    T_CUT_TNO_STRONG (T)        = %6.3e\n",
-                        iterative_tno_cutoff(options_, "T_CUT_TNO_STRONG", "T_CUT_TNO_STRONG_SCALE"));
-        outfile->Printf("    T_CUT_TNO_WEAK (T)          = %6.3e\n",
-                        iterative_tno_cutoff(options_, "T_CUT_TNO_WEAK", "T_CUT_TNO_WEAK_SCALE"));
+        outfile->Printf("    T_CUT_TNO_LEADING (T)       = %6.3e\n",
+                        iterative_no_cutoff("T_CUT_TNO", EnergyClass::Leading));
+        outfile->Printf("    T_CUT_TNO_TAIL (T)          = %6.3e\n",
+                        iterative_no_cutoff("T_CUT_TNO", EnergyClass::Tail));
         outfile->Printf("    F_CUT_T (T)                 = %6.3e\n", options_.get_double("F_CUT_T"));
         outfile->Printf("    T_CUT_ITER (T)              = %6.3e\n", options_.get_double("T_CUT_ITER"));
     }
@@ -270,21 +270,21 @@ void RO_DLPNOCCSD_T::ro_sort_triplets(double E_T0) {
     for (int ijk = 0; ijk < ntriplets; ++ijk) ijk_e_pairs[ijk] = {ijk, e_ijk_ro_[ijk]};
     std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(), compare_pair_energy);
 
-    const double strong_cutoff = iterative_tno_cutoff(options_, "T_CUT_TNO_STRONG", "T_CUT_TNO_STRONG_SCALE");
-    const double weak_cutoff = iterative_tno_cutoff(options_, "T_CUT_TNO_WEAK", "T_CUT_TNO_WEAK_SCALE");
-    tno_cutoff_ro_.assign(ntriplets, weak_cutoff);
+    const double leading_cutoff = iterative_no_cutoff("T_CUT_TNO", EnergyClass::Leading);
+    const double tail_cutoff = iterative_no_cutoff("T_CUT_TNO", EnergyClass::Tail);
+    tno_cutoff_ro_.assign(ntriplets, tail_cutoff);
 
     double e_curr = 0.0;
-    int nstrong = 0;
+    int nleading = 0;
     const double e_target = 0.9 * std::fabs(E_T0);
     for (const auto& [ijk, energy] : ijk_e_pairs) {
         if (weak_triplets_[ijk]) continue;
-        tno_cutoff_ro_[ijk] = strong_cutoff;
+        tno_cutoff_ro_[ijk] = leading_cutoff;
         e_curr += std::fabs(energy);
-        ++nstrong;
+        ++nleading;
         if (e_curr >= e_target) break;
     }
-    outfile->Printf("    RO triplets in leading energy class: %d of %d\n\n", nstrong, ntriplets);
+    outfile->Printf("    RO triplets in leading energy class: %d of %d\n\n", nleading, ntriplets);
     timer_off("RO Sort Triplets");
 }
 
@@ -5836,7 +5836,7 @@ double RO_DLPNOCCSDT::compute_ro_full_triples_energy() {
     timer_off("RO-DLPNO-CCSDT");
 
     const double e_ccsdt_corr =
-        e_lccsdt_ro_ + de_lccsd_t_screened_ro_ + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
+        e_lccsdt_ro_ + screened_cc_contribution(de_lccsd_t_screened_ro_) + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     const double e_ccsdt_total = reference_energy_ + e_ccsdt_corr;
 
     set_scalar_variable("CURRENT REFERENCE ENERGY", reference_energy_);
@@ -5869,7 +5869,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_print_results() {
 
     outfile->Printf("\n  Total RO-DLPNO-CCSDT Correlation Energy: %16.12f\n", e_total);
     outfile->Printf("    RO-LCCSDT Correlation Energy:          %16.12f\n", e_lccsdt_ro_);
-    outfile->Printf("    Screened Triplets Contribution:        %16.12f\n", de_lccsd_t_screened_ro_);
+    outfile->Printf("    Applied screened triplets:            %16.12f\n", screened_cc_contribution(de_lccsd_t_screened_ro_));
     outfile->Printf("    Weak Pair Contribution:                %16.12f\n", de_weak_);
     outfile->Printf("    Eliminated Pair MP2 Correction:        %16.12f\n", de_lmp2_eliminated_);
     outfile->Printf("    Dipole Pair Correction:                %16.12f\n", de_dipole_);
