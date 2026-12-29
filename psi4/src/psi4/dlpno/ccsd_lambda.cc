@@ -2571,7 +2571,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
                         cc->update_lambda3(1.0, &increment);
                         cc->Z_ia_ = L3_ia_cache;
                         cc->Z_iajb_ = L3_iajb_cache;
-                        cc->compute_R_iajbkc(cc->Z_iajbkc_, &increment);
+                        cc->compute_R_iajbkc(cc->Z_iajbkc_, {}, &increment);
                         const double output = partial_energy(cc->Z_ia_, cc->Z_iajb_, Fia, true);
                         const double step = 1.0 - std::max(damping, triples_history.damping(input, output));
                         for (size_t ijk = 0; ijk < increment.size(); ++ijk) {
@@ -3802,7 +3802,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 cc->update_lambda3(1.0, &increment);
                 cc->Z_ia_ = L3_ia_cache;
                 cc->Z_iajb_ = L3_iajb_cache;
-                cc->ro_ccsdt_compute_R_iajbkc(F_lmo_pao, cc->Z_iajbkc_, &increment);
+                cc->ro_ccsdt_compute_R_iajbkc(F_lmo_pao, cc->Z_iajbkc_, {}, &increment);
                 const double output = partial_energy(cc->Z_ia_, cc->Z_iajb_, Fia, true);
                 const double accepted = std::min(step, 1.0 - triples_history.damping(input, output));
                 for (int ts = 0; ts < 4; ++ts) {
