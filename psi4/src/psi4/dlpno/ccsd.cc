@@ -91,6 +91,74 @@ Tensor<double, 2> spin_adapt_pair(const Tensor<double, 2>& T, const std::string&
 
 }  // namespace
 
+// One lazily captured set per OpenMP worker, retained over orbital and amplitude
+// iterations. Worker graphs rebind each domain and release scratch after its last use.
+struct DLPNOCCSD::CCSDGraphs {
+    // Reusable per-thread symbolic ComputeGraph for the DF driving term (Jiang Eq. 75),
+    // T1-dressed Qab (Jiang Eq. 93), and particle-particle ladder A_{ij}^{ab} (Jiang Eq. 76).
+    struct PairLadderGraph {
+        cg::Graph graph{"ccsd_pair_ladder_tpl"};
+        Tensor<double, 2> q_ia{"q_ia", 1, 1};
+        Tensor<double, 2> q_jb{"q_jb", 1, 1};
+        Tensor<double, 2> T_n{"T_n", 1, 1};
+        Tensor<double, 2> T_ij{"T_ij", 1, 1};
+        Tensor<double, 3> Qma{"Qma", 1, 1, 1};
+        Tensor<double, 3> Qab{"Qab", 1, 1, 1};
+        Tensor<double, 2> R_ij{"R_ij", 1, 1};
+
+        PairLadderGraph() {
+            auto& Qab_t1 = graph.scratch<double, 3>("Qab_t1", 1, 1, 1);
+            auto& Q_T = graph.scratch<double, 3>("Q_T", 1, 1, 1);
+            {
+                cg::CaptureGuard const guard(graph);
+                // R_{ij}^{ab} += \widetilde{B}^{Q}_{ai} \widetilde{B}^{Q}_{bj} (Jiang Eq. 75)
+                cg::einsum("ab <- Qa ; Qb", 1.0, &R_ij, 1.0, q_ia, q_jb);
+                // \widetilde{B}^{Q}_{ab} = B^{Q}_{ab} - t_{k}^{a} B^{Q}_{kb} (Jiang Eq. 93)
+                cg::axpby(1.0, Qab, 0.0, &Qab_t1);
+                cg::einsum("Qab <- ka ; Qkb", 1.0, &Qab_t1, -1.0, T_n, Qma);
+                // A_{ij}^{ab} = \widetilde{B}^{Q}_{ac} * t_{ij}^{cd} * \widetilde{B}^{Q}_{bd} (Jiang Eq. 76)
+                cg::einsum("Qad <- Qac ; cd", 0.0, &Q_T, 1.0, Qab_t1, T_ij);
+                cg::einsum("ab <- Qad ; Qbd", 1.0, &R_ij, 1.0, Q_T, Qab_t1);
+            }
+            graph.annotate_dims(q_ia, {"naux", "npno"});
+            graph.annotate_dims(q_jb, {"naux", "npno"});
+            graph.annotate_dims(T_n, {"nlmo", "npno"});
+            graph.annotate_dims(T_ij, {"npno", "npno"});
+            graph.annotate_dims(Qma, {"naux", "nlmo", "npno"});
+            graph.annotate_dims(Qab, {"naux", "npno", "npno"});
+            graph.annotate_dims(R_ij, {"npno", "npno"});
+            graph.apply<cg::passes::PermuteFusion>();
+            graph.apply<cg::passes::Materialization>();
+            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
+        }
+    };
+
+    CcsdT1DressDfGraph t1_df_tpl{};
+    CcsdT1FockGraph fock_diag_tpl{true};
+    CcsdT1FockGraph fock_offdiag_tpl{false};
+    CcsdBetaOoooGraph beta_diag_tpl{true, 1.0};
+    CcsdBetaOoooGraph beta_offdiag_tpl{false, 1.0};
+    CcsdGammaLocalGraph gamma_local_tpl{};
+    CcsdGammaDoublesRingGraph gamma_dring_tpl{};
+    CcsdDeltaLocalGraph delta_local_tpl{2.0, -1.0, 2.0, -1.0};
+    CcsdDeltaDoublesRingGraph delta_dring_tpl{};
+    CcsdSinglesACGraph ac_diag_tpl{true, 1.0};
+    CcsdSinglesACGraph ac_offdiag_tpl{false, 1.0};
+    CcsdSinglesBGraph b_tpl{1.0, true};
+    PairLadderGraph ladder_tpl{};
+    DlpnoPairUpdateGraph pair_upd_tpl{};
+};
+
+DLPNOCCSD::CCSDGraphs& DLPNOCCSD::worker_graphs() {
+    int worker = 0;
+#ifdef _OPENMP
+    worker = omp_get_thread_num();
+#endif
+    auto& graphs = ccsd_graphs_.at(worker);
+    if (!graphs) graphs = std::make_unique<CCSDGraphs>();
+    return *graphs;
+}
+
 DLPNOCCSD::DLPNOCCSD(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_wfn, options) {
     // Lambda is opt-in for energies. A one-particle property request also
     // requires the stationary left amplitudes used in Toth Eqs. A1--A5.
@@ -102,38 +170,35 @@ DLPNOCCSD::DLPNOCCSD(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_w
 }
 DLPNOCCSD::~DLPNOCCSD() {}
 
-Tensor<double, 2> DLPNOCCSD::S_PNO(const int ij, const int mn) {
+// Jiang Eq. 65. All pairs sharing an occupied index, and all required
+// diagonal-pair projections, are resident even in semi-direct mode.
+const Tensor<double, 2>& DLPNOCCSD::stored_pno_overlap(int ij, int mn) const {
     const auto& [i, j] = ij_to_i_j_[ij];
     const auto& [m, n] = ij_to_i_j_[mn];
     const int ji = ij_to_ji_[ij];
+    if (i == m) return S_pno_ij_kj_[ji][n];  // S(ij,in) = S(ji,ni)
+    if (i == n) return S_pno_ij_kj_[ji][m];
+    if (j == m) return S_pno_ij_kj_[ij][n];
+    if (j == n) return S_pno_ij_kj_[ij][m];
+    if (m == n) return S_pno_ij_nn_[i > j ? ji : ij][m];
 
-    auto safe_copy = [&](const Tensor<double, 2>& S) -> Tensor<double, 2> {
-        if (S.size() == 0) return Tensor<double, 2>("S_PNO", n_pno_[ij], n_pno_[mn]);
-        return S;
-    };
+    const int m_ij = lmopair_to_lmos_dense_[ij][m], n_ij = lmopair_to_lmos_dense_[ij][n];
+    const size_t nlmo = lmopair_to_lmos_[ij].size();
+    const size_t mn_ij = std::min(m_ij, n_ij) * nlmo + std::max(m_ij, n_ij);
+    return S_pno_ij_mn_[i > j ? ji : ij][mn_ij];
+}
 
-    if (i == m) { // S(ij, mn) -> S(ij, in) -> S(ji, ni)
-        return safe_copy(S_pno_ij_kj_[ji][n]);
-    } else if (i == n) { // S(ij, mn) -> S(ij, mi) -> S(ji, mi)
-        return safe_copy(S_pno_ij_kj_[ji][m]);
-    } else if (j == m) { // S(ij, mn) -> S(ij, jn) -> S(ij, nj)
-        return safe_copy(S_pno_ij_kj_[ij][n]);
-    } else if (j == n) { // S(ij, mn) -> S(ij, mj)
-        return safe_copy(S_pno_ij_kj_[ij][m]);
-    } else if (m == n) {
-        const int ij_idx = (i > j) ? ji : ij;
-        return safe_copy(S_pno_ij_nn_[ij_idx][m]);
-    } else {
-        const int m_ij = lmopair_to_lmos_dense_[ij][m], n_ij = lmopair_to_lmos_dense_[ij][n];
-        if (m_ij == -1 || n_ij == -1 || low_memory_overlap_) {
-            const auto S_ij_mn = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[mn]);
-            return tensor_overlap(X_pno_[ij], S_ij_mn, X_pno_[mn], "S_PNO");
-        }
-
-        const int nlmo_ij = lmopair_to_lmos_[ij].size();
-        const int mn_ij = std::min(m_ij, n_ij) * nlmo_ij + std::max(m_ij, n_ij);
-        return safe_copy(S_pno_ij_mn_[i > j ? ji : ij][mn_ij]);
+Tensor<double, 2> DLPNOCCSD::S_PNO(const int ij, const int mn) {
+    const auto& [i, j] = ij_to_i_j_[ij];
+    const auto& [m, n] = ij_to_i_j_[mn];
+    if (i != m && i != n && j != m && j != n && m != n &&
+        (low_memory_overlap_ || lmopair_to_lmos_dense_[ij][m] == -1 || lmopair_to_lmos_dense_[ij][n] == -1)) {
+        const auto S = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[mn]);
+        return tensor_overlap(X_pno_[ij], S, X_pno_[mn], "S_PNO");
     }
+    const auto& S = stored_pno_overlap(ij, mn);
+    if (!S.size()) return Tensor<double, 2>("S_PNO", n_pno_[ij], n_pno_[mn]);
+    return S;
 }
 
 const Tensor<double, 3>& DLPNOCCSD::QIA_PNO(int ij, Tensor<double, 3>& scratch) const {
@@ -177,13 +242,23 @@ Tensor<double, 2> DLPNOCCSD::half_transform_overlap(int ij, std::vector<int>& pa
     return tensor_gemm<false, false>(S_uv, X_pno_[ij], "S_half");
 }
 
-Tensor<double, 2> DLPNOCCSD::S_PNO(int ij, int kl, const Tensor<double, 2>& S_ij, const std::vector<int>& paos) {
+const Tensor<double, 2>& DLPNOCCSD::pair_overlap(int ij, int kl, Tensor<double, 2>& scratch,
+                                               const Tensor<double, 2>& S_ij, const std::vector<int>& paos) const {
     const auto& [i, j] = ij_to_i_j_[ij];
     const auto& [k, l] = ij_to_i_j_[kl];
-    // S(ij,kj) and S(ij,kk) are resident in both storage modes.
-    if (S_ij.size() == 0 || i == k || i == l || j == k || j == l || k == l) return S_PNO(ij, kl);
-    const auto S_kl = subtensor_rows(S_ij, index_list(paos, lmopair_to_paos_[kl]));
-    return tensor_gemm<true, false>(S_kl, X_pno_[kl], "S_PNO");
+    if (i == k || i == l || j == k || j == l || k == l ||
+        (!low_memory_overlap_ && lmopair_to_lmos_dense_[ij][k] >= 0 && lmopair_to_lmos_dense_[ij][l] >= 0)) {
+        const auto& S = stored_pno_overlap(ij, kl);
+        if (S.size()) return S;
+        scratch = Tensor<double, 2>("S_PNO", n_pno_[ij], n_pno_[kl]);
+    } else if (S_ij.size()) {
+        const auto S_kl = subtensor_rows(S_ij, index_list(paos, lmopair_to_paos_[kl]));
+        scratch = tensor_gemm<true, false>(S_kl, X_pno_[kl], "S_PNO");
+    } else {
+        const auto S = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kl]);
+        scratch = tensor_overlap(X_pno_[ij], S, X_pno_[kl], "S_PNO");
+    }
+    return scratch;
 }
 
 // Jiang Eq. 65. Transform the common side once over the union of the requested columns.
@@ -271,6 +346,11 @@ void DLPNOCCSD::compute_pno_overlaps() {
         }
         project_pno_row(ij, X_pno_, overlaps);
     }
+    // Different worker graphs may first bind the same shared-index block.
+#pragma omp parallel for schedule(static)
+    for (const auto& row : S_pno_ij_kj_)
+        for (const auto& S : row)
+            if (S.size()) (void)S.liveness_token();
 }
 
 // Count the matrices actually retained after the latest sparsity pass. The
@@ -445,7 +525,20 @@ void DLPNOCCSD::estimate_memory() {
     fock_temp += occupied + spins * singles;
     // beta_{ij}^{kl}, gamma_{ki}^{ac}, delta_{ik}^{ac} and Fkj'' coexist in R2.
     // RO has four gamma, four delta and four barred delta blocks.
-    const size_t residual_temp = beta + (ro ? 12 : 2) * doubles + occupied;
+    // RHF: shared Delta F and T_n K, one U K^T sum per unordered pair,
+    // and the W rows for one singles ring per worker.
+    size_t shared_products = 0, max_ring = 0;
+    if (!ro) {
+        shared_products = n_lmo_pairs + projected;
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto& [i, j] = ij_to_i_j_[ij];
+            const size_t v = n_pno_[ij];
+            if (i <= j) shared_products += v * v;
+            max_ring = std::max(max_ring, (lmopair_to_lmos_[ij].size() + 1) * v);
+        }
+        shared_products += nthreads * max_ring;
+    }
+    const size_t residual_temp = beta + (ro ? 12 : 2) * doubles + occupied + shared_products;
     // Relative to the RO right solve, Lambda additionally retains dE2,
     // two F''_ab, four gamma and four delta adjoints (delta_bar merged),
     // Fbar_kc, dFki, dFbar_ki and the left singles. Allow for a second
@@ -517,7 +610,7 @@ void DLPNOCCSD::estimate_memory() {
         const size_t scratch = nthreads * (read_buffer + (direct ? std::max(contraction, semidirect) : contraction));
         // Higher ranks supply their own projected singles, residuals and DIIS.
         const size_t baseline = common + stored + cached + dressed + fock;
-        const size_t workspace = std::max(fock_temp, residual_temp) + scratch;
+        const size_t workspace = std::max(fock_temp + (ro ? 0 : n_lmo_pairs), residual_temp) + scratch;
         const size_t integral_peak = common + stored + metric + nthreads * eri_buffer;
         const size_t overlap_peak = common + stored + cached + nthreads * overlap_buffer;
         // With full triples, Lambda is solved only after CCSDT has converged.
@@ -3007,7 +3100,7 @@ void DLPNOCCSD::project_t1() {
 
             // (a_{ij}, a_{nn}) (a_{nn}) -> (a_{ij})
             auto row = T_n_ij_[ij](n_ij, All);
-            cg::einsum("a <- ap ; p", 0.0, &row, 1.0, S_PNO(ij, nn), T_ia_[n]);
+            cg::einsum("a <- ap ; p", 0.0, &row, 1.0, stored_pno_overlap(ij, nn), T_ia_[n]);
         } // end n_ij
     } // end ij
     prime_tensor_liveness_tokens(T_n_ij_);
@@ -3024,7 +3117,7 @@ void DLPNOCCSD::t1_ints() {
 
 #pragma omp parallel
     {
-    CcsdT1DressDfGraph t1_df_tpl;
+    auto& t1_df_tpl = worker_graphs().t1_df_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
@@ -3079,8 +3172,8 @@ void DLPNOCCSD::t1_fock() {
 
 #pragma omp parallel
     {
-    CcsdT1FockGraph fock_diag_tpl(true);
-    CcsdT1FockGraph fock_offdiag_tpl(false);
+    auto& fock_diag_tpl = worker_graphs().fock_diag_tpl;
+    auto& fock_offdiag_tpl = worker_graphs().fock_offdiag_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
@@ -3158,7 +3251,7 @@ void DLPNOCCSD::t1_fock() {
         const int kk = i_j_to_ij_[k][k];
         L_ik_T_k[ik] = Tensor<double, 1>("L_ik_T_k", n_pno_[ik]);
         Tensor<double, 1> T_k("T_k", n_pno_[ik]);
-        cg::einsum("c <- cp ; p", 0.0, &T_k, 1.0, S_PNO(ik, kk), T_ia_[k]);
+        cg::einsum("c <- cp ; p", 0.0, &T_k, 1.0, stored_pno_overlap(ik, kk), T_ia_[k]);
         cg::einsum("a <- ac ; c", 0.0, &L_ik_T_k[ik], 1.0, L_iajb_[ik], T_k);
     }
 
@@ -3190,7 +3283,7 @@ void DLPNOCCSD::t1_fock() {
 
         for (const int k : lmopair_to_lmos_[ij]) {
             const int ik = i_j_to_ij_[i][k];
-            cg::einsum("a <- ap ; p", 1.0, &Fkc_[ij], 1.0, S_PNO(ij, ik), L_ik_T_k[ik]);
+            cg::einsum("a <- ap ; p", 1.0, &Fkc_[ij], 1.0, stored_pno_overlap(ij, ik), L_ik_T_k[ik]);
         }
 
         // The rest of these quantities need only to be computed over strong pairs
@@ -3236,8 +3329,8 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_beta() {
 
 #pragma omp parallel
     {
-    CcsdBetaOoooGraph beta_diag_tpl(true, 1.0);
-    CcsdBetaOoooGraph beta_offdiag_tpl(false, 1.0);
+    auto& beta_diag_tpl = worker_graphs().beta_diag_tpl;
+    auto& beta_offdiag_tpl = worker_graphs().beta_offdiag_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
@@ -3271,7 +3364,62 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_beta() {
     return beta;
 }
 
-std::vector<Tensor<double, 2>> DLPNOCCSD::compute_gamma() {
+// Jiang Eqs. 83c, 84c and 89 share M_kl = T_n^kl K_kl (Turney review, item 3).
+DLPNOCCSD::PairMatrices DLPNOCCSD::singles_times_K() const {
+    PairMatrices M(ij_to_i_j_.size());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t kl = 0; kl < M.size(); ++kl)
+        M[kl] = tensor_gemm<false, false>(T_n_ij_[kl], K_iajb_[kl]);
+    return M;
+}
+
+// Jiang Eq. 85. Both orders have the same PNO basis. Sum the two U K^T
+// products before projecting into any target domain (Turney review, item 1).
+DLPNOCCSD::PairMatrices DLPNOCCSD::virtual_fock_products() const {
+    PairMatrices products(ij_to_i_j_.size());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t kl = 0; kl < products.size(); ++kl) {
+        const auto& [k, l] = ij_to_i_j_[kl];
+        if (k > l) continue;
+        products[kl] = tensor_gemm<false, true>(Tt_iajb_[kl], K_iajb_[kl]);
+        if (k != l) {
+            const int lk = ij_to_ji_[kl];
+            cg::gemm<false, true>(1.0, Tt_iajb_[lk], K_iajb_[lk], 1.0, &products[kl]);
+        }
+    }
+    return products;
+}
+
+// Share S(ij,kl) between B (Jiang Eq. 77) and the virtual Fock matrix
+// (Eq. 85). Lambda needs only the latter. Count diagonal pairs once.
+void DLPNOCCSD::project_pair_products(int ij, const PairMatrices& products, Tensor<double, 2>& F,
+                                      const Tensor<double, 2>* beta, Tensor<double, 2>* R) const {
+    std::vector<int> paos;
+    const auto S_ij = half_transform_overlap(ij, paos);
+    const auto& lmos = lmopair_to_lmos_[ij];
+    for (size_t k_ij = 0; k_ij < lmos.size(); ++k_ij) {
+        const int k = lmos[k_ij];
+        for (size_t l_ij = 0; l_ij < lmos.size(); ++l_ij) {
+            const int l = lmos[l_ij];
+            if (k > l) continue;
+            const int kl = i_j_to_ij_[k][l];
+            if (kl == -1) continue;
+
+            Tensor<double, 2> scratch;
+            const auto& S = pair_overlap(ij, kl, scratch, S_ij, paos);
+            if (beta) {
+                // S (beta_kl T_kl + beta_lk T_lk) S^T
+                Tensor<double, 2> X(T_iajb_[kl]);
+                cg::scale((*beta)(k_ij, l_ij), &X);
+                if (k != l) cg::axpy((*beta)(l_ij, k_ij), T_iajb_[ij_to_ji_[kl]], &X);
+                cg::axpy(1.0, tensor_project(S, X, false), R);
+            }
+            cg::axpy(-1.0, tensor_project(S, products[kl], false), &F);
+        }
+    }
+}
+
+std::vector<Tensor<double, 2>> DLPNOCCSD::compute_gamma(const PairMatrices& singles_K) {
 
     timer_on("DLPNO-CCSD: gamma");
 
@@ -3287,9 +3435,8 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_gamma() {
 
 #pragma omp parallel
     {
-    CcsdGammaLocalGraph gamma_local_tpl;
-    CcsdSinglesRingGraph gamma_sring_tpl(false);
-    CcsdGammaDoublesRingGraph gamma_dring_tpl;
+    auto& gamma_local_tpl = worker_graphs().gamma_local_tpl;
+    auto& gamma_dring_tpl = worker_graphs().gamma_dring_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ki = 0; ki < n_lmo_pairs; ++ki) {
         const auto& [k, i] = ij_to_i_j_[ki];
@@ -3302,31 +3449,39 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_gamma() {
         // Jiang Eq. 83a \gamma_{ki}^{ac} -= t_{l}^{a} (ki|lc)
         // Jiang Eq. 83b \gamma_{ki}^{ac} += t_{i}^{b} (kb|ac)
         {
-            auto S_ki_ii = S_PNO(ki, ii);
+            const auto& S_ki_ii = stored_pno_overlap(ki, ii);
             gamma_local_tpl.execute_bound("T_n", T_n_ij_[ki], "J_ijmb", J_ijmb_[ki],
                                           "S_ki_ii", S_ki_ii, "T_i", T_ia_[i],
                                           "K_ivvv", K_ivvv_[ki], "gamma", gamma[ki]);
         }
 
         // Jiang Eq. 83c \gamma_{ki}^{ac} -= t_{i}^{b} (kb|lc) t_{l}^{a}
+        Tensor<double, 2> W("W_ki", T_n_ij_[ki].dim(0), npno_ki);
         for (const int l : lmopair_to_lmos_[ki]) {
             const int kl = i_j_to_ij_[k][l];
-            auto S_ki_kl = S_PNO(ki, kl);
-            gamma_sring_tpl.run(T_n_ij_[ki], lmopair_to_lmos_dense_[ki][l],
-                                T_n_ij_[kl], lmopair_to_lmos_dense_[kl][i],
-                                K_iajb_[kl], S_ki_kl, gamma[ki]);
+            auto row = W(lmopair_to_lmos_dense_[ki][l], All);
+            const auto M_i = singles_K[kl](lmopair_to_lmos_dense_[kl][i], All);
+            cg::einsum("c <- cd ; d", 0.0, &row, 1.0, stored_pno_overlap(ki, kl), M_i);
         }
+        cg::gemm<true, false>(-1.0, T_n_ij_[ki], W, 1.0, &gamma[ki]);
 
         // Jiang Eq. 83d \gamma_{ki}^{ac} -= 0.5 t_{li}^{ad} (kd|lc)
+        Tensor<double, 2> second, third;
         for (const int l : lmopair_to_lmos_[ki]) {
             const int li = i_j_to_ij_[l][i], kl = i_j_to_ij_[k][l];
 
-            auto S_ki_li = S_PNO(ki, li);
-            auto S_li_kl = S_PNO(li, kl);
-            auto S_kl_ki = S_PNO(kl, ki);
+            const auto& S_ki_li = stored_pno_overlap(ki, li);
+            const auto& S_li_kl = stored_pno_overlap(li, kl);
+            const auto& S_kl_ki = stored_pno_overlap(kl, ki);
+            // Only i = k = l maps all three read-only graph slots to one block.
+            const bool coincident = (i == k && i == l);
+            if (coincident) {
+                second = S_li_kl;
+                third = S_kl_ki;
+            }
             gamma_dring_tpl.execute_bound("S_ki_li", S_ki_li, "T_li", T_iajb_[li],
-                                          "S_li_kl", S_li_kl, "K_kl", K_iajb_[kl],
-                                          "S_kl_ki", S_kl_ki, "gamma", gamma[ki]);
+                                          "S_li_kl", coincident ? second : S_li_kl, "K_kl", K_iajb_[kl],
+                                          "S_kl_ki", coincident ? third : S_kl_ki, "gamma", gamma[ki]);
         }
     }
     } // end omp parallel
@@ -3336,7 +3491,7 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_gamma() {
     return gamma;
 }
 
-std::vector<Tensor<double, 2>> DLPNOCCSD::compute_delta() {
+std::vector<Tensor<double, 2>> DLPNOCCSD::compute_delta(const PairMatrices& singles_K) {
 
     timer_on("DLPNO-CCSD: delta");
 
@@ -3354,9 +3509,8 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_delta() {
 
 #pragma omp parallel
     {
-    CcsdDeltaLocalGraph delta_local_tpl(2.0, -1.0, 2.0, -1.0);
-    CcsdSinglesRingGraph delta_sring_tpl(true);
-    CcsdDeltaDoublesRingGraph delta_dring_tpl;
+    auto& delta_local_tpl = worker_graphs().delta_local_tpl;
+    auto& delta_dring_tpl = worker_graphs().delta_dring_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ik = 0; ik < n_lmo_pairs; ++ik) {
         const auto& [i, k] = ij_to_i_j_[ik];
@@ -3369,7 +3523,7 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_delta() {
         // Jiang Eq. 84a \delta_{ik}^{ac} -= t_{l}^{a} [2(il|kc) - (ik|lc)]
         // Jiang Eq. 84b \delta_{ik}^{ac} += t_{i}^{b} [2(kc|ab) - (kb|ca)]
         {
-            auto S_ik_ii = S_PNO(ik, ii);
+            const auto& S_ik_ii = stored_pno_overlap(ik, ii);
             delta_local_tpl.execute_bound("T_n", T_n_ij_[ik], "K_mibj", K_mibj_[ik],
                                           "J_ijmb", J_ijmb_[ik], "S_ik_ii", S_ik_ii,
                                           "T_i", T_ia_[i], "K_ivvv", K_ivvv_[ki],
@@ -3378,25 +3532,36 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_delta() {
 
         // Jiang Eq. 84c \delta_{ik}^{ac} -= t_{l}^{a} [2(lb|kc) - (lc|kb)] t_{i}^{b}
         // => t_{i}^{b} L_{lk}^{bc} t_{l}^{a}
+        // lk and kl share their projected singles, so T_n L_lk = 2 M_lk - M_kl.
+        Tensor<double, 2> W("W_ik", T_n_ij_[ik].dim(0), n_pno_[ik]);
         for (const int l : lmopair_to_lmos_[ik]) {
-            const int lk = i_j_to_ij_[l][k];
-            auto S_lk_ik = S_PNO(lk, ik);
-            delta_sring_tpl.run(T_n_ij_[ik], lmopair_to_lmos_dense_[ik][l],
-                                T_n_ij_[lk], lmopair_to_lmos_dense_[lk][i],
-                                L_iajb_[lk], S_lk_ik, delta[ik]);
+            const int lk = i_j_to_ij_[l][k], kl = ij_to_ji_[lk];
+            auto row = W(lmopair_to_lmos_dense_[ik][l], All);
+            Tensor<double, 1> L_i("T_i L_lk", n_pno_[lk]);
+            cg::axpby(2.0, singles_K[lk](lmopair_to_lmos_dense_[lk][i], All), 0.0, &L_i);
+            cg::axpy(-1.0, singles_K[kl](lmopair_to_lmos_dense_[kl][i], All), &L_i);
+            cg::einsum("c <- dc ; d", 0.0, &row, 1.0, stored_pno_overlap(lk, ik), L_i);
         }
+        cg::gemm<true, false>(-1.0, T_n_ij_[ik], W, 1.0, &delta[ik]);
 
         // Jiang Eq. 84d \delta_{ik}^{ac} += 0.5 u_{il}^{ad} [2(kc|ld) - (kd|lc)]
         // => 0.5 u_{il}^{ad} L_{kl}^{cd} or 0.5 u_{il}^{ad} L_{lk}^{dc}
+        Tensor<double, 2> second, third;
         for (const int l : lmopair_to_lmos_[ik]) {
             const int il = i_j_to_ij_[i][l], lk = i_j_to_ij_[l][k];
 
-            auto S_ik_il = S_PNO(ik, il);
-            auto S_il_lk = S_PNO(il, lk);
-            auto S_lk_ik = S_PNO(lk, ik);
+            const auto& S_ik_il = stored_pno_overlap(ik, il);
+            const auto& S_il_lk = stored_pno_overlap(il, lk);
+            const auto& S_lk_ik = stored_pno_overlap(lk, ik);
+            // Only i = k = l maps all three read-only graph slots to one block.
+            const bool coincident = (i == k && i == l);
+            if (coincident) {
+                second = S_il_lk;
+                third = S_lk_ik;
+            }
             delta_dring_tpl.execute_bound("S_ik_il", S_ik_il, "U_il", Tt_iajb_[il],
-                                          "S_il_lk", S_il_lk, "L_lk", L_iajb_[lk],
-                                          "S_lk_ik", S_lk_ik, "delta", delta[ik]);
+                                          "S_il_lk", coincident ? second : S_il_lk, "L_lk", L_iajb_[lk],
+                                          "S_lk_ik", coincident ? third : S_lk_ik, "delta", delta[ik]);
         }
     }
     } // end omp parallel
@@ -3406,7 +3571,7 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_delta() {
     return delta;
 }
 
-Tensor<double, 2> DLPNOCCSD::compute_Fkj_double_tilde() {
+std::vector<double> DLPNOCCSD::occupied_fock_correction() {
 
     timer_on("DLPNO-CCSD: Fkj double tilde");
 
@@ -3415,7 +3580,8 @@ Tensor<double, 2> DLPNOCCSD::compute_Fkj_double_tilde() {
     // Jiang Eq. 86
     // F_{kj}'' = F_{kj}' + u_{lj}^{cd} (lc|kd) (primes represent tildes)
     // this is equivalent to F_{ij}'' = F_{ij}' + u_{lj}^{cd} (lc|id) by replacing k with i
-    Tensor<double, 2> Fkj_double_tilde(Fkj_);
+    // One scalar per retained pair, shared with Eq. 88 (Turney review, item 2).
+    std::vector<double> correction(n_lmo_pairs, 0.0);
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -3427,20 +3593,33 @@ Tensor<double, 2> DLPNOCCSD::compute_Fkj_double_tilde() {
 
             // F_{ij}'' += u_{lj}^{cd} K_{li}^{cd}
             // (c_{li}, c_{lj}) (c_{lj}, d_{lj}) (d_{lj}, d_{li}) -> (c_{li}, d_{li})
-            const auto U_lj = tensor_project(S_PNO(li, lj), Tt_iajb_[lj], false);
-            Fkj_double_tilde(i, j) += cg::dot(K_iajb_[li], U_lj);
+            const auto U_lj = tensor_project(stored_pno_overlap(li, lj), Tt_iajb_[lj], false);
+            correction[ij] += cg::dot(K_iajb_[li], U_lj);
         } // end l
     } // end ij
 
     timer_off("DLPNO-CCSD: Fkj double tilde");
 
-    return Fkj_double_tilde;
+    return correction;
+}
+
+Tensor<double, 2> DLPNOCCSD::compute_Fkj_double_tilde(const std::vector<double>& correction) const {
+    Tensor<double, 2> F(Fkj_);
+    for (size_t ij = 0; ij < correction.size(); ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        F(i, j) += correction[ij];
+    }
+    return F;
 }
 
 void DLPNOCCSD::compute_R_ia(std::vector<Tensor<double, 1>>& R_ia,
-                             std::vector<std::vector<Tensor<double, 1>>>& R_ia_buffer) {
+                             std::vector<std::vector<Tensor<double, 1>>>& R_ia_buffer, CCSDContractions* shared) {
 
     timer_on("DLPNO-CCSD: Compute R1");
+    CCSDContractions local;
+    auto& terms = shared ? *shared : local;
+    if (terms.occupied.empty()) terms.occupied = occupied_fock_correction();
+    terms.singles_K = singles_times_K();
 
     const int n_lmo_pairs = ij_to_i_j_.size();
     const int naocc = nalpha_ - nfrzc();
@@ -3460,6 +3639,15 @@ void DLPNOCCSD::compute_R_ia(std::vector<Tensor<double, 1>>& R_ia,
     for (int i = 0; i < naocc; ++i) {
         // Initialize Ria as T1-dressed Fock matrix element Fai
         if (Fai_[i].size() > 0) cg::axpby(1.0, Fai_[i], 0.0, &R_ia[i]);
+
+        // Jiang Eq. 88: -sum_kl u_ki (kc|ld) t_l = -sum_l Delta F_li t_l.
+        // Eq. 86 sums over exactly the common neighbors k of l and i.
+        const int ii = i_j_to_ij_[i][i];
+        const auto& lmos = lmopair_to_lmos_[ii];
+        Tensor<double, 1> column("Delta F_li", lmos.size());
+        for (size_t l_ii = 0; l_ii < lmos.size(); ++l_ii)
+            column(l_ii) = terms.occupied[i_j_to_ij_[lmos[l_ii]][i]];
+        cg::einsum("a <- la ; l", 1.0, &R_ia[i], -1.0, T_n_ij_[ii], column);
     }
 
     // Zero out buffers
@@ -3472,8 +3660,8 @@ void DLPNOCCSD::compute_R_ia(std::vector<Tensor<double, 1>>& R_ia,
     // Compute residual for singles amplitude (A and C contributions)
 #pragma omp parallel
     {
-    CcsdSinglesACGraph ac_diag_tpl(true, 1.0);
-    CcsdSinglesACGraph ac_offdiag_tpl(false, 1.0);
+    auto& ac_diag_tpl = worker_graphs().ac_diag_tpl;
+    auto& ac_offdiag_tpl = worker_graphs().ac_offdiag_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ik = 0; ik < n_lmo_pairs; ++ik) {
         const auto& [i, k] = ij_to_i_j_[ik];
@@ -3489,27 +3677,18 @@ void DLPNOCCSD::compute_R_ia(std::vector<Tensor<double, 1>>& R_ia,
         // C_{i}^{a} = F_{kc}U_{ik}^{ac} (Jiang Eq. 90)
         // Fuse 3-external A (Eq. 88a) + F*T2 C (Eq. 90) via reusable symbolic CcsdSinglesACGraph.
         if (i == k) {
-            auto S_ki_ii = S_PNO(ki, ii);
+            const auto& S_ki_ii = stored_pno_overlap(ki, ii);
             ac_diag_tpl.execute_bound("K_ivvv", K_ivvv_[ki], "U_ki", Tt_iajb_[ki],
                                       "S_ki_ii", S_ki_ii, "Fkc", Fkc_[ki],
                                       "R_buf", R_ia_buffer[thread][i]);
         } else {
-            auto S_ki_ii = S_PNO(ki, ii);
-            auto S_ik_ii = S_PNO(ik, ii);
+            const auto& S_ki_ii = stored_pno_overlap(ki, ii);
+            // Distinct graph slots cannot bind the same underlying overlap.
+            auto S_ik_ii = stored_pno_overlap(ik, ii);
             ac_offdiag_tpl.execute_bound("K_ivvv", K_ivvv_[ki], "U_ki", Tt_iajb_[ki],
                                          "S_ki_ii", S_ki_ii, "T_ik", Tt_iajb_[ik],
                                          "Fkc", Fkc_[ki], "S_ik_ii", S_ik_ii,
                                          "R_buf", R_ia_buffer[thread][i]);
-        }
-
-        // A_{i}^{a} -= u_{ki}^{cd} (kc|ld) t_{l}^{a}
-        for (const int l : lmopair_to_lmos_[ik]) {
-            const int kl = i_j_to_ij_[k][l], ll = i_j_to_ij_[l][l];
-
-            // (c_{kl}, c_{ki}) (c_{ki}, d_{ki}) (d_{ki}, d_{kl}) -> (c_{kl}, d_{kl})
-            const auto U_ki = tensor_project(S_PNO(kl, ki), Tt_iajb_[ki], false);
-            const double coeff = cg::dot(U_ki, K_iajb_[kl]);
-            cg::einsum("a <- ap ; p", 1.0, &R_ia_buffer[thread][i], -coeff, S_PNO(ii, ll), T_ia_[l]);
         }
     } // end ki
     } // end omp parallel
@@ -3517,7 +3696,7 @@ void DLPNOCCSD::compute_R_ia(std::vector<Tensor<double, 1>>& R_ia,
     // B contributions
 #pragma omp parallel
     {
-    CcsdSinglesBGraph b_tpl(1.0);
+    auto& b_tpl = worker_graphs().b_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int kl = 0; kl < n_lmo_pairs; ++kl) {
         const int nlmo_kl = lmopair_to_lmos_[kl].size();
@@ -3529,8 +3708,8 @@ void DLPNOCCSD::compute_R_ia(std::vector<Tensor<double, 1>>& R_ia,
 
         // B_{i}^{a} = -u_{kl}^{ac}[(ki|lc) + t_{i}^{b} (kb|lc)] (Jiang Eq. 89)
         Tensor<double, 2> B_ia("B_ia", nlmo_kl, n_pno_[kl]);
-        b_tpl.execute_bound("K_mibj", K_mibj_[kl], "T_n", T_n_ij_[kl],
-                            "K_iajb", K_iajb_[kl], "U_kl", Tt_iajb_[kl], "B_ia", B_ia);
+        b_tpl.execute_bound("K_mibj", K_mibj_[kl], "T_n", terms.singles_K[kl],
+                            "U_kl", Tt_iajb_[kl], "B_ia", B_ia);
 
         // Flush results into buffer
         for (int i_kl = 0; i_kl < nlmo_kl; ++i_kl) {
@@ -3538,7 +3717,7 @@ void DLPNOCCSD::compute_R_ia(std::vector<Tensor<double, 1>>& R_ia,
             const int ii = i_j_to_ij_[i][i];
 
             // (i_{kl}, a_{kl}) (a_{kl}, a_{ii}) -> (a_{ii})
-            cg::einsum("p <- ap ; a", 1.0, &R_ia_buffer[thread][i], -1.0, S_PNO(kl, ii), B_ia(i_kl, All));
+            cg::einsum("p <- ap ; a", 1.0, &R_ia_buffer[thread][i], -1.0, stored_pno_overlap(kl, ii), B_ia(i_kl, All));
         } // end i_kl
     } // end kl
     } // end omp parallel
@@ -3588,22 +3767,31 @@ struct DLPNOCCSD::CCSDTimings {
 };
 
 void DLPNOCCSD::compute_R_iajb(std::vector<Tensor<double, 2>>& R_iajb, std::vector<Tensor<double, 2>>& Rn_iajb,
-                               CCSDTimings* timings) {
+                               CCSDTimings* timings, const CCSDContractions* shared) {
 
     timer_on("DLPNO-CCSD: Compute R2");
 
     const int n_lmo_pairs = ij_to_i_j_.size();
     const int naocc = nalpha_ - nfrzc();
 
-    // Compute intermediates to make our lives easier
+    // Higher-rank solvers can update doubles between R2 and R1. Reuse
+    // products only when the caller guarantees the same amplitude snapshot.
+    CCSDContractions local;
+    if (!shared) {
+        local.occupied = occupied_fock_correction();
+        local.singles_K = singles_times_K();
+        shared = &local;
+    }
+
     const auto beta = compute_beta(); // n_lmo_pairs * (nlmo_ij, nlmo_ij)
     if (timings) timings->record(timings->beta);
-    const auto gamma = compute_gamma(); // n_lmo_pairs * (npno_ij, npno_ij)
+    const auto gamma = compute_gamma(shared->singles_K); // n_lmo_pairs * (npno_ij, npno_ij)
     if (timings) timings->record(timings->gamma);
-    const auto delta = compute_delta(); // n_lmo_pairs * (npno_ij, npno_ij)
+    const auto delta = compute_delta(shared->singles_K); // n_lmo_pairs * (npno_ij, npno_ij)
     if (timings) timings->record(timings->delta);
-    const auto Fkj_double_tilde = compute_Fkj_double_tilde(); // (nlmo, nlmo)
+    const auto Fkj_double_tilde = compute_Fkj_double_tilde(shared->occupied);
     if (timings) timings->record(timings->occupied);
+    const auto products = virtual_fock_products();
 
     prime_tensor_liveness_tokens(i_Qa_t1_);
     prime_tensor_liveness_tokens(T_n_ij_);
@@ -3631,7 +3819,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<Tensor<double, 2>>& R_iajb, std::vect
             // Cost of PNO projections
             for (const int k : lmopair_to_lmos_[ij]) {
                 for (const int l : lmopair_to_lmos_[ij]) {
-                    int kl = i_j_to_ij_[k][l];
+                    if (k > l) continue;
+                    const int kl = i_j_to_ij_[k][l];
                     if (kl == -1) continue;
 
                     cost += n_pno_[ij] * n_pno_[ij] * n_pno_[kl];
@@ -3655,49 +3844,10 @@ void DLPNOCCSD::compute_R_iajb(std::vector<Tensor<double, 2>>& R_iajb, std::vect
 
     std::ranges::sort(ij_cost_tuple, std::greater<>{}, &std::pair<int, size_t>::second);
 
-    // Reusable per-thread symbolic ComputeGraph for the DF driving term (Jiang Eq. 75),
-    // T1-dressed Qab (Jiang Eq. 93), and particle-particle ladder A_{ij}^{ab} (Jiang Eq. 76).
-    struct PairLadderGraph {
-        cg::Graph graph{"ccsd_pair_ladder_tpl"};
-        Tensor<double, 2> q_ia{"q_ia", 1, 1};
-        Tensor<double, 2> q_jb{"q_jb", 1, 1};
-        Tensor<double, 2> T_n{"T_n", 1, 1};
-        Tensor<double, 2> T_ij{"T_ij", 1, 1};
-        Tensor<double, 3> Qma{"Qma", 1, 1, 1};
-        Tensor<double, 3> Qab{"Qab", 1, 1, 1};
-        Tensor<double, 2> R_ij{"R_ij", 1, 1};
-
-        PairLadderGraph() {
-            auto& Qab_t1 = graph.scratch<double, 3>("Qab_t1", 1, 1, 1);
-            auto& Q_T = graph.scratch<double, 3>("Q_T", 1, 1, 1);
-            {
-                cg::CaptureGuard const guard(graph);
-                // R_{ij}^{ab} += \widetilde{B}^{Q}_{ai} \widetilde{B}^{Q}_{bj} (Jiang Eq. 75)
-                cg::einsum("ab <- Qa ; Qb", 1.0, &R_ij, 1.0, q_ia, q_jb);
-                // \widetilde{B}^{Q}_{ab} = B^{Q}_{ab} - t_{k}^{a} B^{Q}_{kb} (Jiang Eq. 93)
-                cg::axpby(1.0, Qab, 0.0, &Qab_t1);
-                cg::einsum("Qab <- ka ; Qkb", 1.0, &Qab_t1, -1.0, T_n, Qma);
-                // A_{ij}^{ab} = \widetilde{B}^{Q}_{ac} * t_{ij}^{cd} * \widetilde{B}^{Q}_{bd} (Jiang Eq. 76)
-                cg::einsum("Qad <- Qac ; cd", 0.0, &Q_T, 1.0, Qab_t1, T_ij);
-                cg::einsum("ab <- Qad ; Qbd", 1.0, &R_ij, 1.0, Q_T, Qab_t1);
-            }
-            graph.annotate_dims(q_ia, {"naux", "npno"});
-            graph.annotate_dims(q_jb, {"naux", "npno"});
-            graph.annotate_dims(T_n, {"nlmo", "npno"});
-            graph.annotate_dims(T_ij, {"npno", "npno"});
-            graph.annotate_dims(Qma, {"naux", "nlmo", "npno"});
-            graph.annotate_dims(Qab, {"naux", "npno", "npno"});
-            graph.annotate_dims(R_ij, {"npno", "npno"});
-            graph.apply<cg::passes::PermuteFusion>();
-            graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>();
-        }
-    };
-
     // Compute residual for doubles amplitude
 #pragma omp parallel
     {
-        PairLadderGraph ladder_tpl;
+        auto& ladder_tpl = worker_graphs().ladder_tpl;
 #pragma omp for schedule(dynamic, 1)
     for (int ij_idx = 0; ij_idx < n_lmo_pairs; ++ij_idx) {
         const int ij = ij_cost_tuple[ij_idx].first;
@@ -3747,33 +3897,8 @@ void DLPNOCCSD::compute_R_iajb(std::vector<Tensor<double, 2>>& R_iajb, std::vect
                 }
             }
 
-            std::vector<int> pair_ext_domain;
-            const auto S_ij = half_transform_overlap(ij, pair_ext_domain);
-
-            // => These two intermediates involve the expensive S(a_{kl}, a_{ij}) PNO projection matrices
-
-            // B_{ij}^{ab} = t_{kl}^{ab} * \beta_{ij}^{kl} (Jiang Eq. 77)
-            // F_{bc}'' = F_{bc}' - u_{kl}^{bd} K_{kl}^{cd} (Jiang Eq. 85)
             Tensor<double, 2> F_bc_double_tilde(Fab_[ij]);
-
-            for (int k_ij = 0; k_ij < nlmo_ij; ++k_ij) {
-                const int k = lmopair_to_lmos_[ij][k_ij];
-                for (int l_ij = 0; l_ij < nlmo_ij; ++l_ij) {
-                    const int l = lmopair_to_lmos_[ij][l_ij];
-                    const int kl = i_j_to_ij_[k][l];
-                    if (kl == -1) continue;
-
-                    const auto S_ij_kl = S_PNO(ij, kl, S_ij, pair_ext_domain);
-
-                    // B contributions: \beta_{ij}^{kl} (S T_{kl} S^T)^{ab} (Jiang Eq. 77)
-                    cg::axpy(beta[ij](k_ij, l_ij), tensor_project(S_ij_kl, T_iajb_[kl], false),
-                                         &R_iajb[ij]);
-
-                    // F_double_tilde contributions (Jiang Eq. 85)
-                    const auto E_temp = tensor_gemm<false, true>(Tt_iajb_[kl], K_iajb_[kl]);
-                    cg::axpy(-1.0, tensor_project(S_ij_kl, E_temp, false), &F_bc_double_tilde);
-                } // end l_ij
-            } // end k_ij
+            project_pair_products(ij, products, F_bc_double_tilde, &beta[ij], &R_iajb[ij]);
 
             // E_{ij}^{ab} = t_{ij}^{ac} F_{bc}'' (Jiang Eq. 80)
             // P_{ij}^{ab} t_{ij}^{ac} F_{bc}'' => t_{ij}^{ac} F_{bc}'' + F_{ac}'' t_{ij}^{cb}
@@ -3795,12 +3920,12 @@ void DLPNOCCSD::compute_R_iajb(std::vector<Tensor<double, 2>>& R_iajb, std::vect
 
             Tensor<double, 2> gamma_total(J_ikac_non_proj_[ij][k_ij]); // (i k | a_{ij} c_{kj})
             const auto g_proj = tensor_gemm<false, false>(
-                tensor_gemm<false, false>(S_PNO(ij, ki), gamma[ki]), S_PNO(ki, kj));
+                tensor_gemm<false, false>(stored_pno_overlap(ij, ki), gamma[ki]), stored_pno_overlap(ki, kj));
             cg::axpy(1.0, g_proj, &gamma_total);
 
             // (a_{ij}, c_{kj}) (b_{kj}, c_{kj}) (b_{kj}, b_{ij}) -> (a_{ij}, b_{ij})
             const auto term = tensor_gemm<false, false>(
-                tensor_gemm<false, true>(gamma_total, T_iajb_[kj]), S_PNO(kj, ij));
+                tensor_gemm<false, true>(gamma_total, T_iajb_[kj]), stored_pno_overlap(kj, ij));
             cg::axpy(-1.0, term, &C_ij);
         }
         // Add all the C terms to the non-symmetrized R buffer
@@ -3822,12 +3947,12 @@ void DLPNOCCSD::compute_R_iajb(std::vector<Tensor<double, 2>>& R_iajb, std::vect
             cg::axpy(-1.0, J_ikac_non_proj_[ij][k_ij], &delta_total);
 
             const auto d_proj = tensor_gemm<false, false>(
-                tensor_gemm<false, false>(S_PNO(ij, ik), delta[ik]), S_PNO(ik, jk));
+                tensor_gemm<false, false>(stored_pno_overlap(ij, ik), delta[ik]), stored_pno_overlap(ik, jk));
             cg::axpy(1.0, d_proj, &delta_total);
 
             // (a_{ij}, c_{jk}) (b_{jk} c_{jk}) (b_{jk}, b_{ij}) -> (a_{ij}, b_{ij})
             const auto term = tensor_gemm<false, false>(
-                tensor_gemm<false, true>(delta_total, Tt_iajb_[jk]), S_PNO(jk, ij));
+                tensor_gemm<false, true>(delta_total, Tt_iajb_[jk]), stored_pno_overlap(jk, ij));
             cg::axpy(1.0, term, &D_ij);
         }
         cg::axpy(0.5, D_ij, &Rn_iajb[ij]);
@@ -3838,7 +3963,7 @@ void DLPNOCCSD::compute_R_iajb(std::vector<Tensor<double, 2>>& R_iajb, std::vect
             if (ik == -1) continue;
 
             // (a_{ik}, b_{ik}) -> (a_{ij}, b_{ij})
-            const auto T_ik = tensor_project(S_PNO(ij, ik), T_iajb_[ik], false);
+            const auto T_ik = tensor_project(stored_pno_overlap(ij, ik), T_iajb_[ik], false);
             cg::axpy(-Fkj_double_tilde(k, j), T_ik, &Rn_iajb[ij]);
         }
     } // end ij
@@ -3902,8 +4027,8 @@ double DLPNOCCSD::partial_energy(const std::vector<Tensor<double, 1>>& R1,
         if (!n) continue;
         const bool active = left ? i_j_to_ij_strong_[i][j] >= 0 : !schur_ || i_j_to_ij_weak_[i][j] < 0;
         Tensor<double, 1> Qi("Qi", n), Qj("Qj", n);
-        cg::einsum("a <- ap ; p", &Qi, S_PNO(ij, i_j_to_ij_[i][i]), Q1[i]);
-        cg::einsum("b <- bp ; p", &Qj, S_PNO(ij, i_j_to_ij_[j][j]), Q1[j]);
+        cg::einsum("a <- ap ; p", &Qi, stored_pno_overlap(ij, i_j_to_ij_[i][i]), Q1[i]);
+        cg::einsum("b <- bp ; p", &Qj, stored_pno_overlap(ij, i_j_to_ij_[j][j]), Q1[j]);
         const auto& K = K_iajb_[ij];
         for (int a = 0; a < n; ++a)
             for (int b = 0; b < n; ++b) {
@@ -4088,6 +4213,11 @@ void DLPNOCCSD::lccsd_iterations() {
         const auto time_start = CCSDTimings::Clock::now();
         times.start = time_start;
 
+        // Delta F depends on T2 only. All singles microsteps share it.
+        CCSDContractions terms;
+        terms.occupied = occupied_fock_correction();
+        times.record(times.occupied);
+
         // Eric Fowler (Georgia Tech), discussion with Andy Jiang: try three T1 updates
         // per T2. Full step last (Matthews, Mol. Phys. 2020, Sec. 2.4). Share the
         // final dressing across R1 and R2 and advance DIIS only on the joint step.
@@ -4105,7 +4235,8 @@ void DLPNOCCSD::lccsd_iterations() {
             times.record(times.fock);
 
             // Step 3: Compute R1 residual
-            compute_R_ia(R_ia, R_ia_buffer);
+            compute_R_ia(R_ia, R_ia_buffer, &terms);
+            if (single + 1 < t1_per_t2_) terms.singles_K.clear();
 
             // Get rms of R_ia
 #pragma omp parallel for schedule(dynamic, 1)
@@ -4117,7 +4248,8 @@ void DLPNOCCSD::lccsd_iterations() {
 
             if (single + 1 == t1_per_t2_) {
                 // Step 4: Compute R2 residual
-                compute_R_iajb(R_iajb, Rn_iajb, &times);
+                compute_R_iajb(R_iajb, Rn_iajb, &times, &terms);
+                terms.singles_K.clear();
 
                 // Get rms of R_iajb
 #pragma omp parallel for schedule(dynamic, 1)
@@ -4207,7 +4339,7 @@ void DLPNOCCSD::lccsd_iterations() {
         // Use DenominatorFusion ComputeGraph when unshifted & undamped with positive denominators.
 #pragma omp parallel
         {
-        DlpnoPairUpdateGraph pair_upd_tpl;
+        auto& pair_upd_tpl = worker_graphs().pair_upd_tpl;
 #pragma omp for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
@@ -4281,8 +4413,8 @@ void DLPNOCCSD::lccsd_iterations() {
 
             Tensor<double, 1> T_i("T_i_ij", n_pno_[ij]);
             Tensor<double, 1> T_j("T_j_ij", n_pno_[ij]);
-            cg::einsum("a <- ap ; p", 0.0, &T_i, 1.0, S_PNO(ij, ii), T_ia_[i]);
-            cg::einsum("a <- ap ; p", 0.0, &T_j, 1.0, S_PNO(ij, jj), T_ia_[j]);
+            cg::einsum("a <- ap ; p", 0.0, &T_i, 1.0, stored_pno_overlap(ij, ii), T_ia_[i]);
+            cg::einsum("a <- ap ; p", 0.0, &T_j, 1.0, stored_pno_overlap(ij, jj), T_ia_[j]);
 
             // \tau_{ij}^{ab} = (t_{ij}^{ab} + t_{i}^{a}t_{j}^{b})
             Tensor<double, 2> tau(T_iajb_[ij]);
@@ -4721,6 +4853,11 @@ void DLPNOCCSD::brueckner_stability(const std::vector<std::vector<int>>& pairs) 
 }
 
 double DLPNOCCSD::compute_energy_impl() {
+#ifdef _OPENMP
+    ccsd_graphs_.resize(omp_get_max_threads());
+#else
+    ccsd_graphs_.resize(1);
+#endif
 
     if (brueckner_orbs_) {
         // Rank information
@@ -5038,6 +5175,7 @@ double DLPNOCCSD::compute_energy_impl() {
         compute_orbital_reference_energy();
         post_ccsd_correction(DLPNOCCSDPhase::SinglePoint);
     }
+    ccsd_graphs_.clear();
     // Orbital updates and the left equations use the parent energies until the last
     // stage finishes. Only now distinguish those stages from standalone CBS results.
     if (is_post_ccsd_t()) {
@@ -7027,7 +7165,7 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<Tensor<double, 2>>, 3>&
             graph.annotate_dims(R_bb, {"npno", "npno"});
             graph.apply<cg::passes::PermuteFusion>();
             graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>();
+            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         }
     };
 
@@ -7083,7 +7221,8 @@ void RO_DLPNOCCSD::compute_R_iajb(std::array<std::vector<Tensor<double, 2>>, 3>&
                 // The high-memory cache is organized by the target ij domain.
                 // S_ij_kl has shape (npno_ij, npno_kl) so S_ij_kl * M_kl * S_ij_kl^T
                 // projects directly without an extra transpose.
-                const auto S_ij_kl = S_PNO(ij, kl, S_ij, pair_ext_domain);
+                Tensor<double, 2> overlap_scratch;
+                const auto& S_ij_kl = pair_overlap(ij, kl, overlap_scratch, S_ij, pair_ext_domain);
 
                 std::array<Tensor<double, 2>, 2> S_ij_kl_spin;
                 for (const SpinCase sigma : singles_spin_cases) {

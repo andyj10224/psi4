@@ -49,7 +49,7 @@ if(NOT PSI4_DLPNO_EINSUMS_API_OK)
         "Installed Einsums::Einsums failed the Psi4 DLPNO API compile/link check "
         "(requires cg::potrf, cg::trtrs, symbolic Graph::bind, cg::DiisAccelerator, "
         "TensorIO::TensorFile, and <Einsums/Profile/Profile.hpp>). "
-        "Update Einsums to commit 72f5973ad532755a56bef6cc1fb2c962a4cffee4 or newer.")
+        "Update Einsums to commit 4e38e0292178a6a72672db485ecd445a2f3ebd36 or newer.")
 endif()
 
 list(APPEND sources

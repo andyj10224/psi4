@@ -120,7 +120,9 @@ inline void optimize_dlpno_symbolic_graph(einsums::compute_graph::Graph& graph,
     }
     graph.apply<cg::passes::PermuteFusion>();
     graph.apply<cg::passes::Materialization>();
-    graph.apply<cg::passes::FreeInsertion>();
+    // Symbolic placeholders have unit extent at capture. Apply the lifetime pass
+    // even to apparently tiny scratch (Turney, ComputeGraph review, item 4).
+    graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
 }
 
 /// Lightweight reusable base for physically named per-thread symbolic DLPNO ComputeGraphs.
@@ -721,18 +723,22 @@ struct CcsdSinglesBGraph : DlpnoSymbolicGraph {
     einsums::Tensor<double, 2> U_kl{"U_kl", 1, 1};
     einsums::Tensor<double, 2> B_ia{"B_ia", 1, 1};
 
-    explicit CcsdSinglesBGraph(double pref = 1.0) : DlpnoSymbolicGraph("ccsd_singles_b_residual") {
+    explicit CcsdSinglesBGraph(double pref = 1.0, bool projected = false) : DlpnoSymbolicGraph("ccsd_singles_b_residual") {
         namespace cg = einsums::compute_graph;
         auto& K_kilc = graph.scratch<double, 2>("r1_K_kilc", 1, 1);
         {
             cg::CaptureGuard const guard(graph);
-            cg::einsum("ic <- ib ; bc", 0.0, &K_kilc, 1.0, T_n, K_iajb);
+            // The closed-shell solver shares T_n K with both singles rings.
+            if (projected)
+                cg::axpby(1.0, T_n, 0.0, &K_kilc);
+            else
+                cg::einsum("ic <- ib ; bc", 0.0, &K_kilc, 1.0, T_n, K_iajb);
             cg::axpby(1.0, K_mibj, 1.0, &K_kilc);
             cg::einsum("ia <- ic ; ac", 0.0, &B_ia, pref, K_kilc, U_kl);
         }
         graph.annotate_dims(K_mibj, {"nlmo", "npno"});
         graph.annotate_dims(T_n, {"nlmo", "npno"});
-        graph.annotate_dims(K_iajb, {"npno", "npno"});
+        if (!projected) graph.annotate_dims(K_iajb, {"npno", "npno"});
         graph.annotate_dims(U_kl, {"npno", "npno"});
         graph.annotate_dims(B_ia, {"nlmo", "npno"});
         finalize_symbolic(false);
@@ -1057,7 +1063,7 @@ struct DlpnoPairUpdateGraph {
         graph.annotate_dims(T_io, {"npno", "npno"});
         graph.apply<cg::passes::DenominatorFusion>();
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
     }
 
     void run(einsums::Tensor<double, 2>& R_ij, einsums::RuntimeTensor<double>& e_s,
@@ -1092,7 +1098,7 @@ struct DlpnoTripletUpdateGraph {
         graph.annotate_dims(T_io, {"ntno", "ntno", "ntno"});
         graph.apply<cg::passes::DenominatorFusion>();
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
     }
 
     void run(const einsums::Tensor<double, 3>& R_ijk, const einsums::RuntimeTensor<double>& e_s,
@@ -1130,7 +1136,7 @@ struct DlpnoRoTripletUpdateGraph {
         graph.annotate_dims(T_io, {"ntno", "ntno", "ntno"});
         graph.apply<cg::passes::DenominatorFusion>();
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
     }
 
     void run(const einsums::Tensor<double, 3>& R_ijk, const einsums::RuntimeTensor<double>& ea,
@@ -1349,7 +1355,7 @@ struct QuadDeltaLMGraph : DlpnoSymbolicGraph {
         graph.annotate_dims(M, {"p", "p", "p", "p"});
         // Keep the two explicit permutations in the small QNO space.
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
     }
 
     void run(const einsums::Tensor<double, 4>& source, const einsums::Tensor<double, 2>& overlap,
@@ -1385,7 +1391,7 @@ struct DlpnoQuadProj4Graph {
         graph.annotate_dims(S, {"n_new", "n_old"});
         graph.annotate_dims(T_out, {"n_new", "n_new", "n_new", "n_new"});
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
     }
 
     template <typename OutTensor>
@@ -1420,7 +1426,7 @@ struct DlpnoQuadProj4TransGraph {
         graph.annotate_dims(S, {"n_old", "n_new"});
         graph.annotate_dims(T_out, {"n_new", "n_new", "n_new", "n_new"});
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
     }
 
     template <typename OutTensor>
@@ -1458,7 +1464,7 @@ struct DlpnoQuadUpdateGraph {
         graph.annotate_dims(T_io, {"nqno", "nqno", "nqno", "nqno"});
         graph.apply<cg::passes::DenominatorFusion>();
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
     }
 
     double run(const einsums::Tensor<double, 4>& R_ijkl, const einsums::RuntimeTensor<double>& e_s,
@@ -1503,7 +1509,7 @@ struct DlpnoRoQuadUpdateGraph {
         graph.annotate_dims(T_io, {"nqno", "nqno", "nqno", "nqno"});
         graph.apply<cg::passes::DenominatorFusion>();
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
     }
 
     double run(const einsums::Tensor<double, 4>& R_ijkl, const einsums::RuntimeTensor<double>& ea,
@@ -3634,12 +3640,15 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::vector<einsums::Tensor<double, 2>> Dvv_singles_; ///< Singles virtual-virtual blocks, Toth Eq. A5
     std::vector<einsums::Tensor<double, 2>> Dvv_pair_;    ///< Pair virtual-virtual blocks, Toth Eq. A4
 
+    /// Borrow resident Eq. 65 blocks. Only a semi-direct or missing block needs caller storage.
+    const einsums::Tensor<double, 2>& stored_pno_overlap(int ij, int mn) const;
+    const einsums::Tensor<double, 2>& pair_overlap(int ij, int kl, einsums::Tensor<double, 2>& scratch,
+                                                  const einsums::Tensor<double, 2>& S_ij,
+                                                  const std::vector<int>& paos) const;
     /// Returns the appropriate overlap matrix given two LMO pairs
     einsums::Tensor<double, 2> S_PNO(const int ij, const int mn);
     /// Half-transform the PAO overlap once per target pair for Jiang Eqs. 77, 85 and the Lambda equations.
     einsums::Tensor<double, 2> half_transform_overlap(int ij, std::vector<int>& paos) const;
-    einsums::Tensor<double, 2> S_PNO(int ij, int kl, const einsums::Tensor<double, 2>& S_ij,
-                                     const std::vector<int>& paos);
 
     /// Cache only repeated ordered domains within the memory budget. The caller builds uncached blocks.
     SparseMap repeated_domains(const SparseMap& domains, size_t words, bool pairs) const;
@@ -3765,15 +3774,31 @@ class PSI_API DLPNOCCSD : public DLPNO {
     // => CCSD intermediates <= //
 
     struct CCSDTimings;
+    struct CCSDGraphs;
+    std::vector<std::unique_ptr<CCSDGraphs>> ccsd_graphs_;
+    CCSDGraphs& worker_graphs();
+
+    // Cache only over an unchanged set of amplitudes (Jiang Eqs. 83c, 84c, 86, 88, 89).
+    using PairMatrices = std::vector<einsums::Tensor<double, 2>>;
+    struct CCSDContractions {
+        std::vector<double> occupied;  ///< Delta F_ij in ordered pair storage
+        PairMatrices singles_K;
+    };
+    PairMatrices singles_times_K() const;
+    PairMatrices virtual_fock_products() const;
+    void project_pair_products(int ij, const PairMatrices& products, einsums::Tensor<double, 2>& F,
+                               const einsums::Tensor<double, 2>* beta = nullptr,
+                               einsums::Tensor<double, 2>* R = nullptr) const;
 
     /// Jiang Equation 82
     std::vector<einsums::Tensor<double, 2>> compute_beta();
     /// Jiang Equation 83
-    std::vector<einsums::Tensor<double, 2>> compute_gamma();
+    PairMatrices compute_gamma(const PairMatrices& singles_K);
     /// Jiang Equation 84
-    std::vector<einsums::Tensor<double, 2>> compute_delta();
+    PairMatrices compute_delta(const PairMatrices& singles_K);
     /// Jiang Equation 86
-    einsums::Tensor<double, 2> compute_Fkj_double_tilde();
+    std::vector<double> occupied_fock_correction();
+    einsums::Tensor<double, 2> compute_Fkj_double_tilde(const std::vector<double>& correction) const;
 
     /// Project singles into each pair domain (Jiang Eq. 70).
     void project_t1();
@@ -3784,11 +3809,12 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     /// computes singles residuals in LCCSD equations, using pre-allocated memory (Jiang Eq. 32)
     void compute_R_ia(std::vector<einsums::Tensor<double, 1>>& R_ia,
-                      std::vector<std::vector<einsums::Tensor<double, 1>>>& R_ia_buffer);
+                      std::vector<std::vector<einsums::Tensor<double, 1>>>& R_ia_buffer,
+                      CCSDContractions* shared = nullptr);
     /// computes doubles residuals in LCCSD equations, using pre-allocated memory (Jiang Eq. 19)
     void compute_R_iajb(std::vector<einsums::Tensor<double, 2>>& R_iajb,
                         std::vector<einsums::Tensor<double, 2>>& Rn_iajb,
-                        CCSDTimings* timings = nullptr);
+                        CCSDTimings* timings = nullptr, const CCSDContractions* shared = nullptr);
 
     /// iteratively solve local CCSD equations
     void lccsd_iterations();

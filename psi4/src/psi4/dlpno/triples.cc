@@ -522,7 +522,7 @@ struct TripletMainGraph {
         graph.apply<cg::passes::ScaleAbsorption>();
         graph.apply<cg::passes::PermuteFusion>();
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
     }
 };
 }  // namespace
@@ -1394,7 +1394,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             graph.annotate_dims(V_out, {"ntno", "ntno", "ntno"});
             graph.apply<cg::passes::PermuteFusion>();
             graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>();
+            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         }
     };
 

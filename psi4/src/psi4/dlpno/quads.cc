@@ -689,7 +689,7 @@ struct QuadResidualPrepGraph {
         graph.apply<cg::passes::ScaleAbsorption>();
         graph.apply<cg::passes::PermuteFusion>();
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
     }
 };
 
@@ -1039,7 +1039,7 @@ struct QuadGammaGraph {
         graph.apply<cg::passes::PermuteFusion>();
         graph.apply<cg::passes::DenominatorFusion>();
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         for (const auto& name : graph.manifest_names()) {
             active_slots.insert(name);
         }
@@ -1271,7 +1271,7 @@ struct QuadEnergyGraph {
         graph.apply<cg::passes::ScaleAbsorption>();
         graph.apply<cg::passes::PermuteFusion>();
         graph.apply<cg::passes::Materialization>();
-        graph.apply<cg::passes::FreeInsertion>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         for (const auto& name : graph.manifest_names()) {
             active_slots.insert(name);
         }
@@ -4695,7 +4695,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
             graph.apply<cg::passes::ScaleAbsorption>();
             graph.apply<cg::passes::PermuteFusion>();
             graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>();
+            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         }
     };
 
@@ -4723,7 +4723,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
             graph.annotate_dims(K_raw, {"nqno", "nlmo", "nlmo"});
             graph.apply<cg::passes::PermuteFusion>();
             graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>();
+            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         }
     };
 

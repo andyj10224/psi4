@@ -250,8 +250,10 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
     time_start = std::chrono::steady_clock::now();
 
     beta_ = compute_beta();
-    const auto gamma = compute_gamma();
-    const auto delta = compute_delta();
+    auto singles_K = singles_times_K();
+    const auto gamma = compute_gamma(singles_K);
+    const auto delta = compute_delta(singles_K);
+    singles_K.clear();
 
     print_lambda_intermediate("beta, gamma, delta", "76-78", "82-84", time_start);
 
@@ -260,6 +262,7 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
     // Reuse the right-hand doubly transformed virtual Fock matrix (Jiang Eq. 85).
     F_vv_double_tilde_.clear();
     F_vv_double_tilde_.resize(n_lmo_pairs);
+    auto products = virtual_fock_products();
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -268,28 +271,16 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
         if (i > j) continue; // Only compute for upper triangle pairs, since F_vv_double_tilde_[ij] = F_vv_double_tilde_[ji]
 
         F_vv_double_tilde_[ij] = Tensor<double, 2>(Fab_[ij]);
-        std::vector<int> pair_ext_domain;
-        const auto S_ij = half_transform_overlap(ij, pair_ext_domain);
-
-        for (const int k : lmopair_to_lmos_[ij]) {
-            for (const int l : lmopair_to_lmos_[ij]) {
-                const int kl = i_j_to_ij_[k][l];
-                if (kl == -1) continue;
-
-                const auto S_ij_kl = S_PNO(ij, kl, S_ij, pair_ext_domain);
-                const auto U_K_kl = tensor_gemm<false, true>(Tt_iajb_[kl], K_iajb_[kl]);
-                const auto proj = tensor_project(S_ij_kl, U_K_kl, false);
-                cg::axpy(-1.0, proj, &F_vv_double_tilde_[ij]);
-            } // end l
-        } // end k
+        project_pair_products(ij, products, F_vv_double_tilde_[ij]);
     } // end ij
+    products.clear();
 
     print_lambda_intermediate("F''(a,b)", "79", "85", time_start);
 
     time_start = std::chrono::steady_clock::now();
 
     // Reuse the right-hand doubly transformed occupied Fock matrix (Jiang Eq. 86).
-    F_im_double_tilde_ = compute_Fkj_double_tilde();
+    F_im_double_tilde_ = compute_Fkj_double_tilde(occupied_fock_correction());
 
     print_lambda_intermediate("F''(i,m)", "80", "86", time_start);
 
@@ -490,7 +481,8 @@ void DLPNOCCSD::compute_lambda1_intermediates() {
             for (int l_mi = 0; l_mi < nlmo_mi; ++l_mi) {
                 const int l = lmopair_to_lmos_[mi][l_mi], kl = i_j_to_ij_[k][l];
                 if (kl == -1) continue;
-                const auto S_mi_kl = S_PNO(mi, kl, S_mi, pair_ext_domain);
+                Tensor<double, 2> overlap_scratch;
+                const auto& S_mi_kl = pair_overlap(mi, kl, overlap_scratch, S_mi, pair_ext_domain);
                 const auto T_kl_to_mi = tensor_project(S_mi_kl, T_iajb_[kl], false);
                 std::memcpy(&T_kl_block(l_mi, 0, 0), T_kl_to_mi.data(),
                             static_cast<size_t>(npno_mi) * npno_mi * sizeof(double));
@@ -919,7 +911,8 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_alpha_ijkl() {
                 const int l = lmopair_to_lmos_[ij][l_ij];
                 const int kl = i_j_to_ij_[k][l];
                 if (kl == -1) continue;
-                const auto S_ij_kl = S_PNO(ij, kl, S_ij, pair_ext_domain);
+                Tensor<double, 2> overlap_scratch;
+                const auto& S_ij_kl = pair_overlap(ij, kl, overlap_scratch, S_ij, pair_ext_domain);
                 const auto T_kl_to_ij = tensor_project(S_ij_kl, T_iajb_[kl], false);
                 alpha[ij](k_ij, l_ij) = cg::dot(T_kl_to_ij, lambda_iajb_[ij]);
             }
@@ -996,10 +989,10 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_brueckner_gamma(std::vector<Te
         const auto S_ij = half_transform_overlap(ij, pair_ext_domain);
         for (const int m : lmopair_to_lmos_[ij]) {
             const int im = i_j_to_ij_[i][m], mj = i_j_to_ij_[m][j];
-            const auto S_ij_im = S_PNO(ij, im, S_ij, pair_ext_domain);
-            const auto S_im_mj = S_PNO(im, mj);
-            const auto S_mj_ij = S_PNO(mj, ij);
-            const auto S_ij_mj = S_PNO(ij, mj, S_ij, pair_ext_domain);
+            const auto& S_ij_im = stored_pno_overlap(ij, im);
+            const auto& S_im_mj = stored_pno_overlap(im, mj);
+            const auto& S_mj_ij = stored_pno_overlap(mj, ij);
+            const auto& S_ij_mj = stored_pno_overlap(ij, mj);
 
             const auto W_left = tensor_gemm<false, false>(tensor_gemm<false, false>(S_ij_im, Tt_iajb_[im]), S_im_mj);
             cg::axpy(1.0, tensor_gemm<false, false>(tensor_gemm<false, false>(W_left, V[mj]), S_mj_ij), &W);
@@ -1012,7 +1005,8 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::compute_brueckner_gamma(std::vector<Te
             for (const int n : lmopair_to_lmos_[ij]) {
                 const int mn = i_j_to_ij_[m][n];
                 if (mn == -1) continue;
-                const auto S = S_PNO(ij, mn, S_ij, pair_ext_domain);
+                Tensor<double, 2> overlap_scratch;
+                const auto& S = pair_overlap(ij, mn, overlap_scratch, S_ij, pair_ext_domain);
                 const auto lambda_mn = tensor_project(S, lambda_iajb_[mn], false);
                 const auto T_mn = tensor_project(S, T_iajb_[mn], false);
                 cg::axpy(cg::dot(lambda_mn, T_iajb_[ij]), T_mn, &Gamma[ij]);
@@ -1540,7 +1534,7 @@ void DLPNOCCSD::compute_L_iajb(std::vector<Tensor<double, 2>>& L_iajb, std::vect
             graph.annotate_dims(L_out, {"npno", "npno"});
             graph.apply<cg::passes::PermuteFusion>();
             graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>();
+            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         }
     };
 
@@ -1576,7 +1570,8 @@ void DLPNOCCSD::compute_L_iajb(std::vector<Tensor<double, 2>>& L_iajb, std::vect
                     const int l = lmopair_to_lmos_[ij][l_ij];
                     const int kl = i_j_to_ij_[k][l];
                     if (kl == -1) continue;
-                    const auto S_ij_kl = S_PNO(ij, kl, S_ij, pair_ext_domain);
+                    Tensor<double, 2> overlap_scratch;
+                    const auto& S_ij_kl = pair_overlap(ij, kl, overlap_scratch, S_ij, pair_ext_domain);
 
                     // alpha_{ij}^{kl} = \lambda_{ij}^{e_ij f_ij}
                     // (S_{e_kl}^{e_ij} T_{kl}^{e_kl f_kl} S_{f_kl}^{f_ij}) (Toth Eq. 81)
@@ -1855,7 +1850,8 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
             for (int l = 0; l < o; ++l) {
                 const int kl = i_j_to_ij_[lmopair_to_lmos_[ij][k]][lmopair_to_lmos_[ij][l]];
                 if (kl < 0) continue;
-                const auto S = S_PNO(ij, kl, S_ij, paos);
+                Tensor<double, 2> overlap_scratch;
+                const auto& S = pair_overlap(ij, kl, overlap_scratch, S_ij, paos);
                 const auto lambda_kl = tensor_project(S, lam, true);
                 dBeta(k, l) = cg::dot(lambda_kl, T_iajb_[kl]);
                 add_adjoint_t(L_iajb[kl], lambda_kl, 0.5 * beta_[ij](k, l));
@@ -3067,7 +3063,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 }
                 graph.apply<cg::passes::PermuteFusion>();
                 graph.apply<cg::passes::Materialization>();
-                graph.apply<cg::passes::FreeInsertion>();
+                graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
             }
         };
 
@@ -3124,7 +3120,8 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 for (int n = 0; n < o; ++n) {
                     const int l = lmopair_to_lmos_[ij][n], kl = i_j_to_ij_[k][l];
                     if (kl == -1) continue;
-                    const auto S_beta = S_PNO(ij, kl, S_ij, domain);
+                    Tensor<double, 2> overlap_scratch;
+                    const auto& S_beta = pair_overlap(ij, kl, overlap_scratch, S_ij, domain);
                     Tensor<double, 2> S_alpha;
                     if (nsomo) {
                         S_alpha = Tensor<double, 2>(S_beta);

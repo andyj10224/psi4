@@ -550,7 +550,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
             graph.annotate_dims(V_pqr, {"ntno", "ntno", "ntno"});
             graph.apply<cg::passes::PermuteFusion>();
             graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>();
+            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         }
     };
 
@@ -616,7 +616,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
             graph.annotate_dims(V_pij, {"ntno", "ntno", "ntno"});
             graph.apply<cg::passes::PermuteFusion>();
             graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>();
+            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         }
     };
 
@@ -1350,7 +1350,7 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
             graph.annotate_dims(R_io, {"ntno", "ntno", "ntno"});
             graph.apply<cg::passes::PermuteFusion>();
             graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>();
+            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         }
     };
 
@@ -3570,7 +3570,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             graph.apply<cg::passes::ScaleAbsorption>();
             graph.apply<cg::passes::PermuteFusion>();
             graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>();
+            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
         }
     };
 
