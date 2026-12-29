@@ -409,6 +409,13 @@ void DLPNO::common_init() {
     T_CUT_MKN_PRE_ = options_["T_CUT_MKN_PRE"].has_changed() ? options_.get_double("T_CUT_MKN_PRE")
                                                             : 100.0 * T_CUT_MKN_;
 
+    // Frozen tuples use preliminary domains with integrals built for the final domains.
+    // A smaller preliminary threshold would request rows outside that coverage.
+    if (options_["T_CUT_DO_PRE"].has_changed() && T_CUT_DO_PRE_ < T_CUT_DO_)
+        throw PSIEXCEPTION("DLPNO: T_CUT_DO_PRE must be greater than or equal to T_CUT_DO.");
+    if (options_["T_CUT_MKN_PRE"].has_changed() && T_CUT_MKN_PRE_ < T_CUT_MKN_)
+        throw PSIEXCEPTION("DLPNO: T_CUT_MKN_PRE must be greater than or equal to T_CUT_MKN.");
+
     if (!options_["T_CUT_PAIRS_MP2"].has_changed()) {
         T_CUT_PAIRS_MP2_ = std::min(1.0e-6, T_CUT_PAIRS_ * 0.1);
     }
@@ -2014,6 +2021,9 @@ void DLPNO::compute_qij() {
     std::vector<std::shared_ptr<TwoBodyAOInt>> eris(nthread);
 
     eris[0] = std::shared_ptr<TwoBodyAOInt>(factory->eri());
+    // Read the flag on the original engine. Clones share the sieve data
+    // but do not reliably report initialization, and SCREENING NONE has no sieve.
+    const bool have_sieve = eris.front()->sieve_initialized();
     for (size_t thread = 1; thread < nthread; thread++) {
         eris[thread] = std::shared_ptr<TwoBodyAOInt>(eris.front()->clone());
     }
@@ -2075,7 +2085,9 @@ void DLPNO::compute_qij() {
                 if (N < M && MN_symmetry) continue;
 
                 // AO ERI Screening
-                if (J_metric_shell_diag_[Q] * eris[thread]->shell_pair_value(M, N) < ints_tolerance * ints_tolerance) continue;
+                if (have_sieve && J_metric_shell_diag_[Q] * eris[thread]->shell_pair_value(M, N) <
+                                      ints_tolerance * ints_tolerance)
+                    continue;
 
                 eris[thread]->compute_shell(Q, 0, M, N);
                 const double* buffer = eris[thread]->buffer();
@@ -2134,6 +2146,7 @@ void DLPNO::compute_qia(bool build_qij) {
     std::vector<std::shared_ptr<TwoBodyAOInt>> eris(nthread);
 
     eris[0] = std::shared_ptr<TwoBodyAOInt>(factory->eri());
+    const bool have_sieve = eris.front()->sieve_initialized();
     for (size_t thread = 1; thread < nthread; thread++) {
         eris[thread] = std::shared_ptr<TwoBodyAOInt>(eris.front()->clone());
     }
@@ -2198,7 +2211,9 @@ void DLPNO::compute_qia(bool build_qij) {
                 if (N < M && MN_symmetry) continue;
 
                 // AO ERI Screening
-                if (J_metric_shell_diag_[Q] * eris[thread]->shell_pair_value(M, N) < ints_tolerance * ints_tolerance) continue;
+                if (have_sieve && J_metric_shell_diag_[Q] * eris[thread]->shell_pair_value(M, N) <
+                                      ints_tolerance * ints_tolerance)
+                    continue;
 
                 eris[thread]->compute_shell(Q, 0, M, N);
                 const double* buffer = eris[thread]->buffer();
@@ -2321,6 +2336,7 @@ void DLPNO::compute_qab() {
     std::vector<std::shared_ptr<TwoBodyAOInt>> eris(nthread);
 
     eris[0] = std::shared_ptr<TwoBodyAOInt>(factory->eri());
+    const bool have_sieve = eris.front()->sieve_initialized();
     for (size_t thread = 1; thread < nthread; thread++) {
         eris[thread] = std::shared_ptr<TwoBodyAOInt>(eris.front()->clone());
     }
@@ -2379,7 +2395,9 @@ void DLPNO::compute_qab() {
                 if (N < M && MN_symmetry) continue;
 
                 // AO ERI Screening
-                if (J_metric_shell_diag_[Q] * eris[thread]->shell_pair_value(M, N) < ints_tolerance * ints_tolerance) continue;
+                if (have_sieve && J_metric_shell_diag_[Q] * eris[thread]->shell_pair_value(M, N) <
+                                      ints_tolerance * ints_tolerance)
+                    continue;
 
                 eris[thread]->compute_shell(Q, 0, M, N);
                 const double* buffer = eris[thread]->buffer();

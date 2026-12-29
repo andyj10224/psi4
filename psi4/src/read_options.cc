@@ -2841,9 +2841,6 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Scaling factor for orbital rotation for DLPNO Brueckner orbitals
             Make it smaller for systems with a large T1 (like 0.6-0.9) -*/
         options.add_double("DLPNO_BRUECKNER_ALPHA", 1.0);
-        /*- Legacy input accepted for compatibility. Orbital macroiterations now
-            fully converge the selected CC equations before evaluating singles. !expert -*/
-        options.add_int("DLPNO_BRUECKNER_N_MICRO_ITER", 10);
         /*- When to start gradient mixing for Brueckner orbital optimizations -*/
         options.add_double("BRUECKNER_GMIX_START", 1.0e-4);
         /*- Macroiteration at which to begin collecting fixed-reference Brueckner DIIS vectors.

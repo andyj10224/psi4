@@ -591,6 +591,10 @@ def set_options(options_dict: Dict[str, Any], verbose: int = 1):
         module = mobj.group('module').upper()[:-2] if mobj.group('module') else None
         option = mobj.group('option').upper()
 
+        if option == "DLPNO_BRUECKNER_N_MICRO_ITER" and module in (None, "DLPNO"):
+            raise ValidationError("Remove DLPNO_BRUECKNER_N_MICRO_ITER from the input. "
+                                  "Brueckner macroiterations fully converge the inner amplitude equations.")
+
         if module:
             if ((module, option, v) not in [('SCF', 'GUESS', 'READ')]) and ((module, option) not in [('PCM', 'INPUT')]):
                 # TODO guess/read exception is for distributed driver. should be handled differently.

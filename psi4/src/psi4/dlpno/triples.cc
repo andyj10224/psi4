@@ -60,6 +60,9 @@
 
 #ifdef _OPENMP
 #include <omp.h>
+#ifdef USING_LAPACK_MKL
+#include <mkl.h>
+#endif
 #endif
 
 namespace psi {
@@ -792,12 +795,18 @@ void DLPNOCCSD::build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_
                 row_off += nr;
             }
             std::vector<double> tau(npno_sum), work(64 * npno_sum);
-            if (!C_DGEQRF(npao_can_ijk, npno_sum, Q_t.data(), npao_can_ijk,
-                          tau.data(), work.data(), work.size()) &&
-                !C_DORGQR(npao_can_ijk, npno_sum, npno_sum, Q_t.data(), npao_can_ijk,
-                          tau.data(), work.data(), work.size())) {
-                use_qr = true;
-            }
+#if defined(_OPENMP) && defined(USING_LAPACK_MKL)
+            // Kevin Kong: the TNO loop owns the team. Restore the worker's actual
+            // MKL override (zero means inherit), including on QR fallback.
+            const int previous_mkl_threads = mkl_set_num_threads_local(1);
+#endif
+            use_qr = !C_DGEQRF(npao_can_ijk, npno_sum, Q_t.data(), npao_can_ijk,
+                               tau.data(), work.data(), work.size()) &&
+                     !C_DORGQR(npao_can_ijk, npno_sum, npno_sum, Q_t.data(), npao_can_ijk,
+                               tau.data(), work.data(), work.size());
+#if defined(_OPENMP) && defined(USING_LAPACK_MKL)
+            mkl_set_num_threads_local(previous_mkl_threads);
+#endif
         }
 
         for (;;) {

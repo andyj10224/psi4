@@ -262,7 +262,10 @@ void BasisSetOrthogonalization::compute_partial_cholesky_orthog() {
     auto Stmp = std::make_shared<Matrix>(nbf, nbf);
     for (size_t h = 0; h < order.size(); h++) {
         for (size_t i = 0; i < order[h].size(); i++) {
-            for (size_t j = 0; j <= i; j++) {
+            // The normalized diagonal is exactly one. Keep roundoff from
+            // breaking ties in the first pivot and undoing the ordering above.
+            Stmp->set(h, i, i, 1.0);
+            for (size_t j = 0; j < i; j++) {
                 Stmp->set(h, i, j, normalized_overlap_->get(h, order[h][i], order[h][j]));
                 Stmp->set(h, j, i, normalized_overlap_->get(h, order[h][i], order[h][j]));
             }

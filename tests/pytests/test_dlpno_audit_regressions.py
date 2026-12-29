@@ -63,10 +63,12 @@ symmetry c1
         {"dlpno_quads_microiterations": 0},
         {"t_cut_iter": -1.0e-4},
         {"t_cut_iter_q": -1.0e-4},
+        {"t_cut_do_pre": 1.5e-2, "pno_convergence": "loose"},
+        {"t_cut_mkn_pre": 1.0e-4, "t_cut_mkn": 1.0e-3},
     ],
 )
 def test_invalid_option_bounds_and_clean_recovery(bad_opt):
-    """Invalid damping, microiteration, and iteration-screening options fail upfront cleanly,
+    """Invalid damping, microiteration, and screening options fail upfront cleanly,
     and a subsequent valid job succeeds in the same process."""
     psi4.core.clean()
     psi4.core.clean_options()
@@ -652,3 +654,37 @@ def test_dlpno_sparse_coulomb_sources(tmp_path):
     assert 0 < rows < dense
     assert dense2 == 4 * dense
     assert rows2 == 2 * rows
+
+
+@pytest.mark.parametrize("reference,geometry", [("rhf", H2O), ("rohf", OH)])
+def test_dlpno_no_sieve(reference, geometry):
+    """Use a common SCF reference to isolate screening of the DLPNO integrals."""
+    psi4.geometry(geometry)
+    psi4.set_options({
+        "reference": reference,
+        "basis": "6-31g",
+        "scf_type": "df",
+        "df_basis_scf": "cc-pvdz-jkfit",
+        "df_basis_cc": "cc-pvdz-ri",
+        "freeze_core": True,
+        "t_cut_do": 1.0e-2,
+        "t_cut_do_pre": 1.0e-2,
+        "t_cut_mkn": 1.0e-3,
+        "t_cut_mkn_pre": 1.0e-3,
+    })
+    _, wfn = psi4.energy("scf", return_wfn=True)
+    original = psi4.core.get_global_option("SCREENING")
+    try:
+        psi4.core.set_global_option("SCREENING", "CSAM")
+        screened = psi4.energy("dlpno-ccsd", ref_wfn=wfn)
+        psi4.core.set_global_option("SCREENING", "NONE")
+        unscreened = psi4.energy("dlpno-ccsd", ref_wfn=wfn)
+        assert unscreened == pytest.approx(screened, abs=1.0e-9)
+    finally:
+        psi4.core.set_global_option("SCREENING", original)
+
+
+@pytest.mark.parametrize("prefix", ["", "dlpno__"])
+def test_dlpno_retired_brueckner_option(prefix):
+    with pytest.raises(psi4.ValidationError, match="Remove DLPNO_BRUECKNER_N_MICRO_ITER"):
+        psi4.set_options({prefix + "dlpno_brueckner_n_micro_iter": 1})

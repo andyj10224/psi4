@@ -177,6 +177,9 @@ take precedence. The final PAO and auxiliary domains use |dlpno__t_cut_do|
 and |dlpno__t_cut_mkn| at every rank. The preliminary domains use
 |dlpno__t_cut_do_pre| and |dlpno__t_cut_mkn_pre|, defaulting to twice the
 final overlap cutoff and 100 times the final population cutoff, respectively.
+Each explicit preliminary cutoff must be at least as large as its final
+counterpart so that the preliminary domain fits inside the final domain.
+To disable either screen, set both corresponding cutoffs to zero.
 
 After the initial pair screen, the MP2 pair energy determines which retained
 pairs are strong. Diagonal pairs stay strong. A triplet or quadruplet is active
@@ -1586,9 +1589,11 @@ The optimizer transports residuals into a fixed orbital frame and uses
 trust-limited steps and optional DIIS. Localized occupied orbitals are aligned
 between macroiterations by subspace transport, maximum overlap, and phase
 matching. Inner amplitude equations are fully converged before an orbital
-residual is evaluated; ``DLPNO_BRUECKNER_N_MICRO_ITER`` is retained only as a
-legacy input. Energies of stages actually needed by the initial orbital
-macroiteration are retained in variables beginning with ``INITIAL DLPNO-``.
+residual is evaluated. Remove the obsolete ``DLPNO_BRUECKNER_N_MICRO_ITER``
+from older inputs. It has no replacement.
+
+Energies of stages needed by the initial orbital macroiteration are
+retained in variables beginning with ``INITIAL DLPNO-``.
 For BCCD orbitals this includes CCSD, but not CCSD(T) or higher stages.
 Ordinary method energy variables describe the current orbital frame; for
 example, the final ``CCSD(T) TOTAL ENERGY`` on BCCD orbitals equals
