@@ -258,7 +258,8 @@ struct TripletMainGraph {
         Tensor<double, 2>("chi_jk_0", 1, 1), Tensor<double, 2>("chi_jk_1", 1, 1), Tensor<double, 2>("chi_jk_2", 1, 1)};
     Tensor<double, 3> R_ijk{"R_ijk", 1, 1, 1};
 
-    TripletMainGraph() {
+    Tensor<double, 1> density_q{"density_q", 1};
+    explicit TripletMainGraph(bool shared) {
         constexpr std::array<const char*, 6> W_target_labels = {"abc", "acb", "bac", "cab", "bca", "cba"};
         constexpr std::array<const char*, 3> V_flush_specs = {"abc <- abc", "abc <- bac", "abc <- cba"};
         constexpr std::array<std::tuple<int, int, int>, 6> long_perms_idx = {
@@ -281,7 +282,7 @@ struct TripletMainGraph {
             F_li_t1[idx] = &graph.scratch<double, 1>("F_li_t1_" + std::to_string(idx), 1);
         }
         auto& q_vv_t1 = graph.scratch<double, 3>("q_vv_t1", 1, 1, 1);
-        auto& gamma_Q = graph.scratch<double, 1>("gamma_Q", 1);
+        auto& gamma_Q = shared ? density_q : graph.scratch<double, 1>("gamma_Q", 1);
         auto& F_li_K_temp = graph.scratch<double, 2>("F_li_K_temp", 1, 1);
         auto& F_ld_t1 = graph.scratch<double, 2>("F_ld_t1", 1, 1);
         auto& F_ld_K_temp = graph.scratch<double, 3>("F_ld_K_temp", 1, 1, 1);
@@ -344,18 +345,18 @@ struct TripletMainGraph {
             cg::axpby(1.0, q_vv, 0.0, &q_vv_t1);
             cg::einsum("Qab <- Qla ; lb", 1.0, &q_vv_t1, -1.0, q_ov, T_n);
 
-            cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_n);
+            if (!shared) cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_n);
 
             // F_ld
             cg::axpby(1.0, F_ld, 0.0, &F_ld_t1);
-            cg::einsum("ld <- Qld ; Q", 1.0, &F_ld_t1, 2.0, q_ov, gamma_Q);
+            cg::einsum("ld <- Qld ; Q", 1.0, &F_ld_t1, shared ? 1.0 : 2.0, q_ov, gamma_Q);
             cg::einsum("Qlm <- Qle ; me", 0.0, &F_ld_K_temp, 1.0, q_ov, T_n);
             cg::einsum("ld <- Qlm ; Qmd", 1.0, &F_ld_t1, -1.0, F_ld_K_temp, q_ov);
 
             // F_li, F_lj, F_lk
             for (int idx = 0; idx < 3; ++idx) {
                 cg::axpby(1.0, F_li[idx], 0.0, F_li_t1[idx]);
-                cg::einsum("l <- Ql ; Q", 1.0, F_li_t1[idx], 2.0, q_io[idx], gamma_Q);
+                cg::einsum("l <- Ql ; Q", 1.0, F_li_t1[idx], shared ? 1.0 : 2.0, q_io[idx], gamma_Q);
                 cg::einsum("Qa <- Ql ; la", 0.0, &F_li_K_temp, 1.0, q_io[idx], T_n);
                 cg::einsum("l <- Qla ; Qa", 1.0, F_li_t1[idx], -1.0, q_ov, F_li_K_temp);
                 cg::einsum("l <- ld ; d", 1.0, F_li_t1[idx], 1.0, F_ld_t1, T_i[idx]);
@@ -363,7 +364,7 @@ struct TripletMainGraph {
 
             // F_ad
             cg::axpby(1.0, F_ad, 0.0, &F_ad_t1);
-            cg::einsum("ad <- Qad ; Q", 1.0, &F_ad_t1, 2.0, q_vv, gamma_Q);
+            cg::einsum("ad <- Qad ; Q", 1.0, &F_ad_t1, shared ? 1.0 : 2.0, q_vv, gamma_Q);
             cg::einsum("Qam <- Qae ; me", 0.0, &F_ad_K_temp, 1.0, q_vv, T_n);
             cg::einsum("ad <- Qam ; Qmd", 1.0, &F_ad_t1, -1.0, F_ad_K_temp, q_ov);
             cg::einsum("ad <- la ; ld", 1.0, &F_ad_t1, -1.0, T_n, F_ld_t1);
@@ -505,6 +506,7 @@ struct TripletMainGraph {
         }
 
         // Annotate symbolic extents ("naux", "nlmo", "ntno") on every interface slot.
+        if (shared) graph.annotate_dims(density_q, {"naux"});
         graph.annotate_dims(q_ov, {"naux", "nlmo", "ntno"});
         graph.annotate_dims(q_vv, {"naux", "ntno", "ntno"});
         graph.annotate_dims(T_n, {"nlmo", "ntno"});
@@ -2379,6 +2381,10 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
         K_ivvv_.clear();
         Qma_ij_.clear();
         Qab_ij_.clear();
+        diagonal_fock_.clear();
+        rho_Q_.clear();
+        triplet_density_.clear();
+        quadruplet_density_.clear();
         i_Qk_ij_.clear();
         i_Qa_ij_.clear();
         i_Qk_t1_.clear();
@@ -2746,6 +2752,7 @@ void DLPNOCCSDT::print_header() {
 }
 
 void DLPNOCCSDT::estimate_ccsdt_memory() {
+    const auto density_words = plan_densities(3, lmotriplet_to_ribfs_, lmotriplet_to_lmos_);
     nthread_ = 1;
 #ifdef _OPENMP
     nthread_ = Process::environment.get_n_threads();
@@ -2884,7 +2891,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
     const char* title = "DLPNO-CCSDT Memory Requirements";
     size_t required_memory;
     while (true) {
-        const size_t common_memory = ccsd_baseline_memory_doubles_ + tno_basis_memory +
+        const size_t common_memory = density_words + ccsd_baseline_memory_doubles_ + tno_basis_memory +
                                      triples_amplitude_memory +
                                      inexpensive_df_memory + k_ovov_cache_memory +
                                      in_core_disk_eligible_df_memory;
@@ -2970,7 +2977,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
     }
 
     ccsdt_resident_memory_doubles_ =
-        ccsd_baseline_memory_doubles_ + tno_basis_memory + triples_amplitude_memory +
+        density_words + ccsd_baseline_memory_doubles_ + tno_basis_memory + triples_amplitude_memory +
         inexpensive_df_memory + k_ovov_cache_memory +
         in_core_disk_eligible_df_memory +
         triples_iteration_resident_memory;
@@ -3087,8 +3094,10 @@ void DLPNOCCSDT::compute_integrals() {
         auto q_jv_tno = tensor_gemm<false, false>(q_jv_pao, X_tno_[ijk], "q_jv_tno");
         auto q_kv_tno = tensor_gemm<false, false>(q_kv_pao, X_tno_[ijk], "q_kv_tno");
 
+        auto* df = tuple_density_block(3, ijk);
         if (metric_mode == MetricSolveMode::Spectral) {
             const auto metric_inverse_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
+            if (df) df->Qme = tensor_gemm<false, false>(metric_inverse_sqrt, df->Qme);
             q_io_[ijk] = Tensor<double, 2>("(Q_ijk | m i)", naux_ijk, nlmo_ijk);
             q_jo_[ijk] = Tensor<double, 2>("(Q_ijk | m j)", naux_ijk, nlmo_ijk);
             q_ko_[ijk] = Tensor<double, 2>("(Q_ijk | m k)", naux_ijk, nlmo_ijk);
@@ -3128,6 +3137,7 @@ void DLPNOCCSDT::compute_integrals() {
             fac.whiten_2d_inplace(q_iv_tno);
             fac.whiten_2d_inplace(q_jv_tno);
             fac.whiten_2d_inplace(q_kv_tno);
+            if (df) fac.whiten_2d_inplace(df->Qme);
             fac.whiten_3d_inplace(q_ov_raw);
             fac.whiten_3d_inplace(q_vv_raw);
             q_io_[ijk] = std::move(q_io_raw);
@@ -3145,7 +3155,9 @@ void DLPNOCCSDT::compute_integrals() {
             std::vector<Tensor<double, 2>*> b2 = {&q_io_[ijk], &q_jo_[ijk], &q_ko_[ijk],
                                                   &q_iv_[ijk], &q_jv_[ijk], &q_kv_[ijk]};
             std::vector<Tensor<double, 3>*> b3 = {&q_ov_[ijk], &q_vv_[ijk]};
-            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf);
+            Tensor<double, 2> retained;
+            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
+            if (df) df->Qme = tensor_gemm<true, false>(retained, df->Qme);
         }
 
         // These three exchange matrices are used independently by the T3 -> R1
@@ -4087,7 +4099,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
 
 #pragma omp parallel
         {
-            TripletMainGraph main_tpl;
+            TripletMainGraph main_tpl(!triplet_density_.empty());
 
             // Per-thread reusable disk-read buffers (only allocated if disk_ints_ is enabled).
             Tensor<double, 3> q_ov_disk, q_vv_disk;
@@ -4295,6 +4307,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 // Step 2: Bind triplet tensors to pre-optimized TripletMainGraph and execute.
                 main_tpl.graph.clear_bindings();
                 main_tpl.graph.bind_begin();
+                if (!triplet_density_.empty()) main_tpl.graph.bind_add("density_q", rho_Q_[triplet_density_[ijk]]);
                 main_tpl.graph.bind_add("q_ov", *q_ov_ptr);
                 main_tpl.graph.bind_add("q_vv", *q_vv_ptr);
                 main_tpl.graph.bind_add("q_io_0", q_io_[ijk]);
@@ -4446,6 +4459,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
     }
 
     // === Adjoint Lambda3 path ===
+    auto drho = diagonal_density();
     OmpFirstError adj_err;
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
@@ -4578,7 +4592,9 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 cg::einsum("Ql <- Qla ; a", 1.0, &q_io_t1_list[idx], 1.0, q_ov_[ijk], T_i_list[idx]);
             }
             cg::einsum("Qab <- Qla ; lb", 1.0, &q_vv_t1, -1.0, q_ov_[ijk], T_n_ijk_[ijk]);
-            cg::einsum("Q <- Qme ; me", &gamma_Q, q_ov_[ijk], T_n_ijk_[ijk]);
+            // TriplesAdjoint uses the one-spin density convention.
+            if (triplet_density_.empty()) cg::einsum("Q <- Qme ; me", &gamma_Q, q_ov_[ijk], T_n_ijk_[ijk]);
+            else cg::axpby(0.5, rho_Q_[triplet_density_[ijk]], 0.0, &gamma_Q);
 
             // F_ld
             cg::einsum("ld <- Qld ; Q", 1.0, &F_ld, 2.0, q_ov_[ijk], gamma_Q);
@@ -5021,7 +5037,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             auto& dT_n = dT_n_ijk_[ijk];
             gamma_Q.zero();
             D.singles(T_n_ijk_[ijk], q_vv_[ijk], q_io_list, dT_n, gamma_Q);
-            cg::einsum("ld <- Qld ; Q", 1.0, &dT_n, 1.0, q_ov_[ijk], gamma_Q);
+            if (drho.empty()) cg::einsum("ld <- Qld ; Q", 1.0, &dT_n, 1.0, q_ov_[ijk], gamma_Q);
+            else add_triplet_density_adjoint(ijk, gamma_Q, drho, 0.5);
             for (int l = 0; l < nlmo_ijk; ++l) {
                 for (int m = 0; m < nlmo_ijk; ++m) {
                     const int lm = i_j_to_ij_[lmos_ijk[l]][lmos_ijk[m]];
@@ -5069,6 +5086,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
 
     } // end ijk
     adj_err.rethrow_if_failed();
+    if (!drho.empty()) diagonal_density_adjoint(drho, Z_ia_);
     rho_dbck_contribution(D_dbck_cont, &R_iajbkc);
 }
 

@@ -432,9 +432,13 @@ void DLPNOCCSD::estimate_memory() {
     // qov, qvv: (Q_{ij} | m_{ij} a_{ij}) and (Q_{ij} | a_{ij} b_{ij})
     size_t overlap_buffer = 0;
     size_t eri_buffer = 0, contraction = 0, semidirect = 0, max_qov = 0, max_qvv = 0, max_qov_vv = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : pno, eri, qov, qvv, overlaps, general_overlaps) \
+    const bool diagonal = diagonal_singles();
+    const auto owners = density_owners();
+    fock += owners.size() * (sizeof(DiagonalFock) + 2 * sizeof(SinglesList::value_type)) / sizeof(double);
+    size_t qme = 0, max_qme = 0, density_setup = 0, domains = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : pno, eri, qov, qvv, qme, domains, overlaps, general_overlaps) \
     reduction(+ : singles, doubles, strong_doubles, selector, weak_extra, projected, dressed, fock, fock_temp, beta) \
-    reduction(max : overlap_buffer, eri_buffer, contraction, semidirect, max_qov, max_qvv, max_qov_vv)
+    reduction(max : overlap_buffer, eri_buffer, contraction, semidirect, max_qov, max_qvv, max_qov_vv, max_qme, density_setup)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
         const auto& lmos = lmopair_to_lmos_[ij];
@@ -499,6 +503,21 @@ void DLPNOCCSD::estimate_memory() {
         // The half transform (Q_{ij}|a_{ij} u) survives the metric transform
         // and the construction of both orientations of K_iovv_partial.
         const size_t ext = paos.size();
+        if (diagonal && i <= j && owners[ij] >= 0) fock += q;  // B(Q,ij)
+        if (diagonal && owners[ij] == ij) {
+            size_t columns = 0, widest = 0;
+            for (const int m : lmos) {
+                const int mm = i_j_to_ij_[m][m];
+                columns += n_pno_[mm];
+                widest = std::max(widest, lmopair_to_paos_[mm].size() + n_pno_[mm]);
+            }
+            ++domains;
+            qme += q * columns;
+            max_qme = std::max(max_qme, q * columns);
+            density_setup = std::max(density_setup, q * widest);
+            fock += 2 * q;  // Current spin sum and its replacement or adjoint
+            contraction = std::max(contraction, columns + widest + q);
+        }
         const size_t transform = q * (1 + 4 * (o + v) + ov + vv) + p * ext + (strong ? q * v * ext : 0);
         eri_buffer = std::max(eri_buffer, transform + q * q + std::max({q * ov, q * vv, 2 * ov * ext}));
         if (!strong) continue;
@@ -562,6 +581,8 @@ void DLPNOCCSD::estimate_memory() {
             if (ro) eri_buffer = std::max(eri_buffer, 3 * V * lmopair_to_ribfs_[ij].size());
         }
     }
+    // Whiten, rotate into the retained auxiliary space, and (optionally) serialize.
+    if (diagonal) eri_buffer += 2 * max_qme + density_setup;
     // Only strong-pair doubles (always in the small CC PNO frame) enter DIIS.
     const size_t diis_size = spins * singles + spin_pairs * strong_doubles;
     const int max_vecs = options_.get_int("DIIS_MAX_VECS");
@@ -602,10 +623,11 @@ void DLPNOCCSD::estimate_memory() {
         const bool direct = low || (mode & 1);
         const bool write_ia = disk_ia || (mode & 2);
         const bool write_ab = disk_ab || (mode & 4);
-        const size_t stored = (write_ia ? 0 : qov) + (write_ab ? 0 : qvv);
+        const size_t stored = (write_ia ? 0 : qov + qme) + (write_ab ? 0 : qvv);
         // QIA_PNO loads first. Its unpacked matrices survive the QAB_PNO read.
         size_t read_buffer = write_ia ? 2 * max_qov : 0;
         if (write_ab) read_buffer = std::max(read_buffer, write_ia ? max_qov_vv : 2 * max_qvv);
+        if (write_ia) read_buffer += 2 * max_qme;
         const size_t cached = overlaps + (direct ? 0 : general_overlaps);
         const size_t scratch = nthreads * (read_buffer + (direct ? std::max(contraction, semidirect) : contraction));
         // Higher ranks supply their own projected singles, residuals and DIIS.
@@ -644,6 +666,10 @@ void DLPNOCCSD::estimate_memory() {
     print_memory_line("MP2 amplitudes and spin copies before iteration", amplitudes);
     print_memory_line("(Q|ma) in RAM", write_qia_pno_ ? 0 : qov);
     print_memory_line("(Q|ab) in RAM", write_qab_pno_ ? 0 : qvv);
+    if (diagonal) {
+        outfile->Printf("    Eqs. 98-101 diagonal Coulomb domains: %zu\n", domains);
+        print_memory_line("Packed diagonal DF blocks in RAM", write_qia_pno_ ? 0 : qme);
+    }
     print_memory_line("Integral build only / metric cache and workspace", metric + nthreads * eri_buffer);
     print_memory_line("Overlap build only / transformation workspace", nthreads * overlap_buffer);
     print_memory_line("Stored PNO overlaps (Eq. 65)", overlap);
@@ -852,6 +878,36 @@ static void augment_delta_pnos(int i, int j, const Tensor<double, 2>& T, const T
     }
 }
 
+// A minimum rank can cut through the numerical null space of the pair
+// density (e.g. the two perpendicular pi orbitals of O2). Tiny changes in D
+// then select unrelated virtual directions. Resolve only that null space
+// by increasing projected Fock energy, retaining a whole tied shell.
+static Tensor<double, 2> truncate_pair_density(const Tensor<double, 2>& X, const Tensor<double, 1>& occ,
+                                               const Tensor<double, 2>& F, int& keep) {
+    const int n = occ.size();
+    const double eps = 64.0 * n * std::numeric_limits<double>::epsilon();
+    if (keep >= n || keep < 1) return tensor_subcols(X, keep, "X_pno_trunc");
+    const double tol = eps * tensor_absmax(occ);
+    if (std::abs(occ(keep - 1)) > tol || std::abs(occ(keep)) > tol)
+        return tensor_subcols(X, keep, "X_pno_trunc");
+
+    int first = keep - 1;
+    while (first > 0 && std::abs(occ(first - 1)) <= tol) --first;
+    const auto null_space = tensor_col_block(X, first, n - first, "PNO null space");
+    auto projected = tensor_project(null_space, F, true);
+    cg::scale(-1.0, &projected);
+    Tensor<double, 1> minus_energy;
+    const auto U = tensor_syev_descending(projected, minus_energy);
+    const double shell_tol = eps * std::max(1.0, tensor_absmax(minus_energy));
+    while (keep < n && std::abs(minus_energy(keep - first) - minus_energy(keep - first - 1)) <= shell_tol)
+        ++keep;
+    const auto extra = tensor_gemm<false, false>(null_space, tensor_subcols(U, keep - first));
+    auto retained = tensor_subcols(X, keep, "X_pno_trunc");
+    for (int a = 0; a < n; ++a)
+        std::copy_n(extra.data() + a * extra.dim(1), extra.dim(1), retained.data() + a * keep + first);
+    return retained;
+}
+
 int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const Tensor<double, 1>& e_pao_ij,
                         const Tensor<double, 2>& K_pao_ij, const Tensor<double, 2>& T_pao_ij,
                         const Tensor<double, 2>& Tt_pao_ij, double e_ij_initial, double e_ij_singles_initial,
@@ -916,7 +972,10 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
     nvir_ij_final = std::max(1, nvir_ij_final);
 
     // This transformation gives orbitals that are orthonormal but not canonical
-    X_pno_ij = tensor_subcols(X_pno_ij, static_cast<size_t>(nvir_ij_final), "X_pno_trunc");
+    Tensor<double, 2> F_pao_ij("F_pao_diag", nvir_ij, nvir_ij);
+    F_pao_ij.zero();
+    for (size_t a = 0; a < nvir_ij; ++a) F_pao_ij(a, a) = e_pao_ij(a);
+    X_pno_ij = truncate_pair_density(X_pno_ij, pno_occ, F_pao_ij, nvir_ij_final);
 
     // Only baseline columns are eigenvectors of D. Report their cutoff and the augmented trace.
     const int baseline = nvir_ij_final;
@@ -953,9 +1012,6 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
         }
     }
 
-    Tensor<double, 2> F_pao_ij("F_pao_diag", nvir_ij, nvir_ij);
-    F_pao_ij.zero();
-    for (size_t a = 0; a < nvir_ij; ++a) F_pao_ij(a, a) = e_pao_ij(a);
     auto [pno_canon, e_pno_ij] = canonicalizer_tensor(X_pno_ij, F_pao_ij);
 
     // This transformation gives orbitals that are orthonormal and canonical
@@ -1896,7 +1952,7 @@ void DLPNOCCSD::recompute_pnos() {
         nvir_ij_final = std::max(1, nvir_ij_final);
 
         // This transformation gives orbitals that are orthonormal but not canonical
-        X_pno_ij = tensor_subcols(X_pno_ij, static_cast<size_t>(nvir_ij_final), "X_pno_trunc");
+        X_pno_ij = truncate_pair_density(X_pno_ij, pno_occ, F_pno_ij_init, nvir_ij_final);
 
         const int baseline = nvir_ij_final;
         if (use_delta_pno && dT_ij.size() && baseline < static_cast<int>(nvir_ij)) {
@@ -2541,6 +2597,119 @@ void DLPNOCCSD::prepare_ccsd_integrals() {
     timer_off("PNO Overlaps");
 }
 
+bool DLPNOCCSD::diagonal_singles() const {
+    return options_.get_str("DLPNO_FOCK_DIAGONAL_SINGLES") == "COULOMB";
+}
+
+// Two pairs share a density only for identical ordered auxiliary and occupied
+// lists. NAF rotations depend on target PNOs even when the lists agree.
+std::vector<int> DLPNOCCSD::density_owners() const {
+    if (!diagonal_singles()) return {};
+    const bool naf = options_.get_bool("DLPNO_NAF");
+    using Domain = std::vector<int>;
+    std::map<std::pair<const Domain&, const Domain&>, int> groups;
+    std::vector<int> owners(ij_to_i_j_.size(), -1);
+    for (int ij = 0; ij < ij_to_i_j_.size(); ++ij) {
+        const auto& [i, j] = ij_to_i_j_[ij];
+        // RHF Eq. 98 includes weak pairs. RO Eq. 9 dresses only strong pairs.
+        if (i > j || (somo_augmented_ && i_j_to_ij_strong_[i][j] == -1)) continue;
+        const auto key = std::pair<const Domain&, const Domain&>(lmopair_to_ribfs_[ij], lmopair_to_lmos_[ij]);
+        const int owner = naf ? ij : groups.emplace(key, ij).first->second;
+        owners[ij] = owners[ij_to_ji_[ij]] = owner;
+    }
+    return owners;
+}
+
+// Jiang 2024, Algorithm S2, and Jiang 2026, Eq. 91. Active tuples use
+// their own ordered auxiliary and occupied lists. A matching pair (or
+// triplet) can supply exactly the same density before any NAF rotation.
+size_t DLPNOCCSD::plan_densities(int rank, const SparseMap& aux, const SparseMap& occupied) {
+    auto& owners = rank == 3 ? triplet_density_ : quadruplet_density_;
+    owners.clear();
+    if (diagonal_fock_.empty()) return 0;
+    const auto& frozen = rank == 3 ? weak_triplets_ : weak_quadruplets_;
+    const bool naf = options_.get_bool("DLPNO_NAF");
+    const auto& sizes = rank == 3 && !n_pno_large_.empty() ? n_pno_large_ : n_pno_;
+    const size_t npair = ij_to_i_j_.size();
+    while (diagonal_fock_.size() > npair && diagonal_fock_.back().rank >= rank) diagonal_fock_.pop_back();
+    using Key = std::pair<std::vector<int>, std::vector<int>>;
+    std::map<Key, int> cache;
+    if (!naf) {
+        for (size_t p = 0; p < diagonal_fock_.size(); ++p) {
+            const auto& df = diagonal_fock_[p];
+            if (df.owner != static_cast<int>(p)) continue;
+            if (p < npair) cache.emplace(Key{lmopair_to_ribfs_[p], lmopair_to_lmos_[p]}, p);
+            else cache.emplace(Key{df.auxiliary, df.occupied}, p);
+        }
+    }
+    owners.assign(aux.size(), -1);
+    size_t words = owners.size(), peak = 0, added = 0, active = 0;
+    constexpr size_t metadata = (sizeof(DiagonalFock) + 2 * sizeof(SinglesList::value_type) + sizeof(double) - 1) /
+                                sizeof(double);
+    for (int p = 0; p < aux.size(); ++p) {
+        if (frozen[p]) continue;
+        ++active;
+        const int next = static_cast<int>(diagonal_fock_.size());
+        owners[p] = naf ? next : cache.emplace(Key{aux[p], occupied[p]}, next).first->second;
+        if (owners[p] != next) continue;
+        auto& df = diagonal_fock_.emplace_back();
+        df.owner = next;
+        df.rank = rank;
+        df.target = p;
+        df.auxiliary = aux[p];
+        df.occupied = occupied[p];
+        ++added;
+        size_t columns = 0, widest = 0;
+        for (const int m : occupied[p]) {
+            const int mm = i_j_to_ij_[m][m];
+            columns += sizes[mm];
+            widest = std::max(widest, lmopair_to_paos_[mm].size() + sizes[mm]);
+        }
+        const size_t q = aux[p].size();
+        words = checked_add_size(words, checked_mul_size(q, columns + 3));
+        words = checked_add_size(words, occupied[p].size() + metadata);
+        peak = std::max(peak, checked_add_size(checked_mul_size(q, columns + widest), columns));
+    }
+    words = checked_add_size(words, checked_mul_size(peak, Process::environment.get_n_threads()));
+    outfile->Printf("    Rank %d Coulomb density: %zu active, %zu new blocks, %.6f [GiB] including scratch\n",
+                    rank, active, added, words * sizeof(double) * BYTES_TO_GIB);
+    return words;
+}
+
+// Extra domains are packed by a single worker alongside the matching
+// tuple integrals. They use the same whitening and retained NAF columns.
+DLPNOCCSD::DiagonalFock* DLPNOCCSD::tuple_density_block(int rank, int target) {
+    const auto& owners = rank == 3 ? triplet_density_ : quadruplet_density_;
+    if (owners.empty() || owners[target] < 0) return nullptr;
+    auto& df = diagonal_fock_[owners[target]];
+    if (df.rank != rank || df.target != target) return nullptr;
+    pack_density(df, df.auxiliary, df.occupied);
+    return &df;
+}
+
+void DLPNOCCSD::pack_density(DiagonalFock& df, const std::vector<int>& aux, const std::vector<int>& occupied) {
+    const int naux = aux.size();
+    df.columns = 0;
+    for (const int m : occupied) df.columns += n_pno_[i_j_to_ij_[m][m]];
+    df.Qme = Tensor<double, 2>("Qme_mm", naux, df.columns);
+    size_t offset = 0;
+    for (const int m : occupied) {
+        const int mm = i_j_to_ij_[m][m];
+        const auto& paos = lmopair_to_paos_[mm];
+        Tensor<double, 2> Qmu("Qmu_mm", naux, paos.size());
+        for (int q = 0; q < naux; ++q) {
+            const int Q = aux[q];
+            const int center = ribasis_->function_to_center(Q);
+            gather_df_row(Qmu, q, qia_[Q], riatom_to_lmos_ext_dense_[center][m], paos,
+                          riatom_to_paos_ext_dense_[center]);
+        }
+        const auto Qme = tensor_gemm<false, false>(Qmu, X_pno_[mm]);
+        for (int q = 0; q < naux; ++q)
+            std::copy_n(Qme.data() + q * Qme.dim(1), Qme.dim(1), df.Qme.data() + q * df.columns + offset);
+        offset += Qme.dim(1);
+    }
+}
+
 void DLPNOCCSD::compute_pno_integrals() {
 
     const int n_lmo_pairs = ij_to_i_j_.size();
@@ -2573,6 +2742,13 @@ void DLPNOCCSD::compute_pno_integrals() {
     S_pno_ij_mn_.clear();
     Qma_ij_.clear();
     Qab_ij_.clear();
+    diagonal_fock_.clear();
+    triplet_density_.clear();
+    quadruplet_density_.clear();
+    rho_Q_.clear();
+    const auto owners = density_owners();
+    diagonal_fock_.resize(owners.size());
+    for (size_t ij = 0; ij < owners.size(); ++ij) diagonal_fock_[ij].owner = owners[ij];
     if (!write_qia_pno_) Qma_ij_.resize(n_lmo_pairs);
     if (!write_qab_pno_) Qab_ij_.resize(n_lmo_pairs);
 
@@ -2721,6 +2897,11 @@ void DLPNOCCSD::compute_pno_integrals() {
 
         // The strong-pair half transform also supplies the pair's own (Q|ab).
         const auto pao_ij_idx = index_list(extended_pao_domain, lmopair_to_paos_[ij]);
+        // Build B(Q_ij, m e_mm) once. Contract each diagonal PAO row with
+        // X_mm before whitening. Neither the union PAO block nor B(a_ij,e_mm)
+        // is retained. Pack the unequal mm ranks without padding.
+        auto* df = !owners.empty() && owners[ij] == ij ? &diagonal_fock_[ij] : nullptr;
+        if (df) pack_density(*df, lmopair_to_ribfs_[ij], lmopair_to_lmos_[ij]);
         const int npao_v = is_strong_pair ? npao_ext_ij : npao_ij;
         const auto& pao_v = is_strong_pair ? extended_pao_domain : lmopair_to_paos_[ij];
         // Partially transformed q_vv with first index transformed into PNO virtual space,
@@ -2799,6 +2980,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             }
             const Tensor<double, 2>& A_mhalf = J_mhalf_ij[ij] ? *J_mhalf_ij[ij] : A_mhalf_local;
 
+            if (df) df->Qme = tensor_gemm<false, false>(A_mhalf, df->Qme);
             if (build_large) {
                 q_iv_large = tensor_gemm<false, false>(A_mhalf, q_iv_large, "q_iv_large");
                 q_jv_large = tensor_gemm<false, false>(A_mhalf, q_jv_large, "q_jv_large");
@@ -2865,6 +3047,7 @@ void DLPNOCCSD::compute_pno_integrals() {
                     q_jv_metric = fac.solve_from_whitened(q_jv, "q_jv_metric");
                 }
             }
+            if (df) fac.whiten_2d_inplace(df->Qme);
             fac.whiten_3d_inplace(q_ov);
             fac.whiten_3d_inplace(q_vv);
         }
@@ -2876,7 +3059,10 @@ void DLPNOCCSD::compute_pno_integrals() {
             std::vector<Tensor<double, 1>*> b1 = {&q_pair};
             std::vector<Tensor<double, 2>*> b2 = {&q_io, &q_jo, &q_iv, &q_jv};
             std::vector<Tensor<double, 3>*> b3 = {&q_ov, &q_vv};
-            eff_naux_ij = compress_df_blocks_naf(b1, b2, b3, t_cut_naf);
+            // Do not change the NAF selection when changing the singles space.
+            Tensor<double, 2> retained;
+            eff_naux_ij = compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
+            if (df) df->Qme = tensor_gemm<true, false>(retained, df->Qme);
             naf_orig_sum += static_cast<size_t>(naux_ij);
             naf_kept_sum += eff_naux_ij;
             naf_domains += 1;
@@ -2990,6 +3176,12 @@ void DLPNOCCSD::compute_pno_integrals() {
             L_mibj_[ji] = Tensor<double, 2>(K_mibj_[ji]);
             cg::scale(2.0, &L_mibj_[ji]);
             cg::axpy(-1.0, L_mibj_[ij], &L_mibj_[ji]);
+        }
+
+        if (!owners.empty() && owners[ij] >= 0) diagonal_fock_[ij].Qij = std::move(q_pair);
+        if (df && write_qia_pno_) {
+            pno_qia_etn_.write("QME_" + std::to_string(ij), df->Qme);
+            df->Qme = Tensor<double, 2>();
         }
 
         // Save DF integrals (only for strong pairs)
@@ -3150,6 +3342,47 @@ void DLPNOCCSD::t1_ints() {
     timer_off("DLPNO-CCSD: T1 Ints");
 }
 
+const Tensor<double, 2>& DLPNOCCSD::density_integrals(int owner, Tensor<double, 2>& buffer) const {
+    const auto& df = diagonal_fock_[owner];
+    if (df.rank != 2 || !write_qia_pno_) return df.Qme;
+    buffer = Tensor<double, 2>("Qme_mm", naux_pno(owner), df.columns);
+    pno_qia_etn_.read("QME_" + std::to_string(owner), buffer);
+    return buffer;
+}
+
+// Jiang Eqs. 98--101 with diagonal singles. Rebuild rho once per distinct
+// domain per T1 update. Without a source, allocate zero adjoints instead.
+DLPNOCCSD::SinglesList DLPNOCCSD::diagonal_density(const SinglesList* alpha, const SinglesList* beta) const {
+    SinglesList rho(diagonal_fock_.size());
+    if (rho.empty()) return rho;
+    const int nbocc = nbeta_ - nfrzc();
+    const int nsomo = nalpha_ - nbeta_;
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < diagonal_fock_.size(); ++ij) {
+        const auto& df = diagonal_fock_[ij];
+        if (df.owner != ij) continue;
+        rho[ij] = Tensor<double, 1>("rho_Q", df.rank == 2 ? naux_pno(ij) : df.Qme.dim(0));
+        if (!alpha) {
+            rho[ij].zero();
+            continue;
+        }
+        Tensor<double, 1> t("t_m_e_mm", df.columns);
+        size_t offset = 0;
+        for (const int m : (df.rank == 2 ? lmopair_to_lmos_[ij] : df.occupied)) {
+            const int v = n_pno_[i_j_to_ij_[m][m]];
+            for (int e = 0; e < v; ++e) {
+                const double a = e < v - nsomo ? (*alpha)[m].data()[e] : 0.0;
+                t.data()[offset++] = beta ? a + (m < nbocc ? (*beta)[m].data()[e] : 0.0) : 2.0 * a;
+            }
+        }
+        Tensor<double, 2> buffer;
+        const auto& Qme = density_integrals(ij, buffer);
+        cg::einsum("Q <- Qx ; x", 0.0, &rho[ij], 1.0, Qme, t);
+    }
+    prime_tensor_liveness_tokens(rho);
+    return rho;
+}
+
 void DLPNOCCSD::t1_fock() {
 
     timer_on("DLPNO-CCSD: T1 Fock");
@@ -3170,6 +3403,8 @@ void DLPNOCCSD::t1_fock() {
     std::vector<Tensor<double, 1>> Fai_bar(naocc); // (a_{ii})
     std::vector<Tensor<double, 2>> Fab_bar(n_lmo_pairs); // (a_{ij}, b_{ij})
 
+    rho_Q_ = diagonal_density(&T_ia_);
+    const auto& rho = rho_Q_;
 #pragma omp parallel
     {
     auto& fock_diag_tpl = worker_graphs().fock_diag_tpl;
@@ -3184,7 +3419,8 @@ void DLPNOCCSD::t1_fock() {
         // Partially dress Fij (Jiang Eq. 98)
         // \overline{F}_{ij} = f_{ij} + [2(ij|kc) - (ic|kj)] T_{k}^{c} =>
         // \overline{F}_{ij} = f_{ij} + [2J_{ij}^{kc} - K_{ji}^{kc})] T_{k}^{c}
-        Fij_bar(i, j) += 2.0 * cg::dot(T_n_ij_[ij], J_ijmb_[ij]);
+        Fij_bar(i, j) += rho.empty() ? 2.0 * cg::dot(T_n_ij_[ij], J_ijmb_[ij])
+                                     : cg::dot(diagonal_fock_[i <= j ? ij : ji].Qij, rho[diagonal_fock_[ij].owner]);
         Fij_bar(i, j) -= cg::dot(T_n_ij_[ij], K_mibj_[ji]);
 
         if (i > j || (!lambda_requested_ && !need_pair_integrals(i, j))) continue;
@@ -3216,18 +3452,21 @@ void DLPNOCCSD::t1_fock() {
             const auto& Qma = QIA_PNO(ij, qma_buf);
             const auto& Qab = QAB_PNO(ij, qab_buf);
 
-            // Jiang Eqs. 99--101 via reusable symbolic CcsdT1FockGraph:
-            //   \Gamma_{Q} = B^{Q}_{me} t_{m}^{e},
-            //   \overline{F}_{kc} += 2 B^{Q}_{kc} \Gamma_{Q} - B^{Q}_{ke} T_{m}^{e} B^{Q}_{mc},
-            //   \overline{F}_{ab} += 2 B^{Q}_{ab} \Gamma_{Q} - B^{Q}_{ae} T_{m}^{e} B^{Q}_{mb},
-            //   \overline{F}_{ai} += 2 B^{Q}_{ai} \Gamma_{Q} - B^{Q}_{ae} T_{m}^{e} B^{Q}_{mi} (i == j).
+            // The same spin-summed density dresses Fkc, Fab and Fai.
+            // Exchange continues to use T_n in the target pair frame.
+            Tensor<double, 1> projected;
+            if (rho.empty()) {
+                projected = Tensor<double, 1>("rho_Q", Qma.dim(0));
+                cg::einsum("Q <- me ; Qme", 0.0, &projected, 2.0, T_n_ij_[ij], Qma);
+            }
+            const auto& density_q = rho.empty() ? projected : rho[diagonal_fock_[ij].owner];
             if (i == j) {
-                fock_diag_tpl.execute_bound("Qma", Qma, "Qab", Qab,
+                fock_diag_tpl.execute_bound("Qma", Qma, "Qab", Qab, "density_q", density_q,
                                             "T_n", T_n_ij_[ij], "Fkc_bar", Fkc_bar_[ij],
                                             "Fab_bar", Fab_bar[ij], "i_Qa", i_Qa_ij_[ij],
                                             "i_Qk", i_Qk_ij_[ij], "Fai_bar", Fai_bar[i]);
             } else {
-                fock_offdiag_tpl.execute_bound("Qma", Qma, "Qab", Qab,
+                fock_offdiag_tpl.execute_bound("Qma", Qma, "Qab", Qab, "density_q", density_q,
                                                "T_n", T_n_ij_[ij], "Fkc_bar", Fkc_bar_[ij],
                                                "Fab_bar", Fab_bar[ij]);
             }
@@ -6317,6 +6556,8 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<Tensor<double, 2>, 2>& F_lmo_pa
         Fab_tilde_spin_[s].resize(n_lmo_pairs);
     }
 
+    rho_Q_ = diagonal_density(&T_ia_spin_[0], &T_ia_spin_[1]);
+    const auto& rho = rho_Q_;
     // Eq. 9 occupied/occupied barred block (analogous to Jiang 2024 Eq. 98).
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -6325,8 +6566,9 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<Tensor<double, 2>, 2>& F_lmo_pa
         if (i_j_to_ij_strong_[i][j] == -1) continue;
         if (T_n_ij_spin_[0][ij].size() == 0) continue;
 
-        const double coulomb = cg::dot(T_n_ij_spin_[0][ij], J_ijmb_[ij]) +
-                               cg::dot(T_n_ij_spin_[1][ij], J_ijmb_[ij]);
+        const double coulomb = rho.empty()
+            ? cg::dot(T_n_ij_spin_[0][ij], J_ijmb_[ij]) + cg::dot(T_n_ij_spin_[1][ij], J_ijmb_[ij])
+            : cg::dot(diagonal_fock_[i <= j ? ij : ji].Qij, rho[diagonal_fock_[ij].owner]);
         for (const SpinCase sigma : spins) {
             const int s = static_cast<int>(sigma);
             if (sigma == SpinCase::Beta && (i >= nbocc || j >= nbocc)) continue;
@@ -6341,8 +6583,8 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<Tensor<double, 2>, 2>& F_lmo_pa
     // below intentionally use that same strong-pair space.
 #pragma omp parallel
     {
-    RoCcsdT1FockGraph ro_fock_diag_tpl(true);
-    RoCcsdT1FockGraph ro_fock_offdiag_tpl(false);
+    CcsdT1FockGraph ro_fock_diag_tpl(true);
+    CcsdT1FockGraph ro_fock_offdiag_tpl(false);
 #pragma omp for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
@@ -6357,17 +6599,20 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<Tensor<double, 2>, 2>& F_lmo_pa
         // The DF integrals and Coulomb density are common to both output
         // spins. Load/contract once, including when QIA/QAB live on disk.
         Tensor<double, 3> qma_buf, qab_buf;
-        Tensor<double, 1> density_q("density_q", naux_ij);
-        density_q.zero();
+        Tensor<double, 1> projected;
         const Tensor<double, 3>* Qma_ptr = nullptr;
         const Tensor<double, 3>* Qab_ptr = nullptr;
         if (strong) {
             Qma_ptr = &QIA_PNO(ij, qma_buf);
             Qab_ptr = &QAB_PNO(ij, qab_buf);
-            Tensor<double, 2> T_n_sum(T_n_ij_spin_[0][ij]);
-            cg::axpy(1.0, T_n_ij_spin_[1][ij], &T_n_sum);
-            cg::einsum("q <- qka ; ka", 0.0, &density_q, 1.0, *Qma_ptr, T_n_sum);
+            if (rho.empty()) {
+                projected = Tensor<double, 1>("rho_Q", naux_ij);
+                Tensor<double, 2> T_n_sum(T_n_ij_spin_[0][ij]);
+                cg::axpy(1.0, T_n_ij_spin_[1][ij], &T_n_sum);
+                cg::einsum("q <- qka ; ka", 0.0, &projected, 1.0, *Qma_ptr, T_n_sum);
+            }
         }
+        const auto& density_q = rho.empty() || !strong ? projected : rho[diagonal_fock_[ij].owner];
 
         for (const SpinCase sigma : spins) {
             const int s = static_cast<int>(sigma);
@@ -6390,7 +6635,7 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<Tensor<double, 2>, 2>& F_lmo_pa
                 const auto& Qab = *Qab_ptr;
 
                 // Coulomb + same-spin exchange dressing for Fkc_bar, Fab_bar, and Fai_bar
-                // via reusable symbolic RoCcsdT1FockGraph (reuses lam_qam between Fab_bar and Fai_bar).
+                // via reusable symbolic CcsdT1FockGraph (reuses lam_qam between Fab_bar and Fai_bar).
                 if (i == j) {
                     ro_fock_diag_tpl.execute_bound("Qma", Qma, "Qab", Qab,
                                                    "density_q", density_q, "T_n", T_n_ij_spin_[s][ij],
@@ -6403,7 +6648,6 @@ void RO_DLPNOCCSD::t1_fock_spin(const std::array<Tensor<double, 2>, 2>& F_lmo_pa
                                                       "Fkc_bar", Fkc_bar[s][ij], "Fab_bar", Fab_bar[s][ij]);
                 }
             }
-
             // Enforce the ROHF occupied/virtual interpretation explicitly.
             if (sigma == SpinCase::Alpha) {
                 for (int a = 0; a < nsomo; ++a) {

@@ -135,6 +135,13 @@ struct DlpnoSymbolicGraph {
         optimize_dlpno_symbolic_graph(graph, with_denominator_fusion);
     }
 
+    // Bind the spin sum only on graphs captured with a shared density.
+    template <typename... Args>
+    void execute_with_density(const einsums::Tensor<double, 1>* density, Args&&... args) {
+        if (density) execute_bound("density_q", *density, std::forward<Args>(args)...);
+        else execute_bound(std::forward<Args>(args)...);
+    }
+
     template <typename... Args>
     void execute_bound(Args&&... args) {
         graph.clear_bindings();
@@ -293,57 +300,9 @@ struct CcsdT1DressDfGraph : DlpnoSymbolicGraph {
     }
 };
 
-/// Reusable per-thread symbolic ComputeGraph for closed-shell T1-Fock DF dressing
-/// (Jiang 2024 Eqs. 99--101): fuses Coulomb gamma_Q, Fkc_bar, Fab_bar, and diagonal Fai_bar.
+/// Jiang Eqs. 99--101 and their ROHF counterparts. Both spins use the same
+/// Coulomb density (including multiplicity), with separate exchange amplitudes.
 struct CcsdT1FockGraph : DlpnoSymbolicGraph {
-    bool diag_pair = false;
-    einsums::Tensor<double, 3> Qma{"Qma", 1, 1, 1};
-    einsums::Tensor<double, 3> Qab{"Qab", 1, 1, 1};
-    einsums::Tensor<double, 2> T_n{"T_n", 1, 1};
-    einsums::Tensor<double, 2> Fkc_bar{"Fkc_bar", 1, 1};
-    einsums::Tensor<double, 2> Fab_bar{"Fab_bar", 1, 1};
-    einsums::Tensor<double, 2> i_Qa{"i_Qa", 1, 1};
-    einsums::Tensor<double, 2> i_Qk{"i_Qk", 1, 1};
-    einsums::Tensor<double, 1> Fai_bar{"Fai_bar", 1};
-
-    explicit CcsdT1FockGraph(bool is_diag)
-        : DlpnoSymbolicGraph(is_diag ? "ccsd_t1_fock_dressing_diag" : "ccsd_t1_fock_dressing_offdiag"),
-          diag_pair(is_diag) {
-        namespace cg = einsums::compute_graph;
-        auto& gamma = graph.scratch<double, 1>("fock_gamma", 1);
-        auto& Qma_T = graph.scratch<double, 3>("fock_Qma_T", 1, 1, 1);
-        auto& Qab_T = graph.scratch<double, 3>("fock_Qab_T", 1, 1, 1);
-        {
-            cg::CaptureGuard const guard(graph);
-            cg::einsum("Q <- me ; Qme", 0.0, &gamma, 1.0, T_n, Qma);
-            cg::einsum("kc <- Q ; Qkc", 1.0, &Fkc_bar, 2.0, gamma, Qma);
-            cg::einsum("ab <- Q ; Qab", 1.0, &Fab_bar, 2.0, gamma, Qab);
-            cg::einsum("Qkm <- Qke ; me", 0.0, &Qma_T, 1.0, Qma, T_n);
-            cg::einsum("kc <- Qkm ; Qmc", 1.0, &Fkc_bar, -1.0, Qma_T, Qma);
-            cg::einsum("Qam <- Qae ; me", 0.0, &Qab_T, 1.0, Qab, T_n);
-            cg::einsum("ab <- Qam ; Qmb", 1.0, &Fab_bar, -1.0, Qab_T, Qma);
-            if (diag_pair) {
-                cg::einsum("a <- Q ; Qa", 1.0, &Fai_bar, 2.0, gamma, i_Qa);
-                cg::einsum("a <- Qam ; Qm", 1.0, &Fai_bar, -1.0, Qab_T, i_Qk);
-            }
-        }
-        graph.annotate_dims(Qma, {"naux", "nlmo", "npno"});
-        graph.annotate_dims(Qab, {"naux", "npno", "npno"});
-        graph.annotate_dims(T_n, {"nlmo", "npno"});
-        graph.annotate_dims(Fkc_bar, {"nlmo", "npno"});
-        graph.annotate_dims(Fab_bar, {"npno", "npno"});
-        if (diag_pair) {
-            graph.annotate_dims(i_Qa, {"naux", "npno"});
-            graph.annotate_dims(i_Qk, {"naux", "nlmo"});
-            graph.annotate_dims(Fai_bar, {"npno"});
-        }
-        finalize_symbolic(false);
-    }
-};
-
-/// Reusable per-thread symbolic ComputeGraph for open-shell spin-resolved T1-Fock DF dressing
-/// (Jiang & Toth Eqs. 9--11; analogous to Jiang 2024 Eqs. 99--101).
-struct RoCcsdT1FockGraph : DlpnoSymbolicGraph {
     bool diag_pair = false;
     einsums::Tensor<double, 3> Qma{"Qma", 1, 1, 1};
     einsums::Tensor<double, 3> Qab{"Qab", 1, 1, 1};
@@ -355,12 +314,12 @@ struct RoCcsdT1FockGraph : DlpnoSymbolicGraph {
     einsums::Tensor<double, 2> i_Qk{"i_Qk", 1, 1};
     einsums::Tensor<double, 1> Fai_bar{"Fai_bar", 1};
 
-    explicit RoCcsdT1FockGraph(bool is_diag)
-        : DlpnoSymbolicGraph(is_diag ? "ro_ccsd_t1_fock_diag" : "ro_ccsd_t1_fock_offdiag"),
+    explicit CcsdT1FockGraph(bool is_diag)
+        : DlpnoSymbolicGraph(is_diag ? "ccsd_t1_fock_diag" : "ccsd_t1_fock_offdiag"),
           diag_pair(is_diag) {
         namespace cg = einsums::compute_graph;
-        auto& qkm = graph.scratch<double, 3>("ro_fock_qkm", 1, 1, 1);
-        auto& lam_qam = graph.scratch<double, 3>("ro_fock_qam", 1, 1, 1);
+        auto& qkm = graph.scratch<double, 3>("fock_qkm", 1, 1, 1);
+        auto& lam_qam = graph.scratch<double, 3>("fock_qam", 1, 1, 1);
         {
             cg::CaptureGuard const guard(graph);
             cg::einsum("ka <- q ; qka", 1.0, &Fkc_bar, 1.0, density_q, Qma);
@@ -874,9 +833,10 @@ struct QuadT4ToTriplesIntGraph : DlpnoSymbolicGraph {
     einsums::Tensor<double, 3> K_menj2{"K_menj2", 1, 1, 1};
     einsums::Tensor<double, 4> K_ledb{"K_ledb", 1, 1, 1, 1};
 
-    QuadT4ToTriplesIntGraph() : DlpnoSymbolicGraph("quads_t4_to_r3_df_ints") {
+    einsums::Tensor<double, 1> density_q{"density_q", 1};
+    explicit QuadT4ToTriplesIntGraph(bool shared) : DlpnoSymbolicGraph("quads_t4_to_r3_df_ints") {
         namespace cg = einsums::compute_graph;
-        auto& gamma_Q = graph.scratch<double, 1>("q4r3_gamma_Q", 1);
+        auto& gamma_Q = shared ? density_q : graph.scratch<double, 1>("q4r3_gamma_Q", 1);
         auto& F_ld_K = graph.scratch<double, 3>("q4r3_F_ld_K", 1, 1, 1);
         {
             cg::CaptureGuard const guard(graph);
@@ -884,8 +844,8 @@ struct QuadT4ToTriplesIntGraph : DlpnoSymbolicGraph {
             cg::einsum("Ql <- Qla ; a", 1.0, &q_io1, 1.0, q_ov, T_o1);
             cg::einsum("Ql <- Qla ; a", 1.0, &q_io2, 1.0, q_ov, T_o2);
             cg::einsum("Qab <- Qla ; lb", 1.0, &q_vv_t1, -1.0, q_ov, T_n);
-            cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_n);
-            cg::einsum("ld <- Qld ; Q", 1.0, &F_ld, 2.0, q_ov, gamma_Q);
+            if (!shared) cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_n);
+            cg::einsum("ld <- Qld ; Q", 1.0, &F_ld, shared ? 1.0 : 2.0, q_ov, gamma_Q);
             cg::einsum("Qlm <- Qle ; me", 0.0, &F_ld_K, 1.0, q_ov, T_n);
             cg::einsum("ld <- Qlm ; Qmd", 1.0, &F_ld, -1.0, F_ld_K, q_ov);
             cg::einsum("mne <- Qme ; Qn", 0.0, &K_menj0, 1.0, q_ov, q_io0);
@@ -893,6 +853,7 @@ struct QuadT4ToTriplesIntGraph : DlpnoSymbolicGraph {
             cg::einsum("mne <- Qme ; Qn", 0.0, &K_menj2, 1.0, q_ov, q_io2);
             cg::einsum("ledb <- Qle ; Qdb", 0.0, &K_ledb, 1.0, q_ov, q_vv_t1);
         }
+        if (shared) graph.annotate_dims(density_q, {"naux"});
         graph.annotate_dims(q_ov, {"naux", "nlmo", "ntno"});
         graph.annotate_dims(T_n, {"nlmo", "ntno"});
         graph.annotate_dims(T_o0, {"ntno"});
@@ -934,15 +895,16 @@ struct RoQuadT4ToTriplesIntGraph : DlpnoSymbolicGraph {
     einsums::Tensor<double, 2> F_me_a{"F_me_a", 1, 1};
     einsums::Tensor<double, 2> F_me_b{"F_me_b", 1, 1};
 
-    RoQuadT4ToTriplesIntGraph() : DlpnoSymbolicGraph("ro_quads_t4_to_r3_df_ints") {
+    einsums::Tensor<double, 1> density_q{"density_q", 1};
+    explicit RoQuadT4ToTriplesIntGraph(bool shared) : DlpnoSymbolicGraph("ro_quads_t4_to_r3_df_ints") {
         namespace cg = einsums::compute_graph;
-        auto& gamma_Q = graph.scratch<double, 1>("roq4r3_gamma_Q", 1);
+        auto& gamma_Q = shared ? density_q : graph.scratch<double, 1>("roq4r3_gamma_Q", 1);
         auto& F_K_a = graph.scratch<double, 3>("roq4r3_F_K_a", 1, 1, 1);
         auto& F_K_b = graph.scratch<double, 3>("roq4r3_F_K_b", 1, 1, 1);
         {
             cg::CaptureGuard const guard(graph);
-            cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_n_a);
-            cg::einsum("Q <- Qme ; me", 1.0, &gamma_Q, 1.0, q_ov, T_n_b);
+            if (!shared) cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_n_a);
+            if (!shared) cg::einsum("Q <- Qme ; me", 1.0, &gamma_Q, 1.0, q_ov, T_n_b);
 
             cg::einsum("Qm <- Qme ; e", 1.0, &q_io_a0, 1.0, q_ov, T_o_a0);
             cg::einsum("Qm <- Qme ; e", 1.0, &q_io_a1, 1.0, q_ov, T_o_a1);
@@ -960,6 +922,7 @@ struct RoQuadT4ToTriplesIntGraph : DlpnoSymbolicGraph {
             cg::einsum("Qmn <- Qme ; ne", 0.0, &F_K_b, 1.0, q_ov, T_n_b);
             cg::einsum("me <- Qmn ; Qne", 1.0, &F_me_b, -1.0, F_K_b, q_ov);
         }
+        if (shared) graph.annotate_dims(density_q, {"naux"});
         graph.annotate_dims(q_ov, {"naux", "nlmo", "ntno"});
         graph.annotate_dims(T_n_a, {"nlmo", "ntno"});
         graph.annotate_dims(T_n_b, {"nlmo", "ntno"});
@@ -2582,7 +2545,7 @@ inline void dump_tensor_snapshot(const std::string& dir, const std::string& tag,
 inline size_t compress_df_blocks_naf(std::vector<einsums::Tensor<double, 1>*>& blocks_1d,
                                      std::vector<einsums::Tensor<double, 2>*>& blocks_2d,
                                      std::vector<einsums::Tensor<double, 3>*>& blocks_3d,
-                                     double t_cut_naf) {
+                                     double t_cut_naf, einsums::Tensor<double, 2>* retained = nullptr) {
     size_t naux = 0;
     for (auto* b : blocks_2d) {
         if (b && b->size() > 0) { naux = b->dim(0); break; }
@@ -2641,6 +2604,7 @@ inline size_t compress_df_blocks_naf(std::vector<einsums::Tensor<double, 1>*>& b
     r = std::max<size_t>(1, r);
 
     const auto U_r = tensor_subcols(U_all, r, "U_naf");
+    if (retained) *retained = U_r;
     for (auto* v : blocks_1d) {
         if (v && v->dim(0) == naux) {
             einsums::Tensor<double, 1> out(v->name(), r);
@@ -3578,6 +3542,31 @@ class PSI_API DLPNOCCSD : public DLPNO {
     // Density-fitted integrals (only computed over strong pairs)
     std::vector<einsums::Tensor<double, 3>> Qma_ij_; // (Q_{ij}, m_{ij}, a_{ij})
     std::vector<einsums::Tensor<double, 3>> Qab_ij_; // (Q_{ij}, a_{ij}, b_{ij})
+
+    // Jiang Eqs. 98--101. Only the representative of each identical (Q, m) domain
+    // owns the packed columns (m, e_mm). NAF rotations are specific to each target.
+    struct DiagonalFock {
+        int owner = -1;
+        int rank = 2, target = -1;
+        std::vector<int> auxiliary, occupied;  // Only for domains absent at lower ranks
+        size_t columns = 0;
+        einsums::Tensor<double, 2> Qme;
+        einsums::Tensor<double, 1> Qij;  // Eq. 98, specific to i <= j even when rho is shared
+    };
+    using SinglesList = std::vector<einsums::Tensor<double, 1>>;
+    std::vector<DiagonalFock> diagonal_fock_;
+    std::vector<int> triplet_density_, quadruplet_density_;
+    SinglesList rho_Q_;  // Spin sum for the current singles, refreshed by the CCSD Fock pass
+    size_t plan_densities(int rank, const SparseMap& aux, const SparseMap& occupied);
+    void pack_density(DiagonalFock& df, const std::vector<int>& aux, const std::vector<int>& occupied);
+    DiagonalFock* tuple_density_block(int rank, int target);
+    void add_triplet_density_adjoint(int ijk, const einsums::Tensor<double, 1>& seed, SinglesList& drho,
+                                      double scale) const;
+    bool diagonal_singles() const;
+    std::vector<int> density_owners() const;
+    const einsums::Tensor<double, 2>& density_integrals(int owner, einsums::Tensor<double, 2>& buffer) const;
+    SinglesList diagonal_density(const SinglesList* alpha = nullptr, const SinglesList* beta = nullptr) const;
+    void diagonal_density_adjoint(const SinglesList& drho, SinglesList& alpha, SinglesList* beta = nullptr) const;
 
     std::vector<einsums::Tensor<double, 2>> i_Qk_ij_;   // (Q_{ij} | k_{ij} i)
     std::vector<einsums::Tensor<double, 2>> i_Qa_ij_;   // (Q_{ij} | a_{ij} i)

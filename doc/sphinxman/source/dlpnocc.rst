@@ -254,6 +254,56 @@ are unchanged. This model does not estimate the response of frozen doubles.
 With Schur coupling disabled, frozen tuples are discarded and their
 additive energies are retained regardless of this option.
 
+The experimental |dlpno__dlpno_fock_diagonal_singles| option selects
+the Coulomb density in Jiang Eqs. 98–101 for both RHF and ROHF.
+
+* ``NONE`` (default) contracts singles in the target pair's PNO space.
+* ``COULOMB`` contracts the diagonal-pair singles directly. The same density
+  dresses the occupied–occupied, occupied–virtual, virtual–occupied and
+  virtual–virtual blocks. Exchange retains its original projection.
+
+For target pair :math:`ij`, the RHF spin-summed density is
+
+.. math::
+
+   \rho_{Q_{ij}} = 2\sum_{m\in m_{ij}}\sum_{e\in mm}
+                   B^{Q_{ij}}_{m e_{mm}} t_m^{e_{mm}} .
+
+ROHF sums the allowed alpha and beta singles instead of multiplying by two.
+The Lambda equations accumulate the four output derivatives before applying
+the transpose of the diagonal density. The RHF implementation uses the local
+transpose even when Schur feedback is disabled.
+
+For connected triples and quadruples the same option controls the Coulomb
+terms of the three local Fock blocks in Algorithm S2 and the corresponding
+quadruples equations (including Eq. 91). For :math:`D=ijk,ijkl`,
+
+.. math::
+
+   \rho_{Q_D} = \sum_{m\in m_D}\sum_{e\in mm}
+                 B^{Q_D}_{m e_{mm}} (t_{m\alpha}^{e_{mm}} + t_{m\beta}^{e_{mm}}),
+   \qquad J^D_{xy}=\sum_{Q_D} B^{Q_D}_{xy}\rho_{Q_D} .
+
+The external indices stay in their target spaces. The triples block in the
+quadruples contribution to the triples residual uses the triplet density.
+In CCSDT Lambda, the transposed triples Jacobian acts on Lambda3 with
+the same dressed occupied and virtual matrices as the right equations.
+The density depends only on singles at fixed orbitals. Its derivative
+therefore contributes to Lambda1, with seeds from all three triples blocks. This affects CCSDT(Q)_L through the CCSDT amplitudes
+and multipliers. The perturbative numerators and exchange contractions
+retain their original projections.
+
+Identical ordered auxiliary and occupied lists share one packed integral
+block and one density per singles update across ranks. Target-specific
+NAF rotations disable this sharing. Pair blocks follow |dlpno__write_qia_pno|.
+Additional triplet and quadruplet blocks are held in memory and included
+in the memory estimates. Frozen tuples require no additional blocks.
+
+When a PNO rank cuts a numerical null space of the pair density, the
+lowest projected Fock eigenvectors complete the retained space. A tied
+Fock shell at the boundary is retained as a unit. This applies to both
+PNO selection passes in either mode.
+
 Standalone MP2 is unchanged. One-particle density calculations default to
 the complete pair space and reject an explicit request for Schur response.
 The explicit adaptive all-pair mode retains its complete pair space.

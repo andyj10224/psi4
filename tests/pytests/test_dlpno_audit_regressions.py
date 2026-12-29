@@ -447,3 +447,100 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
             assert with_frozen - active_only == pytest.approx(contribution, abs=1.e-10, rel=0.)
         psi4.core.clean()
     psi4.core.clean_options()
+
+
+@pytest.mark.parametrize("reference,geometry", [
+    ("rhf", "0 1\nC 0 0 0\nO 0 0 1.1626\nO 0 0 -1.1626"),
+    ("rohf", "0 3\nO 0 0 0.6039\nO 0 0 -0.6039"),
+])
+def test_diagonal_fock_lambda(reference, geometry):
+    """Jiang Eqs. 98–101 and the diagonal density transpose. Exercise the left amplitudes through (T)_L."""
+    results = {}
+    threads = psi4.get_num_threads()
+    try:
+        psi4.set_num_threads(1)
+        for mode, complete, disk in [("NONE", False, False), ("COULOMB", False, False), ("COULOMB", False, True),
+                                     ("NONE", True, False), ("COULOMB", True, False)]:
+            psi4.core.clean()
+            psi4.core.clean_options()
+            mol = psi4.geometry(geometry + "\nsymmetry c1\nno_reorient\nno_com")
+            opts = dict(reference=reference, basis="6-31g", freeze_core=True, scf_type="df",
+                        df_basis_scf="cc-pvqz-jkfit", df_basis_mp2="cc-pvqz-ri", df_basis_cc="cc-pvqz-ri",
+                        pno_convergence="normal", dlpno_local_orbitals="pipek_mezey", dlpno_local_fock_weight=1.,
+                        dlpno_somo_orbitals="localized", dlpno_fock_diagonal_singles=mode,
+                        write_qia_pno=disk, write_qab_pno=disk, dlpno_schur=True, dlpno_maxiter=100,
+                        scf__e_convergence=1.e-10, scf__d_convergence=1.e-8, e_convergence=1.e-8, r_convergence=1.e-8)
+            if complete:
+                opts.update(t_cut_pno_mp2=0., t_cut_pno=0.)
+            psi4.set_options(opts)
+            total = psi4.energy("dlpno-ccsd(t)_l", molecule=mol)
+            results[mode, complete, disk] = (total, total - psi4.variable("CCSD TOTAL ENERGY"),
+                                                  total - psi4.variable("CCSD(T) TOTAL ENERGY"))
+
+    finally:
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.set_num_threads(threads)
+
+    # When every virtual direction survives, both projectors represent the same singles.
+    assert results["COULOMB", True, False] == pytest.approx(results["NONE", True, False], abs=1.e-8, rel=0.)
+    assert results["COULOMB", False, True] == pytest.approx(results["COULOMB", False, False], abs=1.e-8, rel=0.)
+    # Both the energy and the Lambda-dependent correction must respond to truncation.
+    for baseline, corrected in zip(results["NONE", False, False], results["COULOMB", False, False]):
+        assert abs(corrected - baseline) > 1.e-8
+
+
+@pytest.mark.parametrize("mode", ["NONE", "COULOMB"])
+def test_dlpno_o2_null_space_threads(mode):
+    """O2 has four significant PNOs in perpendicular pi pairs. MIN_PNOS splits the null space."""
+    from pathlib import Path
+    import re
+
+    basis = (Path(psi4.core.get_datadir()) / "basis" / "cc-pvdz.gbs").read_text()
+    oxygen = re.search(r"(?ms)^O +0 .*?^D ", basis).group()[:-2]
+    old_threads = psi4.get_num_threads()
+    energies = []
+    try:
+        for nthreads in (1, 2):
+            psi4.core.clean()
+            psi4.core.clean_options()
+            psi4.set_num_threads(1)
+            mol = psi4.geometry("0 3\nO 0 0 0.6039\nO 0 0 -0.6039\nsymmetry c1\nno_reorient\nno_com")
+            psi4.basis_helper("assign OSP\n[OSP]\nspherical\n****\n" + oxygen + "****\n", name="VDZPS")
+            psi4.set_options(dict(reference="rohf", freeze_core=True, scf_type="df",
+                                  df_basis_scf="cc-pvqz-jkfit", df_basis_mp2="cc-pvqz-ri", df_basis_cc="cc-pvqz-ri",
+                                  pno_convergence="normal", min_pnos=5, dlpno_somo_orbitals="localized",
+                                  dlpno_fock_diagonal_singles=mode, dlpno_local_orbitals="pipek_mezey",
+                                  dlpno_local_fock_weight=1., scf__e_convergence=1.e-10, scf__d_convergence=1.e-8,
+                                  e_convergence=1.e-8, r_convergence=1.e-8, dlpno_maxiter=100))
+            _, ref = psi4.energy("scf", molecule=mol, return_wfn=True)
+            psi4.set_num_threads(nthreads)
+            energies.append(psi4.energy("dlpno-ccsd", molecule=mol, ref_wfn=ref))
+    finally:
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.set_num_threads(old_threads)
+    assert energies[1] == pytest.approx(energies[0], abs=1.e-10, rel=0.)
+
+
+@pytest.mark.parametrize("reference,geometry", [("rhf", H2O), ("rohf", OH)])
+@pytest.mark.parametrize("method", ["dlpno-ccsdt(q)_l", "dlpno-ccsdtq"])
+def test_dlpno_connected_density_complete_spaces(reference, geometry, method):
+    """With complete virtual spaces the two Coulomb densities agree even after local NAF rotations."""
+    results = []
+    try:
+        for mode in ("NONE", "COULOMB"):
+            psi4.core.clean()
+            psi4.core.clean_options()
+            mol = psi4.geometry(geometry + "\nno_reorient\nno_com")
+            psi4.set_options(dict(reference=reference, basis="6-31g", scf_type="df", freeze_core=True,
+                                  df_basis_scf="cc-pvqz-jkfit", df_basis_cc="cc-pvqz-ri", df_basis_mp2="cc-pvqz-ri",
+                                  t_cut_pno=0., t_cut_pno_mp2=0., min_tnos=32, min_qnos=32,
+                                  dlpno_naf=True, t_cut_naf=1.e-5, dlpno_fock_diagonal_singles=mode,
+                                  e_convergence=1.e-8, r_convergence=1.e-8, dlpno_maxiter=100))
+            total = psi4.energy(method, molecule=mol)
+            results.append((total, psi4.variable("(Q)_L CORRECTION ENERGY") if method.endswith("_l") else 0.))
+    finally:
+        psi4.core.clean()
+        psi4.core.clean_options()
+    assert results[1] == pytest.approx(results[0], abs=1.e-9, rel=0.)

@@ -79,7 +79,7 @@ namespace cg = einsums::compute_graph;
  */
 
 size_t DLPNOCCSD::estimate_lambda_memory(bool include_singles, int nthreads, bool report) const {
-    const bool transpose = schur_ || lambda_includes_triples();
+    const bool transpose = schur_ || lambda_includes_triples() || diagonal_singles();
     // The (T) guess temporarily exchanges the two Schur frames.
     const auto& rank = n_pno_large_.empty() ? n_pno_ : n_pno_large_;
     const size_t naocc = i_j_to_ij_.size();
@@ -243,7 +243,7 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
 
     print_lambda_intermediate("T1-dressed integrals and Fock", "42-52", "70, 91-101", time_start);
 
-    if (include_singles && !lambda_includes_triples() && (!schur_ || brueckner_converged_)) {
+    if (include_singles && !lambda_includes_triples() && ((!schur_ && !diagonal_singles()) || brueckner_converged_)) {
         compute_lambda1_intermediates();
     }
 
@@ -291,7 +291,7 @@ void DLPNOCCSD::compute_lambda_intermediates(bool include_singles) {
     delta_ij_n_.clear();
     delta_ij_n_.resize(n_lmo_pairs);
 
-    if (schur_ || lambda_includes_triples()) {
+    if (schur_ || lambda_includes_triples() || diagonal_singles()) {
         // Preserve the exact right-hand projection order for C and D
         // (Jiang Eqs. 78--79). These products are fixed during the adjoint solve.
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1774,6 +1774,39 @@ static void add_adjoint_v(Tensor<double, 1>& target, const Tensor<double, 1>& te
 #endif
 }
 
+// Several tuples may refer to the same density, including on different workers.
+void DLPNOCCSD::add_triplet_density_adjoint(int ijk, const Tensor<double, 1>& seed, SinglesList& drho,
+                                             double scale) const {
+    add_adjoint_v(drho[triplet_density_[ijk]], seed, scale);
+}
+
+// Transpose the spin-summed density once after all Eqs. 98--101 consumers
+// (including the other orientation and the occupied Fock pass) have contributed.
+void DLPNOCCSD::diagonal_density_adjoint(const SinglesList& drho, SinglesList& alpha, SinglesList* beta) const {
+    const int nbocc = nbeta_ - nfrzc();
+    const int nsomo = nalpha_ - nbeta_;
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int ij = 0; ij < drho.size(); ++ij) {
+        const auto& df = diagonal_fock_[ij];
+        // Only one rank may have seeded this pass. Skip zero domains before disk reads.
+        if (df.owner != ij || tensor_absmax(drho[ij]) == 0.0) continue;
+        Tensor<double, 2> buffer;
+        const auto& Qme = density_integrals(ij, buffer);
+        Tensor<double, 1> dt("dT_m_e_mm", df.columns);
+        cg::einsum("x <- Qx ; Q", 0.0, &dt, beta ? 1.0 : 2.0, Qme, drho[ij]);
+        size_t offset = 0;
+        for (const int m : (df.rank == 2 ? lmopair_to_lmos_[ij] : df.occupied)) {
+            const int v = n_pno_[i_j_to_ij_[m][m]];
+            Tensor<double, 1> term("dT_m", v);
+            std::copy_n(dt.data() + offset, v, term.data());
+            if (beta && m < nbocc) add_adjoint_v((*beta)[m], term);
+            std::fill_n(term.data() + v - nsomo, nsomo, 0.0);
+            add_adjoint_v(alpha[m], term);
+            offset += v;
+        }
+    }
+}
+
 // Transpose the actual local contractions in Jiang Eqs. 70--102. In a
 // truncated space S(ij,kl) S(kl,mn) need not equal S(ij,mn). Reordering
 // these projections as in a canonical Lambda factorization changes J^T.
@@ -2056,6 +2089,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
         }
     }
 
+    auto drho = singles ? diagonal_density() : SinglesList{};
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < npair; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
@@ -2068,7 +2102,8 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
 
         // Fock dressing (Eqs. 94--101).
         auto& dt = dTn[ij];
-        cg::axpy(2.0 * dFkj(i, j), J_ijmb_[ij], &dt);
+        if (drho.empty()) cg::axpy(2.0 * dFkj(i, j), J_ijmb_[ij], &dt);
+        else add_adjoint_v(drho[diagonal_fock_[ij].owner], diagonal_fock_[i <= j ? ij : ji].Qij, dFkj(i, j));
         cg::axpy(-dFkj(i, j), K_mibj_[ji], &dt);
         Tensor<double, 2> dFkc = tensor_gemm<false, false>(T_n_ij_[ij], dFab[ij], "dFkc");
         cg::scale(-1.0, &dFkc);
@@ -2109,7 +2144,10 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
                 cg::einsum("Qa <- Qba ; b", 0.0, &dQ, 1.0, Qab, lambda_ia_[i]);
                 cg::gemm<true, false>(-1.0, i_Qk_ij_[ij], dQ, 1.0, &dt);
             }
-            cg::einsum("ma <- Q ; Qma", 1.0, &dt, 2.0, coulomb, Qma);
+            if (drho.empty())
+                cg::einsum("ma <- Q ; Qma", 1.0, &dt, 2.0, coulomb, Qma);
+            else
+                add_adjoint_v(drho[diagonal_fock_[ij].owner], coulomb);
             Tensor<double, 3> tmp_fkc("Qma_dFkc", naux, o, o);
             cg::einsum("Qmn <- Qmb ; nb", 0.0, &tmp_fkc, 1.0, Qma, dFkc);
             cg::einsum("ma <- Qmn ; Qna", 1.0, &dt, -1.0, tmp_fkc, Qma);
@@ -2127,6 +2165,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
             add_adjoint_v(L_ia[n], dL_n);
         }
     }
+    if (!drho.empty()) diagonal_density_adjoint(drho, L_ia);
     if (lambda_includes_triples()) {
         // Toth Eq. 75 in ordered pairs. L2:R2 carries 1/2 before the
         // ij,ji symmetrization below. L3 already includes its multiplicity.
@@ -2284,7 +2323,9 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     if (triples && !include_singles) {
         throw PSIEXCEPTION("DLPNO_BRUECKNER_LAMBDA1 = false is not supported for CCSDT and higher Lambda equations.");
     }
-    const bool transpose = schur_ || triples;
+    // The explicit reverse pass keeps the diagonal and projected singles
+    // derivatives separate even when weak-pair feedback is disabled.
+    const bool transpose = schur_ || triples || diagonal_singles();
 
     const int n_lmo_pairs = ij_to_i_j_.size();
     const int naocc = nalpha_ - nfrzc();
@@ -2299,7 +2340,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     compute_lambda_intermediates(include_singles);
     const bool bccd_orbital_response = include_singles && brueckner_converged_ && !triples;
     if (bccd_orbital_response) {
-        if (schur_) {
+        if (transpose) {
             for (auto& d_im : delta_imae_tilde_) d_im.zero();
         }
         add_brueckner_delta_imae();
@@ -3067,6 +3108,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
             }
         };
 
+        auto drho = include_singles ? diagonal_density() : SinglesList{};
         OmpFirstError lambda_error;
 #pragma omp parallel
         {
@@ -3344,6 +3386,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 }
                 if (s == 1 && std::min(i, j) >= nbocc) continue;
                 {
+                    if (!drho.empty() && s == 0) tensor_spin_enforcer_vv(dFab[s], SpinCase::Alpha);
                     Tensor<double, 1> rho("rho", naux);
                     cg::einsum("Q <- ab ; Qab", 0.0, &rho, 1.0, dFab[s], Qab);
                     cg::einsum("Q <- ma ; Qma", 1.0, &rho, 1.0, dFkc, Qma);
@@ -3361,8 +3404,12 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     cg::einsum("Qmb <- Qmc ; bc", 0.0, &tmp_fab, 1.0, Qma, dFab[s]);
                     cg::einsum("ma <- Qmb ; Qba", 1.0, &dT_n[s], -1.0, tmp_fab, Qab);
 
-                    cg::einsum("ma <- Q ; Qma", 1.0, &dT_n[0], 1.0, rho, Qma);
-                    cg::einsum("ma <- Q ; Qma", 1.0, &dT_n[1], 1.0, rho, Qma);
+                    if (drho.empty()) {
+                        cg::einsum("ma <- Q ; Qma", 1.0, &dT_n[0], 1.0, rho, Qma);
+                        cg::einsum("ma <- Q ; Qma", 1.0, &dT_n[1], 1.0, rho, Qma);
+                    } else {
+                        add_adjoint_v(drho[diagonal_fock_[ij].owner], rho);
+                    }
                 }
             }
             for (int s = 0; s < 2; ++s) {
@@ -3420,7 +3467,12 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     {
                         Tensor<double, 1> w_q("w_q", naux);
                         cg::einsum("Q <- ma ; Qma", 0.0, &w_q, 1.0, dFkc, Qma);
-                        cg::einsum("ma <- Q ; Qma", 0.0, &J, 1.0, w_q, Qma);
+                        if (drho.empty()) {
+                            cg::einsum("ma <- Q ; Qma", 0.0, &J, 1.0, w_q, Qma);
+                        } else {
+                            add_adjoint_v(drho[diagonal_fock_[ii].owner], w_q);
+                            J.zero();
+                        }
 
                         Tensor<double, 3> tmp_k("Q_dFkc", naux, o_ii, o_ii);
                         cg::einsum("Qmn <- Qmb ; nb", 0.0, &tmp_k, 1.0, Qma, dFkc);
@@ -3429,6 +3481,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     Tensor<double, 2> J_minus_K(J);
                     cg::axpy(-1.0, K, &J_minus_K);
                     for (int t = 0; t < 2; ++t) {
+                        if (!drho.empty() && s != t) continue;
                         const auto& src_mat = (s == t) ? J_minus_K : J;
                         for (int m = 0; m < o_ii; ++m) {
                             const int k = lmopair_to_lmos_[ii][m];
@@ -3472,7 +3525,11 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                     cg::einsum("a <- ap ; p", 0.0, &row, 1.0, S, lambda_ia_spin_[s][l]);
                 }
                 if (i_j_to_ij_strong_[i][k] != -1) {
-                    cg::axpy(dFbar[0](i, k) + dFbar[1](i, k), J_ijmb_[ik], &dN[s]);
+                    // RO Eq. 9 has one common Coulomb term for both allowed output spins.
+                    const double seed = dFbar[0](i, k) + (i < nbocc && k < nbocc ? dFbar[1](i, k) : 0.0);
+                    if (drho.empty()) cg::axpy(seed, J_ijmb_[ik], &dN[s]);
+                    else if (s == 0) add_adjoint_v(drho[diagonal_fock_[ik].owner],
+                                                   diagonal_fock_[i <= k ? ik : ki].Qij, seed);
                     cg::axpy(-dFbar[s](i, k), K_mibj_[ki], &dN[s]);
                 }
             }
@@ -3637,6 +3694,8 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 }
             }
         }
+
+        if (!drho.empty()) diagonal_density_adjoint(drho, L_ia[0], &L_ia[1]);
 
         double rms3 = 0.0;
         if (cc) {

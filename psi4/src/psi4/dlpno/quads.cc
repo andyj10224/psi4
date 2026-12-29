@@ -544,7 +544,8 @@ struct QuadResidualPrepGraph {
     std::array<Tensor<double, 2>, 16> G_ijmn;
     Tensor<double, 4> H_efab{"H_efab", 1, 1, 1, 1};
 
-    QuadResidualPrepGraph() {
+    Tensor<double, 1> density_q{"density_q", 1};
+    explicit QuadResidualPrepGraph(bool shared) {
         for (int p = 0; p < 4; ++p) {
             const std::string s = std::to_string(p);
             T_i[p] = Tensor<double, 1>("T_i_" + s, 1);
@@ -568,7 +569,7 @@ struct QuadResidualPrepGraph {
             G_ijmn[p] = Tensor<double, 2>("G_ijmn_" + s, 1, 1);
         }
 
-        auto& gamma_Q = graph.scratch<double, 1>("gamma_Q", 1);
+        auto& gamma_Q = shared ? density_q : graph.scratch<double, 1>("gamma_Q", 1);
         auto& F_me_K_temp = graph.scratch<double, 3>("F_me_K_temp", 1, 1, 1);
         auto& F_mi_K_temp = graph.scratch<double, 2>("F_mi_K_temp", 1, 1);
         auto& F_ae_K_temp = graph.scratch<double, 3>("F_ae_K_temp", 1, 1, 1);
@@ -589,19 +590,19 @@ struct QuadResidualPrepGraph {
             cg::einsum("Qab <- Qma ; mb", 1.0, &q_vv_t1, -1.0, q_ov, T_m);
 
             // T1-dressed Fock intermediates F_me, F_mi, F_ae.
-            cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_m);
-            cg::einsum("me <- Qme ; Q", 1.0, &F_me, 2.0, q_ov, gamma_Q);
+            if (!shared) cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_m);
+            cg::einsum("me <- Qme ; Q", 1.0, &F_me, shared ? 1.0 : 2.0, q_ov, gamma_Q);
             cg::einsum("Qmn <- Qmf ; nf", 0.0, &F_me_K_temp, 1.0, q_ov, T_m);
             cg::einsum("me <- Qmn ; Qne", 1.0, &F_me, -1.0, F_me_K_temp, q_ov);
 
             for (int i_idx = 0; i_idx < 4; ++i_idx) {
-                cg::einsum("m <- Qm ; Q", 1.0, &F_mi_tilde[i_idx], 2.0, q_io_raw[i_idx], gamma_Q);
+                cg::einsum("m <- Qm ; Q", 1.0, &F_mi_tilde[i_idx], shared ? 1.0 : 2.0, q_io_raw[i_idx], gamma_Q);
                 cg::einsum("Qf <- Qm ; mf", 0.0, &F_mi_K_temp, 1.0, q_io_raw[i_idx], T_m);
                 cg::einsum("m <- Qmf ; Qf", 1.0, &F_mi_tilde[i_idx], -1.0, q_ov, F_mi_K_temp);
                 cg::einsum("m <- me ; e", 1.0, &F_mi_tilde[i_idx], 1.0, F_me, T_i[i_idx]);
             }
 
-            cg::einsum("ae <- Qae ; Q", 1.0, &F_ae_tilde, 2.0, q_vv_raw, gamma_Q);
+            cg::einsum("ae <- Qae ; Q", 1.0, &F_ae_tilde, shared ? 1.0 : 2.0, q_vv_raw, gamma_Q);
             cg::einsum("Qan <- Qaf ; nf", 0.0, &F_ae_K_temp, 1.0, q_vv_raw, T_m);
             cg::einsum("ae <- Qan ; Qne", 1.0, &F_ae_tilde, -1.0, F_ae_K_temp, q_ov);
             cg::einsum("ae <- ma ; me", 1.0, &F_ae_tilde, -1.0, T_m, F_me);
@@ -653,6 +654,7 @@ struct QuadResidualPrepGraph {
             cg::einsum("efab <- mnef ; mnab", 1.0, &H_efab, 1.0, g_mnef, T_mn);
         }
 
+        if (shared) graph.annotate_dims(density_q, {"naux"});
         graph.annotate_dims(q_ov, {"naux", "nlmo", "nqno"});
         graph.annotate_dims(q_vv_raw, {"naux", "nqno", "nqno"});
         graph.annotate_dims(q_vv_t1, {"naux", "nqno", "nqno"});
@@ -2972,6 +2974,10 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
         K_ivvv_.clear();
         Qma_ij_.clear();
         Qab_ij_.clear();
+        diagonal_fock_.clear();
+        rho_Q_.clear();
+        triplet_density_.clear();
+        quadruplet_density_.clear();
         i_Qk_ij_.clear();
         i_Qa_ij_.clear();
         i_Qk_t1_.clear();
@@ -3308,6 +3314,7 @@ void DLPNOCCSDTQ::print_header() {
 }
 
 void DLPNOCCSDTQ::estimate_memory() {
+    const auto density_words = plan_densities(4, lmoquadruplet_to_ribfs_, lmoquadruplet_to_lmos_);
     const size_t naocc = i_j_to_ij_.size();
     const size_t n_lmo_pairs = ij_to_i_j_.size();
     const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
@@ -3533,7 +3540,7 @@ void DLPNOCCSDTQ::estimate_memory() {
         const size_t iteration_vector_words = lower_rank_diis_words + triples_diis_words +
             (extrapolate_t4_ ? quadruples_residual_memory : 0);
         const size_t common_resident =
-            ccsdt_resident_memory_doubles_ + inherited_supplemental_memory +
+            density_words + ccsdt_resident_memory_doubles_ + inherited_supplemental_memory +
             qno_basis_memory + quadruples_amplitude_memory + xpno_basis_memory +
             always_in_core_df_memory + in_core_disk_eligible_df_memory;
         // XPNOs are built before the full-quadruples DF integrals. Include the
@@ -3947,8 +3954,10 @@ void DLPNOCCSDTQ::compute_integrals() {
         const bool use_naf = options_.get_bool("DLPNO_NAF");
         const double t_cut_naf = options_.get_double("T_CUT_NAF");
         const auto J_PQ = subtensor_rows_and_cols(full_metric_, lmoquadruplet_to_ribfs_[ijkl], lmoquadruplet_to_ribfs_[ijkl]);
+        auto* df = tuple_density_block(4, ijkl);
         if (metric_mode == MetricSolveMode::Spectral) {
             const auto metric_inverse_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
+            if (df) df->Qme = tensor_gemm<false, false>(metric_inverse_sqrt, df->Qme);
             for (int p = 0; p < 4; ++p) {
                 q_io_list_[ijkl][p] = tensor_gemm<false, false>(metric_inverse_sqrt, q_io_raw[p], "(Q_ijkl | m o)");
                 auto q_iv_qno = tensor_gemm<false, false>(q_iv_pao[p], X_qno_[ijkl], "q_iv_qno");
@@ -3977,6 +3986,7 @@ void DLPNOCCSDTQ::compute_integrals() {
                 fac.whiten_2d_inplace(q_iv_qno);
                 q_iv_list_[ijkl][p] = std::move(q_iv_qno);
             }
+            if (df) fac.whiten_2d_inplace(df->Qme);
             fac.whiten_3d_inplace(q_ov_raw);
             fac.whiten_3d_inplace(q_vv_raw);
             q_ov_ijkl_[ijkl] = std::move(q_ov_raw);
@@ -3989,7 +3999,9 @@ void DLPNOCCSDTQ::compute_integrals() {
                                                   &q_iv_list_[ijkl][0], &q_iv_list_[ijkl][1],
                                                   &q_iv_list_[ijkl][2], &q_iv_list_[ijkl][3]};
             std::vector<Tensor<double, 3>*> b3 = {&q_ov_ijkl_[ijkl], &q_vv_ijkl_[ijkl]};
-            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf);
+            Tensor<double, 2> retained;
+            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
+            if (df) df->Qme = tensor_gemm<true, false>(retained, df->Qme);
         }
 
         if (disk_qno_integrals_) {
@@ -4292,7 +4304,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
     OmpFirstError r3_error;
 #pragma omp parallel num_threads(r3_threads_)
     {
-    QuadT4ToTriplesIntGraph df_int_tpl;
+    QuadT4ToTriplesIntGraph df_int_tpl(!triplet_density_.empty());
     DlpnoQuadProj4Graph proj4_tpl;
     QuadT4ToR3VectorGraph eabc("ABC <- E ; EABC");
     QuadT4ToR3ParticleGraph febc("Efa <- eE ; fea", "aBC <- FaE ; FEBC", "abc <- bB ; caB"),
@@ -4338,7 +4350,8 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
         }
         Tensor<double, 4> K_ledb("K_ledb", nlmo_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
 
-        df_int_tpl.execute_bound("q_ov", q_ov_[ijk], "T_n", T_n_ijk_[ijk],
+        const auto* density = triplet_density_.empty() ? nullptr : &rho_Q_[triplet_density_[ijk]];
+        df_int_tpl.execute_with_density(density, "q_ov", q_ov_[ijk], "T_n", T_n_ijk_[ijk],
                                  "T_o0", T_o_list[0], "T_o1", T_o_list[1], "T_o2", T_o_list[2],
                                  "q_io0", q_io_t1_list[0], "q_io1", q_io_t1_list[1], "q_io2", q_io_t1_list[2],
                                  "q_vv_t1", q_vv_t1, "F_ld", F_ld,
@@ -4723,7 +4736,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
 // Loop over unique quadruplets
 #pragma omp parallel
     {
-        QuadResidualPrepGraph prep_tpl;
+        QuadResidualPrepGraph prep_tpl(!quadruplet_density_.empty());
         QuadJBuildGraph j_build_tpl;
         QuadKIntermediateGraph k_build_tpl;
         DlpnoQuadProj4Graph proj4_tpl;
@@ -4996,6 +5009,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
         {
             prep_tpl.graph.clear_bindings();
             prep_tpl.graph.bind_begin();
+            if (!quadruplet_density_.empty()) prep_tpl.graph.bind_add("density_q", rho_Q_[quadruplet_density_[ijkl]]);
             prep_tpl.graph.bind_add("q_ov", q_ov);
             prep_tpl.graph.bind_add("q_vv_raw", q_vv);
             prep_tpl.graph.bind_add("q_vv_t1", q_vv_t1);

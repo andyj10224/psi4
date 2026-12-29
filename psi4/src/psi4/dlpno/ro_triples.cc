@@ -1747,6 +1747,10 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
         K_ivvv_.clear();
         Qma_ij_.clear();
         Qab_ij_.clear();
+        diagonal_fock_.clear();
+        rho_Q_.clear();
+        triplet_density_.clear();
+        quadruplet_density_.clear();
         i_Qk_ij_.clear();
         i_Qa_ij_.clear();
         i_Qk_t1_.clear();
@@ -2225,6 +2229,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_print_header() {
 }
 
 void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
+    const auto density_words = plan_densities(3, lmotriplet_to_ribfs_ro_, lmotriplet_to_lmos_ro_);
     nthread_ro_ = 1;
 #ifdef _OPENMP
     nthread_ro_ = Process::environment.get_n_threads();
@@ -2319,7 +2324,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     }
 
     size_t in_core_disk_eligible_df_memory = disk_ints_ro_ ? 0 : disk_eligible_df_memory;
-    const size_t base_memory = ro_triples_fixed_memory();
+    const size_t base_memory = density_words + ro_triples_fixed_memory();
     ccsdt_disk_diis_ = false;
     const size_t contraction = nthreads * contraction_workspace_per_thread;
     const size_t right_workspace = std::max(ccsd_iteration_workspace_doubles_, rho_intermediate_memory + contraction);
@@ -2505,8 +2510,10 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
         auto q_jv_tno = tensor_gemm<false, false>(q_jv_pao, X_tno_ro_[ijk], "RO q_jv_tno");
         auto q_kv_tno = tensor_gemm<false, false>(q_kv_pao, X_tno_ro_[ijk], "RO q_kv_tno");
 
+        auto* df = tuple_density_block(3, ijk);
         if (metric_mode == MetricSolveMode::Spectral) {
             const auto metric_inverse_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
+            if (df) df->Qme = tensor_gemm<false, false>(metric_inverse_sqrt, df->Qme);
             q_io_ro_[ijk] = Tensor<double, 2>("RO (Q_ijk | m i)", naux_ijk, nlmo_ijk);
             q_jo_ro_[ijk] = Tensor<double, 2>("RO (Q_ijk | m j)", naux_ijk, nlmo_ijk);
             q_ko_ro_[ijk] = Tensor<double, 2>("RO (Q_ijk | m k)", naux_ijk, nlmo_ijk);
@@ -2546,6 +2553,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
             fac.whiten_2d_inplace(q_iv_tno);
             fac.whiten_2d_inplace(q_jv_tno);
             fac.whiten_2d_inplace(q_kv_tno);
+            if (df) fac.whiten_2d_inplace(df->Qme);
             fac.whiten_3d_inplace(q_ov_raw);
             fac.whiten_3d_inplace(q_vv_raw);
             q_io_ro_[ijk] = std::move(q_io_raw);
@@ -2563,7 +2571,9 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
             std::vector<Tensor<double, 2>*> b2 = {&q_io_ro_[ijk], &q_jo_ro_[ijk], &q_ko_ro_[ijk],
                                                   &q_iv_ro_[ijk], &q_jv_ro_[ijk], &q_kv_ro_[ijk]};
             std::vector<Tensor<double, 3>*> b3 = {&q_ov_ro_[ijk], &q_vv_ro_[ijk]};
-            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf);
+            Tensor<double, 2> retained;
+            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
+            if (df) df->Qme = tensor_gemm<true, false>(retained, df->Qme);
         }
 
         // Shared spatial exchange matrices (ia|jb), (ia|kb), (ja|kb)
@@ -3460,6 +3470,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                                               std::array<std::vector<Tensor<double, 3>>, 4>& R_iajbkc,
                                               const SpinFockNeighbors& weak_fock,
                                               const std::array<std::vector<Tensor<double, 1>>, 4>* lambda_iajbkc) {
+    auto drho = lambda_iajbkc ? diagonal_density() : SinglesList{};
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
@@ -3701,7 +3712,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
         std::array<Tensor<double, 2>, 2> F_ld;
         std::array<Tensor<double, 2>, 2> F_ad;
         std::array<std::array<Tensor<double, 1>, 3>, 2> F_li;
-        std::array<Tensor<double, 1>, 2> gamma_Q_s;
         Tensor<double, 1> gamma_Q_tot("RO gamma_Q_tot", naux_ijk);
 
         for (const SpinCase sigma : kSpins) {
@@ -3724,7 +3734,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             F_ad[s] = F_tno_spin_[s][ijk];
             enforce_tno_mat_vv(F_ad[s], sigma, sigma, ntno_ijk, nsomo);
 
-            gamma_Q_s[s] = Tensor<double, 1>("RO gamma_Q_s", naux_ijk);
 
             for (int p = 0; p < 3; ++p) {
                 const int o = occ[p];
@@ -3761,10 +3770,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
 
         // Build all spin-resolved T1-dressed DF factors and T1-dressed Fock blocks
         {
-            std::array<Tensor<double, 1>, 2> gamma_Q_s = {
-                Tensor<double, 1>("RO gamma_Q_a", naux_ijk),
-                Tensor<double, 1>("RO gamma_Q_b", naux_ijk),
-            };
             for (int s = 0; s < 2; ++s) {
                 const auto& T_n_s = T_n_ijk_spin_[s][ijk];
                 for (int p = 0; p < 3; ++p) {
@@ -3773,11 +3778,11 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     cg::einsum("Qa <- Qab ; b", 1.0, &q_iv_t1[s][p],  1.0, q_vv_s[s], T_o_s[s][p]);
                 }
                 cg::einsum("Qdb <- Qld ; lb", 1.0, &q_vv_t1[s], -1.0, q_ov_s[s], T_n_s);
-                cg::einsum("Q <- Qme ; me", &gamma_Q_s[s], q_ov_s[s], T_n_s);
+                if (triplet_density_.empty())
+                    cg::einsum("Q <- Qme ; me", static_cast<double>(s), &gamma_Q_tot, 1.0, q_ov_s[s], T_n_s);
             }
             // Total Coulomb T1 density: gamma_Q = gamma_Q(Alpha) + gamma_Q(Beta)
-            gamma_Q_tot = gamma_Q_s[0];
-            cg::axpy(1.0, gamma_Q_s[1], &gamma_Q_tot);
+            if (!triplet_density_.empty()) gamma_Q_tot = rho_Q_[triplet_density_[ijk]];
 
             Tensor<double, 3> F_ld_K("RO F_ld_K", naux_ijk, nlmo_ijk, nlmo_ijk);
             Tensor<double, 2> F_li_K("RO F_li_K", naux_ijk, ntno_ijk);
@@ -4684,8 +4689,11 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                           dT_n_ijk_[s][ijk], gamma_Q_tot);
             }
             // Transpose the SOMO masks before the TNO <- PNO transformations.
-            for (int s = 0; s < 2; ++s) {
-                cg::einsum("ld <- Qld ; Q", 1.0, &dT_n_ijk_[s][ijk], 1.0, q_ov_s[s], gamma_Q_tot);
+            if (drho.empty()) {
+                for (int s = 0; s < 2; ++s)
+                    cg::einsum("ld <- Qld ; Q", 1.0, &dT_n_ijk_[s][ijk], 1.0, q_ov_s[s], gamma_Q_tot);
+            } else {
+                add_triplet_density_adjoint(ijk, gamma_Q_tot, drho, 1.0);
             }
             for (int s = 0; s < 2; ++s) {
                 auto& dT_n = dT_n_ijk_[s][ijk];
@@ -5099,6 +5107,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
         }
     }
     } // end omp parallel
+    if (!drho.empty()) diagonal_density_adjoint(drho, Z_ia_[0], &Z_ia_[1]);
     if (lambda_iajbkc) ro_ccsdt_rho_dbck_contribution(D_dbck_cont, &R_iajbkc);
 }
 

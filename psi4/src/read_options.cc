@@ -2938,6 +2938,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             Omit the additive screened (T0) estimate after full triples and the screened
             (Q0) estimate after full quadruples. Perturbative increments are unchanged. !expert -*/
         options.add_bool("DLPNO_FROZEN_CC_ENERGY", false);
+
+        /*- Singles space for Coulomb Fock dressing in CCSD and connected triples and quadruples.
+            COULOMB uses diagonal-pair singles. Exchange retains the target projection. !expert -*/
+        options.add_str("DLPNO_FOCK_DIAGONAL_SINGLES", "NONE", "NONE COULOMB");
         /*- Maximum weak pair occurrences in a retained quadruplet (0 to 6). !expert -*/
         options.add_int("QUADS_MAX_WEAK_PAIRS", 6);
         /*- Maximum weak pair occurrences in a retained triplet (0 to 3). !expert -*/

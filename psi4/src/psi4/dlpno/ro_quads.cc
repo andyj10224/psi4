@@ -1988,7 +1988,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
             const int key = ((((s1 * 2 + s2) * 2 + (right_idx ? 1 : 0)) * 4 + p) * 4) + q;
             auto it = theta_cache.find(key);
             if (it != theta_cache.end()) return it->second;
-            Tensor<double, 3> th("theta_Qac", naux, nqno, nqno);
+            Tensor<double, 3> th("theta_Qac", q_vv_v.dim(0), nqno, nqno);
             cg::einsum(right_idx ? cg::EinsumFormatString("Qac <- Qae ; ce")
                                  : cg::EinsumFormatString("Qac <- Qae ; ec"),
                        &th, q_vv_v, T2_pair[s1][s2][p * 4 + q]);
@@ -3438,6 +3438,7 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
 }
 
 void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
+    const auto density_words = plan_densities(4, lmoquadruplet_to_ribfs_ro_, lmoquadruplet_to_lmos_ro_);
     const size_t n_domains = ijkl_to_i_j_k_l_ro_.size();
     const size_t n_spin_quads = spin_quadruplets_.size();
     const size_t n_pairs = ij_to_i_j_.size();
@@ -3553,7 +3554,8 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
     const size_t conversion_peak = checked_add_size(checked_add_size(ro_ccsdt_resident_memory_doubles_, orbital_words),
                                                     checked_add_size(dense_t4, ro_xpno_words(max_qno)));
     const size_t t4_r4_memory = checked_add_size(packed_t4, packed_r4);
-    const size_t base_resident = checked_add_size(checked_add_size(ro_ccsdt_resident_memory_doubles_, small_qno_ints),
+    const size_t triples_resident = checked_add_size(ro_ccsdt_resident_memory_doubles_, density_words);
+    const size_t base_resident = checked_add_size(checked_add_size(triples_resident, small_qno_ints),
                                                   checked_add_size(t4_r4_memory, orbital_words));
 
     // Eqs. (94)--(96). Charge the dressed DF tensors (including disk reads),
@@ -3793,8 +3795,10 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
         const double t_cut_naf = options_.get_double("T_CUT_NAF");
         const auto J_PQ = subtensor_rows_and_cols(full_metric_, ribfs_dom, ribfs_dom);
         Tensor<double, 3> q_ov_t, q_vv_t;
+        auto* df = tuple_density_block(4, q_dom);
         if (metric_mode == MetricSolveMode::Spectral) {
             const auto metric_inv_sqrt = cg::pow(J_PQ, -0.5, 1.0e-14);
+            if (df) df->Qme = tensor_gemm<false, false>(metric_inv_sqrt, df->Qme);
             for (int a = 0; a < 4; ++a) {
                 q_io_qno_ro_[q_dom][a] = Tensor<double, 2>("RO (Q | m i)", naux, nlmo);
                 q_iv_qno_ro_[q_dom][a] = Tensor<double, 2>("RO (Q | i a)", naux, nqno);
@@ -3830,6 +3834,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
                 fac.whiten_2d_inplace(q_iv_qno);
                 q_iv_qno_ro_[q_dom][a] = std::move(q_iv_qno);
             }
+            if (df) fac.whiten_2d_inplace(df->Qme);
             fac.whiten_3d_inplace(q_ov_raw);
             fac.whiten_3d_inplace(q_vv_raw);
             q_ov_t = std::move(q_ov_raw);
@@ -3842,7 +3847,9 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
                                                   &q_iv_qno_ro_[q_dom][0], &q_iv_qno_ro_[q_dom][1],
                                                   &q_iv_qno_ro_[q_dom][2], &q_iv_qno_ro_[q_dom][3]};
             std::vector<Tensor<double, 3>*> b3 = {&q_ov_t, &q_vv_t};
-            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf);
+            Tensor<double, 2> retained;
+            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
+            if (df) df->Qme = tensor_gemm<true, false>(retained, df->Qme);
         }
 
         if (disk_qno_integrals_ro_) {
@@ -4199,7 +4206,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
     OmpFirstError r3_error;
 #pragma omp parallel num_threads(r3_threads_ro_)
     {
-    RoQuadT4ToTriplesIntGraph df_int_tpl;
+    RoQuadT4ToTriplesIntGraph df_int_tpl(!triplet_density_.empty());
     DlpnoQuadProj4Graph proj4_tpl;
     // Source slots of (a,b,c,e) in Eqs. (94),(96), including both AABB orientations.
     using VirtualOrder = std::array<int, 4>;
@@ -4266,7 +4273,8 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
                 X_tno_ro_[ijk], "RO F_me");
         }
 
-        df_int_tpl.execute_bound("q_ov", q_ov_ro_[ijk],
+        const auto* density = triplet_density_.empty() ? nullptr : &rho_Q_[triplet_density_[ijk]];
+        df_int_tpl.execute_with_density(density, "q_ov", q_ov_ro_[ijk],
                                  "T_n_a", T_n_ijk_spin_[0][ijk], "T_n_b", T_n_ijk_spin_[1][ijk],
                                  "T_o_a0", T_o_spin[0][0], "T_o_a1", T_o_spin[0][1], "T_o_a2", T_o_spin[0][2],
                                  "T_o_b0", T_o_spin[1][0], "T_o_b1", T_o_spin[1][1], "T_o_b2", T_o_spin[1][2],
@@ -4651,7 +4659,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
         std::array<std::array<Tensor<double, 1>, 4>, 2> F_mi;
         std::array<Tensor<double, 2>, 2> F_ae;
 
-        RoQuadT1DressGraph() {
+        Tensor<double, 1> density_q{"density_q", 1};
+        explicit RoQuadT1DressGraph(bool shared) {
             for (int a = 0; a < 4; ++a) {
                 q_io_raw[a] = Tensor<double, 2>("q_io_raw_" + std::to_string(a), 1, 1);
             }
@@ -4669,13 +4678,13 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                     F_mi[s][a] = Tensor<double, 1>("F_mi_" + tag, 1);
                 }
             }
-            auto& gamma_Q = graph.scratch<double, 1>("ro_gamma_Q", 1);
+            auto& gamma_Q = shared ? density_q : graph.scratch<double, 1>("ro_gamma_Q", 1);
             auto& F_K_om = graph.scratch<double, 3>("ro_F_K_om", 1, 1, 1);
             auto& F_K_vm = graph.scratch<double, 3>("ro_F_K_vm", 1, 1, 1);
             {
                 cg::CaptureGuard const guard(graph);
-                cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_m[0]);
-                cg::einsum("Q <- Qme ; me", 1.0, &gamma_Q, 1.0, q_ov, T_m[1]);
+                if (!shared) cg::einsum("Q <- Qme ; me", 0.0, &gamma_Q, 1.0, q_ov, T_m[0]);
+                if (!shared) cg::einsum("Q <- Qme ; me", 1.0, &gamma_Q, 1.0, q_ov, T_m[1]);
                 for (int s = 0; s < 2; ++s) {
                     for (int a = 0; a < 4; ++a) {
                         cg::einsum("Qm <- Qme ; e", 1.0, &q_io_t1[s][a], 1.0, q_ov, T_o[s][a]);
@@ -4699,6 +4708,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
                     cg::einsum("ae <- ma ; me", 1.0, &F_ae[s], -1.0, T_m[s], F_me[s]);
                 }
             }
+            if (shared) graph.annotate_dims(density_q, {"naux"});
             graph.annotate_dims(q_ov, {"naux", "nlmo", "nqno"});
             graph.annotate_dims(q_vv, {"naux", "nqno", "nqno"});
             for (int a = 0; a < 4; ++a) graph.annotate_dims(q_io_raw[a], {"naux", "nlmo"});
@@ -4787,7 +4797,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
         std::optional<RoQuadAT3Graph> A_t3;
         std::optional<DlpnoQuadProj4Graph> qno_projection;
         try {
-            t1_dress.emplace();
+            t1_dress.emplace(!quadruplet_density_.empty());
             four_idx_same.emplace(true);
             four_idx_os.emplace(false);
             A_t3.emplace();
@@ -4861,6 +4871,7 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
         {
             t1_dress_tpl.graph.clear_bindings();
             t1_dress_tpl.graph.bind_begin();
+            if (!quadruplet_density_.empty()) t1_dress_tpl.graph.bind_add("density_q", rho_Q_[quadruplet_density_[q_dom]]);
             t1_dress_tpl.graph.bind_add("q_ov", q_ov);
             t1_dress_tpl.graph.bind_add("q_vv", q_vv);
             for (int a = 0; a < 4; ++a) {
