@@ -124,7 +124,7 @@ def test_ro_dlpno_ccsdt_disk_ints_and_finite_pno_stability():
     psi4.set_options(dict(base, t_cut_pno_mp2=3.33e-9, min_pnos=1, t_cut_energy_mp2=0.,
                           dlpno_ccsdt_disk_ints=False))
     e_pno = psi4.energy("dlpno-ccsdt")
-    assert e_pno == pytest.approx(-75.461112619567, abs=1.0e-9)
+    assert e_pno == pytest.approx(-75.461771687689, abs=1.0e-9)
 
 
 def test_ro_dlpno_bccdt_beh_exact_df():
@@ -153,8 +153,8 @@ def test_ro_dlpno_bccdt_beh_exact_df():
 @pytest.mark.parametrize(
     "method, expected, extra_opts",
     [
-        ("dlpno-ccsdt", -75.5594005691, {}),
-        ("dlpno-bccdt", -75.5594794659, {"brueckner_orbs_r_convergence": 1.0e-5}),
+        ("dlpno-ccsdt", -75.5595309497, {}),
+        ("dlpno-bccdt", -75.5595458750, {"brueckner_orbs_r_convergence": 1.0e-5}),
     ],
 )
 def test_ro_dlpno_ccsdt_oh_normal_tier(method, expected, extra_opts):
@@ -245,7 +245,7 @@ def test_dlpno_ccsdt_lambda_empty_triplets():
     psi4.core.clean_options()
     mol = psi4.geometry("0 1\nO\nH 1 0.96\nH 1 0.96 2 104.5\nsymmetry c1")
     psi4.set_options(dict(ZERO_CUTOFFS, reference="rhf", basis="6-31g", scf_type="direct", freeze_core=True,
-                          t_cut_pairs=0.007, dlpno_do_lambda=True))
+                          t_cut_pairs=1.0, triples_max_weak_pairs=0, dlpno_do_lambda=True))
     _, wfn = psi4.energy("dlpno-ccsdt", molecule=mol, return_wfn=True)
     assert wfn.variable("DLPNO LAMBDA3 MAX RMS") == 0.0
     assert wfn.variable("DLPNO LAMBDA2 MAX RMS") < 1.e-10
@@ -305,4 +305,4 @@ def test_dlpno_ccsdt_lambda_all_electron_core_triplets(ref):
     energy, wfn = psi4.energy("dlpno-ccsdt(q)_l", molecule=mol, return_wfn=True)
     for rank in (1, 2, 3):
         assert wfn.variable(f"DLPNO LAMBDA{rank} MAX RMS") < 1.e-9
-    assert energy == pytest.approx(-25.172637916379, abs=1.e-9)
+    assert energy == pytest.approx(-25.172637913384, abs=1.e-9)

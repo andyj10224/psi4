@@ -2,7 +2,7 @@
 memory 16 GB
 
 # The dipole correction is additive and does not change the amplitudes.
-# Check it explicitly to guard against double counting of distant pairs.
+# Pin the upstream dipole screens at each tier to check the same distant pairs.
 ref_dipole_loose         =      -0.0000007324775           #TEST
 ref_dipole_normal        =      -0.0000007324775           #TEST
 ref_dipole_tight         =      -0.000000135279            #TEST
@@ -89,6 +89,7 @@ tol = 3e-7
 
 print('   Testing DLPNO-CCSD(T) loose...')
 set pno_convergence loose
+set t_cut_pre 1e-6
 val = energy('dlpno-ccsd(t)')
 
 compare_values(ref_scf, variable('SCF TOTAL ENERGY'), 7, 'scf ref')                                #TEST
@@ -105,6 +106,7 @@ clean()
 
 print('   Testing DLPNO-CCSD(T) normal...')
 set pno_convergence normal
+set t_cut_pre 1e-6
 val = energy('dlpno-ccsd(t)')
 
 compare_values(ref_scf, variable('SCF TOTAL ENERGY'), 7, 'scf ref')                                #TEST
@@ -121,6 +123,7 @@ clean()
 
 print('   Testing DLPNO-CCSD(T) tight...')
 set pno_convergence tight
+set t_cut_pre 1e-7
 val = energy('dlpno-ccsd(t)')
 
 compare_values(ref_scf, variable('SCF TOTAL ENERGY'), 7, 'scf ref')                                #TEST
@@ -137,6 +140,7 @@ clean()
 
 print('   Testing DLPNO-CCSD(T) very_tight...')
 set pno_convergence very_tight
+set t_cut_pre 1e-8
 val = energy('dlpno-ccsd(t)')
 
 compare_values(ref_scf, variable('SCF TOTAL ENERGY'), 7, 'scf ref')                                #TEST

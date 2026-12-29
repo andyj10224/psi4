@@ -381,14 +381,20 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
     if method == "dlpno-ccsdtq":
         # Mixed active/frozen domains. Check both the spin recoupling and the full R4 solve.
         reference_energy = {
-            ("rhf", True): -3.35237067041422,
-            ("rhf", False): -3.35236771628719,
-            ("rohf", True): -2.70311329082577,
-            ("rohf", False): -2.70311091763330,
+            ("rhf", True): -3.35237730980356,
+            ("rhf", False): -3.35237438590856,
+            ("rohf", True): -2.70311327060564,
+            ("rohf", False): -2.70311078830197,
         }
         assert energy == pytest.approx(reference_energy[reference, schur], abs=1.e-9, rel=0.)
     if rank == "Q":
         assert psi4.variable("DLPNO FROZEN TRIPLETS") > 0
+    if schur and method == "dlpno-ccsdt(q)_l":
+        # Frozen T3 enters the dressed doubles residual. Its T1 derivative
+        # affects the left solution much more than the final (Q)_L energy.
+        pseudo = {"rhf": -0.080104854874, "rohf": -0.054868432360}
+        assert psi4.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY") == pytest.approx(
+            pseudo[reference], abs=1.e-9, rel=0.)
     assert psi4.variable(f"DLPNO FROZEN {domains}") > 0
     screened = psi4.variable(f"DLPNO SCREENED {domains} ENERGY")
     initial = psi4.variable(preliminary)

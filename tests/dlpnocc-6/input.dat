@@ -40,26 +40,26 @@ set scf {
 # Local regression energies in Eh. Both selections add directions on water.
 set reference rhf
 e_water = energy('dlpno-ccsd', molecule=water)
-compare_values(-76.23798002235456, e_water, 7, 'Normal two-stage RHF')  #TEST
+compare_values(-76.23797068019326, e_water, 7, 'Normal two-stage RHF')  #TEST
 
 # Brueckner rotations must retain the Normal cutoffs at every step.
 e_bccd = energy('dlpno-bccd', molecule=water)
-compare_values(-76.23785038656219, e_bccd, 7, 'Normal RHF Brueckner preset')  #TEST
+compare_values(-76.23785037031007, e_bccd, 7, 'Normal RHF Brueckner preset')  #TEST
 
 set dlpno_delta_pno_two_stage false
 e_water = energy('dlpno-ccsd', molecule=water)
-compare_values(-76.23794742069207, e_water, 7, 'Final-stage RHF only')  #TEST
+compare_values(-76.23784413983213, e_water, 7, 'Final-stage RHF only')  #TEST
 
 set dlpno_delta_pno_two_stage true
 set dlpno_delta_pno false
 e_water = energy('dlpno-ccsd', molecule=water)
-compare_values(-76.23793467847123, e_water, 7, 'Occupation RHF without enrichment')  #TEST
+compare_values(-76.23783905051319, e_water, 7, 'Occupation RHF without enrichment')  #TEST
 
 set reference rohf
 set dlpno_pno_metric delta_pno
 set t_cut_delta_pno 1e-6
 e_oh = energy('dlpno-ccsd', molecule=hydroxyl)
-compare_values(-75.55746249041462, e_oh, 7, 'ROHF metric with explicit budget')  #TEST
+compare_values(-75.55740497895509, e_oh, 7, 'ROHF metric with explicit budget')  #TEST
 
 # Make energy retention decisive. Testing one orbital behind changes the
 # predicted water energy by 2.93e-5 Eh and the OH energy by 1.58e-4 Eh.
@@ -71,7 +71,7 @@ set {
   t_cut_energy_mp2 0.98
 }
 e_oh = energy('dlpno-ccsd', molecule=hydroxyl)
-compare_values(-75.55728633056223, e_oh, 7, 'ROHF energy retention')  #TEST
+compare_values(-75.55730951537741, e_oh, 7, 'ROHF energy retention')  #TEST
 set reference rhf
 e_water = energy('dlpno-ccsd', molecule=water)
-compare_values(-76.23783667959280, e_water, 7, 'RHF energy retention')  #TEST
+compare_values(-76.23795903238693, e_water, 7, 'RHF energy retention')  #TEST

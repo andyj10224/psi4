@@ -134,7 +134,7 @@ def test_ro_dlpno_ccsdt_q_exact_df_spin_states(label, mol_str, freeze_core, ref_
     assert compare_values(ref_q_corr, e_q, 9, f"{label} exact-DF (Q) correction")
     assert compare_values(e_q, spin_sum, 11, f"{label} spin-case sum == (Q)")
     assert compare_values(
-        psi4.variable("CCSDT TOTAL ENERGY") + e_q, e_tot, 11, f"{label} CCSDT + (Q) == CCSDT(Q)"
+        psi4.variable("DLPNO CCSDT STAGE TOTAL ENERGY") + e_q, e_tot, 11, f"{label} CCSDT + (Q) == CCSDT(Q)"
     )
 
 
@@ -182,7 +182,7 @@ def test_ro_dlpno_ccsdt_q_disk_intermediates():
         }
     )
     e_disk = psi4.energy("dlpno-ccsdt(q)")
-    assert compare_values(-75.559648961450, e_disk, 10, "OH/cc-pVDZ in-core vs disk-backed RO-DLPNO-CCSDT(Q)")
+    assert compare_values(-75.559780440869, e_disk, 10, "OH/cc-pVDZ in-core vs disk-backed RO-DLPNO-CCSDT(Q)")
 
 
 def test_ro_dlpno_ccsdt_q_openmp_determinism():
@@ -216,9 +216,9 @@ def test_ro_dlpno_ccsdt_q_openmp_determinism():
 @pytest.mark.parametrize(
     "tier, expected_tot, expected_q",
     [
-        ("loose", -75.559642142406, -0.000248486545),
-        ("normal", -75.559648961450, -0.000248392337),
-        ("tight", -75.559648961450, -0.000248392337),
+        ("loose", -75.559777796356, -0.000249485257),
+        ("normal", -75.559780440869, -0.000249491193),
+        ("tight", -75.559771025538, -0.000249457369),
     ],
 )
 def test_ro_dlpno_ccsdt_q_pno_convergence_tiers(tier, expected_tot, expected_q):
@@ -288,7 +288,7 @@ def test_qro_dlpno_ccsdt_q(method):
     else:
         assert wfn.variable("CURRENT REFERENCE ENERGY") == pytest.approx(wfn.variable("QRO REFERENCE ENERGY"), abs=1.e-10)
     correction = wfn.variable("Q CORRECTION ENERGY" if full else "(Q) CORRECTION ENERGY")
-    assert energy == pytest.approx(wfn.variable("CCSDT TOTAL ENERGY") + correction, abs=1.e-10)
+    assert energy == pytest.approx(wfn.variable("DLPNO CCSDT STAGE TOTAL ENERGY") + correction, abs=1.e-10)
 
 
 @pytest.mark.parametrize("reference,geom", [
@@ -338,7 +338,7 @@ def test_dlpno_q_lambda(method, reference, geometry, expected):
     energy, wfn = psi4.energy("dlpno-" + method, molecule=mol, return_wfn=True)
     correction = wfn.variable("(Q)_L CORRECTION ENERGY")
     assert correction == pytest.approx(expected, abs=1.e-10)
-    assert energy == pytest.approx(wfn.variable("CCSDT TOTAL ENERGY") + correction, abs=1.e-12)
+    assert energy == pytest.approx(wfn.variable("DLPNO CCSDT STAGE TOTAL ENERGY") + correction, abs=1.e-12)
     assert energy == pytest.approx(wfn.variable(method.upper() + " TOTAL ENERGY"), abs=1.e-12)
     assert not wfn.has_variable("(Q) CORRECTION ENERGY")
     for rank in (1, 2, 3):

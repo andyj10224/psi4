@@ -15,6 +15,9 @@ molecule dimer {
 
 set {
     basis cc-pvdz
+    # The upstream reference uses unweighted Boys orbitals.
+    dlpno_local_orbitals boys
+    dlpno_local_fock_weight 0.0
     freeze_core true
     scf_type df
     d_convergence 1.0e-10

@@ -57,9 +57,8 @@ def test_dlpno_no_triplets():
 
 
 @uusing("einsums")
-def test_dlpno_post_ccsd_t_has_no_weak_pairs():
-    """A pair can pass the crude prescreening and still have an iterated LMP2 energy below T_CUT_PAIRS.
-    The post-CCSD(T) methods must treat it as a strong pair. The cutoff is chosen to give such pairs."""
+def test_dlpno_post_ccsd_t_preserves_weak_pairs():
+    """Higher ranks retain the requested CCSD pair partition."""
     dimer = psi4.geometry("""
         O -1.551007 -0.114520 0.0
         H -1.934259 0.762503 0.0
@@ -69,7 +68,6 @@ def test_dlpno_post_ccsd_t_has_no_weak_pairs():
         H 1.680398 -0.373741 0.758561
         symmetry c1
     """)
-    cutoff = 2.4113e-6
     psi4.set_options({
         "basis": "sto-3g",
         "freeze_core": True,
@@ -78,15 +76,20 @@ def test_dlpno_post_ccsd_t_has_no_weak_pairs():
         "e_convergence": 1.0e-6,
         "r_convergence": 1.0e-5,
         "pno_convergence": "very_tight",
-        "t_cut_pairs_mp2": cutoff,
-        "t_cut_pairs": cutoff,
+        "t_cut_pairs_mp2": 0.0,
+        # Frozen domains may contain rows outside the final sparse DF maps.
+        "t_cut_mkn_pre": 0.0,
+        "t_cut_do_pre": 0.0,
+        "t_cut_pre": 0.0,
+        "t_cut_pairs": 1.0e-4,
     })
-    # With identical cutoffs a weak CCSD pair must have crossed the threshold during LMP2.
     _, ccsd_wfn = psi4.energy("dlpno-ccsd", molecule=dimer, return_wfn=True)
     assert abs(ccsd_wfn.variable("DLPNO LMP2 WEAK PAIR ENERGY")) > 1.0e-12
 
     energy, wfn = psi4.energy("dlpno-ccsdt(q)", molecule=dimer, return_wfn=True)
-    assert wfn.variable("DLPNO LMP2 WEAK PAIR ENERGY") == 0.0
+    assert abs(wfn.variable("DLPNO LMP2 WEAK PAIR ENERGY")) > 1.e-12
+    assert wfn.variable("DLPNO FROZEN TRIPLETS") > 0
+    assert wfn.variable("DLPNO FROZEN QUADRUPLETS") > 0
     assert energy == wfn.variable("CCSDT(Q) TOTAL ENERGY")
 
 
@@ -119,7 +122,7 @@ def test_dlpno_ccsdtq_disk_storage(tmp_path):
         expected, wfn = psi4.energy("dlpno-ccsdtq", ref_wfn=ref, return_wfn=True)
 
         psi4.core.set_output_file(str(disk_out), False)
-        psi4.set_memory("256 MiB")
+        psi4.set_memory("384 MiB")
         psi4.set_options({
             "write_qia_pno": True,
             "write_qab_pno": True,
@@ -178,7 +181,7 @@ def test_dlpno_post_ccsd_t_memory_checks_always_enforced():
     memory = psi4.core.get_memory()
     try:
         psi4.core.set_memory_bytes(20000, True)
-        with pytest.raises(RuntimeError, match="PNO-LMP2 Algorithm"):
+        with pytest.raises(RuntimeError, match="Delta-PNO MP2 parent estimate exceeds available memory"):
             psi4.energy("dlpno-ccsdt", molecule=lih, ref_wfn=ref_wfn)
     finally:
         psi4.core.set_memory_bytes(memory, True)

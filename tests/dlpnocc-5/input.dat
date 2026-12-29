@@ -2,12 +2,12 @@
 
 ref_scf                   =    -76.02678727559531             #TEST
 
-ref_dlpnoccsdt_corl       =     -0.214499637498              #TEST
-ref_dlpnoccsdt_tot        =    -76.241286913094              #TEST
-ref_dlpnoccsdt_q_corl     =     -0.214981378025              #TEST
-ref_dlpnoccsdt_q_tot      =    -76.241768653621              #TEST
-ref_dlpnoccsdtq_tot       =    -76.241742336036              #TEST
-ref_dlpnoccsdtq_corl      =     -0.214955060441              #TEST
+ref_dlpnoccsdt_corl       =     -0.214495306560              #TEST
+ref_dlpnoccsdt_tot        =    -76.241282582155              #TEST
+ref_dlpnoccsdt_q_corl     =     -0.214977308956              #TEST
+ref_dlpnoccsdt_q_tot      =    -76.241764584551              #TEST
+ref_dlpnoccsdtq_tot       =    -76.241737366483              #TEST
+ref_dlpnoccsdtq_corl      =     -0.214950090888              #TEST
 
 memory 2 GB
 

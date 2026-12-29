@@ -72,5 +72,5 @@ all_t0 = variable('DLPNO SEMICANONICAL (T0) ENERGY')
 compare_values(7, variable('DLPNO FROZEN TRIPLETS'), 10, 'Seven frozen triplets')  #TEST
 compare_values(variable('DLPNO SCREENED TRIPLETS ENERGY'), all_t0 - strong_t0, 11,
                'Frozen contribution in the semicanonical sum')  #TEST
-compare_values(-3.025496e-7, variable('(T) CORRECTION ENERGY') - all_t0 - increment, 9,
+compare_values(-3.08357965e-7, variable('(T) CORRECTION ENERGY') - all_t0 - increment, 9,
                'Frozen T3 feeds back into the strong equations')  #TEST

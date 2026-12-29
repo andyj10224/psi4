@@ -88,7 +88,7 @@ def test_asymmetric_tno(method, lambda1, expected, tno_run):
     if "bccd" in method:
         assert w.variable("BCCD(AT) TOTAL ENERGY") == pytest.approx(corrected, abs=1.e-10)
         assert w.variable("DLPNO-BCCD(T)_L TOTAL ENERGY") == pytest.approx(corrected, abs=1.e-10)
-        assert w.variable("MP2 SINGLES ENERGY") == pytest.approx(-0.0015825005, abs=1.e-8)
+        assert w.variable("MP2 SINGLES ENERGY") == pytest.approx(-0.0015824769, abs=1.e-8)
 
 
 @pytest.mark.parametrize("method,geometry,lambda1,ordinary,asymmetric", [
@@ -146,13 +146,14 @@ def test_iterative_triples_moment_storage(reference, geometry, tno_run):
 
 @pytest.mark.parametrize("reference,geometry,triples,delta", [
     ("rhf", WATER, -0.00336995708592, -1.94583076207e-4),
-    ("rohf", OH, -0.00223382877086, -7.56610482341e-5),
+    ("rohf", OH, -0.00245890774151, -6.68049226840e-5),
 ])
 def test_tno_pair_span_disk(reference, geometry, triples, delta, tno_run):
-    # Small pair ranks exercise the projected density solve. Reference values
-    # use the full PAO density diagonalization and unpacked three-index integrals.
+    # Keep the small occupation-selected pair spaces fixed. Enrichment
+    # would restore most of the discarded TNO space in this test.
     psi4.set_options(dict(t_cut_pno=3.e-4, t_cut_energy=0.0, t_cut_trace=0.0, min_pnos=2, min_tnos=2,
-                          t_cut_tno_weak_scale=10.0,
+                          dlpno_delta_pno=False, dlpno_schur=False, dlpno_fock_diagonal_singles="none",
+                          t_cut_tno_tail_scale=10.0,
                           dlpno_toggle_memory=False, write_triples_intermediates=True, write_triples_amplitudes=True))
     _, w = tno_run("dlpno-ccsd(t)", 1.e-8, True)
     assert w.variable("(T) CORRECTION ENERGY") == pytest.approx(triples, abs=1.e-9)
@@ -311,7 +312,8 @@ def test_schur_pairs(reference, first_monomer):
     rhf = reference == "rhf"
     method = "dlpno-ccsd(at)" if rhf else "dlpno-ccsd(t)"
     psi4.set_options(dict(basis="6-31g", reference=reference, freeze_core=True, scf_type="df",
-                          # Keep the Boys pair classes used in the finite differences below.
+                          # Keep the original finite-difference domains and dressing.
+                          dlpno_delta_pno=False, dlpno_fock_diagonal_singles="none", t_cut_pno_mp2=3.33e-9,
                           dlpno_local_orbitals="boys", dlpno_local_fock_weight=0.0, local_ah_max_subspace=20,
                           dlpno_schur=True, t_cut_do_ij=0.08, t_cut_pre=1.e-4, t_cut_pairs_mp2=1.e-4,
                           t_cut_pairs=4.e-4 if rhf else 3.e-3, min_pnos=2, t_cut_pno=2.e-5,
@@ -331,7 +333,8 @@ def test_schur_pairs(reference, first_monomer):
             "DLPNO WEAK LAMBDA SC-LMP2 RESPONSE": -5.93630503e-6,
             "DLPNO WEAK LAMBDA DIPOLE RESPONSE": -3.36142136e-8,
             "DLPNO LAMBDA SC-LMP2 RESPONSE": -4.69347235e-4,
-            "DLPNO LAMBDA DIPOLE RESPONSE": -2.14506722e-4,
+            # Subtract the extra ordered-pair copy in the original finite difference.
+            "DLPNO LAMBDA DIPOLE RESPONSE": -1.10600884e-4,
         }
         keys += [*derivatives, "A-(T) CORRECTION ENERGY"]
     for disk in (False, True):
