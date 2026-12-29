@@ -3798,8 +3798,21 @@ class PSI_API DLPNOCCSD : public DLPNO {
     virtual double compute_orbital_reference_energy();
     /// Higher-rank stages must wait for convergence of the selected Brueckner reference.
     void require_converged_brueckner_reference(int stage_rank, const std::string& stage) const;
-    /// Spin-adapted, antisymmetric singles generator in the common optimizer frame.
-    virtual SharedMatrix brueckner_singles_generator(const SharedMatrix& C_opt);
+    // Reference the converged amplitudes at the selected orbital rank, without copying pair blocks.
+    using OrbitalRows = std::vector<einsums::Tensor<double, 1>>;
+    using OrbitalPairs = std::vector<einsums::Tensor<double, 2>>;
+    struct BruecknerAmplitudes {
+        const OrbitalRows &alpha, &beta;
+        const OrbitalPairs &ab;
+        const OrbitalPairs *aa, *bb;
+    };
+    virtual BruecknerAmplitudes brueckner_amplitudes() const {
+        return {T_ia_, T_ia_, T_iajb_, nullptr, nullptr};
+    }
+    SharedMatrix brueckner_generator(const einsums::Tensor<double, 2>& S_ij,
+                                     const einsums::Tensor<double, 2>& S_p_pao, const OrbitalRows& x, bool residual);
+    OrbitalRows brueckner_doubles_action(const OrbitalRows& x, const std::vector<std::vector<int>>& pairs) const;
+    void brueckner_stability(const std::vector<std::vector<int>>& pairs);
     std::vector<einsums::Tensor<double, 1>> projected_fock(const einsums::Tensor<double, 2>& F);
     double partial_energy(const std::vector<einsums::Tensor<double, 1>>& R1,
                           const std::vector<einsums::Tensor<double, 2>>& R2,
@@ -3998,7 +4011,9 @@ class PSI_API RO_DLPNOCCSD : public DLPNOCCSD {
     void lccsd_iterations();
     /// computes DLPNO-CCSD energy for restricted open-shell case (decoupled from compute_energy in case Brueckner orbitals are requested)
     double compute_dlpno_ccsd_energy() override;
-    SharedMatrix brueckner_singles_generator(const SharedMatrix& C_opt) override;
+    BruecknerAmplitudes brueckner_amplitudes() const override {
+        return {T_ia_spin_[0], T_ia_spin_[1], T_iajb_spin_[1], &T_iajb_spin_[0], &T_iajb_spin_[2]};
+    }
 
     public:
      RO_DLPNOCCSD(SharedWavefunction ref_wfn, Options& options);

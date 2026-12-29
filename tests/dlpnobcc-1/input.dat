@@ -65,6 +65,13 @@ e_dlpno_bccd_t, bccd_wfn = energy("dlpno-bccd(t)", return_wfn=True)
 core.flush_outfile()
 output = Path(core.get_output_file()).read_text()[output_start:]
 before, after = output.split('Brueckner orbital optimization converged', 1)
+compare_integers(1, int("Brueckner orbital step: AUTO" in before), "default adaptive direction")  #TEST
+compare_integers(1, int(bccd_wfn.variable("BRUECKNER SECOND ORDER STEPS") > 0), "used doubles")  #TEST
+compare_integers(1, after.count("Brueckner projected overlap stability"), "one stability check")  #TEST
+compare_integers(1, int(bccd_wfn.variable("BRUECKNER STABILITY MAX CURVATURE") < 0.0),
+                 "negative projected curvature")  #TEST
+compare_integers(1, int(bccd_wfn.variable("BRUECKNER STABILITY RESIDUAL") <= 1.0e-7),
+                 "converged largest Ritz value")  #TEST
 compare_integers(0, before.count('@Total DLPNO-CCSD(T) Energy:'),
                  'no initial HF-orbital triples pass')  #TEST
 compare_integers(1, after.count('@Total DLPNO-BCCD(T) Energy:'),

@@ -2834,6 +2834,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("DLPNO_LAMBDA_DAMPING", 0.0);
         /*- Legacy switch for BCCD orbitals. Prefer |dlpno__dlpno_reference_orbitals|. -*/
         options.add_bool("DLPNO_BRUECKNER_ORBS", false);
+        /*- Brueckner orbital step. AUTO uses a projected doubles correction initially,
+            on slow progress and near convergence, with a first-order fallback after
+            an unsuccessful corrected step. All modes check final overlap stability. -*/
+        options.add_str("DLPNO_BRUECKNER_STEP", "AUTO", "AUTO FIRST_ORDER SECOND_ORDER");
         /*- Scaling factor for orbital rotation for DLPNO Brueckner orbitals
             Make it smaller for systems with a large T1 (like 0.6-0.9) -*/
         options.add_double("DLPNO_BRUECKNER_ALPHA", 1.0);

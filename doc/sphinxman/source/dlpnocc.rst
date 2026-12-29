@@ -1515,26 +1515,94 @@ rotated determinant energy. ``BRUECKNER REFERENCE RANK``,
 ``BRUECKNER ITERATIONS``, and ``BRUECKNER ORBITAL RESIDUAL MAX`` describe the
 converged orbital optimization, including when a higher-rank energy follows.
 
+Orbital steps and final stability
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+|dlpno__dlpno_brueckner_step| controls the direction in every Brueckner
+macroiteration. It has no effect on an HF orbital reference.
+
+* ``FIRST_ORDER`` uses the spatial singles :math:`x_i` in the diagonal pair
+  :math:`ii`. For RHF, :math:`x_i=t_i`.
+* ``SECOND_ORDER`` adds one projected doubles contraction on every update.
+* ``AUTO`` (default) adds it on the first step, after a localization reset,
+  when the maximum singles residual falls by at most half or grows, and
+  below ten times the orbital tolerance. If the residual grows after a
+  corrected direction, the next direction is first order.
+
+Max-residual growth clears the mixing and DIIS history. Pulay errors and
+the stopping test always use uncorrected singles. The step choice precedes
+damping, mixing, DIIS and the rotation limit. ``BRUECKNER SECOND ORDER STEPS``
+counts corrected directions before extrapolation.
+
+For the overlap :math:`S_{ij,ii}=X_{ij}^T S^{\rm PAO}_{[ij],[ii]} X_{ii}`,
+the RHF corrected direction is
+
+.. math::
+
+   y_i=x_i+\sum_{j\in\mathcal P(i)} S_{ij,ii}^T
+   (2T_{ij}-T_{ij}^T)S_{ij,jj}x_j.
+
+The sum includes stored weak-pair amplitudes. This is the first inverse-series
+correction based on the fixed-wavefunction determinant overlap in A. G. Taube,
+*Developments in Coupled-Cluster Theory Gradients and Potential Energy
+Surfaces* (University of Florida, 2008), Eqs. 3-64 and 3-65. The identity in
+spin-orbital coordinates is :math:`\delta_{ij}\delta_{ab}`. The curvature
+preconditions the orbital iteration without an additional CC solve.
+
+Every converged Brueckner reference, including ``FIRST_ORDER``, receives one
+matrix-free stability analysis before subsequent correlation stages. A
+deterministic Lanczos probe estimates the largest curvature of the normalized
+overlap in the diagonal PNO rotation space. It subtracts the identity from
+the largest Ritz value of the spin-adapted action. For ROHF the action also
+includes the restricted stationary terms below. This diagnostic leaves the
+orbitals unchanged. Positive curvature indicates an instability in the model.
+A negative estimate cannot exclude unsampled directions or diagnose the
+relaxed energy Hessian. Near-zero or unresolved estimates are inconclusive.
+
+``BRUECKNER STABILITY DIMENSION`` counts independent rotations. For nonempty
+spaces the solver reports ``BRUECKNER STABILITY MAX CURVATURE``,
+``BRUECKNER STABILITY RESIDUAL``, ``BRUECKNER STABILITY ITERATIONS`` and
+``BRUECKNER STABILITY CONVERGED``. The last variable indicates whether
+the Ritz residual reached :math:`10^{-7}` in at most 96 steps. It does
+not assert that the solution is stable.
+
 ROHF Brueckner Orbitals
 ~~~~~~~~~~~~~~~~~~~~~~
 
 ROHF supports ``dlpno-bccd`` and ``dlpno-bccd(t)`` (or the corresponding
 CCSD/(T) calls with ``DLPNO_REFERENCE_ORBITALS BCCD``). The spatial orbitals
 remain identical for both spins. With DOCC indices :math:`i`, SOMO indices
-:math:`w`, and external virtual indices :math:`a`, the rotation generator is
+:math:`w`, and external virtual indices :math:`a`, the first-order physical angles are
 
 .. math::
 
-   \kappa_{ia} = \tfrac12(t^{a\alpha}_{i\alpha}+t^{a\beta}_{i\beta}),
-   \qquad \kappa_{iw} = t^{w\beta}_{i\beta}/\sqrt{2},
-   \qquad \kappa_{wa} = t^{a\alpha}_{w\alpha}/\sqrt{2},
-   \qquad \kappa_{qp}=-\kappa_{pq}.
+   x_{ia}=\tfrac12(t^{a\alpha}_{i\alpha}+t^{a\beta}_{i\beta}),
+   \qquad x_{iw}=t^{w\beta}_{i\beta},
+   \qquad x_{wa}=t^{a\alpha}_{w\alpha}.
+
+Let :math:`P` expand each angle into its allowed spin rows. The metric
+:math:`M=P^T P` has weights :math:`(2,1,1)` in these sectors. The ROHF
+correction uses the same pair projections as RHF with
+
+.. math::
+
+   y_i=x_i+M_i^{-1}\sum_{j\in\mathcal P(i)} S_{ij,ii}^T
+   [T_{ij}^{\alpha\alpha}+T_{ij}^{\alpha\beta}+
+   (T_{ji}^{\alpha\beta})^T+T_{ij}^{\beta\beta}]S_{ij,jj}x_j.
+
+The same-spin blocks include exchange and are averaged with the transpose
+of the reverse ordered block. Stability uses metric-normalized coordinates.
+At restricted stationarity :math:`u_i=(t_i^\beta-t_i^\alpha)/2` can survive
+in the external space. The projected curvature includes disconnected
+exchange :math:`-u_j^a u_i^b` for retained doubly occupied pairs and the
+mixed block :math:`G_{iw,va}=\delta_{wv}u_i^a` and its transpose for SOMOs
+:math:`w,v`. These terms enter only the diagnostic.
 
 The sign convention follows the supplied ``roccsd.py`` pilot:
-:math:`C_{new}=C\exp(\kappa)^T`. Each physical SOMO occurs once in the
-antisymmetric generator so that the finite rotation is orthogonal. This
-preserves the pilot's spin weights and update signs without its duplicated
-SOMO coordinates and column-by-column normalization. Alpha and beta Fock
+:math:`C_{new}=C\exp(\kappa)^T`, with :math:`\kappa_{qp}=-\kappa_{pq}`.
+Each physical SOMO occurs once. The historical :math:`1/\sqrt{2}` weights
+on semi-internal singles apply only to the convergence diagnostic.
+Alpha and beta Fock
 matrices and the determinant energy are rebuilt from the rotated densities.
 Localization and occupied canonicalization act separately in the DOCC and
 SOMO subspaces.

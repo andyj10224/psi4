@@ -52,6 +52,7 @@
 #include <set>
 #include <algorithm>
 #include <numeric>
+#include <random>
 #include <utility>
 
 #ifdef _OPENMP
@@ -65,6 +66,8 @@ using namespace einsums;
 namespace cg = einsums::compute_graph;
 
 namespace {
+
+constexpr size_t brueckner_krylov_limit = 96;
 
 /// Copy a vector of Einsums tensors safely, skipping default-constructed empty entries.
 template <size_t Rank>
@@ -477,6 +480,23 @@ void DLPNOCCSD::estimate_memory() {
     const size_t limit = static_cast<size_t>(0.9 * memory_ / sizeof(double));
     const size_t common = df + pno + eri + amplitudes + completion + brueckner_memory_doubles_;
 
+    // Stability follows the final inner solve. Account for the retained Krylov
+    // basis, three working rows per occupied, small eigensolve and RO spin terms.
+    size_t stability = 0;
+    if (brueckner_orbs_) {
+        const size_t k = std::min(singles, brueckner_krylov_limit);
+        stability = checked_add_size(checked_mul_size(k + 3, singles), 3 * k * k);
+        if (nalpha_ > nbeta_) {
+            const int ndocc = nbeta_ - nfrzc();
+            for (const auto& [i, j] : ij_to_i_j_)
+                if (i < ndocc && j < ndocc) stability += n_pno_[i_j_to_ij_[j][j]];
+            for (int w = ndocc; w < naocc; ++w)
+                stability += checked_mul_size(ndocc, n_pno_[i_j_to_ij_[w][w]]);
+        }
+        // Per worker, a PAO overlap, its half transform and both diagonal projections.
+        stability = checked_add_size(stability, checked_mul_size(4 * nthreads, checked_mul_size(max_pair_paos, max_pair_paos)));
+    }
+
     // Honor explicit storage requests. Try semi-direct overlaps before
     // disk, and test each DF block independently since unpacking costs RAM.
     const bool low = options_.get_bool("LOW_MEMORY_OVERLAP");
@@ -503,7 +523,7 @@ void DLPNOCCSD::estimate_memory() {
         // With full triples, Lambda is solved only after CCSDT has converged.
         const size_t iteration_peak = checked_add_size(baseline + iteration + workspace +
                                                        (is_post_ccsd_t() ? 0 : ro_lambda), history);
-        const size_t peak = std::max({integral_peak, overlap_peak, iteration_peak});
+        const size_t peak = std::max({integral_peak, overlap_peak, iteration_peak, checked_add_size(baseline, stability)});
         if (peak >= ccsd_peak_memory_doubles_) continue;
         low_memory_overlap_ = direct;
         write_qia_pno_ = write_ia;
@@ -545,6 +565,7 @@ void DLPNOCCSD::estimate_memory() {
     print_memory_line("  Disk read buffers included in contractions", nthreads * reload);
     if (brueckner_memory_doubles_) print_memory_line("Outer Brueckner rotations and DIIS", brueckner_memory_doubles_);
     outfile->Printf("\n    Peaks include only the workspace needed at each stage.\n");
+    if (stability) print_memory_line("Projected Brueckner stability workspace", stability);
     print_memory_line("Integral build peak", build);
     print_memory_line("Overlap build peak", project);
     print_memory_line("CCSD iteration peak", solve);
@@ -4460,107 +4481,243 @@ void DLPNOCCSD::require_converged_brueckner_reference(int stage_rank, const std:
     }
 }
 
-SharedMatrix DLPNOCCSD::brueckner_singles_generator(const SharedMatrix& C_opt) {
-    const int naocc = nalpha_ - nfrzc();
-    const int nactmo = C_opt->ncol();
-    const auto C_opt_t = matrix_to_tensor(*C_opt, "C_opt");
-    const auto S_ao_t = matrix_to_tensor(*reference_wavefunction_->S(), "S_ao");
-    const auto C_occ = tensor_subcols(C_opt_t, naocc, "C_occ");
-
-    // S_ij = <i_opt|j_lmo>, S_pa = <p_opt|a_jj>
-    // t_i^p = sum_{ja} S_ij S_pa t_j^a
-    const auto S_ij = tensor_overlap(C_occ, S_ao_t, C_lmo_, "S_ij");
-    Tensor<double, 2> T_ip_lmo("T_ip_lmo", naocc, nactmo);
-    T_ip_lmo.zero();
+// x_i lives in the diagonal pair ii. Project to the optimizer only after assembling
+// each spatial row in the LMO frame. C_opt = C_ref exp(kappa)^T, kappa_ai = -kappa_ia.
+SharedMatrix DLPNOCCSD::brueckner_generator(const Tensor<double, 2>& S_ij, const Tensor<double, 2>& S_p_pao,
+                                            const OrbitalRows& x, bool residual) {
+    const int naocc = nalpha_ - nfrzc(), nbocc = nbeta_ - nfrzc(), nactmo = S_p_pao.dim(0);
+    // S_ij = <i_opt|j_lmo>, S_pa = <p_opt|a_jj>, x_i^p = sum_{ja} S_ij S_pa x_j^a.
+    Tensor<double, 2> X_ip("X_ip", naocc, nactmo);
     for (int i = 0; i < naocc; ++i) {
         const int ii = i_j_to_ij_[i][i];
-        const auto C_pno_ii = tensor_gemm<false, false>(subtensor_cols(C_pao_, lmopair_to_paos_[ii]), X_pno_[ii]);
-        const auto S_pa = tensor_overlap(C_opt_t, S_ao_t, C_pno_ii, "S_pa");
-        Tensor<double, 1> T_ip("T_ip", nactmo);
-        cg::einsum("p <- pa ; a", 0.0, &T_ip, 1.0, S_pa, T_ia_[i]);
-        for (int p = 0; p < nactmo; ++p) T_ip_lmo(i, p) = T_ip(p);
+        const auto S_pa = tensor_gemm<false, false>(subtensor_cols(S_p_pao, lmopair_to_paos_[ii]), X_pno_[ii]);
+        auto row = X_ip(i, All);
+        cg::einsum("p <- pa ; a", 0.0, &row, 1.0, S_pa, x[i]);
     }
-    const auto T_ia = tensor_gemm<false, false>(S_ij, T_ip_lmo);
-    SharedMatrix kappa = std::make_shared<Matrix>("Brueckner singles generator", nactmo, nactmo);
-
-    // kappa_ia = t_i^a, kappa_ai = -kappa_ia
+    const auto X_ia = tensor_gemm<false, false>(S_ij, X_ip);
+    auto kappa = std::make_shared<Matrix>("Brueckner generator", nactmo, nactmo);
     for (int i = 0; i < naocc; ++i) {
-        for (int a = naocc; a < nactmo; ++a) {
-            kappa->set(i, a, T_ia(i, a));
-            kappa->set(a, i, -T_ia(i, a));
+        for (int a = i < nbocc ? nbocc : naocc; a < nactmo; ++a) {
+            kappa->set(i, a, X_ia(i, a));
+            kappa->set(a, i, -X_ia(i, a));
         }
     }
-    set_scalar_variable("BRUECKNER ORBITAL RESIDUAL MAX", kappa->absmax());
+    if (!residual) return kappa;
+
+    // Keep the roccsd.py pilot convergence convention, independently of the trial step.
+    double maximum = kappa->absmax();
+    if (brueckner_amplitudes().aa) {
+        double T_ia_max = 0.0, T_iw_max = 0.0, T_wa_max = 0.0;
+        for (int i = 0; i < nbocc; ++i) {
+            for (int a = naocc; a < nactmo; ++a) T_ia_max = std::max(T_ia_max, 2.0 * std::abs(X_ia(i, a)));
+            for (int w = nbocc; w < naocc; ++w) T_iw_max = std::max(T_iw_max, std::abs(X_ia(i, w)) / std::sqrt(2.0));
+        }
+        for (int w = nbocc; w < naocc; ++w)
+            for (int a = naocc; a < nactmo; ++a) T_wa_max = std::max(T_wa_max, std::abs(X_ia(w, a)) / std::sqrt(2.0));
+        maximum = std::max({T_ia_max, T_iw_max, T_wa_max});
+        set_scalar_variable("BRUECKNER MAX SPIN-SUM SINGLES", T_ia_max);
+        set_scalar_variable("BRUECKNER MAX DOCC-SOMO SINGLES", T_iw_max);
+        set_scalar_variable("BRUECKNER MAX SOMO-VIRTUAL SINGLES", T_wa_max);
+        outfile->Printf("    RO Brueckner: max |T1a+T1b| = %10.3e, max |T_iw|/sqrt(2) = %10.3e, "
+                        "max |T_wa|/sqrt(2) = %10.3e\n", T_ia_max, T_iw_max, T_wa_max);
+    }
+    set_scalar_variable("BRUECKNER ORBITAL RESIDUAL MAX", maximum);
     return kappa;
 }
 
-SharedMatrix RO_DLPNOCCSD::brueckner_singles_generator(const SharedMatrix& C_opt) {
-    const int naocc = nalpha_ - nfrzc(), nbocc = nbeta_ - nfrzc();
-    const int nactmo = C_opt->ncol();
-    const auto C_opt_t = matrix_to_tensor(*C_opt, "C_opt");
-    const auto S_ao_t = matrix_to_tensor(*reference_wavefunction_->S(), "S_ao");
-    const auto C_occ = tensor_subcols(C_opt_t, naocc, "C_occ");
+// Local adaptation of A. G. Taube (2008), Eqs. 3-64/65. In physical spatial angles
+// y_i = M_i^-1 sum_j S(ij,ii)^T (P^T T2 P)_ij S(ij,jj) x_j, M = P^T P.
+// The same action preconditions singles and supplies the final overlap curvature.
+DLPNOCCSD::OrbitalRows DLPNOCCSD::brueckner_doubles_action(
+    const OrbitalRows& x, const std::vector<std::vector<int>>& pairs) const {
+    const auto t = brueckner_amplitudes();
+    const int naocc = nalpha_ - nfrzc(), nbocc = nbeta_ - nfrzc(), nsomo = naocc - nbocc;
+    OrbitalRows y(naocc);
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int i = 0; i < naocc; ++i) {
+        const int ii = i_j_to_ij_[i][i];
+        y[i] = Tensor<double, 1>("T2 x", n_pno_[ii]);
+        y[i].zero();
+        for (const int ij : pairs[i]) {
+            const int j = ij_to_i_j_[ij].second, ji = ij_to_ji_[ij], jj = i_j_to_ij_[j][j];
+            const int n = n_pno_[ij];
+            if (!n) continue;
+            // ij and ji share a PNO frame. Higher-rank stages may have released the CCSD overlaps.
+            Tensor<double, 2> Si, Sj;
+            const bool cached = !S_pno_ij_kj_.empty() && !S_pno_ij_kj_[ij].empty() &&
+                                !S_pno_ij_kj_[ji].empty() && S_pno_ij_kj_[ij][j].size() && S_pno_ij_kj_[ji][i].size();
+            if (!cached) {
+                const auto& paos = lmopair_to_paos_[ij];
+                Si = tensor_overlap(X_pno_[ij], subtensor_rows_and_cols(S_pao_, paos, lmopair_to_paos_[ii]), X_pno_[ii]);
+                Sj = tensor_overlap(X_pno_[ij], subtensor_rows_and_cols(S_pao_, paos, lmopair_to_paos_[jj]), X_pno_[jj]);
+            }
+            const auto& S_ij_ii = cached ? S_pno_ij_kj_[ji][i] : Si;
+            const auto& S_ij_jj = cached ? S_pno_ij_kj_[ij][j] : Sj;
+            Tensor<double, 1> v("x_j in ij", n), w("T2_ij x_j", n);
+            cg::einsum("b <- bc ; c", 0.0, &v, 1.0, S_ij_jj, x[j]);
+            if (!t.aa) {
+                // RHF spin sum divided by M = 2 gives 2 T_ij - T_ij^T.
+                cg::einsum("a <- ab ; b", 0.0, &w, 2.0, t.ab[ij], v);
+                cg::einsum("a <- ba ; b", 1.0, &w, -1.0, t.ab[ij], v);
+            } else {
+                // AA and BB include exchange. Average their two ordered estimates
+                // to keep the curvature symmetric at finite inner-solver tolerance.
+                // BA_ij = AB_ji^T. Forbidden spin blocks are zero.
+                cg::einsum("a <- ab ; b", 0.0, &w, 1.0, t.ab[ij], v);
+                cg::einsum("a <- ba ; b", 1.0, &w, 1.0, t.ab[ji], v);
+                for (const auto* spin : {t.aa, t.bb}) {
+                    cg::einsum("a <- ab ; b", 1.0, &w, 0.5, (*spin)[ij], v);
+                    cg::einsum("a <- ba ; b", 1.0, &w, 0.5, (*spin)[ji], v);
+                }
+            }
+            cg::einsum("c <- ac ; a", 1.0, &y[i], 1.0, S_ij_ii, w);
+        }
+        if (t.aa) {
+            const int external = n_pno_[ii] - nsomo;
+            if (i < nbocc) {
+                for (int a = 0; a < external; ++a) y[i](a) *= 0.5;
+            } else {
+                for (int a = external; a < n_pno_[ii]; ++a) y[i](a) = 0.0;
+            }
+        }
+    }
+    return y;
+}
 
-    // S_ij = <i_opt|j_lmo>, S_pa = <p_opt|a_jj>
-    // t_i^p = sum_{ja} S_ij S_pa t_j^a
-    const auto S_ij = tensor_overlap(C_occ, S_ao_t, C_lmo_, "S_ij");
-    std::array<Tensor<double, 2>, 2> T_ia;
-    for (int spin = 0; spin < 2; ++spin) {
-        Tensor<double, 2> T_ip_lmo("RO_T_ip_lmo", naocc, nactmo);
-        T_ip_lmo.zero();
-        for (int i = 0; i < naocc; ++i) {
+// Taube (2008), Eq. 3-65, with the identity delta_ij delta_ab subtracted from
+// the largest Ritz value. Probe all independent real rotations in diagonal PNOs,
+// including the two semi-internal blocks. This is a fixed-state overlap test.
+void DLPNOCCSD::brueckner_stability(const std::vector<std::vector<int>>& pairs) {
+    const int naocc = nalpha_ - nfrzc(), nbocc = nbeta_ - nfrzc(), nsomo = naocc - nbocc;
+    const auto t = brueckner_amplitudes();
+    std::vector<int> external(naocc);
+    size_t dimension = 0;
+    for (int i = 0; i < naocc; ++i) {
+        external[i] = n_pno_[i_j_to_ij_[i][i]] - nsomo;
+        dimension += external[i] + (i < nbocc ? nsomo : 0);
+    }
+    outfile->Printf("\n  ==> Brueckner projected overlap stability <==\n\n");
+    set_scalar_variable("BRUECKNER STABILITY DIMENSION", dimension);
+    if (!dimension) {
+        outfile->Printf("    No independent orbital rotations.\n");
+        return;
+    }
+
+    // Local RO adaptation at restricted stationarity: t_beta = -t_alpha = u in D->V.
+    // P^T C2 P contains disconnected exchange -u_j^a u_i^b after normalization.
+    // Keep the same ordered pairs as T2. The spatial exponential also gives
+    // G_iw,wa = (t_i^a(beta) - t_i^a(alpha))/2 and its transpose for every SOMO w.
+    OrbitalRows exchange, mixed;
+    if (nsomo) {
+        exchange.resize(ij_to_i_j_.size());
+        mixed.resize(checked_mul_size(nbocc, nsomo));
+#pragma omp parallel for schedule(dynamic, 1)
+        for (int i = 0; i < nbocc; ++i) {
             const int ii = i_j_to_ij_[i][i];
-            const auto C_pno_ii = tensor_gemm<false, false>(subtensor_cols(C_pao_, lmopair_to_paos_[ii]), X_pno_[ii]);
-            const auto S_pa = tensor_overlap(C_opt_t, S_ao_t, C_pno_ii, "S_pa");
-            Tensor<double, 1> T_ip("RO_T_ip", nactmo);
-            cg::einsum("p <- pa ; a", 0.0, &T_ip, 1.0, S_pa, T_ia_spin_[spin][i]);
-            for (int p = 0; p < nactmo; ++p) T_ip_lmo(i, p) = T_ip(p);
-        }
-        T_ia[spin] = tensor_gemm<false, false>(S_ij, T_ip_lmo);
-    }
-    SharedMatrix kappa = std::make_shared<Matrix>("Spin-restricted Brueckner singles generator", nactmo, nactmo);
-    double T_ia_max = 0.0, T_iw_max = 0.0, T_wa_max = 0.0;
-
-    // roccsd.py spin_restricted_brueckner_rotation uses C_opt = C_ref exp(kappa)^T.
-    // For each rotation s, kappa_{pq} = +s and kappa_{qp} = -s.
-    // Each SOMO occurs once, so C_opt^T S C_opt = I.
-    for (int i = 0; i < nbocc; ++i) {
-        // DOCC -> virtual: kappa_ia = (t_i^a(alpha) + t_i^a(beta)) / 2
-        // The convergence test uses the full spin sum.
-        for (int a = naocc; a < nactmo; ++a) {
-            const double t_ia = T_ia[0](i, a) + T_ia[1](i, a);
-            const double kappa_ia = 0.5 * t_ia;
-            kappa->set(i, a, kappa_ia);
-            kappa->set(a, i, -kappa_ia);
-            T_ia_max = std::max(T_ia_max, std::fabs(t_ia));
-        }
-
-        // DOCC -> SOMO: kappa_iw = t_i^w(beta) / sqrt(2)
-        for (int w = nbocc; w < naocc; ++w) {
-            const double kappa_iw = T_ia[1](i, w) / std::sqrt(2.0);
-            kappa->set(i, w, kappa_iw);
-            kappa->set(w, i, -kappa_iw);
-            T_iw_max = std::max(T_iw_max, std::fabs(kappa_iw));
+            auto u = t.beta[i];
+            cg::axpy(-1.0, t.alpha[i], &u);
+            cg::scale(0.5, &u);
+            for (size_t a = external[i]; a < u.dim(0); ++a) u(a) = 0.0;
+            for (const int ij : pairs[i]) {
+                const int j = ij_to_i_j_[ij].second, jj = i_j_to_ij_[j][j];
+                if (j >= nbocc) continue;
+                const auto S = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[jj], lmopair_to_paos_[ii]);
+                const auto S_jj_ii = tensor_overlap(X_pno_[jj], S, X_pno_[ii]);
+                exchange[ij] = Tensor<double, 1>("u_i in jj", n_pno_[jj]);
+                cg::einsum("a <- ab ; b", 0.0, &exchange[ij], 1.0, S_jj_ii, u);
+                for (int a = external[j]; a < n_pno_[jj]; ++a) exchange[ij](a) = 0.0;
+            }
+            for (int w = nbocc; w < naocc; ++w) {
+                const int ww = i_j_to_ij_[w][w];
+                const auto S = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ww], lmopair_to_paos_[ii]);
+                const auto S_ww_ii = tensor_overlap(X_pno_[ww], S, X_pno_[ii]);
+                auto& g = mixed[i * nsomo + w - nbocc];
+                g = Tensor<double, 1>("G_iw,wa", n_pno_[ww]);
+                cg::einsum("a <- ab ; b", 0.0, &g, 1.0, S_ww_ii, u);
+                for (int a = external[w]; a < n_pno_[ww]; ++a) g(a) = 0.0;
+            }
         }
     }
 
-    // SOMO -> virtual: kappa_wa = t_w^a(alpha) / sqrt(2)
-    for (int w = nbocc; w < naocc; ++w) {
-        for (int a = naocc; a < nactmo; ++a) {
-            const double kappa_wa = T_ia[0](w, a) / std::sqrt(2.0);
-            kappa->set(w, a, kappa_wa);
-            kappa->set(a, w, -kappa_wa);
-            T_wa_max = std::max(T_wa_max, std::fabs(kappa_wa));
-        }
+    // Symmetric Lanczos, with reorthogonalization. A deterministic non-singles
+    // seed samples symmetry sectors even if the converged singles vanish.
+    const int limit = std::min(dimension, brueckner_krylov_limit);
+    constexpr double tolerance = 1.0e-7;
+    std::mt19937 engine(365);
+    std::uniform_real_distribution<double> sample(-1.0, 1.0);
+    std::vector<OrbitalRows> basis;
+    OrbitalRows q(naocc);
+    double norm2 = 0.0;
+    for (int i = 0; i < naocc; ++i) {
+        q[i] = Tensor<double, 1>("Lanczos vector", n_pno_[i_j_to_ij_[i][i]]);
+        q[i].zero();
+        for (int a = 0; a < external[i] + (i < nbocc ? nsomo : 0); ++a) q[i](a) = sample(engine);
+        norm2 += cg::dot(q[i], q[i]);
     }
+    for (auto& row : q) cg::scale(1.0 / std::sqrt(norm2), &row);
+    std::vector<double> alpha, beta;
+    double curvature = 0.0, error = 0.0;
+    for (int k = 0; k < limit; ++k) {
+        basis.push_back(std::move(q));
+        const auto& v = basis.back();
+        // Change from metric-normalized coordinates to physical angles and back:
+        // M^(1/2) [M^-1 P^T T2 P] M^(-1/2). Only D->V has multiplicity two.
+        auto x = v;
+        for (int i = 0; i < nbocc; ++i)
+            for (int a = 0; a < external[i]; ++a) x[i](a) /= std::sqrt(2.0);
+        q = brueckner_doubles_action(x, pairs);
+        for (int i = 0; i < nbocc; ++i) {
+            for (int a = 0; a < external[i]; ++a) q[i](a) *= std::sqrt(2.0);
+            if (!nsomo) continue;
+            for (const int ij : pairs[i]) {
+                const int j = ij_to_i_j_[ij].second;
+                if (j < nbocc) cg::axpy(-cg::dot(exchange[ij], v[j]), exchange[ij_to_ji_[ij]], &q[i]);
+            }
+            for (int w = nbocc; w < naocc; ++w) {
+                const auto& g = mixed[i * nsomo + w - nbocc];
+                const int iw = external[i] + w - nbocc;
+                q[i](iw) += cg::dot(g, v[w]);
+                cg::axpy(v[i](iw), g, &q[w]);
+            }
+        }
+        for (int l = k; l >= 0; --l) {
+            double overlap = 0.0;
+            for (int i = 0; i < naocc; ++i) overlap += cg::dot(basis[l][i], q[i]);
+            if (l == k) alpha.push_back(overlap);
+            for (int i = 0; i < naocc; ++i) cg::axpy(-overlap, basis[l][i], &q[i]);
+        }
+        norm2 = 0.0;
+        for (const auto& row : q) norm2 += cg::dot(row, row);
+        beta.push_back(std::sqrt(norm2));
 
-    set_scalar_variable("BRUECKNER MAX SPIN-SUM SINGLES", T_ia_max);
-    set_scalar_variable("BRUECKNER MAX DOCC-SOMO SINGLES", T_iw_max);
-    set_scalar_variable("BRUECKNER MAX SOMO-VIRTUAL SINGLES", T_wa_max);
-    set_scalar_variable("BRUECKNER ORBITAL RESIDUAL MAX", std::max({T_ia_max, T_iw_max, T_wa_max}));
-    outfile->Printf("    RO Brueckner: max |T1a+T1b| = %10.3e, max |T_iw|/sqrt(2) = %10.3e, "
-                    "max |T_wa|/sqrt(2) = %10.3e\n", T_ia_max, T_iw_max, T_wa_max);
-    return kappa;
+        Tensor<double, 2> projected("Lanczos tridiagonal", k + 1, k + 1);
+        projected.zero();
+        for (int l = 0; l <= k; ++l) {
+            projected(l, l) = alpha[l];
+            if (l) projected(l - 1, l) = projected(l, l - 1) = beta[l - 1];
+        }
+        Tensor<double, 1> values;
+        const auto vectors = tensor_syev_descending(projected, values);
+        curvature = values(0) - 1.0;
+        error = beta[k] * std::abs(vectors(k, 0));
+        if (!std::isfinite(curvature) || !std::isfinite(error))
+            throw PSIEXCEPTION("Nonfinite Brueckner stability estimate.");
+        if (error <= tolerance) break;
+        for (auto& row : q) cg::scale(1.0 / beta[k], &row);
+    }
+    set_scalar_variable("BRUECKNER STABILITY MAX CURVATURE", curvature);
+    set_scalar_variable("BRUECKNER STABILITY RESIDUAL", error);
+    set_scalar_variable("BRUECKNER STABILITY ITERATIONS", basis.size());
+    set_scalar_variable("BRUECKNER STABILITY CONVERGED", error <= tolerance);
+    outfile->Printf("    Largest projected overlap curvature (Ritz): % .10e  residual: %.3e  steps: %zu\n",
+                    curvature, error, basis.size());
+    if (curvature > tolerance)
+        outfile->Printf("    WARNING: positive curvature detected. Brueckner orbitals may be unstable.\n");
+    else if (error > tolerance || curvature >= -tolerance)
+        outfile->Printf("    Inconclusive stability test (unresolved or near-zero curvature).\n");
+    else
+        outfile->Printf("    No positive curvature found in the sampled orbital subspace.\n");
+    if (error > tolerance) outfile->Printf("    WARNING: stability Ritz estimate did not converge.\n");
 }
 
 double DLPNOCCSD::compute_energy_impl() {
@@ -4580,7 +4737,11 @@ double DLPNOCCSD::compute_energy_impl() {
         // After the initial set of T1s are computed, rotate the orbitals and recompute everything until convergence
         brueckner_converged_ = false;
         int iteration = 0;
-        double T1_max = 1.0;
+        double previous_T1_max = 0.0;
+        bool previous_second_order = false;
+        int second_order_steps = 0;
+        const auto step = options_.get_str("DLPNO_BRUECKNER_STEP");
+        outfile->Printf("    Brueckner orbital step: %s\n", step.c_str());
         const int BRUECKNER_MAXITER = options_.get_int("BRUECKNER_MAXITER");
         const double B_ALPHA = options_.get_double("DLPNO_BRUECKNER_ALPHA");
         const double BRUECKNER_R_CONV = options_.get_double("BRUECKNER_ORBS_R_CONVERGENCE");
@@ -4646,6 +4807,8 @@ double DLPNOCCSD::compute_energy_impl() {
                 }
                 R_kappa_old.reset();
                 previous_T1_rms = 0.0;
+                previous_T1_max = 0.0;
+                previous_second_order = false;
             }
 
             if (iteration == 0) {
@@ -4691,17 +4854,51 @@ double DLPNOCCSD::compute_energy_impl() {
             SharedMatrix C_opt =
                 tensor_to_matrix(tensor_gemm<false, true>(matrix_to_tensor(*C_brueckner_ref, "C_brueckner_ref"), U_t),
                                  "C_opt");
-            SharedMatrix kappa_opt = brueckner_singles_generator(C_opt);
-            T1_max = scalar_variable("BRUECKNER ORBITAL RESIDUAL MAX");
+            // Use the physical angles x = M^-1 P^T t1. For RO the appended SOMOs are
+            // beta virtuals only. Redundant SOMO -> SOMO rotations are excluded.
+            const auto t = brueckner_amplitudes();
+            const int nbocc = nbeta_ - nfrzc(), nsomo = naocc - nbocc;
+            OrbitalRows x(naocc);
+            for (int i = 0; i < naocc; ++i) {
+                x[i] = t.alpha[i];
+                if (i >= nbocc) continue;
+                const int external = n_pno_[i_j_to_ij_[i][i]] - nsomo;
+                for (int a = 0; a < external; ++a) x[i](a) = 0.5 * (t.alpha[i](a) + t.beta[i](a));
+                for (int w = 0; w < nsomo; ++w) x[i](external + w) = t.beta[i](external + w);
+            }
+            // Share both bridges between the raw singles and preconditioned direction.
+            const auto C_opt_t = matrix_to_tensor(*C_opt, "C_opt");
+            const auto S_ao = matrix_to_tensor(*reference_wavefunction_->S(), "S_ao");
+            const auto C_occ = tensor_subcols(C_opt_t, naocc, "C_occ");
+            const auto S_ij = tensor_overlap(C_occ, S_ao, C_lmo_, "S_ij");
+            const auto S_p_pao = tensor_overlap(C_opt_t, S_ao, C_pao_, "S_p_pao");
+            SharedMatrix kappa_opt = brueckner_generator(S_ij, S_p_pao, x, true);
+            const double T1_max = scalar_variable("BRUECKNER ORBITAL RESIDUAL MAX");
+            const bool converged = T1_max < BRUECKNER_R_CONV;
+            const bool grew = previous_T1_max > 0.0 && T1_max > previous_T1_max;
+            // A new frame has no usable history. Try the corrected direction first,
+            // then on slow reduction or final approach. Fall back once after growth.
+            const bool slow = previous_T1_max == 0.0 || T1_max >= 0.5 * previous_T1_max;
+            const bool correct = !converged && (step == "SECOND_ORDER" ||
+                (step == "AUTO" && !(grew && previous_second_order) && (slow || T1_max < 10.0 * BRUECKNER_R_CONV)));
+            std::vector<std::vector<int>> pairs(naocc);
+            if (correct || converged) {
+                for (size_t ij = 0; ij < ij_to_i_j_.size(); ++ij) pairs[ij_to_i_j_[ij].first].push_back(ij);
+            }
             const double T1_rms = kappa_opt->rms();
 
             outfile->Printf("\n    Brueckner Iteration %d: Energy = %16.12f, Max |T1| = %10.3e, RMS T1 = %10.3e\n",
                             iteration, e_dlpno_ccsd, T1_max, T1_rms);
 
-            if (fabs(T1_max) < BRUECKNER_R_CONV) {
+            if (converged) {
                 brueckner_converged_ = true;
                 outfile->Printf("    Brueckner orbital optimization converged in %d iterations!\n", iteration);
 
+                // Diagnose the converged reference exactly once, before any higher-rank or Lambda stage.
+                timer_on("DLPNO: Brueckner stability");
+                brueckner_stability(pairs);
+                timer_off("DLPNO: Brueckner stability");
+                set_scalar_variable("BRUECKNER SECOND ORDER STEPS", second_order_steps);
                 set_scalar_variable("BRUECKNER ITERATIONS", iteration);
                 set_scalar_variable("BRUECKNER REFERENCE RANK", brueckner_reference_rank_);
                 const double bccd_corr = scalar_variable(reference_label + " CORRELATION ENERGY");
@@ -4742,10 +4939,10 @@ double DLPNOCCSD::compute_energy_impl() {
             R_kappa->subtract(R_kappa_t);
             R_kappa->scale(0.5);
 
-            // A large increase means that a local-space discontinuity or a
-            // poor extrapolation has invalidated the Pulay model.  Discard the
-            // subspace and resume from the safe fixed-point step.
-            if (brueckner_diis.subspace_size() > 0 && previous_T1_rms > 0.0 && T1_rms > 1.5 * previous_T1_rms) {
+            // Discard stale history on max-residual growth or a large RMS increase.
+            if (grew) R_kappa_old.reset();
+            if (brueckner_diis.subspace_size() > 0 &&
+                (grew || (previous_T1_rms > 0.0 && T1_rms > 1.5 * previous_T1_rms))) {
                 outfile->Printf("    Resetting Brueckner DIIS after a T1 residual increase (%10.3e -> %10.3e).\n",
                                 previous_T1_rms, T1_rms);
                 brueckner_diis.reset();
@@ -4753,18 +4950,27 @@ double DLPNOCCSD::compute_energy_impl() {
             }
             previous_T1_rms = T1_rms;
 
-            // The ordinary fixed-point step is the transported T1 generator.
-            // Near convergence, the legacy gradient mixing is retained, but
-            // now both vectors live in the same reference frame and the
-            // damping factor is applied exactly once.
-            SharedMatrix dkappa = R_kappa->clone();
+            // First inverse-series correction to (I - M^-1 P^T T2 P) y = x.
+            // Keep the unpreconditioned singles in the Pulay error and stopping test.
+            auto direction = R_kappa;
+            if (correct) {
+                const auto correction = brueckner_doubles_action(x, pairs);
+                for (int i = 0; i < naocc; ++i) cg::axpy(1.0, correction[i], &x[i]);
+                const auto trial = matrix_to_tensor(*brueckner_generator(S_ij, S_p_pao, x, false), "Brueckner trial");
+                direction = tensor_to_matrix(tensor_project(U_t, trial, true), "Transported Brueckner trial");
+                ++second_order_steps;
+            }
+            outfile->Printf("    Brueckner direction: %s\n", correct ? "SECOND_ORDER" : "FIRST_ORDER");
+            previous_T1_max = T1_max;
+            previous_second_order = correct;
+            SharedMatrix dkappa = direction->clone();
             dkappa->scale(B_ALPHA);
             if (T1_max <= BRUECKNER_GMIX_START && R_kappa_old) {
                 SharedMatrix R_kappa_mix = R_kappa_old->clone();
                 R_kappa_mix->scale(1.0 - B_ALPHA);
                 dkappa->add(R_kappa_mix);
             }
-            R_kappa_old = R_kappa->clone();
+            R_kappa_old = direction->clone();
 
             // Trust-region safeguard for both ordinary and DIIS steps.
             const double dkappa_max = dkappa->absmax();
