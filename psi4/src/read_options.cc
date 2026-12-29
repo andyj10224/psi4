@@ -2940,8 +2940,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_bool("DLPNO_FROZEN_CC_ENERGY", false);
 
         /*- Singles space for Coulomb Fock dressing in CCSD and connected triples and quadruples.
-            COULOMB uses diagonal-pair singles. Exchange retains the target projection. !expert -*/
-        options.add_str("DLPNO_FOCK_DIAGONAL_SINGLES", "NONE", "NONE COULOMB");
+            COULOMB uses diagonal-pair singles. NONE projects singles into the target space.
+            Exchange retains the target projection in both modes. !expert -*/
+        options.add_str("DLPNO_FOCK_DIAGONAL_SINGLES", "COULOMB", "NONE COULOMB");
         /*- Maximum weak pair occurrences in a retained quadruplet (0 to 6). !expert -*/
         options.add_int("QUADS_MAX_WEAK_PAIRS", 6);
         /*- Maximum weak pair occurrences in a retained triplet (0 to 3). !expert -*/
@@ -2983,7 +2984,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- SUBSECTION DLPNO Full-Triples (CCSDT) Options -*/
 
         /*- Occupation number threshold for removing TNOs with full triples. !expert -*/
-        options.add_double("T_CUT_TNO_FULL", 1.0e-7);
+        options.add_double("T_CUT_TNO_FULL", 3.33e-8);
         /*- Number of T1/T2 microiteration updates per full-triples iteration
             (increase this value for systems with strong multireference character) !expert -*/
         options.add_int("DLPNO_CCSDT_MICROITERATIONS", 3);
@@ -3026,8 +3027,6 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_QNO_FULL", 3.33e-6);
         /*- Occupation number threshold for extended pair natural orbitals (XPNOs) !expert -*/
         options.add_double("T_CUT_XPNO", 9.99e-6);
-        /*- Occupation number threshold scaling to apply to XPNOs for diagonal pairs ii !expert -*/
-        options.add_double("T_CUT_XPNO_DIAG_SCALE", 0.33);
         /*- Occupation trace sum threshold for removing XPNOs !expert -*/
         options.add_double("T_CUT_TRACE_XPNO", 0.0);
         /*- Minimum number of XPNOs required in each active extended pair domain !expert -*/

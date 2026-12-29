@@ -544,3 +544,51 @@ def test_dlpno_connected_density_complete_spaces(reference, geometry, method):
         psi4.core.clean()
         psi4.core.clean_options()
     assert results[1] == pytest.approx(results[0], abs=1.e-9, rel=0.)
+
+
+@pytest.mark.parametrize(
+    "reference,element,geometry,reduced",
+    [
+        ("rhf", "B", "0 1\nB 0 0 0.205543\nH 0 0 -1.027713", {"min_xpnos": 2, "t_cut_xpno": 100.0}),
+        ("rohf", "C", "0 2\nC 0 0 0.160038\nH 0 0 -0.960230", {}),
+    ],
+)
+def test_xpno_diagonal_ladder(reference, element, geometry, reduced):
+    """Check the RHF and ROHF ladder with truncated and complete XPNO spaces."""
+    from pathlib import Path
+
+    # W4-17 BH and CH geometries (Karton et al., doi:10.1002/jcc.24854).
+    # W4Lambda VDZ(p,s) retains B/C s,p and H s shells of cc-pVDZ.
+    basis = (Path(psi4.core.get_datadir()) / "basis" / "cc-pvdz.gbs").read_text()
+    blocks = ["assign LADDERVDZPS", "[LADDERVDZPS]", "spherical", "****"]
+    for atom, first_omitted in ((element, "D"), ("H", "P")):
+        block = next(part.strip() for part in basis.split("****") if part.strip().split()[:2] == [atom, "0"])
+        for line in block.splitlines():
+            if line.split()[:1] == [first_omitted]:
+                break
+            blocks.append(line)
+        blocks.append("****")
+
+    # BH has just one spatial quadruplet. Force two XPNOs to isolate its self term.
+    # CH has seven XPNOs at the default cutoff and up to eight QNOs.
+    energies = []
+    try:
+        for settings in (reduced, {"t_cut_xpno": 0.0}):
+            psi4.core.clean()
+            psi4.core.clean_options()
+            assert psi4.core.get_option("DLPNO", "DLPNO_FOCK_DIAGONAL_SINGLES") == "COULOMB"
+            assert psi4.core.get_option("DLPNO", "T_CUT_TNO_FULL") == 3.33e-8
+            mol = psi4.geometry(geometry + "\nunits angstrom\nsymmetry c1\nno_reorient\nno_com")
+            psi4.basis_helper("\n".join(blocks) + "\n", name="LADDER_" + element)
+            psi4.set_options(dict(reference=reference, basis="LADDER_" + element, freeze_core=True, scf_type="df",
+                                  df_basis_scf="cc-pvqz-jkfit", df_basis_cc="cc-pvqz-ri", df_basis_mp2="cc-pvqz-ri",
+                                  pno_convergence="loose", dlpno_schur=True, scf__e_convergence=1.e-10,
+                                  scf__d_convergence=1.e-8, e_convergence=1.e-8, r_convergence=1.e-8,
+                                  dlpno_maxiter=40, **settings))
+            energy, wfn = psi4.energy("dlpno-ccsdtq", molecule=mol, return_wfn=True)
+            assert wfn.basisset().nbf() == 11
+            energies.append(energy)
+    finally:
+        psi4.core.clean()
+        psi4.core.clean_options()
+    assert energies[0] == pytest.approx(energies[1], abs=1.e-8, rel=0.)

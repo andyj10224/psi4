@@ -3290,7 +3290,6 @@ void DLPNOCCSDTQ::print_header() {
     outfile->Printf("    T_CUT_QNO_TAIL              = %6.3e \n", options_.get_double("T_CUT_QNO_FULL"));
     outfile->Printf("    MIN_QNOS                    = %6d   \n", options_.get_int("MIN_QNOS"));
     outfile->Printf("    T_CUT_XPNO                  = %6.3e \n", options_.get_double("T_CUT_XPNO"));
-    outfile->Printf("    T_CUT_XPNO_DIAG_SCALE       = %6.3e \n", options_.get_double("T_CUT_XPNO_DIAG_SCALE"));
     outfile->Printf("    T_CUT_TRACE_XPNO            = %6.3e \n", options_.get_double("T_CUT_TRACE_XPNO"));
     outfile->Printf("    MIN_XPNOS                   = %6d   \n", options_.get_int("MIN_XPNOS"));
     outfile->Printf("\n  Quadruplet domains and local density fitting:\n");
@@ -3685,7 +3684,6 @@ void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
     const int n_lmo_pairs = static_cast<int>(ij_to_i_j_.size());
     const int n_lmo_quads = static_cast<int>(ijkl_to_i_j_k_l_.size());
     const int min_xpnos = options_.get_int("MIN_XPNOS");
-    const double xpno_diag_scale = options_.get_double("T_CUT_XPNO_DIAG_SCALE");
     const double xpno_occ_tolerance = options_.get_double("T_CUT_TRACE_XPNO");
 
     // Pair densities D_ij (Jiang 2026 Eq. (82)) and surviving-quadruplet T4 Frobenius norms
@@ -3778,7 +3776,6 @@ void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
         for (size_t a = 0; a < nvir_kl_ext; ++a) occ_total += std::max(0.0, occ_kl(a));
 
         const size_t minimum_xpnos = std::min(nvir_kl_ext, static_cast<size_t>(min_xpnos));
-        const double xpno_scale = (k == l) ? xpno_diag_scale : 1.0;
 
         size_t nxpno_kl = 0;
         double occ_curr = 0.0;
@@ -3791,7 +3788,7 @@ void DLPNOCCSDTQ::xpno_transform(double xpno_tolerance) {
                     occ_total > 0.0 && occ_curr / occ_total < xpno_occ_tolerance;
                 const double over =
                     (static_cast<double>(a + 1) > nqno_ref) ? (static_cast<double>(a + 1) / nqno_ref) : 1.0;
-                const double eff_tol = xpno_scale * xpno_tolerance * over * over * over;
+                const double eff_tol = xpno_tolerance * over * over * over;
                 if (a < minimum_xpnos || occ_kl(a) >= eff_tol || below_trace_target) {
                     occ_curr += std::max(0.0, occ_kl(a));
                     ++nxpno_kl;
@@ -5441,14 +5438,16 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
             "abcd <- abcd", "abcd <- acbd", "abcd <- adbc",
             "abcd <- bcad", "abcd <- bdac", "abcd <- cdab"};
 
-        // Record deferred kl-batched XPNO hole-hole ladder tasks (Eqs. (83)--(85)) for each pair.
+        // Local adaptation of Jiang (2026), Eqs. (83)--(85) and SI Eq. (S28).
+        // Keep the self term in the target QNOs. Only other quadruplets need the XPNO round trip.
+        std::array<double, 6> G_direct{}, G_exchange{};
         for (int ij_idx = 0; ij_idx < 6; ++ij_idx) {
             const auto& [i_idx, j_idx] = ijkl_pair_idx[ij_idx];
             const auto& [k_idx, l_idx] = ijkl_pair_idx_complement[ij_idx];
             const int ok = ijkl_list[k_idx], ol = ijkl_list[l_idx];
             const int kl = i_j_to_ij_[ok][ol];
 
-            // G_ij^{mn}: SI Eq. (S28), XPNO projection Eqs. (83)--(85), deferred to kl-batched pass.
+            // Defer the off-diagonal G_ij^{mn} terms to the kl-batched pass.
             const int kl_key = (ok > ol) ? ij_to_ji_[kl] : kl;
             std::vector<XpnoLadderTerm> g_terms;
             for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
@@ -5460,6 +5459,14 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
                     if (mn == -1 || mnkl == -1) continue;
                     const double g_val = (G_ijmn_list[i_idx * FOUR + j_idx])(m_ijkl, n_ijkl);
                     if (std::fabs(g_val) < 1.0e-18) continue;
+                    if (mnkl == ijkl) {
+                        // i <= j and k <= l. For i == j only the direct ordering occurs.
+                        if (m > n)
+                            G_exchange[ij_idx] += g_val;
+                        else
+                            G_direct[ij_idx] += g_val;
+                        continue;
+                    }
                     const int mn_key = (m > n) ? ij_to_ji_[mn] : mn;
                     const uint8_t perm_code = static_cast<uint8_t>((m > n ? 1 : 0) | (ok > ol ? 2 : 0));
                     g_terms.push_back({mn_key, mnkl, perm_code, g_val});
@@ -5485,13 +5492,12 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
 
                 // H_ef^{ab}: SI Eq. (S29) via contiguous Einsums cg::einsum.
                 const char* t4_src = quadruples_perm_order(oi, oj, ok, ol);
-                if (t4_src == quadruple_perm_labels_[0]) {
-                    cg::einsum("abcd <- efab ; efcd", 0.0, &R_buf, 1.0, H_efab, T_iajbkcld_[ijkl]);
-                } else {
+                if (t4_src != quadruple_perm_labels_[0]) {
                     cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + t4_src),
                                 0.0, &W_tmp, 1.0, T_iajbkcld_[ijkl]);
-                    cg::einsum("abcd <- efab ; efcd", 0.0, &R_buf, 1.0, H_efab, W_tmp);
                 }
+                const auto& T_ijkl = t4_src == quadruple_perm_labels_[0] ? T_iajbkcld_[ijkl] : W_tmp;
+                cg::einsum("abcd <- efab ; efcd", 0.0, &R_buf, 1.0, H_efab, T_ijkl);
 
                 // A_ej^{ab} contribution to canonical Eq. (50), local SI Eq. (S20).
                 // Read T_ikl and T_jkl directly from T_mni_list (already QNO-projected).
@@ -5511,6 +5517,11 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
                 const auto& T_mkl = get_T_mij(k_idx, l_idx);
                 cg::einsum("abcd <- ma ; mbcd", 1.0, &R_buf, -1.0, B_ijam_list[i_idx * FOUR + j_idx], T_mkl);
                 cg::einsum("abcd <- ma ; mbcd", 0.0, &R_buf_bacd, -1.0, B_ijam_list[j_idx * FOUR + i_idx], T_mkl);
+
+                // SI Eq. (S28): G_ij^{ij} T_ijkl^{abcd} + G_ij^{ji} T_ijkl^{bacd}.
+                // Reuse the H orientation and the common bacd flush before spin projection.
+                if (G_direct[ij_idx] != 0.0) cg::axpy(G_direct[ij_idx], T_ijkl, &R_buf);
+                if (G_exchange[ij_idx] != 0.0) cg::axpy(G_exchange[ij_idx], T_ijkl, &R_buf_bacd);
 
                 // F_ie^{ma}: SI Eq. (S27). Compute each distinct F_ie * T_mijk contraction ONCE into
                 // W_a and U_b via Einsums cg::einsum (2x fewer FLOPs), then combine into R_buf

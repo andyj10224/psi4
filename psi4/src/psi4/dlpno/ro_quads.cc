@@ -3237,7 +3237,6 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
     const int n_lmo_pairs = static_cast<int>(ij_to_i_j_.size());
     const int n_domains = static_cast<int>(ijkl_to_i_j_k_l_ro_.size());
     const int min_xpnos_ext = std::max(1, options_.get_int("MIN_XPNOS") - nsomo);
-    const double xpno_diag_scale = options_.get_double("T_CUT_XPNO_DIAG_SCALE");
     const double xpno_occ_tolerance = options_.get_double("T_CUT_TRACE_XPNO");
 
     // Spin-averaged pair densities D_ij (exact match to RO_DLPNOCCSD::tno_pair_density
@@ -3349,7 +3348,6 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
         for (int a = 0; a < nvir_ext; ++a) occ_total += std::max(0.0, xpno_occ(a));
 
         const int minimum_ext = std::min(nvir_ext, min_xpnos_ext);
-        const double xpno_scale = (k == l) ? xpno_diag_scale : 1.0;
 
         int nxpno_ext = 0;
         double occ_curr = 0.0;
@@ -3362,7 +3360,7 @@ void RO_DLPNOCCSDTQ::ro_xpno_transform(double xpno_tolerance) {
                     occ_total > 0.0 && occ_curr / occ_total < xpno_occ_tolerance;
                 const double over =
                     (static_cast<double>(a + 1) > nqno_ext_ref) ? (static_cast<double>(a + 1) / nqno_ext_ref) : 1.0;
-                const double eff_tol = xpno_scale * xpno_tolerance * over * over * over;
+                const double eff_tol = xpno_tolerance * over * over * over;
                 if (a < minimum_ext || xpno_occ(a) >= eff_tol || below_trace_target) {
                     occ_curr += std::max(0.0, xpno_occ(a));
                     ++nxpno_ext;
@@ -5692,6 +5690,11 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
         // Zero-permutation Shared-XPNO hole-hole ladder contraction G*T4 (Jiang 2026 Eqs. (83)--(85)):
         // Accumulates factor * sum_{m,n} G_mat(m, n) * sgn * T_xpno[canon_kl][nb_sq] in shared XPNO(canon_kl),
         // then performs one back-projection to QNO(q_dom) via two pair transformations.
+        // Local adaptation of Jiang (2026), Eqs. (83)--(85). The diagonal
+        // hole-hole ladder is a scalar times the target T4 in its own QNOs.
+        // An XPNO round trip would replace the identity by (S^T S) on each
+        // virtual index and can remove the restoring term from R4.
+        double G_diagonal = 0.0;
         auto add_xpno_G_contraction = [&](int target_sq, QuadrupleSpinCase qs,
                                           const std::array<int, 4>& occ, int slot_u, int slot_v,
                                           const Tensor<double, 2>& G_mat, double factor) {
@@ -5726,7 +5729,11 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
 
                     const double coeff = (su == sv ? 2.0 * factor : factor) * sgn * G_mat(m_loc, n_loc);
                     if (std::fabs(coeff) < 1.0e-18) continue;
-                    terms.emplace_back(nb_sq, coeff);
+                    if (nb_sq == target_sq) {
+                        G_diagonal += coeff;
+                    } else {
+                        terms.emplace_back(nb_sq, coeff);
+                    }
                 }
             }
 
@@ -6303,6 +6310,9 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
             // Projection is linear. Enforce fermionic antisymmetry and the SOMO mask
             // here and on the XPNO contribution separately, before accumulation.
             space.project(R, R_sq[sq]);
+            // The packed amplitude already has the spin mask and permutation weights.
+            cg::axpy(G_diagonal, T4_packed_[sq], &R_sq[sq]);
+            G_diagonal = 0.0;
         }
 
         } catch (const std::exception& e) {

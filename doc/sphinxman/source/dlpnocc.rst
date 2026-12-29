@@ -254,11 +254,11 @@ are unchanged. This model does not estimate the response of frozen doubles.
 With Schur coupling disabled, frozen tuples are discarded and their
 additive energies are retained regardless of this option.
 
-The experimental |dlpno__dlpno_fock_diagonal_singles| option selects
+The |dlpno__dlpno_fock_diagonal_singles| option selects
 the Coulomb density in Jiang Eqs. 98–101 for both RHF and ROHF.
 
-* ``NONE`` (default) contracts singles in the target pair's PNO space.
-* ``COULOMB`` contracts the diagonal-pair singles directly. The same density
+* ``NONE`` contracts singles in the target pair's PNO space.
+* ``COULOMB`` (default) contracts the diagonal-pair singles directly. The same density
   dresses the occupied–occupied, occupied–virtual, virtual–occupied and
   virtual–virtual blocks. Exchange retains its original projection.
 
@@ -321,7 +321,7 @@ For an iterative DLPNO-CCSD(T) calculation that is the final requested method,
 |dlpno__t_cut_tno_tail| (default ``1.0e-7``) are the absolute TNO occupation
 cutoffs for the two energy-ranked triplet classes. If DLPNO-CCSDT or a still
 higher method is requested, both values are superseded by
-|dlpno__t_cut_tno_full| (default ``1.0e-7``) while constructing the iterative
+|dlpno__t_cut_tno_full| (default ``3.33e-8``) while constructing the iterative
 :math:`(T)` amplitudes that precede the full-:math:`T_3` calculation.
 The multipliers ``T_CUT_TNO_LEADING_SCALE`` and
 ``T_CUT_TNO_TAIL_SCALE`` apply unless the corresponding absolute
@@ -394,7 +394,7 @@ Standalone semicanonical calculations use ``CCSD(T0) TOTAL ENERGY`` and
 
    User-specified ``T_CUT_TNO_LEADING`` or ``T_CUT_TNO_TAIL`` values are ignored
    when DLPNO-CCSDT or higher is requested. ``T_CUT_TNO_FULL`` controls both
-   triplet classes instead. Likewise, user-specified ``T_CUT_QNO_LEADING`` or
+   triplet classes at every |dlpno__pno_convergence| setting. Likewise, user-specified ``T_CUT_QNO_LEADING`` or
    ``T_CUT_QNO_TAIL`` values are ignored for DLPNO-CCSDTQ, where
    ``T_CUT_QNO_FULL`` controls both quadruplet classes.
 
@@ -406,7 +406,7 @@ orbital (PNO) spaces, together with triples amplitudes (:math:`t_{ijk}^{abc}`) i
 natural orbital (TNO) spaces from a preceding DLPNO-CCSD(T) computation, provide the
 initial guess for solving the CCSDT residual equations [Jiang:2025:2386]_. For tractability,
 the triples amplitudes are commonly recomputed with the looser TNO occupation cutoff
-|dlpno__t_cut_tno_full| (default ``1.0e-7``) than is used for the perturbative triples
+|dlpno__t_cut_tno_full| (default ``3.33e-8``) than is used for the perturbative triples
 correction. DLPNO-CCSDT is asymptotically linear-scaling, and near-linear behavior can
 emerge at relatively small system sizes for sparse systems such as water clusters.
 
@@ -424,7 +424,7 @@ An example input file for a DLPNO-CCSDT computation is::
    set basis cc-pvdz
    set scf_type df
    set freeze_core true
-   set t_cut_tno_full 1.0e-7
+   set t_cut_tno_full 3.33e-8
 
    energy('dlpno-ccsdt')
 
@@ -462,7 +462,7 @@ An example input file for an iterative DLPNO-CCSDT(Q) computation is::
    set basis cc-pvdz
    set scf_type df
    set freeze_core true
-   set t_cut_tno_full 1.0e-7
+   set t_cut_tno_full 3.33e-8
    set t_cut_qno 3.33e-7
 
    energy('dlpno-ccsdt(q)')  # Use dlpno-ccsdt(q0) for the semicanonical (Q0) correction
@@ -588,7 +588,16 @@ spaces [Jiang:2026:2825]_. The full-quadruples QNO space is controlled by
 are additionally constructed to project selected quadruples amplitudes into extended
 pair domains for the computationally dominant contractions. Their occupation cutoff is
 controlled by |dlpno__t_cut_xpno|, which defaults to three times
-|dlpno__t_cut_qno_full| (approximately ``1.0e-5``).
+|dlpno__t_cut_qno_full| (approximately ``1.0e-5``). The same XPNO cutoff
+applies to diagonal and off-diagonal spectator pairs.
+
+In the hole-hole ladder (Eqs. 83–85), terms whose source and target are
+the same quadruplet act directly in the target QNOs. A projection through
+truncated XPNOs would discard components of the amplitude. RHF retains
+both the direct and exchanged occupied-pair orderings for distinct indices,
+counting identical indices once. ROHF combines the signed contributions
+for each spin quadruplet on its packed amplitude. Couplings to other
+quadruplets still use the shared XPNOs.
 
 The ROHF solver shares a SOMO-augmented QNO basis across the allowed
 AAAA, AAAB, AABB, BBBA and BBBB spin cases of each spatial quadruplet.
@@ -708,7 +717,7 @@ An example input file for a DLPNO-CCSDTQ computation is::
    set basis cc-pvdz
    set scf_type df
    set freeze_core true
-   set t_cut_tno_full 1.0e-7
+   set t_cut_tno_full 3.33e-8
    set t_cut_qno 3.33e-7
    set t_cut_qno_full 3.33e-6
    set t_cut_xpno 1.0e-5
@@ -728,9 +737,9 @@ AMD Genoa node. The dimer and counterpoise (CP) monomer calculations each used
 partner fragment. The non-counterpoise (noCP) monomer used 114 primary basis
 functions.
 
-To reproduce the dimer and monomer results, set ``T_CUT_XPNO_DIAG_SCALE = 1.0``.
 The benchmark used the same XPNO occupation cutoff for diagonal and off-diagonal
-pairs. The current default of ``0.33`` scales the cutoff for diagonal pairs only.
+pairs. The reported energies predate the direct QNO treatment of the diagonal
+hole-hole ladder and the use of diagonal-pair singles for Coulomb dressing.
 
 For the symmetric dimer, the interaction energies were evaluated as
 
@@ -884,8 +893,8 @@ monomer.
    ``T_CUT_QNO_STRONG = T_CUT_QNO_WEAK = T_CUT_QNO_FULL = 3.33e-6``, and
    ``T_CUT_XPNO = 9.99e-6``. To reproduce these occupation cutoffs in the current
    DLPNO-CCSDTQ implementation, set ``T_CUT_TNO_FULL = 1.0e-7``,
-   ``T_CUT_QNO_FULL = 3.33e-6``, ``T_CUT_XPNO = 9.99e-6``, and
-   ``T_CUT_XPNO_DIAG_SCALE = 1.0``.
+   ``T_CUT_QNO_FULL = 3.33e-6``, and ``T_CUT_XPNO = 9.99e-6``.
+   Use ``DLPNO_FOCK_DIAGONAL_SINGLES = NONE`` for the older singles projection.
    The tables retain the original benchmark units. Current memory estimates
    are reported in GiB (one GiB is :math:`2^{30}` bytes).
 
@@ -2080,7 +2089,8 @@ Practical Advice
   :math:`(Q)`. |PSIfour| checks this requirement before allocating the amplitudes.
   A preliminary check uses the extended PAO domains before iterative
   :math:`(Q)`. The default |dlpno__t_cut_xpno| is three times
-  |dlpno__t_cut_qno_full|. For each canonical pair the ladder streams one
+  |dlpno__t_cut_qno_full|. The diagonal ladder uses existing QNO buffers.
+  For each canonical pair the off-diagonal ladder streams one
   projected source at a time, accumulating a tile of complete XPNO targets
   before projecting them back to QNOs. Target tiles share one eighth of the
   allocation, with at least one target per worker. Smaller tiles can require
