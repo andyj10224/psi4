@@ -3426,7 +3426,7 @@ void TriplesAdjoint::rho_particle(int k, Cube& D, TriplesAdjoint& t) {
 // Reverse the factorized exchange of Eq. (101) as in TripletMainGraph.
 // K(d,b,l,e) = sum_Q Qov(Q,l,d) Qvv(Q,e,b) is independent of the occupied
 // position k. Sum its adjoint over k before returning to the auxiliary basis.
-void TriplesAdjoint::rho_exchange(const std::array<const Cube*, 3>& D, TriplesAdjoint& t) {
+void TriplesAdjoint::rho_exchange(const std::array<const Cube*, 3>& D, const HoleSources& holes, TriplesAdjoint& t) {
     if (!D[0] && !D[1] && !D[2]) return;
     const bool mixed = nspin == 2 && s != t.s;
     // Overwrite K with its derivative. Bound the tile by the old per-worker
@@ -3449,7 +3449,30 @@ void TriplesAdjoint::rho_exchange(const std::array<const Cube*, 3>& D, TriplesAd
                 if (leg == 0) cg::einsum("lec <- dble ; dbc", 1.0, &dT_lk, -1.0, K_dble, *D[k]);
                 if (leg == 1 || nspin == 1) cg::einsum("lce <- dble ; dcb", 1.0, &dT_lk, -1.0, K_dble, *D[k]);
             }
+            // Eq. (102) uses the same integral with the Qvv spin of k.
+            // rho(ljck) += K(e,c,l,d) T(jk,e,d). Accumulate the transpose
+            // before recycling K. For mixed spin this is the second leg.
+            if (&u == &t) {
+                for (int j = 0; j < 3; ++j) {
+                    for (int k = 0; k < 3; ++k) {
+                        if (!holes[j][k]) continue;
+                        auto dT_jk = dT[t.s](pos[j], pos[k], All, All);
+                        const auto D_lc = (*holes[j][k])(rows, All);
+                        cg::einsum("ed <- ecld ; lc", 1.0, &dT_jk, 1.0, K_dble, D_lc);
+                    }
+                }
+            }
             K_dble.zero();
+            if (&u == &t) {
+                for (int j = 0; j < 3; ++j) {
+                    for (int k = 0; k < 3; ++k) {
+                        if (!holes[j][k]) continue;
+                        const auto T_jk = (*T[t.s])(pos[j], pos[k], All, All);
+                        const auto D_lc = (*holes[j][k])(rows, All);
+                        cg::einsum("ecld <- lc ; ed", 1.0, &K_dble, 1.0, D_lc, T_jk);
+                    }
+                }
+            }
             for (int k = 0; k < 3; ++k) {
                 if (!D[k]) continue;
                 const auto T_lk = (*T[t.s])(rows, pos[k], All, All);
@@ -3464,17 +3487,12 @@ void TriplesAdjoint::rho_exchange(const std::array<const Cube*, 3>& D, TriplesAd
 // Eq. (102). For equal spins the direct and exchange terms are antisymmetric in j,k.
 void TriplesAdjoint::rho_hole(int j, int k, const Matrix& D, TriplesAdjoint& t) {
     const bool same = nspin == 2 && s == t.s;
-    const auto T_jk = (*T[t.s])(pos[j], pos[k], All, All);
-    auto dT_jk = dT[t.s](pos[j], pos[k], All, All);
     const auto T_jm = (*T[t.s])(pos[j], All, All, All);
     auto dT_jm = dT[t.s](pos[j], All, All, All);
 
     Cube D_Qdc("D_Qdc", naux, v, v);
-    // Reuse D_Qdc across both the T_jk/Qvv contraction (replacing the old naux loop)
-    // and the Qio/T_mq exchange contractions.
+    // The T_jk/Qvv derivative is accumulated with Eq. (101) in rho_exchange.
     cg::einsum("Qdc <- Qld ; lc", &D_Qdc, Qov, D);
-    cg::einsum("ed <- Qec ; Qdc", 1.0, &dT_jk, 1.0, D_Qdc, t.Qvv);
-    cg::einsum("Qdc <- Qec ; ed", 1.0, &t.dQvv, 1.0, D_Qdc, T_jk);
     for (int swap = 0; swap <= same; ++swap) {
         const int p = swap ? k : j, q = swap ? j : k;
         const double sign = swap ? -1.0 : 1.0;
@@ -3539,7 +3557,7 @@ void TriplesAdjoint::direct_ring(int i, const Cube& direct, TriplesAdjoint& t) {
 void TriplesAdjoint::singles(const Matrix& Tn, const Cube& Qvv_bare, const std::array<const Matrix*, 3>& Qio_bare,
                               Matrix& dTn, Vector& dGamma) {
     const double weight = nspin == 1 ? 2.0 : 1.0;
-    Cube dQam("dQ_am", naux, v, o);
+    Cube dQma("dQ_ma", naux, o, v);
     Cube dQlm("dQ_lm", naux, o, o);
     Matrix dQa("dQ_a", naux, v);
     for (int t = 0; t < nspin; ++t) {
@@ -3570,9 +3588,9 @@ void TriplesAdjoint::singles(const Matrix& Tn, const Cube& Qvv_bare, const std::
     cg::einsum("md <- ad ; ma", 1.0, &dFld, -1.0, dFad, Tn);
     cg::einsum("Q <- Qad ; ad", 1.0, &dGamma, weight, Qvv_bare, dFad);
     cg::einsum("Q <- Qld ; ld", 1.0, &dGamma, weight, Qov, dFld);
-    cg::einsum("Qam <- ad ; Qmd", &dQam, dFad, Qov);
+    cg::einsum("Qma <- Qmd ; ad", &dQma, Qov, dFad);
     cg::einsum("Qlm <- ld ; Qmd", &dQlm, dFld, Qov);
-    cg::einsum("me <- Qam ; Qae", 1.0, &dTn, -1.0, dQam, Qvv_bare);
+    cg::einsum("me <- Qma ; Qae", 1.0, &dTn, -1.0, dQma, Qvv_bare);
     cg::einsum("me <- Qlm ; Qle", 1.0, &dTn, -1.0, dQlm, Qov);
 }
 
@@ -4938,7 +4956,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             Tensor<double, 3> L_ijk("Lambda3", ntno_ijk, ntno_ijk, ntno_ijk);
             RHFSpinSpace<3>::transform<true>(L_ijk, (*lambda_iajbkc)[ijk].data(), i == j ? 0 : j == k ? 1 : -1);
 
-            Tensor<double, 2> D_jk("D_jk", nlmo_ijk, ntno_ijk);
+            TriplesAdjoint::HoleSources holes{};
             Tensor<double, 3> D_edc("D_edc", ntno_ijk, ntno_ijk, ntno_ijk);
             Tensor<double, 3> L_mjk("L_mjk", ntno_ijk, ntno_ijk, ntno_ijk);
             for (size_t idx = 0; idx < long_perms.size(); ++idx) {
@@ -4958,6 +4976,10 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                            1.0, &dT_ij, 1.0, rho_dbck_list[k_idx], L_ijk);
                 cg::einsum(cg::EinsumFormatString(std::string("lab <- lc ; ") + w_lbl),
                            1.0, &dT_il, -1.0, rho_ljck_list[idx], L_ijk);
+                // The last forward use of rho_ljck was above. Keep its adjoint
+                // in the same storage until the shared exchange backprojection.
+                auto& D_jk = rho_ljck_list[idx];
+                holes[j_idx][k_idx] = &D_jk;
                 cg::einsum(cg::EinsumFormatString(std::string("lc <- lab ; ") + w_lbl),
                            0.0, &D_jk, -1.0, T_im_views[i_idx], L_ijk);
                 D.rho_hole(j_idx, k_idx, D_jk, D);
@@ -5009,8 +5031,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     cg::permute(cg::PermuteFormatString(V_flush_specs[idx]), 0.0, &Z, 1.0, Z_perm);
                 }
                 cg::einsum("ad <- abc ; dbc", 1.0, &D.dFad, 1.0, Vperm, Tperm);
-                cg::einsum("bcde <- abc ; ade", 0.0, &D_bcde, 1.0, Vperm, Tperm);
-                D.ladder(D_bcde, D);
+                // All three short permutations differentiate the same chi_dbec.
+                cg::einsum("bcde <- abc ; ade", idx == 0 ? 0.0 : 1.0, &D_bcde, 1.0, Vperm, Tperm);
                 D_ladi.zero();
                 D_lida.zero();
                 D_lm.zero();
@@ -5091,6 +5113,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             }
 
             auto& D = densities[0];
+            D.ladder(D_bcde, D);
             for (int p = 0; p < 3; ++p) {
                 const int ok = ijk_idx[p];
                 D.rho_particle(p, D_dbck[p], D);
@@ -5106,7 +5129,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 D_dbck_cont[ok] += D_kk;
 #endif
             }
-            D.rho_exchange({&D_dbck[0], &D_dbck[1], &D_dbck[2]}, D);
+            D.rho_exchange({&D_dbck[0], &D_dbck[1], &D_dbck[2]}, holes, D);
             D.reverse_dressed_virtual(densities);
             auto& dT_n = dT_n_ijk_[ijk];
             gamma_Q.zero();
@@ -5437,8 +5460,8 @@ void DLPNOCCSDT::lccsdt_iterations() {
             t1_fock();
 
             // Triples residual: canonical Eqs. (37)-(50), DLPNO Eqs. (99)-(110).
-            timer_on("DLPNO-CCSDT : R_iajbkc");
             if (update_t3) {
+                timer_on("DLPNO-CCSDT : R_iajbkc");
                 compute_R_iajbkc(R_iajbkc, t3_fock);
 
                 // spin adapt and then de-adapt triples residual (in-place to keep DIIS buffer addresses stable)
@@ -5524,8 +5547,8 @@ void DLPNOCCSDT::lccsdt_iterations() {
                         }
                     }
                 }
+                timer_off("DLPNO-CCSDT : R_iajbkc");
             } // end if
-            timer_off("DLPNO-CCSDT : R_iajbkc");
 
             // Doubles residual: canonical Eqs. (33)-(34), DLPNO Eqs. (87)-(90).
             if ((miter + 1) % t1_per_t2_ == 0) {

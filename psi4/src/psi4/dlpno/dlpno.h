@@ -4269,7 +4269,8 @@ struct TriplesAdjoint {
                     std::array<const Quartet*, 2> T_lm, std::array<const Quartet*, 2> K_ldme);
     void reverse_dressed_virtual(std::vector<TriplesAdjoint>& spins);
     void rho_particle(int k, Cube& D, TriplesAdjoint& t);
-    void rho_exchange(const std::array<const Cube*, 3>& D, TriplesAdjoint& t);
+    using HoleSources = std::array<std::array<const Matrix*, 3>, 3>;
+    void rho_exchange(const std::array<const Cube*, 3>& D, const HoleSources& holes, TriplesAdjoint& t);
     void rho_hole(int j, int k, const Matrix& D, TriplesAdjoint& t);
     void ladder(int j, int k, const Matrix& D, TriplesAdjoint& t);
     void ladder(const Quartet& D, TriplesAdjoint& t);

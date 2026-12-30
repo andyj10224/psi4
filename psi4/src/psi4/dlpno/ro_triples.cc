@@ -2239,7 +2239,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
 
         lambda_qc_per_thread = std::max(lambda_qc_per_thread, 6 * naux * ntno);
         const size_t r3_workspace =
-            4 * ntno4 + 8 * nlmo2 * ntno2 + 24 * ntno3 + 24 * nlmo * ntno2 +
+            4 * ntno4 + 8 * nlmo2 * ntno2 + 28 * ntno3 + 24 * nlmo * ntno2 +
             12 * nlmo2 * ntno + 6 * naux * ntno2 + 6 * naux * nlmo * ntno + 12 * naux * (nlmo + ntno);
         contraction_workspace_per_thread = std::max(contraction_workspace_per_thread, r3_workspace);
     }
@@ -3937,21 +3937,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             return T_pq_views[(s1 * 2 + s2) * 9 + p * 3 + q];
         };
 
-        std::vector<TensorView<double, 2>> T_l_o_views;
-        T_l_o_views.reserve(static_cast<size_t>(4) * 3 * nlmo_ijk);
-        for (int s1 = 0; s1 < 2; ++s1) {
-            for (int s2 = 0; s2 < 2; ++s2) {
-                for (int p = 0; p < 3; ++p) {
-                    for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
-                        T_l_o_views.push_back(T_lm_spin[s1][s2](l_ijk, occ_pos[p], All, All));
-                    }
-                }
-            }
-        }
-        auto get_T_l_o = [&](int s1, int s2, int p, int l_ijk) -> const TensorView<double, 2>& {
-            return T_l_o_views[static_cast<size_t>((s1 * 2 + s2) * 3 + p) * nlmo_ijk + l_ijk];
-        };
-
         // => Steps 2-5: Build K_ldme, rho_dbck (T2), rho_ljck (T2), and ALL spin-resolved chi intermediates. <= //
         {
             // Spatial spin-enforced (l d | m e), chi_ad, chi_bcde_ss, chi_bcde_ab via per-thread symbolic ComputeGraph
@@ -3980,7 +3965,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             Tensor<double, 3> t_bc_buf("RO t_bc_buf", ntno_ijk, ntno_ijk, ntno_ijk);
             Tensor<double, 3> K_lmd("RO K_lmd", nlmo_ijk, nlmo_ijk, ntno_ijk);
             Tensor<double, 2> q_c_int("RO q_c_int", naux_ijk, ntno_ijk);
-            Tensor<double, 3> q_bc_buf("RO q_bc_buf", naux_ijk, ntno_ijk, ntno_ijk);
 
             // => Step 3: Build rho_dbck[s1][s2][p](d, b, c) for p in {0, 1, 2} <= //
             //   Same-spin (s, s):   (d, b, c, occ[p]) all spin s; antisymmetric in (b, c).
@@ -4005,12 +3989,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         cg::einsum("Qc <- Qle ; lec", 0.0, &q_c_int, 1.0, q_ov_s[s],  get_T_lo(s, s, p));
                         cg::einsum("Qc <- Qle ; lec", 1.0, &q_c_int, 1.0, q_ov_s[sb], get_T_lo(sb, s, p));
                         cg::einsum("dbc <- Qdb ; Qc", 0.0, &t_bc_buf, 1.0, q_vv_t1[s], q_c_int);
-                        for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
-                            if (s == 1 && lmos_ijk[l_ijk] >= nbocc) continue;
-                            const auto q_ov_l = q_ov_s[s](All, l_ijk, All);
-                            cg::einsum("Qbc <- Qeb ; ec", 0.0, &q_bc_buf, 1.0, q_vv_t1[s], get_T_l_o(s, s, p, l_ijk));
-                            cg::einsum("dbc <- Qd ; Qbc", 1.0, &t_bc_buf, -1.0, q_ov_l, q_bc_buf);
-                        }
                         cg::axpy(1.0, t_bc_buf, &rho_dbck[s][s][p]);
                         cg::permute("dbc <- dcb", 1.0, &rho_dbck[s][s][p], -1.0, t_bc_buf);
                     }
@@ -4028,16 +4006,40 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         cg::einsum("Qc <- Qle ; lec", 0.0, &q_c_int, 1.0, q_ov_s[s],  get_T_lo(s, sb, p));
                         cg::einsum("Qc <- Qle ; lec", 1.0, &q_c_int, 1.0, q_ov_s[sb], get_T_lo(sb, sb, p));
                         cg::einsum("dbc <- Qdb ; Qc", 1.0, &rho_dbck[s][sb][p], 1.0, q_vv_t1[s], q_c_int);
-                        // - exchange (b^dag e|l^dag d)_t1^{s,s} t_{lk}^{ec,ssb} - (c^dag e|l^dag d)_t1^{sb,s} t_{lk}^{be,ssb}
-                        for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
-                            if (s == 1 && lmos_ijk[l_ijk] >= nbocc) continue;
-                            const auto q_ov_l = q_ov_s[s](All, l_ijk, All);
-                            const auto& T_l = get_T_l_o(s, sb, p, l_ijk);
-                            cg::einsum("Qbc <- Qeb ; ec", 0.0, &q_bc_buf, 1.0, q_vv_t1[s], T_l);
-                            cg::einsum("dbc <- Qd ; Qbc", 1.0, &rho_dbck[s][sb][p], -1.0, q_ov_l, q_bc_buf);
-                            cg::einsum("Qcb <- Qec ; be", 0.0, &q_bc_buf, 1.0, q_vv_t1[sb], T_l);
-                            cg::einsum("dbc <- Qd ; Qcb", 1.0, &rho_dbck[s][sb][p], -1.0, q_ov_l, q_bc_buf);
+                    }
+                }
+            }
+
+            // Eq. (101), as in TripletMainGraph. Build (l d | e b) once per
+            // local tile and spin channel. Qov already masks unoccupied beta rows.
+            // The ss block needs A(bc), while the mixed block has two distinct
+            // exchange integrals, (l d | e b) and (l d | e c).
+            constexpr int block = 4;
+            Tensor<double, 4> K_dble("RO K_dble", ntno_ijk, ntno_ijk, std::min(block, nlmo_ijk), ntno_ijk);
+            for (int s = 0; s < 2; ++s) {
+                const int sb = 1 - s;
+                for (int l = 0; l < nlmo_ijk; l += block) {
+                    const int end = std::min(l + block, nlmo_ijk);
+                    const einsums::Range rows{l, end};
+                    const auto Qld = q_ov_s[s](All, rows, All);
+                    K_dble.resize(ntno_ijk, ntno_ijk, end - l, ntno_ijk);
+                    cg::einsum("dble <- Qld ; Qeb", &K_dble, Qld, q_vv_t1[s]);
+                    for (int p = 0; p < 3; ++p) {
+                        if (s == 0 || occ[p] < nbocc) {
+                            const auto T_ss = T_lm_spin[s][s](rows, occ_pos[p], All, All);
+                            cg::einsum("dbc <- dble ; lec", &t_bc_buf, K_dble, T_ss);
+                            cg::axpy(-1.0, t_bc_buf, &rho_dbck[s][s][p]);
+                            cg::permute("dbc <- dcb", 1.0, &rho_dbck[s][s][p], 1.0, t_bc_buf);
                         }
+                        if (sb == 1 && occ[p] >= nbocc) continue;
+                        const auto T_ab = T_lm_spin[s][sb](rows, occ_pos[p], All, All);
+                        cg::einsum("dbc <- dble ; lec", 1.0, &rho_dbck[s][sb][p], -1.0, K_dble, T_ab);
+                    }
+                    cg::einsum("dcle <- Qld ; Qec", &K_dble, Qld, q_vv_t1[sb]);
+                    for (int p = 0; p < 3; ++p) {
+                        if (sb == 1 && occ[p] >= nbocc) continue;
+                        const auto T_ab = T_lm_spin[s][sb](rows, occ_pos[p], All, All);
+                        cg::einsum("dbc <- dcle ; lbe", 1.0, &rho_dbck[s][sb][p], -1.0, K_dble, T_ab);
                     }
                 }
             }
@@ -4616,13 +4618,14 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         density[s].rho_particle(p, D, density[t]);
                         exchange_sources[p] = &D;
                     }
-                    density[s].rho_exchange(exchange_sources, density[t]);
+                    TriplesAdjoint::HoleSources holes{};
                     for (const auto& [p, q] : ordered_pairs) {
                         const int oj = occ[p], ok = occ[q];
                         if ((s == t && (p > q || oj == ok)) || (s == 1 && oj >= nbocc) || (t == 1 && ok >= nbocc)) continue;
                         auto& D = rho_ljck[s][t][pair_id[p][q]];
                         if (s == t) D -= rho_ljck[s][t][pair_id[q][p]];
                         enforce_tno_mat_ov(D, lmos_ijk, sp, tp, nbocc, ntno_ijk, nsomo);
+                        holes[p][q] = &D;
                         density[s].rho_hole(p, q, D, density[t]);
                         for (int u = 0; u < nlmo_ijk; ++u) {
                             const int m = lmos_ijk[u];
@@ -4649,6 +4652,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                             }
                         }
                     }
+                    density[s].rho_exchange(exchange_sources, holes, density[t]);
                 }
             }
             gamma_Q_tot.zero();
@@ -5448,8 +5452,8 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
             t1_fock_spin(F_lmo_pao_spin);
 
             // (1) Triples residual and Jacobi update
-            timer_on("RO-DLPNO-CCSDT : R_iajbkc");
             if (update_t3) {
+                timer_on("RO-DLPNO-CCSDT : R_iajbkc");
                 ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, R_iajbkc_spin, t3_fock);
 
                 // Matthews (2020), Eqs. (20)-(26), (27). Measure the
@@ -5559,8 +5563,8 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
                     }
                     } // end omp parallel
                 }
+                timer_off("RO-DLPNO-CCSDT : R_iajbkc");
             }
-            timer_off("RO-DLPNO-CCSDT : R_iajbkc");
             if (!std::isfinite(r_curr3)) throw PSIEXCEPTION("Nonfinite RO-DLPNO-CCSDT R_iajbkc residual or update.");
 
             // (2) Doubles residual and Jacobi update (strong pairs only)
