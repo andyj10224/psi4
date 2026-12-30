@@ -441,15 +441,20 @@ struct ROQuadSpace {
     }
 
     // Only the current source is expanded for dense A--M and Eq. (95) contractions.
-    Tensor<double, 4> expand(const Tensor<double, 1>& packed, double phase = 1.0) const {
-        Tensor<double, 4> T("RO T4", n, n, n, n);
+    void expand_into(const Tensor<double, 1>& packed, Tensor<double, 4>& T, double phase = 1.0) const {
+        T.resize(n, n, n, n);
         T.zero();
         assert(packed.size() == size());
-        if (!packed.size()) return T;
+        if (!packed.size()) return;
         const auto* values = packed.data();
         images([&](size_t pos, int a, int b, int c, int d, double factor) {
             element(T, a, b, c, d) = phase * factor * values[pos];
         });
+    }
+
+    Tensor<double, 4> expand(const Tensor<double, 1>& packed, double phase = 1.0) const {
+        Tensor<double, 4> T("RO T4", n, n, n, n);
+        expand_into(packed, T, phase);
         return T;
     }
 
@@ -4187,6 +4192,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
     //   R_{IJK}^{ABC} += sum_{ME} F_tilde_{ME} t_{IJKM}^{ABCE}
     //                  + 1/2 P(A/BC) sum_{MEF} <AM||EF>_t1 t_{IJKM}^{EFBC}
     //                  + 1/2 P(I/JK) sum_{MNE} <MN||IE>_t1 t_{MNJK}^{EABC}
+    timer_on("RO-DLPNO-CCSDTQ : T4 to R3");
     OmpFirstError r3_error;
 #pragma omp parallel num_threads(r3_threads_ro_)
     {
@@ -4338,6 +4344,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
             cg::axpy(sign, K, &it->second);
         };
 
+        Tensor<double, 4> T_qno("RO T4", 1, 1, 1, 1);
         // (1) Same-spin R3 terms: AAA (s = 0) and BBB (s = 1) (spin-integrated analogues of Eqs. (94)--(96))
         for (int s = 0; s < 2; ++s) {
             const TripleSpinCase spin_sss = (s == 0) ? TripleSpinCase::AAA : TripleSpinCase::BBB;
@@ -4357,7 +4364,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
                     if (sq != -1) {
                         const auto& S = get_S_tno_qno(sq);
                         const ROQuadSpace space(spin_quadruplets_[sq].spin, S.dim(1), nsomo);
-                        const auto T_qno = space.expand(T4_packed_[sq]);
+                        space.expand_into(T4_packed_[sq], T_qno);
                         // F_me (Eq. (94)) and (ae|mf) (Eq. (95)) same-spin contributions
                         add_vector(sq, ts, abce, sgn, F_me[s](m_loc, All));
                         efbc.execute_bound("S", S, "T", T_qno, "K", K_vvov[s][s](m_loc, All, All, All), "R", tmp3);
@@ -4369,7 +4376,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
                     if (sq != -1) {
                         const auto& S = get_S_tno_qno(sq);
                         const ROQuadSpace space(spin_quadruplets_[sq].spin, S.dim(1), nsomo);
-                        const auto T_qno = space.expand(T4_packed_[sq]);
+                        space.expand_into(T4_packed_[sq], T_qno);
                         // F_me (Eq. (94)) and (ae|mf) (Eq. (95)) mixed-spin contributions
                         add_vector(sq, ts, abce, sgn, F_me[sb](m_loc, All));
                         ebcf.execute_bound("S", S, "T", T_qno, "K", K_vvov[s][sb](m_loc, All, All, All), "R", tmp3);
@@ -4423,15 +4430,16 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
 
             // Eq. (95). The s and sb particle terms share a source but differ
             // in virtual order. Only the s term carries -P(ab).
+            Tensor<double, 4> T4("RO T_q_tno", 1, 1, 1, 1);
             auto add_vvov = [&](int sq, double sign, int sm, int m_loc, QuadT4ToR3ParticleGraph& particle_a,
                                 QuadT4ToR3ParticleGraph& particle_c, const char* order_a, const char* order_c) {
                 const auto& S = get_S_tno_qno(sq);
                 const ROQuadSpace space(spin_quadruplets_[sq].spin, S.dim(1), nsomo);
-                const auto T_qno = space.expand(T4_packed_[sq]);
+                space.expand_into(T4_packed_[sq], T_qno);
                 auto K_a = K_vvov[s][sm](m_loc, All, All, All);
                 auto K_c = K_vvov[sb][sm](m_loc, All, All, All);
                 if (reuse_t4_projection(S.dim(1), ntno, 2)) {
-                    Tensor<double, 4> T4("RO T_q_tno", ntno, ntno, ntno, ntno);
+                    T4.resize(ntno, ntno, ntno, ntno);
                     proj4_tpl.run(T_qno, S, T4);
                     cg::einsum(cg::EinsumFormatString(order_a), &tmp3, K_a, T4);
                     add_perm_ab(R_dst, tmp3, -sign);
@@ -4584,6 +4592,7 @@ void RO_DLPNOCCSDTQ::ro_add_t4_to_triples_residual(const std::array<Tensor<doubl
         }
     }
     } // end omp parallel
+    timer_off("RO-DLPNO-CCSDTQ : T4 to R3");
     r3_error.rethrow_if_failed();
     report_ccsdtq_phase("T4 -> R3", phase_start, options_.get_int("PRINT"));
 }
@@ -4607,9 +4616,12 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
     prime_tensor_liveness_tokens(q_vv_qno_ro_);
 
     // Precompute pair-domain delta_L and delta_M across all spin cases (Jiang 2026 Eqs. (98)--(102)).
+    timer_on("RO-DLPNO-CCSDTQ : Delta L/M");
     auto phase_start = std::chrono::steady_clock::now();
     RODeltaLM delta_lm = ro_compute_delta_L_M();
+    timer_off("RO-DLPNO-CCSDTQ : Delta L/M");
     report_ccsdtq_phase("Delta L / Delta M", phase_start, options_.get_int("PRINT"));
+    timer_on("RO-DLPNO-CCSDTQ : R4 domains");
     for (int s = 0; s < 2; ++s) {
         prime_tensor_liveness_tokens(delta_lm.dL_s_sss_ss[s]);
         prime_tensor_liveness_tokens(delta_lm.dL_sb_ssb_ss[s]);
@@ -4773,9 +4785,12 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
         }
     };
 
+    const bool profile_spin = options_.get_int("PRINT") > 2;
+    std::array<double, 5> spin_seconds{};
     OmpFirstError r4_error;
 #pragma omp parallel num_threads(r4_threads_ro_)
     {
+        std::array<double, 5> worker_seconds{};
         std::optional<RoQuadT1DressGraph> t1_dress;
         std::optional<RoQuadFourIdxGraph> four_idx_same, four_idx_os;
         std::optional<RoQuadAT3Graph> A_t3;
@@ -5730,6 +5745,8 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
 
         // => STEP 6: Assemble R_sq across all active oriented spin quadruplets in q_dom (3 structural templates) <= //
         Tensor<double, 4> tmp4("RO R4_tmp", nqno, nqno, nqno, nqno);
+        Tensor<double, 4> T4("RO T4", nqno, nqno, nqno, nqno);
+        Tensor<double, 4> R("RO R4 domain", nqno, nqno, nqno, nqno);
         for (const int sq : domain_to_spin_quads_[q_dom]) {
             const auto& meta = spin_quadruplets_[sq];
             const QuadrupleSpinCase qs = meta.spin;
@@ -5738,8 +5755,9 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
             // Jiang (2026), Eqs. (37)--(50). Only this target needs dense A--M scratch.
             const ROQuadSpace space(qs, nqno, nsomo);
             if (!R_sq[sq].size()) continue;
-            const auto T4 = space.expand(T4_packed_[sq]);
-            Tensor<double, 4> R("RO R4 domain", nqno, nqno, nqno, nqno);
+            std::chrono::steady_clock::time_point spin_start;
+            if (profile_spin) spin_start = std::chrono::steady_clock::now();
+            space.expand_into(T4_packed_[sq], T4);
             R.zero();
 
             if (qs == QuadrupleSpinCase::AAAA || qs == QuadrupleSpinCase::BBBB) {
@@ -6298,6 +6316,10 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
             space.project(R, R_sq[sq]);
             // The packed amplitude already has the spin mask and permutation weights.
             cg::axpy(G_diagonal, T4_packed_[sq], &R_sq[sq]);
+            if (profile_spin) {
+                worker_seconds[static_cast<int>(qs)] +=
+                    std::chrono::duration<double>(std::chrono::steady_clock::now() - spin_start).count();
+            }
             G_diagonal = 0.0;
         }
 
@@ -6307,12 +6329,23 @@ void RO_DLPNOCCSDTQ::ro_compute_quadruples_residual(const std::array<Tensor<doub
             r4_error.record_unknown("RO-CCSDTQ R4 domain " + std::to_string(q_dom));
         }
     }
+        if (profile_spin) {
+#pragma omp critical(ro_ccsdtq_spin_times)
+            {
+                for (size_t s = 0; s < spin_seconds.size(); ++s) spin_seconds[s] += worker_seconds[s];
+            }
+        }
     } // end omp parallel
     r4_error.rethrow_if_failed();
 
     // The deferred ladder owns its G coefficients. Release Eqs. (98)--(102)
     // before allocating any XPNO targets.
     delta_lm = {};
+    timer_off("RO-DLPNO-CCSDTQ : R4 domains");
+    if (profile_spin) {
+        outfile->Printf("    R4 assembly (worker s): AAAA %.4f  AAAB %.4f  AABB %.4f  BBBA %.4f  BBBB %.4f\n",
+                        spin_seconds[0], spin_seconds[1], spin_seconds[2], spin_seconds[3], spin_seconds[4]);
+    }
     report_ccsdtq_phase("R4 domain contractions", phase_start, options_.get_int("PRINT"));
 
     // => Execute kl-batched XPNO hole-hole ladder pass via symbolic ComputeGraphs (Eqs. (83)--(85)) <= //

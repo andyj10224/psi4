@@ -2098,47 +2098,6 @@ int ro_perm_to_idx(const char* s) {
     return (s[1] == 'a') ? 4 : 5;
 }
 
-// Direct 3-index TNO overlap projection via 3 cyclic left-shift DGEMMs on thread-local scratch.
-// 3-index TNO overlap projection via Einsums cg::einsum:
-//   transpose_X == false: out[a,b,c] = beta * out + alpha * sum_{I,J,K} X[a,I] X[b,J] X[c,K] A[I,J,K]
-//   transpose_X == true:  out[a,b,c] = beta * out + alpha * sum_{I,J,K} X[I,a] X[J,b] X[K,c] A[I,J,K]
-void ro_project_3d_into(const Tensor<double, 3>& A, const Tensor<double, 2>& X,
-                        int dim_old, int dim_new, double alpha, double beta,
-                        TensorView<double, 3> out, bool transpose_X = false) {
-    const size_t n_old = static_cast<size_t>(dim_old);
-    const size_t n_new = static_cast<size_t>(dim_new);
-    if (n_old == 0 || n_new == 0) {
-        if (beta == 0.0 && n_new > 0) out.zero();
-        return;
-    }
-    Tensor<double, 3> t1("ro_t3_proj_1", n_new, n_old, n_old);
-    Tensor<double, 3> t2("ro_t3_proj_2", n_new, n_new, n_old);
-    if (!transpose_X) {
-        cg::einsum("cIJ <- cK ; IJK", 0.0, &t1, 1.0, X, A);
-        cg::einsum("bcI <- bJ ; cIJ", 0.0, &t2, 1.0, X, t1);
-        cg::einsum("abc <- aI ; bcI", beta, &out, alpha, X, t2);
-    } else {
-        cg::einsum("cIJ <- Kc ; IJK", 0.0, &t1, 1.0, X, A);
-        cg::einsum("bcI <- Jb ; cIJ", 0.0, &t2, 1.0, X, t1);
-        cg::einsum("abc <- Ia ; bcI", beta, &out, alpha, X, t2);
-    }
-}
-
-void ro_project_3d_permuted_into(const Tensor<double, 3>& A, const Tensor<double, 2>& X,
-                                 int dim_old, int dim_new, const char* order,
-                                 Tensor<double, 3>& out) {
-    const size_t n_new = static_cast<size_t>(dim_new);
-    if (order[0] == 'a' && order[1] == 'b' && order[2] == 'c') {
-        ro_project_3d_into(A, X, dim_old, dim_new, 1.0, 0.0,
-                           TensorView<double, 3>(out.data(), Dim<3>{n_new, n_new, n_new}));
-        return;
-    }
-    Tensor<double, 3> proj("RO T_proj_3d", n_new, n_new, n_new);
-    ro_project_3d_into(A, X, dim_old, dim_new, 1.0, 0.0,
-                       TensorView<double, 3>(proj.data(), Dim<3>{n_new, n_new, n_new}));
-    cg::permute(cg::PermuteFormatString(std::string("abc <- ") + order), 0.0, &out, 1.0, proj);
-}
-
 }  // namespace
 
 // Fermionic antisymmetry projector for spin-resolved triples tensors (open-shell analogue of
@@ -2756,8 +2715,12 @@ void RO_DLPNOCCSDT::compute_lambda3(const std::array<Tensor<double, 2>, 2>& F_lm
         if (spin != DoubleSpinCase::AB)
             antisymmetrize_same_spin_doubles(L_iajb[ds]);
     }
+    timer_on("RO-DLPNO Lambda : L3 from L1/L2");
     contract_triples_doubles(F_lmo_pao_spin, nullptr, L_ia, L_iajb, &Z_iajbkc);
+    timer_off("RO-DLPNO Lambda : L3 from L1/L2");
+    timer_on("RO-DLPNO Lambda : R3 adjoint");
     ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, Z_iajbkc, {}, &lambda_iajbkc);
+    timer_off("RO-DLPNO Lambda : R3 adjoint");
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ijk = 0; ijk < static_cast<int>(ijk_to_i_j_k_ro_.size()); ++ijk) {
@@ -3322,13 +3285,17 @@ void RO_DLPNOCCSDT::ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
     const int nsomo = naocc - nbocc;
     for (int ts = 0; ts < 4; ++ts) prime_tensor_liveness_tokens(T3_packed_[ts]);
 
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
+    {
+    std::optional<Lambda3Projection> projection;
+#pragma omp for schedule(dynamic, 1)
     for (int k = 0; k < naocc; ++k) {
         const int kk = i_j_to_ij_[k][k];
         const int nlmo_k = lmopair_to_lmos_[kk].size();
         const int naux_k = static_cast<int>(naux_pno(kk));
         const int npno_k = n_pno_[kk];
 
+        Tensor<double, 3> T_buf("RO T_rho_buf", npno_k, npno_k, npno_k);
         if (Z_iajbkc) {
             for (int s1 = 0; s1 < 2; ++s1) {
                 const SpinCase sp1 = (s1 == 0) ? SpinCase::Alpha : SpinCase::Beta;
@@ -3423,17 +3390,16 @@ void RO_DLPNOCCSDT::ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
 
                 Tensor<double, 2> g_de("(ld|me)", npno_k, npno_k);
                 cg::gemm<true, false>(1.0, q_l, q_m, 0.0, &g_de);
-                Tensor<double, 3> T_buf("RO T_rho_buf", npno_k, npno_k, npno_k);
                 if (Z_iajbkc) {
                     for (const auto& ch : channels) {
                         cg::einsum(cg::EinsumFormatString(ch.adj_spec), &T_buf, g_de, rho_cont[ch.s1][ch.s2][k]);
                         auto& Z = (*Z_iajbkc)[static_cast<int>(ch.spin)][ch.idx];
-                        DLPNOCCSDT::accumulate_lambda3(Z, T_buf, get_S_kk_lmn(ch.idx), ch.o0, ch.o1, ch.o2, ch.alpha, ch.mixed);
+                        DLPNOCCSDT::accumulate_lambda3(projection, Z, T_buf, get_S_kk_lmn(ch.idx), ch.o0, ch.o1, ch.o2, ch.alpha, ch.mixed);
                     }
                 } else {
                     for (const auto& ch : channels) {
                         const int ts = static_cast<int>(ch.spin);
-                        ro_project_3d_permuted_into(ro_triples_block(ts, ch.idx), get_S_kk_lmn(ch.idx),
+                        project_3d_tno_permuted_into(ro_triples_block(ts, ch.idx), get_S_kk_lmn(ch.idx),
                                                     n_tno_ro_[ch.idx], npno_k,
                                                     ro_triples_perm_order(ch.spin, ch.o0, ch.o1, ch.o2), T_buf);
                         cg::einsum(cg::EinsumFormatString(ch.fwd_spec), 1.0, &rho_cont[ch.s1][ch.s2][k], ch.alpha, g_de, T_buf);
@@ -3451,7 +3417,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_rho_dbck_contribution(ROTriplesDensity& rho_cont,
             }
         }
     }
-
+    } // end omp parallel
 }
 
 #ifdef _OPENMP
@@ -3598,6 +3564,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
 #pragma omp parallel
     {
         RoTripletChiGraph chi_tpl;
+        std::optional<Lambda3Projection> projection;
 #pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
@@ -4219,12 +4186,12 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                 if (!(s == 1 && o >= nbocc)) {
                     enforce_tno_vec_o(chi_li[s][p], lmos_ijk, sp_s, nbocc);
                     // + factorized T3 contribution from diagonal PNO domain oo
-                    ro_project_3d_into(rho_dbck_cont[s][s][o], S_ijk_oo, n_pno_[oo], ntno_ijk, 1.0, 1.0,
+                    project_3d_tno_into(rho_dbck_cont[s][s][o], S_ijk_oo, n_pno_[oo], ntno_ijk, 1.0, 1.0,
                                        TensorView<double, 3>(rho_dbck[s][s][p].data(), tno3_dim));
                     enforce_tno_cube_vvv(rho_dbck[s][s][p], sp_s, sp_s, sp_s, ntno_ijk, nsomo);
                 }
                 if (!(sb == 1 && o >= nbocc)) {
-                    ro_project_3d_into(rho_dbck_cont[s][sb][o], S_ijk_oo, n_pno_[oo], ntno_ijk, 1.0, 1.0,
+                    project_3d_tno_into(rho_dbck_cont[s][sb][o], S_ijk_oo, n_pno_[oo], ntno_ijk, 1.0, 1.0,
                                        TensorView<double, 3>(rho_dbck[s][sb][p].data(), tno3_dim));
                     enforce_tno_cube_vvv(rho_dbck[s][sb][p], sp_s, sp_s, sp_sb, ntno_ijk, nsomo);
                 }
@@ -4240,7 +4207,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             if (it != T_tno_proj_cache[ts_c].end()) return it->second;
             if (nbr == ijk) return T_tno_proj_cache[ts_c].emplace(nbr, ro_triples_block(ts_c, nbr)).first->second;
             Tensor<double, 3> proj("RO T_proj_canon", ntno_ijk, ntno_ijk, ntno_ijk);
-            ro_project_3d_into(ro_triples_block(ts_c, nbr), get_S_tno(nbr), n_tno_ro_[nbr], ntno_ijk, 1.0, 0.0,
+            project_3d_tno_into(ro_triples_block(ts_c, nbr), get_S_tno(nbr), n_tno_ro_[nbr], ntno_ijk, 1.0, 0.0,
                                TensorView<double, 3>(proj.data(), tno3_dim));
             return T_tno_proj_cache[ts_c].emplace(nbr, std::move(proj)).first->second;
         };
@@ -4338,6 +4305,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
         constexpr std::array<std::array<int, 3>, 3> p_i_jk = {{{0, 1, 2}, {1, 0, 2}, {2, 1, 0}}};
 
         if (lambda_iajbkc) {
+            if (!projection) projection.emplace();
             // d(T2 rho) = dT2 rho + T2 d(rho). Retain the full right rho,
             // including its cross-domain T3 contraction, for the first term.
             const auto rho_p = std::move(rho_dbck);
@@ -4492,7 +4460,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                             cg::einsum("ad <- dbc ; abc", 0.0, &same, mult * sign, T_ljk, L_ijk);
                             if (mixed)
                                 cg::einsum("dc <- abd ; abc", 0.0, &exchange, -sign, T_ljk, L_ijk);
-                            DLPNOCCSDT::accumulate_lambda3(R_iajbkc[ts][ljk], v_cube, get_S_tno(ljk), l, j0, k0, sign, mixed);
+                            DLPNOCCSDT::accumulate_lambda3(projection, R_iajbkc[ts][ljk], v_cube, get_S_tno(ljk), l, j0, k0, sign, mixed);
                         }
                         const int a = mixed ? l : j0, b = mixed ? j0 : l;
                         const int akb = connected_triplet(i_j_k_to_ijk_spin_[ts_other], triplet_key(a, k0, b, naocc));
@@ -4506,7 +4474,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                             cg::einsum("bcd <- ad ; abc", &v_cube, chi, L_ijk);
                         cg::einsum(mixed ? cg::EinsumFormatString("ad <- dcb ; abc") : cg::EinsumFormatString("ad <- bcd ; abc"),
                                    0.0, &direct, mult * sign, T_akb, L_ijk);
-                        DLPNOCCSDT::accumulate_lambda3(R_iajbkc[ts_other][akb], v_cube, get_S_tno(akb), a, k0, b, mult * sign, true);
+                        DLPNOCCSDT::accumulate_lambda3(projection, R_iajbkc[ts_other][akb], v_cube, get_S_tno(akb), a, k0, b, mult * sign, true);
                     }
                     cg::permute("lda <- lad", 0.0, &D_lida, -1.0, D_same);
                     density[s].direct_ring(p, D_same, density[s]);
@@ -4536,7 +4504,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                             cg::einsum("dbc <- da ; abc", 1.0, &v_cube, -2.0, chi_ex_u, L_ijk);
                             cg::einsum("cd <- abd ; abc", &same, T_ijl, L_ijk);
                             cg::einsum("da <- dbc ; abc", 0.0, &exchange, -2.0, T_ijl, L_ijk);
-                            DLPNOCCSDT::accumulate_lambda3(R_iajbkc[ts][ijl], v_cube, get_S_tno(ijl), i, j, l, 1.0, true);
+                            DLPNOCCSDT::accumulate_lambda3(projection, R_iajbkc[ts][ijl], v_cube, get_S_tno(ijl), i, j, l, 1.0, true);
                         }
                         const int same = connected_triplet(i_j_k_to_ijk_spin_[sss], triplet_key(i, j, l, naocc));
                         if (same == -1) continue;
@@ -4545,7 +4513,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         auto direct = D_dir(u, All, All);
                         cg::einsum("abd <- cd ; abc", &v_cube, chi_dir_u, L_ijk);
                         cg::einsum("cd <- abd ; abc", &direct, T_same, L_ijk);
-                        DLPNOCCSDT::accumulate_lambda3(R_iajbkc[sss][same], v_cube, get_S_tno(same), i, j, l);
+                        DLPNOCCSDT::accumulate_lambda3(projection, R_iajbkc[sss][same], v_cube, get_S_tno(same), i, j, l);
                     }
                     cg::permute("lda <- lad", 0.0, &D_lida, -1.0, D_same);
                     density[sb].direct_ring(2, D_same, density[sb]);
@@ -4555,7 +4523,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     density[sb].exchange_ring(2, D_exch, density[s]);
                 }
                 // Two holes (hole-hole ladder adjoint): deduplicate by unique neighbor domain abc so each
-                // S^{\otimes 3} T_abc and (S^T)^{\otimes 3} L_sum projection runs ONCE per unique domain via direct cyclic DGEMMs.
+                // S^{\otimes 3} T_abc and (S^T)^{\otimes 3} L_sum are each projected once per unique domain with Einsums.
                 // For p=2 the reversed same-spin pair cancels the minus sign of P(i/jk).
                 const int n_perms = mixed ? 2 : 6;
                 constexpr std::array<const char*, 2> kMixPermStrs = {"abc", "bac"};
@@ -4594,7 +4562,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     const double d_sgn = (p == 1 ? -1.0 : 1.0);
                     for (const auto& [abc, entries] : abc_groups) {
                         const auto& S_abc = get_S_tno(abc);
-                        const int n_abc = n_tno_ro_[abc];
                         const auto& T_abc = get_proj_t3_canon(spin, abc);
 
                         for (size_t e = 0; e < entries.size(); ++e) {
@@ -4604,13 +4571,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                                 cg::axpy(entries[e].weight, L_inv[entries[e].perm_id], &L_sum);
                             }
                         }
-                        Tensor<double, 3> Z_abc("RO Z_abc", n_abc, n_abc, n_abc);
-                        ro_project_3d_into(L_sum, S_abc, ntno_ijk, n_abc, 1.0, 0.0,
-                                           TensorView<double, 3>(Z_abc.data(),
-                                                                 Dim<3>{static_cast<size_t>(n_abc),
-                                                                        static_cast<size_t>(n_abc),
-                                                                        static_cast<size_t>(n_abc)}),
-                                           true);
+                        const auto& Z_abc = projection->run(L_sum, S_abc);
                         for (const auto& entry : entries) {
                             D_lm(entry.u, entry.v) = d_sgn * cg::dot(L_inv[entry.perm_id], T_abc);
                         }
@@ -4631,13 +4592,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         auto& D = rho_dbck[s][t][p];
                         enforce_tno_cube_vvv(D, sp, sp, tp, ntno_ijk, nsomo);
                         density[s].rho_particle(p, D, density[t], density);
-                        Tensor<double, 3> D_oo("D_oo", n_pno_[oo], n_pno_[oo], n_pno_[oo]);
-                        ro_project_3d_into(D, get_S_pno(oo), ntno_ijk, n_pno_[oo], 1.0, 0.0,
-                                           TensorView<double, 3>(D_oo.data(),
-                                                                 Dim<3>{static_cast<size_t>(n_pno_[oo]),
-                                                                        static_cast<size_t>(n_pno_[oo]),
-                                                                        static_cast<size_t>(n_pno_[oo])}),
-                                           true);
+                        const auto& D_oo = projection->run(D, get_S_pno(oo));
 #ifdef _OPENMP
                         {
                             omp_lock_t* lock = ro_triples_striped_locks().for_ptr(&D_dbck_cont[s][t][o]);
@@ -4677,7 +4632,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                                     cg::einsum("dce <- lde ; lc", &work_cube, K, D);
                                 else
                                     cg::einsum("ecd <- lde ; lc", &work_cube, K, D);
-                                DLPNOCCSDT::accumulate_lambda3(R_iajbkc[ts][abc], work_cube, get_S_tno(abc), a, b, c, 1.0, !same);
+                                DLPNOCCSDT::accumulate_lambda3(projection, R_iajbkc[ts][abc], work_cube, get_S_tno(abc), a, b, c, 1.0, !same);
                             }
                         }
                     }
@@ -4830,7 +4785,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                 v_cube.zero();
 
                 // - chi_li[s][p0](l) t_{l, o1, o2}^{abc} and ring chi_ladi * t_{l, o1, o2}^{dbc}
-                // using direct cyclic-DGEMM 3-index S-projections.
+                // using three-index overlap projections.
                 work_cube.zero();
                 for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
                     const int l = lmos_ijk[l_ijk];
@@ -4863,7 +4818,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             }
 
             // + chi_lmjk_ss[s](l, m) t_{o0, l, m}^{abc} (hole-hole ladder across all 3 idx):
-            // Deduplicate by unique neighbor domain olm and project ONCE per domain via direct cyclic DGEMMs.
+            // Deduplicate by unique neighbor domain olm and project once per domain with Einsums.
             {
                 std::unordered_map<int, std::array<double, 6>> hh_domain_coeffs;
                 for (int idx = 0; idx < 3; ++idx) {
@@ -5048,7 +5003,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             // (5) V3: 2-body chi_lmjk (hole-hole ladder):
             //   (5a) Same-spin (i, j) pair: + chi_lmjk_ss[s][2](l, m) t_{lmk}^{abc}
             //   (5b) Mixed-spin (j, k) and (i, k) pairs: + P(ij) chi_lmjk_mix[s][p](l, m) t_{occ[p], l, m}^{abc}
-            // Deduplicate ALL (5a)+(5b) entries by unique neighbor domain lmn and project ONCE per domain via direct cyclic DGEMMs.
+            // Deduplicate ALL (5a)+(5b) entries by unique neighbor domain lmn and project once per domain with Einsums.
             {
                 std::unordered_map<int, std::array<double, 2>> hh_domain_coeffs;
                 const auto& chi_ij_mat = chi_lmjk_ss[s][2];

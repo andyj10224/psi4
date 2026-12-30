@@ -500,11 +500,16 @@ void add_quadruplet_fock(DlpnoQuadProj4Graph& projection, const Tensor<double, 4
 // Closed-shell quadruples spin adaptation alpha_ijkl (Jiang et al. 2026, Eq. (30)):
 //   alpha(a,b,c,d) = 2 T(a,b,c,d) - T(b,a,c,d) - T(c,b,a,d) - T(d,b,c,a).
 template <typename TensorLike>
-void form_alpha_ijkl_into(const TensorLike& T_ijkl, Tensor<double, 4>& alpha_ijkl) {
-    cg::permute("abcd <- abcd", 0.0, &alpha_ijkl,  2.0, T_ijkl);
-    cg::permute("abcd <- bacd", 1.0, &alpha_ijkl, -1.0, T_ijkl);
-    cg::permute("abcd <- cbad", 1.0, &alpha_ijkl, -1.0, T_ijkl);
-    cg::permute("abcd <- dbca", 1.0, &alpha_ijkl, -1.0, T_ijkl);
+void form_alpha_ijkl_into(const TensorLike& T_ijkl, Tensor<double, 4>& alpha_ijkl, const char* order = "abcd") {
+    // Compose the occupied reordering with each exchange in Eq. (30).
+    // Relabel the input indices directly to avoid a second dense QNO^4 tensor.
+    constexpr std::array<const char*, 4> exchanges{"abcd", "bacd", "cbad", "dbca"};
+    std::string spec = "abcd <- abcd";
+    for (size_t term = 0; term < exchanges.size(); ++term) {
+        for (int k = 0; k < 4; ++k) spec[8 + k] = exchanges[term][order[k] - 'a'];
+        cg::permute(cg::PermuteFormatString(spec), term == 0 ? 0.0 : 1.0, &alpha_ijkl,
+                    term == 0 ? 2.0 : -1.0, T_ijkl);
+    }
 }
 
 // Reusable per-thread symbolic ComputeGraph for DLPNO-CCSDTQ DF T1-dressing, dressed Fock build,
@@ -4282,6 +4287,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
     // The four QNO -> TNO maps are identical, so occupied permutations and
     // Eq. (30) commute with projection. Form alpha once per occupied ordering
     // in QNOs and transform only the free legs of Eqs. (94)--(96).
+    timer_on("DLPNO-CCSDTQ : T4 to R3");
     OmpFirstError r3_error;
 #pragma omp parallel num_threads(r3_threads_)
     {
@@ -4384,6 +4390,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
                 X_tno_[ijk], subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_[ijk], ext_paos), "S_ijk_ext");
 
             Tensor<double, 3> R_term("R_term", ntno_ijk, ntno_ijk, ntno_ijk);
+            Tensor<double, 4> alpha("alpha", 1, 1, 1, 1), alpha_tno("alpha_mijk", 1, 1, 1, 1);
             for (const int q_idx : active_quads) {
                 const auto& q_paos = lmoquadruplet_to_paos_[q_idx];
                 Tensor<double, 2> S_ijk_q =
@@ -4392,17 +4399,11 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
                         : tensor_gemm<false, false>(subtensor_cols(S_ijk_ext, index_list(ext_paos, q_paos)),
                                                     X_qno_[q_idx], "S_ijk_q");
                 const int nq = n_qno_[q_idx];
-                Tensor<double, 4> T_perm("T_perm", nq, nq, nq, nq);
-                Tensor<double, 4> alpha("alpha", nq, nq, nq, nq);
+                alpha.resize(nq, nq, nq, nq);
                 const char* last_order = nullptr;
                 auto form_alpha = [&](const char* ord) {
                     if (ord == last_order) return;
-                    if (ord == quadruple_perm_labels_[0]) {
-                        form_alpha_ijkl_into(T_iajbkcld_[q_idx], alpha);
-                    } else {
-                        cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ord), &T_perm, T_iajbkcld_[q_idx]);
-                        form_alpha_ijkl_into(T_perm, alpha);
-                    }
+                    form_alpha_ijkl_into(T_iajbkcld_[q_idx], alpha, ord);
                     last_order = ord;
                 };
 
@@ -4421,7 +4422,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
                         cg::axpy(1.0, R_term, &R_iajbkc[ijk]);
                         // Eq. (95) / SI Eq. (S18): R_ijk(a,b,c) += P(a/bc) sum_{f,e} (ae|mf) alpha_mijk(f,e,b,c)
                         if (reuse_t4_projection(nq, ntno_ijk, 3)) {
-                            Tensor<double, 4> alpha_tno("alpha_mijk", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
+                            alpha_tno.resize(ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
                             proj4_tpl.run(alpha, S_ijk_q, alpha_tno);
                             cg::einsum("abc <- fea ; febc", 1.0, &R_iajbkc[ijk], 1.0, K_m, alpha_tno);
                             cg::einsum("abc <- feb ; faec", 1.0, &R_iajbkc[ijk], 1.0, K_m, alpha_tno);
@@ -4485,6 +4486,7 @@ void DLPNOCCSDTQ::add_t4_to_triples_residual(std::vector<Tensor<double, 3>>& R_i
         }
     }
     } // end omp parallel
+    timer_off("DLPNO-CCSDTQ : T4 to R3");
     r3_error.rethrow_if_failed();
     report_ccsdtq_phase("T4 -> R3", phase_start, options_.get_int("PRINT"));
 }
@@ -4571,6 +4573,7 @@ DLPNOCCSDTQ::compute_delta_L_M() {
             // Eq. (30) commutes with the four identical overlap transforms.
             // alpha_nxij(f,e,a,b) = alpha_nijx(f,a,b,e), so both terms use
             // the same spin-adapted tensor in the smaller QNO basis.
+            Tensor<double, 4> alpha("alpha_nijx", 1, 1, 1, 1);
             for (const auto& ax : active_xs) {
                 const int nijx = ax.nijx;
                 auto [it, inserted] = overlaps.try_emplace(nijx);
@@ -4582,15 +4585,8 @@ DLPNOCCSDTQ::compute_delta_L_M() {
                                                     X_qno_[nijx], "S_ij_q");
                 }
                 const int nq = n_qno_[nijx];
-                Tensor<double, 4> alpha("alpha_nijx", nq, nq, nq, nq);
-                if (ax.ord == quadruple_perm_labels_[0]) {
-                    form_alpha_ijkl_into(T_iajbkcld_[nijx], alpha);
-                } else {
-                    Tensor<double, 4> T_perm("T_nijx", nq, nq, nq, nq);
-                    cg::permute(cg::PermuteFormatString(std::string("abcd <- ") + ax.ord),
-                                0.0, &T_perm, 1.0, T_iajbkcld_[nijx]);
-                    form_alpha_ijkl_into(T_perm, alpha);
-                }
+                alpha.resize(nq, nq, nq, nq);
+                form_alpha_ijkl_into(T_iajbkcld_[nijx], alpha, ax.ord);
                 delta.run(alpha, it->second, g_mef, ax.x_ij, delta_L_ijk_abm_list[ij], delta_M_ejk_abc_list[ij]);
             }
         }
@@ -4627,10 +4623,13 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
     // streamed (me|nf) slices, SI Eqs. (S13) and (S15).
     std::vector<Tensor<double, 4>> delta_L_ijk_abm_list;
     std::vector<Tensor<double, 4>> delta_M_ejk_abc_list;
+    timer_on("DLPNO-CCSDTQ : Delta L/M");
     auto phase_start = std::chrono::steady_clock::now();
     std::tie(delta_L_ijk_abm_list, delta_M_ejk_abc_list) =
         compute_delta_L_M();
+    timer_off("DLPNO-CCSDTQ : Delta L/M");
     report_ccsdtq_phase("Delta L / Delta M", phase_start, options_.get_int("PRINT"));
+    timer_on("DLPNO-CCSDTQ : R4 domains");
     prime_tensor_liveness_tokens(delta_L_ijk_abm_list);
     prime_tensor_liveness_tokens(delta_M_ejk_abc_list);
 
@@ -5174,12 +5173,15 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
             // occupied indices, then schedule those representatives by their
             // ordered (i,j) source block.
             std::array<bool, 24> first_J_representative{};
+            // Repeated occupied indices can leave an ordered pair without any J consumers.
+            std::array<std::array<bool, FOUR>, FOUR> needs_J{};
             std::unordered_set<size_t> J_occupied_orbits;
             for (size_t perm_idx = 0; perm_idx < quadruple_permutations_.size(); ++perm_idx) {
                 const auto& [i_idx, j_idx, k_idx, l_idx] = quadruple_permutations_[perm_idx];
                 const size_t occupied_key = quadruplet_key(
                     ijkl_list[i_idx], ijkl_list[j_idx], ijkl_list[k_idx], ijkl_list[l_idx], naocc);
                 first_J_representative[perm_idx] = J_occupied_orbits.insert(occupied_key).second;
+                if (first_J_representative[perm_idx]) needs_J[i_idx][j_idx] = true;
             }
 
             Tensor<double, 4> J_iejmab("J_iejmab", nlmo_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
@@ -5187,7 +5189,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
             Tensor<double, 4> R_perm("R_J_perm", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
             for (int source_i_idx = 0; source_i_idx < FOUR; ++source_i_idx) {
                 for (int source_j_idx = 0; source_j_idx < FOUR; ++source_j_idx) {
-                    if (source_i_idx == source_j_idx) continue;
+                    if (!needs_J[source_i_idx][source_j_idx]) continue;
                     // Build J_iej^{mab} (SI Eq. (S10)) via reusable symbolic ComputeGraph.
                     j_build_tpl.graph.clear_bindings();
                     j_build_tpl.graph.bind("g_mfae", g_mfae,
@@ -5618,6 +5620,7 @@ void DLPNOCCSDTQ::compute_quadruples_residual(std::vector<Tensor<double, 1>>& R_
     // before allocating any XPNO targets.
     delta_L_ijk_abm_list.clear();
     delta_M_ejk_abc_list.clear();
+    timer_off("DLPNO-CCSDTQ : R4 domains");
     report_ccsdtq_phase("R4 domain contractions", phase_start, options_.get_int("PRINT"));
 
     // => Execute kl-batched XPNO hole-hole ladder pass (Eqs. (83)--(85)) via symbolic ComputeGraphs <= //

@@ -1831,6 +1831,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
                                  bool run_triples,
                                  std::vector<Tensor<double, 1>>* L3_ia_cache,
                                  std::vector<Tensor<double, 2>>* L3_iajb_cache) {
+    timer_on("DLPNO Lambda : L2 source");
     const int npair = ij_to_i_j_.size(), naocc = i_j_to_ij_.size();
     const bool singles = !L_ia.empty();
     std::vector<Tensor<double, 2>> dU(npair), dGamma(npair), dDelta(npair), dTn(npair), dFab(npair);
@@ -1992,6 +1993,8 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
         }
     }
 
+    timer_off("DLPNO Lambda : L2 source");
+    timer_on("DLPNO Lambda : L1 source");
     // Eqs. 87--88 share the contraction in Eq. 86. Combine them before
     // differentiation: F_ai - sum_l t_l (F''_li - F'_li)
     // = Fbar_ai + Fbar_ab t_i - sum_l t_l F''_li.
@@ -2104,6 +2107,8 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
         }
     }
 
+    timer_off("DLPNO Lambda : L1 source");
+    timer_on("DLPNO Lambda : L1/L2 dressing");
     auto drho = singles ? diagonal_density() : SinglesList{};
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < npair; ++ij) {
@@ -2181,6 +2186,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
         }
     }
     if (!drho.empty()) diagonal_density_adjoint(drho, L_ia);
+    timer_off("DLPNO Lambda : L1/L2 dressing");
     if (lambda_includes_triples()) {
         // Toth Eq. 75 in ordered pairs. L2:R2 carries 1/2 before the
         // ij,ji symmetrization below. L3 already includes its multiplicity.
@@ -3058,6 +3064,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
         bool stop_iter = false;
         for (int miter = 0; miter < n_microiterations; ++miter) {
             const bool update_lambda2 = (miter + 1) % singles_per_double == 0;
+        timer_on("RO-DLPNO Lambda : L2 source");
         for (int s = 0; s < 2; ++s) {
             dFki[s].zero();
             for (int i = 0; i < naocc; ++i) {
@@ -3452,8 +3459,10 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
             }
         }
         } // end omp parallel
+        timer_off("RO-DLPNO Lambda : L2 source");
         lambda_error.rethrow_if_failed();
 
+        timer_on("RO-DLPNO Lambda : L1/L2 dressing");
         std::array<Tensor<double, 2>, 2> dFbar = {dFki[0], dFki[1]};
         // F'_ki = Fbar_ki + Fbar_kc t_i. Only its diagonal pair
         // supplies Fbar_kc; its derivative is a separate density.
@@ -3519,6 +3528,8 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
             }
         }
 
+        timer_off("RO-DLPNO Lambda : L1/L2 dressing");
+        timer_on("RO-DLPNO Lambda : L1 source");
         // Transpose gamma_ki and delta_ik (Jiang Eqs. 83-84), the
         // occupied Fock block and R1 over each local domain ik.
         for (int s = 0; s < 2; ++s) {
@@ -3719,6 +3730,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
         }
 
         if (!drho.empty()) diagonal_density_adjoint(drho, L_ia[0], &L_ia[1]);
+        timer_off("RO-DLPNO Lambda : L1 source");
 
         double rms3 = 0.0;
         if (cc) {

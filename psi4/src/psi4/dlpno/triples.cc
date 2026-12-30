@@ -170,18 +170,10 @@ const char* DLPNOCCSD::triples_perm_order(int i, int j, int k) {
     return "cba";
 }
 
-namespace {
-// Direct 3-index TNO overlap projection via 3 cyclic left-shift DGEMMs on thread-local scratch:
-//   transpose_X == false: out[a,b,c] = beta * out[a,b,c] + alpha * sum_{I,J,K} X[a,I] X[b,J] X[c,K] A[I,J,K]
-//                         where X has shape (dim_new, dim_old).
-//   transpose_X == true:  out[a,b,c] = beta * out[a,b,c] + alpha * sum_{I,J,K} X[I,a] X[J,b] X[K,c] A[I,J,K]
-//                         where X has shape (dim_old, dim_new).
-// 3-index TNO overlap projection via Einsums cg::einsum:
-//   transpose_X == false: out[a,b,c] = beta * out + alpha * sum_{I,J,K} X[a,I] X[b,J] X[c,K] A[I,J,K]
-//   transpose_X == true:  out[a,b,c] = beta * out + alpha * sum_{I,J,K} X[I,a] X[J,b] X[K,c] A[I,J,K]
+// out(a,b,c) = beta out(a,b,c) + alpha sum_IJK X(a,I) X(b,J) X(c,K) A(I,J,K).
 void project_3d_tno_into(const Tensor<double, 3>& A, const Tensor<double, 2>& X,
                          int dim_old, int dim_new, double alpha, double beta,
-                         TensorView<double, 3> out, bool transpose_X = false) {
+                         TensorView<double, 3> out) {
     const size_t n_old = static_cast<size_t>(dim_old);
     const size_t n_new = static_cast<size_t>(dim_new);
     if (n_old == 0 || n_new == 0) {
@@ -190,34 +182,62 @@ void project_3d_tno_into(const Tensor<double, 3>& A, const Tensor<double, 2>& X,
     }
     Tensor<double, 3> t1("t3_proj_1", n_new, n_old, n_old);
     Tensor<double, 3> t2("t3_proj_2", n_new, n_new, n_old);
-    if (!transpose_X) {
-        cg::einsum("cIJ <- cK ; IJK", 0.0, &t1, 1.0, X, A);
-        cg::einsum("bcI <- bJ ; cIJ", 0.0, &t2, 1.0, X, t1);
-        cg::einsum("abc <- aI ; bcI", beta, &out, alpha, X, t2);
-    } else {
-        cg::einsum("cIJ <- Kc ; IJK", 0.0, &t1, 1.0, X, A);
-        cg::einsum("bcI <- Jb ; cIJ", 0.0, &t2, 1.0, X, t1);
-        cg::einsum("abc <- Ia ; bcI", beta, &out, alpha, X, t2);
-    }
+    cg::einsum("cIJ <- cK ; IJK", 0.0, &t1, 1.0, X, A);
+    cg::einsum("bcI <- bJ ; cIJ", 0.0, &t2, 1.0, X, t1);
+    cg::einsum("abc <- aI ; bcI", beta, &out, alpha, X, t2);
 }
 
 void project_3d_tno_permuted_into(const Tensor<double, 3>& A, const Tensor<double, 2>& X,
                                   int dim_old, int dim_new, const char* order,
-                                  Tensor<double, 3>& out, bool transpose_X = false,
-                                  bool reverse = false, double scale = 1.0) {
+                                  Tensor<double, 3>& out) {
     const bool is_identity = (order[0] == 'a' && order[1] == 'b' && order[2] == 'c');
     const size_t n_new = static_cast<size_t>(dim_new);
     if (is_identity) {
-        project_3d_tno_into(A, X, dim_old, dim_new, scale, 0.0,
-                            TensorView<double, 3>(out.data(), Dim<3>{n_new, n_new, n_new}), transpose_X);
+        project_3d_tno_into(A, X, dim_old, dim_new, 1.0, 0.0,
+                            TensorView<double, 3>(out.data(), Dim<3>{n_new, n_new, n_new}));
         return;
     }
     Tensor<double, 3> proj("T_proj_3d", n_new, n_new, n_new);
     project_3d_tno_into(A, X, dim_old, dim_new, 1.0, 0.0,
-                        TensorView<double, 3>(proj.data(), Dim<3>{n_new, n_new, n_new}), transpose_X);
-    const std::string spec = reverse ? (std::string(order) + " <- abc") : (std::string("abc <- ") + order);
-    cg::permute(cg::PermuteFormatString(spec), 0.0, &out, scale, proj);
+                        TensorView<double, 3>(proj.data(), Dim<3>{n_new, n_new, n_new}));
+    const std::string spec = std::string("abc <- ") + order;
+    cg::permute(cg::PermuteFormatString(spec), 0.0, &out, 1.0, proj);
 }
+
+namespace {
+// Transpose the direct and exchange ring terms of V for one neighbor ljk.
+// The caller seeds L_ljk with -chi_li V before replay (chi_li varies with l).
+struct Lambda3RingGraph : DlpnoSymbolicGraph {
+    Tensor<double, 3> V{"V", 1, 1, 1}, T{"T", 1, 1, 1}, L_ljk{"L_ljk", 1, 1, 1};
+    Tensor<double, 2> chi_lida{"chi_lida", 1, 1}, chi_ldai{"chi_ldai", 1, 1};
+    Tensor<double, 2> direct{"direct", 1, 1}, exchange{"exchange", 1, 1};
+
+    Lambda3RingGraph() : DlpnoSymbolicGraph("lambda3_ring") {
+        auto& L_dbc = graph.scratch<double, 3>("L_dbc", 1, 1, 1);
+        auto& Z_T = graph.scratch<double, 3>("Z_T", 1, 1, 1);
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("dbc <- da ; abc", 1.0, &L_ljk, -1.0, chi_lida, V);
+            cg::einsum("adc <- db ; abc", 1.0, &L_ljk, -1.0, chi_lida, V);
+            cg::einsum("abd <- dc ; abc", 1.0, &L_ljk, -1.0, chi_lida, V);
+            cg::einsum("dbc <- da ; abc", &L_dbc, chi_ldai, V);
+            cg::axpy(2.0, L_dbc, &L_ljk);
+            cg::permute("abc <- bac", 1.0, &L_ljk, -1.0, L_dbc);
+            cg::permute("abc <- cba", 1.0, &L_ljk, -1.0, L_dbc);
+            cg::einsum("da <- abc ; dbc", 0.0, &exchange, -1.0, V, T);
+            cg::einsum("db <- abc ; adc", 1.0, &exchange, -1.0, V, T);
+            cg::einsum("dc <- abc ; abd", 1.0, &exchange, -1.0, V, T);
+            // Combine 2 T(dbc) - T(bdc) - T(cbd) into Z_T for ONE contiguous cg::einsum.
+            cg::axpby(2.0, T, 0.0, &Z_T);
+            cg::permute("dbc <- bdc", 1.0, &Z_T, -1.0, T);
+            cg::permute("dbc <- cbd", 1.0, &Z_T, -1.0, T);
+            cg::einsum("ad <- abc ; dbc", 0.0, &direct, 1.0, V, Z_T);
+        }
+        for (auto* cube : {&V, &T, &L_ljk}) graph.annotate_dims(*cube, {"ntno", "ntno", "ntno"});
+        for (auto* block : {&chi_lida, &chi_ldai, &direct, &exchange}) graph.annotate_dims(*block, {"ntno", "ntno"});
+        finalize_symbolic();
+    }
+};
 
 // Reusable per-thread symbolic ComputeGraph for the main forward CCSDT residual terms
 // (Jiang et al., JCTC 2025, DOI: 10.1021/acs.jctc.4c01716, Eqs. (20)-(31), (100)-(109),
@@ -3272,19 +3292,53 @@ void DLPNOCCSDT::accumulate_lambda3_local(Tensor<double, 3>& Z, const Tensor<dou
 #endif
 }
 
-void DLPNOCCSDT::accumulate_lambda3(Tensor<double, 3>& Z, const Tensor<double, 3>& density,
-                                    const Tensor<double, 2>& overlap, int i, int j, int k, double scale,
-                                    bool mixed_spin) {
-    if (!Z.size()) return;
-    const int n = static_cast<int>(Z.dim(0));
-    const int dim_old = static_cast<int>(density.dim(0));
-    if (n == 0 || dim_old == 0) return;
-    const char* order = mixed_spin ? (i > j ? "bac" : "abc") : triples_perm_order(i, j, k);
+Lambda3Projection::Lambda3Projection() : DlpnoSymbolicGraph("lambda3_projection") {
+    // Transpose the three overlap factors of Eqs. (91)-(96). The source
+    // can be a diagonal PNO domain or another triplet, with a different rank.
+    auto& cIJ = graph.scratch<double, 3>("cIJ", 1, 1, 1);
+    auto& bcI = graph.scratch<double, 3>("bcI", 1, 1, 1);
+    {
+        cg::CaptureGuard const guard(graph);
+        cg::einsum("cIJ <- Kc ; IJK", &cIJ, overlap, source);
+        cg::einsum("bcI <- Jb ; cIJ", &bcI, overlap, cIJ);
+        cg::einsum("abc <- Ia ; bcI", &destination, overlap, bcI);
+    }
+    graph.annotate_dims(source, {"old", "old", "old"});
+    graph.annotate_dims(overlap, {"old", "new"});
+    graph.annotate_dims(destination, {"new", "new", "new"});
+    finalize_symbolic();
+}
 
-    // Perform the 3-index S^T projection and permutation via direct cyclic DGEMMs outside the lock.
-    Tensor<double, 3> permuted("L3_proj_perm", n, n, n);
-    project_3d_tno_permuted_into(density, overlap, dim_old, n, order, permuted, true, true, scale);
-    accumulate_lambda3_local(Z, permuted, 1.0);
+const Tensor<double, 3>& Lambda3Projection::run(const Tensor<double, 3>& density, const Tensor<double, 2>& S) {
+    const auto n = S.dim(1);
+    projected.resize(n, n, n);
+    if (n && density.size()) {
+        execute_bound("source", density, "overlap", S, "destination", projected);
+    } else {
+        projected.zero();
+    }
+    return projected;
+}
+
+void DLPNOCCSDT::accumulate_lambda3(std::optional<Lambda3Projection>& projection, Tensor<double, 3>& Z,
+                                    const Tensor<double, 3>& density, const Tensor<double, 2>& overlap,
+                                    int i, int j, int k, double scale, bool mixed_spin) {
+    if (!Z.size() || !density.size()) return;
+    if (!projection) projection.emplace();
+    auto& work = *projection;
+    const auto n = Z.dim(0);
+    const auto& projected = work.run(density, overlap);
+
+    // Apply the inverse occupied permutation before acquiring the target lock.
+    // Only mixed spin restricts permutations to the like-spin pair.
+    const char* order = mixed_spin ? (i > j ? "bac" : "abc") : triples_perm_order(i, j, k);
+    if (std::string_view(order) == "abc") {
+        accumulate_lambda3_local(Z, projected, scale);
+    } else {
+        work.permuted.resize(n, n, n);
+        cg::permute(cg::PermuteFormatString(std::string(order) + " <- abc"), 0.0, &work.permuted, scale, projected);
+        accumulate_lambda3_local(Z, work.permuted, 1.0);
+    }
 }
 
 // For the CCSDT Lagrangian see D. A. Matthews, Ph.D. dissertation, University
@@ -3556,8 +3610,12 @@ void DLPNOCCSDT::compute_lambda3(const std::vector<Tensor<double, 1>>& lambda_ia
         cg::permute("ab <- ab", 0.0, &L_iajb[ij], 2.0 / 3.0, L);
         cg::permute("ba <- ab", 1.0, &L_iajb[ij], 1.0 / 3.0, L);
     }
+    timer_on("DLPNO Lambda : L3 from L1/L2");
     contract_triples_doubles(nullptr, lambda_ia, L_iajb, &Z_iajbkc);
+    timer_off("DLPNO Lambda : L3 from L1/L2");
+    timer_on("DLPNO Lambda : R3 adjoint");
     compute_R_iajbkc(Z_iajbkc, {}, &lambda_iajbkc);
+    timer_off("DLPNO Lambda : R3 adjoint");
 
     // Same redundant-direction removal as for the right triples, plus
     // projection onto the symmetric subspace (a <-> b for i == j, b <-> c for
@@ -4026,7 +4084,10 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
     const int naocc = i_j_to_ij_.size();
     prime_tensor_liveness_tokens(T_iajbkc_);
 
-#pragma omp parallel for
+#pragma omp parallel
+    {
+    std::optional<Lambda3Projection> projection;
+#pragma omp for
     for (int k = 0; k < naocc; ++k) {
         int kk = i_j_to_ij_[k][k];
         const int nlmo_k = lmopair_to_lmos_[kk].size();
@@ -4043,6 +4104,9 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
         Tensor<double, 3> q_mqe("q_mqe", nlmo_k, naux_k, npno_k);
         cg::permute("mQe <- Qme", 0.0, &q_mqe, 1.0, Qov_k);
 
+        // The forward and adjoint paths each need only two cubes per k.
+        Tensor<double, 3> T_mlk("T_mlk", npno_k, npno_k, npno_k);
+        Tensor<double, 3> Z_mlk("Z_mlk", npno_k, npno_k, npno_k);
         for (int m_k = 0; m_k < nlmo_k; ++m_k) {
             int m = lmopair_to_lmos_[kk][m_k];
             for (int l_k = 0; l_k < nlmo_k; ++l_k) {
@@ -4062,19 +4126,17 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
                 Tensor<double, 2> g_ed("(me|ld)", npno_k, npno_k);
                 cg::gemm<true, false>(1.0, q_m, q_l, 0.0, &g_ed);
                 if (Z_iajbkc) {
-                    Tensor<double, 3> D_ebc("D_ebc", npno_k, npno_k, npno_k);
+                    auto& D_ebc = T_mlk;
+                    auto& L_mlk = Z_mlk;
                     cg::einsum("ebc <- ed ; dbc", &D_ebc, g_ed, rho_dbck_cont[k]);
-                    Tensor<double, 3> L_mlk("L_mlk", npno_k, npno_k, npno_k);
                     cg::permute("abc <- abc", 0.0, &L_mlk, -2.0, D_ebc);
                     cg::permute("abc <- bac", 1.0, &L_mlk,  1.0, D_ebc);
                     cg::permute("abc <- cba", 1.0, &L_mlk,  1.0, D_ebc);
-                    accumulate_lambda3((*Z_iajbkc)[mlk], L_mlk, S_k_mlk, m, l, k);
+                    accumulate_lambda3(projection, (*Z_iajbkc)[mlk], L_mlk, S_k_mlk, m, l, k);
                     continue;
                 }
-                Tensor<double, 3> T_mlk("T_mlk", npno_k, npno_k, npno_k);
                 project_3d_tno_permuted_into(T_iajbkc_[mlk], S_k_mlk, n_tno_[mlk], npno_k,
                                              triples_perm_order(m, l, k), T_mlk);
-                Tensor<double, 3> Z_mlk("Z_mlk", npno_k, npno_k, npno_k);
                 cg::permute("abc <- abc", 0.0, &Z_mlk,  2.0, T_mlk);
                 cg::permute("abc <- bac", 1.0, &Z_mlk, -1.0, T_mlk);
                 cg::permute("abc <- cba", 1.0, &Z_mlk, -1.0, T_mlk);
@@ -4082,7 +4144,7 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
             } // end m_ijk
         } // end l_ijk
     } // end k
-
+    } // end omp parallel
 }
 
 void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
@@ -4504,7 +4566,11 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
     // === Adjoint Lambda3 path ===
     auto drho = triplet_density_.empty() ? SinglesList{} : diagonal_density();
     OmpFirstError adj_err;
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel
+    {
+    std::optional<Lambda3RingGraph> ring;
+    std::optional<Lambda3Projection> projection;
+#pragma omp for schedule(dynamic, 1)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
         if (adj_err.has_error()) continue;
         int ijk = sorted_triplets_[ijk_sorted];
@@ -4884,6 +4950,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 std::array<const Tensor<double, 4>*, 2>{&T_lm}, std::array<const Tensor<double, 4>*, 2>{&K_ldme});
 
             // Eq. (27) and the repeated-column symmetry are built into B.
+            if (!projection) projection.emplace();
             Tensor<double, 3> L_ijk("Lambda3", ntno_ijk, ntno_ijk, ntno_ijk);
             RHFSpinSpace<3>::transform<true>(L_ijk, (*lambda_iajbkc)[ijk].data(), i == j ? 0 : j == k ? 1 : -1);
 
@@ -4922,7 +4989,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     cg::permute("abc <- abc", 0.0, &L_mjk,  2.0, D_edc);
                     cg::permute("abc <- bac", 1.0, &L_mjk, -1.0, D_edc);
                     cg::permute("abc <- cba", 1.0, &L_mjk, -1.0, D_edc);
-                    accumulate_lambda3(R_iajbkc[mjk], L_mjk, S_ijk_mjk, m, p_j, p_k);
+                    accumulate_lambda3(projection, R_iajbkc[mjk], L_mjk, S_ijk_mjk, m, p_j, p_k);
                 }
             }
 
@@ -4933,15 +5000,16 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             Tensor<double, 3> Tperm("T_iajbkc_perm", ntno_ijk, ntno_ijk, ntno_ijk);
             Tensor<double, 3> Z_perm("Z_perm", ntno_ijk, ntno_ijk, ntno_ijk);
             Tensor<double, 3> L_ljk_buf("L_ljk", ntno_ijk, ntno_ijk, ntno_ijk);
-            Tensor<double, 3> L_dbc_buf("L_dbc", ntno_ijk, ntno_ijk, ntno_ijk);
-            Tensor<double, 3> Z_T_buf("Z_T_buf", ntno_ijk, ntno_ijk, ntno_ijk);
+            Tensor<double, 3> Z("Z_ijk", ntno_ijk, ntno_ijk, ntno_ijk);
+            Tensor<double, 4> D_bcde("D_bcde", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
+            Tensor<double, 3> D_ladi("D_ladi", nlmo_ijk, ntno_ijk, ntno_ijk);
+            Tensor<double, 3> D_lida("D_lida", nlmo_ijk, ntno_ijk, ntno_ijk);
+            Tensor<double, 2> D_lm("D_lm", nlmo_ijk, nlmo_ijk);
             for (size_t idx = 0; idx < short_perms.size(); ++idx) {
                 auto &[pi, pj, pk] = short_perms[idx];
                 auto &[i_idx, j_idx, k_idx] = short_perms_idx[idx];
 
                 auto& D = densities[0];
-                Tensor<double, 3> Z("Z_ijk", ntno_ijk, ntno_ijk, ntno_ijk);
-                Tensor<double, 4> D_bcde("D_bcde", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
                 if (idx == 0) {
                     cg::axpby(1.0, L_ijk, 0.0, &Vperm);
                     cg::axpby(1.0, T_iajbkc_[ijk], 0.0, &Tperm);
@@ -4952,16 +5020,13 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 cg::einsum("dbc <- ad ; abc", 0.0, &Z_perm, 1.0, chi_ad, Vperm);
                 cg::einsum("ade <- debc ; abc", 1.0, &Z_perm, 1.0, chi_dbec, Vperm);
                 if (idx == 0) {
-                    Z = Z_perm;
+                    cg::axpby(1.0, Z_perm, 0.0, &Z);
                 } else {
                     cg::permute(cg::PermuteFormatString(V_flush_specs[idx]), 0.0, &Z, 1.0, Z_perm);
                 }
                 cg::einsum("ad <- abc ; dbc", 1.0, &D.dFad, 1.0, Vperm, Tperm);
                 cg::einsum("bcde <- abc ; ade", 0.0, &D_bcde, 1.0, Vperm, Tperm);
                 D.ladder(D_bcde, D);
-                Tensor<double, 3> D_ladi("D_ladi", nlmo_ijk, ntno_ijk, ntno_ijk);
-                Tensor<double, 3> D_lida("D_lida", nlmo_ijk, ntno_ijk, ntno_ijk);
-                Tensor<double, 2> D_lm("D_lm", nlmo_ijk, nlmo_ijk);
                 D_ladi.zero();
                 D_lida.zero();
                 D_lm.zero();
@@ -4986,23 +5051,11 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     auto direct = D_ladi(l_ijk, All, All);
                     auto exchange = D_lida(l_ijk, All, All);
                     cg::axpby(-chi_li_list[i_idx](l_ijk), Vperm, 0.0, &L_ljk_buf);
-                    cg::einsum("dbc <- da ; abc", 1.0, &L_ljk_buf, -1.0, chi_lida, Vperm);
-                    cg::einsum("adc <- db ; abc", 1.0, &L_ljk_buf, -1.0, chi_lida, Vperm);
-                    cg::einsum("abd <- dc ; abc", 1.0, &L_ljk_buf, -1.0, chi_lida, Vperm);
-                    cg::einsum("dbc <- da ; abc", &L_dbc_buf, chi_ldai, Vperm);
-                    cg::axpy(2.0, L_dbc_buf, &L_ljk_buf);
-                    cg::permute("abc <- bac", 1.0, &L_ljk_buf, -1.0, L_dbc_buf);
-                    cg::permute("abc <- cba", 1.0, &L_ljk_buf, -1.0, L_dbc_buf);
-                    cg::einsum("da <- abc ; dbc", 0.0, &exchange, -1.0, Vperm, *T_ptr);
-                    cg::einsum("db <- abc ; adc", 1.0, &exchange, -1.0, Vperm, *T_ptr);
-                    cg::einsum("dc <- abc ; abd", 1.0, &exchange, -1.0, Vperm, *T_ptr);
-                    // Combine 2 T(dbc) - T(bdc) - T(cbd) into Z_T_buf for ONE contiguous cg::einsum.
-                    cg::axpby(2.0, *T_ptr, 0.0, &Z_T_buf);
-                    cg::permute("dbc <- bdc", 1.0, &Z_T_buf, -1.0, *T_ptr);
-                    cg::permute("dbc <- cbd", 1.0, &Z_T_buf, -1.0, *T_ptr);
-                    cg::einsum("ad <- abc ; dbc", 0.0, &direct, 1.0, Vperm, Z_T_buf);
+                    if (!ring) ring.emplace();
+                    ring->execute_bound("V", Vperm, "T", *T_ptr, "chi_lida", chi_lida, "chi_ldai", chi_ldai,
+                                        "L_ljk", L_ljk_buf, "direct", direct, "exchange", exchange);
                     densities[0].dFli[i_idx](l_ijk) -= cg::dot(Vperm, *T_ptr);
-                    accumulate_lambda3(R_iajbkc[ljk], L_ljk_buf, S_ijk_ljk, l, pj, pk);
+                    accumulate_lambda3(projection, R_iajbkc[ljk], L_ljk_buf, S_ijk_ljk, l, pj, pk);
                 }
 
                 struct HHAdjEntry {
@@ -5032,7 +5085,6 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 for (const auto& [ilm, entries] : ilm_groups) {
                     const Tensor<double, 3>& T_ilm_tno = get_t3_in_tno(ilm);
                     const auto& S_ijk_ilm = get_tno_overlap(ilm);
-                    const int n_ilm = n_tno_[ilm];
 
                     for (size_t e = 0; e < entries.size(); ++e) {
                         if (e == 0) {
@@ -5041,13 +5093,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                             cg::axpy(entries[e].weight, Vperm_inv[entries[e].perm_id], &V_sum);
                         }
                     }
-                    Tensor<double, 3> Z_ilm("Z_ilm", n_ilm, n_ilm, n_ilm);
-                    project_3d_tno_into(V_sum, S_ijk_ilm, ntno_ijk, n_ilm, 1.0, 0.0,
-                                        TensorView<double, 3>(Z_ilm.data(),
-                                                              Dim<3>{static_cast<size_t>(n_ilm),
-                                                                     static_cast<size_t>(n_ilm),
-                                                                     static_cast<size_t>(n_ilm)}),
-                                        true);
+                    // The summed hole-hole source is already in canonical occupied order.
+                    const auto& Z_ilm = projection->run(V_sum, S_ijk_ilm);
                     for (const auto& entry : entries) {
                         D_lm(entry.l_ijk, entry.m_ijk) = cg::dot(Vperm_inv[entry.perm_id], T_ilm_tno);
                     }
@@ -5065,9 +5112,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 D.rho_particle(p, D_dbck[p], D, densities);
                 const int kk = i_j_to_ij_[ok][ok];
                 const auto& S_ijk_kk = pno_overlap_cache.at(kk);
-                Tensor<double, 2> S_kk_ijk("S_kk_ijk", n_pno_[kk], ntno_ijk);
-                cg::permute("ba <- ab", &S_kk_ijk, S_ijk_kk);
-                const auto D_kk = matmul_3d_einsums(D_dbck[p], S_kk_ijk, ntno_ijk, n_pno_[kk]);
+                const auto& D_kk = projection->run(D_dbck[p], S_ijk_kk);
 #ifdef _OPENMP
                 omp_lock_t* lock = triples_striped_locks().for_ptr(&D_dbck_cont[ok]);
                 omp_set_lock(lock);
@@ -5115,6 +5160,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
         }
 
     } // end ijk
+    } // end omp parallel
     adj_err.rethrow_if_failed();
     if (!drho.empty()) diagonal_density_adjoint(drho, Z_ia_);
     rho_dbck_contribution(D_dbck_cont, &R_iajbkc);

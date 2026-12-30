@@ -1335,6 +1335,27 @@ struct QuadDeltaLMGraph : DlpnoSymbolicGraph {
     }
 };
 
+/// Project all three indices with the same overlap. The output can be a residual view.
+void project_3d_tno_into(const einsums::Tensor<double, 3>& A, const einsums::Tensor<double, 2>& X,
+                         int dim_old, int dim_new, double alpha, double beta, einsums::TensorView<double, 3> out);
+void project_3d_tno_permuted_into(const einsums::Tensor<double, 3>& A, const einsums::Tensor<double, 2>& X,
+                                  int dim_old, int dim_new, const char* order, einsums::Tensor<double, 3>& out);
+
+/// Reverse-mode projection shared by the RHF and ROHF Lambda3 scatters.
+/// One graph per worker, independent of triplet count and of the spin case.
+struct Lambda3Projection : DlpnoSymbolicGraph {
+    einsums::Tensor<double, 3> source{"source", 1, 1, 1};
+    einsums::Tensor<double, 2> overlap{"overlap", 1, 1};
+    einsums::Tensor<double, 3> destination{"destination", 1, 1, 1};
+    einsums::Tensor<double, 3> projected{"projected", 1, 1, 1};
+    einsums::Tensor<double, 3> permuted{"permuted", 1, 1, 1};
+
+    Lambda3Projection();
+    // The returned cube remains valid until the next projection on this worker.
+    const einsums::Tensor<double, 3>& run(const einsums::Tensor<double, 3>& density,
+                                          const einsums::Tensor<double, 2>& S);
+};
+
 /// Reusable per-thread symbolic ComputeGraph for 4-index QNO/XPNO overlap projection:
 ///   T_out(a,b,c,d) = sum_{I,J,K,L} S(a,I) S(b,J) S(c,K) S(d,L) T_in(I,J,K,L).
 struct DlpnoQuadProj4Graph {
@@ -4376,7 +4397,8 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
 
 
     /// Adjoint of the three-index basis change and occupied permutation, Eqs. (91)-(96).
-    static void accumulate_lambda3(einsums::Tensor<double, 3>& Z, const einsums::Tensor<double, 3>& density,
+    static void accumulate_lambda3(std::optional<Lambda3Projection>& projection, einsums::Tensor<double, 3>& Z,
+                                   const einsums::Tensor<double, 3>& density,
                                    const einsums::Tensor<double, 2>& overlap, int i, int j, int k, double scale = 1.0,
                                    bool mixed_spin = false);
     /// Thread-safe striped-lock accumulation of a local TNO cube into Z.
