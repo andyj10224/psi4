@@ -3598,7 +3598,7 @@ void TriplesAdjoint::singles(const Matrix& Tn, const Cube& Qvv_bare, const std::
 void DLPNOCCSDT::compute_lambda3(const std::vector<Tensor<double, 1>>& lambda_ia,
                                  const std::vector<Tensor<double, 2>>& lambda_iajb,
                                  const std::vector<Tensor<double, 1>>& lambda_iajbkc,
-                                 std::vector<Tensor<double, 3>>& Z_iajbkc, Lambda3RhoCache<1>* rho_cache) {
+                                 std::vector<Tensor<double, 3>>& Z_iajbkc, Lambda3Intermediates<1>* lambda3_ints) {
     // Eq. (90) is self-adjoint. Apply it once per pair before the TNO projections.
     std::vector<Tensor<double, 2>> L_iajb(ij_to_i_j_.size());
 #pragma omp parallel for schedule(dynamic, 1)
@@ -3615,7 +3615,7 @@ void DLPNOCCSDT::compute_lambda3(const std::vector<Tensor<double, 1>>& lambda_ia
     contract_triples_doubles(nullptr, lambda_ia, L_iajb, &Z_iajbkc);
     timer_off("DLPNO Lambda : L3 from L1/L2");
     timer_on("DLPNO Lambda : R3 adjoint");
-    compute_R_iajbkc(Z_iajbkc, {}, &lambda_iajbkc, rho_cache);
+    compute_R_iajbkc(Z_iajbkc, {}, &lambda_iajbkc, lambda3_ints);
     timer_off("DLPNO Lambda : R3 adjoint");
 
     // Same redundant-direction removal as for the right triples, plus
@@ -4150,7 +4150,7 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
 
 void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                                   const SpinFockNeighbors& weak_fock,
-                                  const std::vector<Tensor<double, 1>>* lambda_iajbkc, Lambda3RhoCache<1>* rho_cache) {
+                                  const std::vector<Tensor<double, 1>>* lambda_iajbkc, Lambda3Intermediates<1>* lambda3_ints) {
     const size_t naocc = i_j_to_ij_.size();
     const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
     prime_tensor_liveness_tokens(T_iajbkc_);
@@ -4773,27 +4773,38 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
         std::vector<std::tuple<int, int, int>> short_perms = {std::make_tuple(i, j, k), std::make_tuple(j, i, k), std::make_tuple(k, j, i)};
         std::vector<std::tuple<int, int, int>> short_perms_idx = {std::make_tuple(0, 1, 2), std::make_tuple(1, 0, 2), std::make_tuple(2, 1, 0)};
 
-        Lambda3RhoCache<1>::Block local_rho;
-        auto& rho = rho_cache ? rho_cache->get(ijk, local_rho) : local_rho;
-        auto& rho_dbck_list = rho.dbck;
-        auto& rho_ljck_list = rho.ljck;
-        if (!rho.ready) {
-            for (auto& block : rho_dbck_list) block = Tensor<double, 3>("rho_dbck_list", ntno_ijk, ntno_ijk, ntno_ijk);
+        using Intermediates = Lambda3Intermediates<1>;
+        Intermediates::Block local;
+        Intermediates::Particle local_particle;
+        Intermediates::Ring local_ring;
+        auto& fixed = lambda3_ints ? lambda3_ints->get(ijk, local) : local;
+        auto& rho_ljck_list = fixed.ljck;
+        auto& chi_li_list = fixed.li[0];
+        auto& chi_ad = fixed.ad[0];
+        auto& chi_jk_list = fixed.lmjk[0];
+        auto& rho_dbck_list = fixed.dbck ? *fixed.dbck : local_particle;
+        auto& ring_chi = fixed.ring ? *fixed.ring : local_ring;
+        auto& chi_lida_list = ring_chi.exchange[0];
+        auto& chi_ldai_list = ring_chi.direct[0];
+        const bool build_particle = !fixed.ready || !fixed.dbck;
+        const bool build_ring = !fixed.ready || !fixed.ring;
+        if (!fixed.ready) {
+            chi_ad = F_ad;
+            for (int idx = 0; idx < 3; ++idx) {
+                chi_li_list[idx] = F_li_list[idx];
+                chi_jk_list[idx] = Tensor<double, 2>("chi_jk", nlmo_ijk, nlmo_ijk);
+            }
             for (auto& block : rho_ljck_list) block = Tensor<double, 2>("rho_ljck", nlmo_ijk, ntno_ijk);
         }
-        std::vector<Tensor<double, 1>> chi_li_list(3);
-        for (int idx = 0; idx < 3; ++idx) chi_li_list[idx] = F_li_list[idx];
-        Tensor<double, 2> chi_ad = F_ad;
-        std::vector<Tensor<double, 2>> chi_jk_list(3);
-        for (size_t idx = 0; idx < 3; ++idx) {
-            chi_jk_list[idx] = Tensor<double, 2>("chi_jk", nlmo_ijk, nlmo_ijk);
+        if (build_particle) {
+            for (auto& block : rho_dbck_list) block = Tensor<double, 3>("rho_dbck_list", ntno_ijk, ntno_ijk, ntno_ijk);
         }
         Tensor<double, 4> chi_dbec("chi_dbec", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
-        std::vector<Tensor<double, 3>> chi_lida_list(3);
-        std::vector<Tensor<double, 3>> chi_ldai_list(3);
-        for (int idx = 0; idx < 3; ++idx) {
-            chi_lida_list[idx] = Tensor<double, 3>("chi_lida", nlmo_ijk, ntno_ijk, ntno_ijk);
-            chi_ldai_list[idx] = Tensor<double, 3>("chi_ldai", nlmo_ijk, ntno_ijk, ntno_ijk);
+        if (build_ring) {
+            for (int idx = 0; idx < 3; ++idx) {
+                chi_lida_list[idx] = Tensor<double, 3>("chi_lida", nlmo_ijk, ntno_ijk, ntno_ijk);
+                chi_ldai_list[idx] = Tensor<double, 3>("chi_ldai", nlmo_ijk, ntno_ijk, ntno_ijk);
+            }
         }
 
         std::vector<TensorView<double, 3>> T_mi_views, U_mi_views, T_im_views;
@@ -4813,7 +4824,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 q_c_U[idx] = Tensor<double, 2>("q_c_U", naux_ijk, ntno_ijk);
                 cg::einsum("Qc <- Qle ; lec", &q_c_U[idx], q_ov_[ijk], U_mi_views[idx]);
             }
-            if (!rho.ready) {
+            if (build_particle) {
                 Tensor<double, 3> K_limd("K_limd", nlmo_ijk, nlmo_ijk, ntno_ijk);
                 for (int idx = 0; idx < 3; ++idx) {
                     Tensor<double, 2> q_c_sum = q_iv_t1_list[idx];
@@ -4832,7 +4843,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     cg::einsum("dbc <- dble ; lec", 1.0, &rho_dbck_list[idx], -1.0, K_dble, T_mi_views[idx]);
                     cg::einsum("dcb <- dble ; lce", 1.0, &rho_dbck_list[idx], -1.0, K_dble, T_mi_views[idx]);
                 }
-
+            }
+            if (!fixed.ready) {
                 std::array<Tensor<double, 3>, 3> K_mdl_list;
                 for (int p = 0; p < 3; ++p) {
                     K_mdl_list[p] = Tensor<double, 3>("K_mdl", nlmo_ijk, ntno_ijk, nlmo_ijk);
@@ -4849,38 +4861,40 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     cg::einsum("Qld <- Qle ; ed", &q_ld_int, q_ov_[ijk], T_jk);
                     cg::einsum("lc <- Qld ; Qdc", 1.0, &rho_ljck_list[idx], 1.0, q_ld_int, q_vv_t1);
                 }
-            }
-            for (int idx = 0; idx < 3; ++idx) {
-                cg::einsum("l <- Qld ; Qd", 1.0, &chi_li_list[idx], 1.0, q_ov_[ijk], q_c_U[idx]);
-            }
-            cg::einsum("ad <- mlea ; meld", 1.0, &chi_ad, -2.0, T_lm, K_ldme);
-            cg::einsum("ad <- mlae ; meld", 1.0, &chi_ad,  1.0, T_lm, K_ldme);
+                for (int idx = 0; idx < 3; ++idx) {
+                    cg::einsum("l <- Qld ; Qd", 1.0, &chi_li_list[idx], 1.0, q_ov_[ijk], q_c_U[idx]);
+                }
+                cg::einsum("ad <- mlea ; meld", 1.0, &chi_ad, -2.0, T_lm, K_ldme);
+                cg::einsum("ad <- mlae ; meld", 1.0, &chi_ad,  1.0, T_lm, K_ldme);
 
-            Tensor<double, 3> chi_jk_temp("chi_jk_temp", naux_ijk, nlmo_ijk, ntno_ijk);
-            for (size_t idx = 0; idx < short_perms.size(); ++idx) {
-                auto& [i_idx, j_idx, k_idx] = short_perms_idx[idx];
-                const auto T_jk = T_lm(occ_pos[j_idx], occ_pos[k_idx], All, All);
-                cg::gemm<true, false>(1.0, q_io_t1_list[j_idx], q_io_t1_list[k_idx], 0.0, &chi_jk_list[idx]);
-                cg::einsum("Qle <- Qld ; de", &chi_jk_temp, q_ov_[ijk], T_jk);
-                cg::einsum("lm <- Qle ; Qme", 1.0, &chi_jk_list[idx], 1.0, chi_jk_temp, q_ov_[ijk]);
+                Tensor<double, 3> chi_jk_temp("chi_jk_temp", naux_ijk, nlmo_ijk, ntno_ijk);
+                for (size_t idx = 0; idx < short_perms.size(); ++idx) {
+                    auto& [i_idx, j_idx, k_idx] = short_perms_idx[idx];
+                    const auto T_jk = T_lm(occ_pos[j_idx], occ_pos[k_idx], All, All);
+                    cg::gemm<true, false>(1.0, q_io_t1_list[j_idx], q_io_t1_list[k_idx], 0.0, &chi_jk_list[idx]);
+                    cg::einsum("Qle <- Qld ; de", &chi_jk_temp, q_ov_[ijk], T_jk);
+                    cg::einsum("lm <- Qle ; Qme", 1.0, &chi_jk_list[idx], 1.0, chi_jk_temp, q_ov_[ijk]);
+                }
             }
-
             cg::einsum("debc <- Qdb ; Qec", &chi_dbec, q_vv_t1, q_vv_t1);
             cg::einsum("debc <- ldme ; lmbc", 1.0, &chi_dbec, 1.0, K_ldme, T_lm);
-
+            if (build_ring) {
+                for (int idx = 0; idx < 3; ++idx) {
+                    cg::einsum("lda <- Ql ; Qda", &chi_lida_list[idx], q_io_t1_list[idx], q_vv_t1);
+                    cg::einsum("lda <- mdle ; mea", 1.0, &chi_lida_list[idx], -1.0, K_ldme, T_im_views[idx]);
+                    cg::einsum("lda <- Qld ; Qa", &chi_ldai_list[idx], q_ov_[ijk], q_iv_t1_list[idx]);
+                    cg::einsum("lda <- lemd ; mea", 1.0, &chi_ldai_list[idx], -1.0, K_ldme, T_mi_views[idx]);
+                    cg::einsum("lda <- ldme ; mea", 1.0, &chi_ldai_list[idx],  1.0, K_ldme, U_mi_views[idx]);
+                }
+            }
+            // Both rho adjoints need Qc even when every right-hand block is retained.
             for (int idx = 0; idx < 3; ++idx) {
-                cg::einsum("lda <- Ql ; Qda", &chi_lida_list[idx], q_io_t1_list[idx], q_vv_t1);
-                cg::einsum("lda <- mdle ; mea", 1.0, &chi_lida_list[idx], -1.0, K_ldme, T_im_views[idx]);
-                cg::einsum("lda <- Qld ; Qa", &chi_ldai_list[idx], q_ov_[ijk], q_iv_t1_list[idx]);
-                cg::einsum("lda <- lemd ; mea", 1.0, &chi_ldai_list[idx], -1.0, K_ldme, T_mi_views[idx]);
-                cg::einsum("lda <- ldme ; mea", 1.0, &chi_ldai_list[idx],  1.0, K_ldme, U_mi_views[idx]);
-                // Last use of Qiv. Keep Qc = Qiv + Qov U_mi for both rho adjoints.
                 cg::axpy(1.0, q_c_U[idx], &q_iv_t1_list[idx]);
             }
         }
 
         // Remaining triples contributions to rho_dbck (Eq. 101) and rho_ljck (Eq. 102)
-        if (!rho.ready) {
+        if (build_particle) {
             for (int idx = 0; idx < 3; ++idx) {
                 const int o = ijk_idx[idx];
                 const int oo = i_j_to_ij_[o][o];
@@ -4923,7 +4937,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 return it->second;
             };
 
-            if (!rho.ready) {
+            if (!fixed.ready) {
                 Tensor<double, 3> Z_proj_buf("Z_proj_buf", ntno_ijk, ntno_ijk, ntno_ijk);
                 for (size_t idx = 0; idx < long_perms.size(); ++idx) {
                     auto& [p_i, p_j, p_k] = long_perms[idx];
@@ -4946,7 +4960,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                         cg::einsum("lc <- eld ; edc", 1.0, &rho_ljck_list[idx], 1.0, K_meld_slice, Z_proj_buf);
                     }
                 }
-                rho.ready = true;
+                fixed.ready = true;
             }
             std::array<Tensor<double, 3>, 3> D_dbck;
             std::vector<TriplesAdjoint> densities;
@@ -4985,8 +4999,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 cg::einsum(cg::EinsumFormatString(std::string("lab <- lc ; ") + w_lbl),
                            1.0, &dT_il, -1.0, rho_ljck_list[idx], L_ijk);
                 // Reuse temporary rho storage only when the right block is not retained.
-                auto& D_jk = local_rho.ljck[idx];
-                if (&rho != &local_rho) D_jk = Tensor<double, 2>("D_ljck", nlmo_ijk, ntno_ijk);
+                auto& D_jk = local.ljck[idx];
+                if (&fixed != &local) D_jk = Tensor<double, 2>("D_ljck", nlmo_ijk, ntno_ijk);
                 holes[j_idx][k_idx] = &D_jk;
                 cg::einsum(cg::EinsumFormatString(std::string("lc <- lab ; ") + w_lbl),
                            0.0, &D_jk, -1.0, T_im_views[i_idx], L_ijk);

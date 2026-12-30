@@ -176,26 +176,36 @@ inline size_t checked_add_size(size_t a, size_t b) {
     return a + b;
 }
 
-// Stationary right-hand intermediates of Eqs. (101)-(102) for one Lambda solve.
-// A spatial triplet belongs to one worker per sweep. Only the complete, spin-
-// masked right tensors survive the barrier, never the changing adjoint sources.
+// Stationary right-hand intermediates of Eqs. (101)-(109) for one Lambda solve.
+// Each triplet is owned by one worker per sweep. Fill the selected blocks on
+// the first visit, after T has converged. Adjoint sources always stay local.
 template <size_t Spins>
-struct Lambda3RhoCache {
+struct Lambda3Intermediates {
     template <typename T>
     using SpinBlocks = std::conditional_t<Spins == 1, T, std::array<std::array<T, Spins>, Spins>>;
     using Particle = SpinBlocks<std::array<einsums::Tensor<double, 3>, 3>>;
     using Hole = SpinBlocks<std::array<einsums::Tensor<double, 2>, 6>>;
+    struct Ring {
+        using Positions = std::array<einsums::Tensor<double, 3>, 3>;
+        std::array<Positions, Spins> direct, exchange;
+        std::array<Positions, Spins == 1 ? 0 : 2> same_spin;
+    };
     struct Block {
-        Particle dbck;
         Hole ljck;
+        std::array<einsums::Tensor<double, 2>, Spins> ad;
+        std::array<std::array<einsums::Tensor<double, 1>, 3>, Spins> li;
+        std::array<std::array<einsums::Tensor<double, 2>, 3>, Spins> lmjk;
+        std::array<std::array<einsums::Tensor<double, 2>, 2>, Spins == 1 ? 0 : 2> lmjk_mix;
+        std::unique_ptr<Ring> ring;
+        std::unique_ptr<Particle> dbck;
         bool ready = false;
     };
-
     std::vector<std::unique_ptr<Block>> blocks;
 
-    // Use up to 10% of RAM, always below the existing 90% peak ceiling.
-    // Follow the contraction order, skipping blocks that do not fit. Include
-    // the lookup and tensor objects in addition to the numerical payload.
+    // Give small blocks priority across all strong triplets before admitting
+    // rings and then particle rho. Keep four-virtual ladders local. A triplet can
+    // retain a prefix of these groups. The rest use the same local builders.
+    // Include lookup and tensor objects in the 10% cap and the 90% peak limit.
     size_t plan(size_t memory, size_t peak_words, const std::vector<int>& order, const std::vector<uint8_t>& weak,
                 const std::vector<int>& ranks, const SparseMap& domains) {
         const size_t limit = static_cast<size_t>(0.9 * memory / sizeof(double));
@@ -203,19 +213,40 @@ struct Lambda3RhoCache {
         const size_t budget = std::min(limit - peak_words, memory / (10 * sizeof(double)));
         size_t words = checked_mul_size(order.size(), sizeof(std::unique_ptr<Block>)) / sizeof(double);
         if (words >= budget) return 0;
+
         for (const int ijk : order) {
             if (weak[ijk] || ranks[ijk] <= 0) continue;
             const size_t v = ranks[ijk], o = domains[ijk].size();
-            const size_t cubes = checked_mul_size(checked_mul_size(3 * v, v), v);
-            const size_t matrices = checked_mul_size(6 * v, o);
-            const size_t payload = checked_mul_size(Spins * Spins, checked_add_size(cubes, matrices));
-            const size_t cost = checked_add_size(payload, (sizeof(Block) + sizeof(double) - 1) / sizeof(double));
+            const size_t hole = checked_mul_size(6 * Spins * Spins * v, o);
+            const size_t fock = checked_mul_size(Spins, checked_add_size(checked_mul_size(v, v), checked_mul_size(3, o)));
+            const size_t lmjk = checked_mul_size(Spins == 1 ? 3 : 10, checked_mul_size(o, o));
+            const size_t cost = checked_add_size((sizeof(Block) + sizeof(double) - 1) / sizeof(double),
+                                                 checked_add_size(hole, checked_add_size(fock, lmjk)));
             if (cost > budget - words) continue;
             if (blocks.empty()) blocks.resize(order.size());
             blocks[ijk] = std::make_unique<Block>();
             words += cost;
         }
-        return blocks.empty() ? 0 : words;
+        if (blocks.empty()) return 0;
+        for (const int ijk : order) {
+            if (!blocks[ijk]) continue;
+            const size_t v = ranks[ijk], o = domains[ijk].size();
+            const size_t cost = checked_add_size(sizeof(Ring) / sizeof(double),
+                                                 checked_mul_size(checked_mul_size(Spins == 1 ? 6 : 18, o), v * v));
+            if (cost > budget - words) continue;
+            blocks[ijk]->ring = std::make_unique<Ring>();
+            words += cost;
+        }
+        for (const int ijk : order) {
+            if (!blocks[ijk] || !blocks[ijk]->ring) continue;
+            const size_t v = ranks[ijk];
+            const size_t cost = checked_add_size(sizeof(Particle) / sizeof(double),
+                                                 checked_mul_size(3 * Spins * Spins * v, v * v));
+            if (cost > budget - words) continue;
+            blocks[ijk]->dbck = std::make_unique<Particle>();
+            words += cost;
+        }
+        return words;
     }
 
     Block& get(int ijk, Block& scratch) const {
@@ -3969,7 +4000,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
                           bool run_triples = true,
                           std::vector<einsums::Tensor<double, 1>>* L3_ia_cache = nullptr,
                           std::vector<einsums::Tensor<double, 2>>* L3_iajb_cache = nullptr,
-                          Lambda3RhoCache<1>* rho_cache = nullptr);
+                          Lambda3Intermediates<1>* lambda3_ints = nullptr);
     void solve_mp2_adjoint(const std::vector<einsums::Tensor<double, 2>>& dL_dT);
     virtual void solve_lambda(bool include_singles);
     /// Form local blocks of the unrelaxed correlated one-particle density matrix (Toth Eqs. A2--A5).
@@ -4387,7 +4418,7 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     // Energy expression
     double e_lccsdt_;
 
-    size_t lambda_peak_words_ = 0;  ///< Before optional stationary rho blocks
+    size_t lambda_peak_words_ = 0;  ///< Before optional stationary intermediates
     /// Persistent in-core state at the end of the CCSDT stage, in doubles.
     /// The CCSDT(Q) estimator uses this when CCSDTQ must retain all lower-rank data.
     size_t ccsdt_resident_memory_doubles_ = 0;
@@ -4421,7 +4452,7 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     void compute_R_iajbkc(std::vector<einsums::Tensor<double, 3>>& R_iajbkc,
                           const SpinFockNeighbors& weak_fock,
                           const std::vector<einsums::Tensor<double, 1>>* lambda_iajbkc = nullptr,
-                          Lambda3RhoCache<1>* rho_cache = nullptr);
+                          Lambda3Intermediates<1>* lambda3_ints = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
     /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
     /// Inputs are dual coefficients (include multiplicities), Z is a separate, preallocated output.
@@ -4431,7 +4462,7 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     void compute_lambda3(const std::vector<einsums::Tensor<double, 1>>& lambda_ia,
                          const std::vector<einsums::Tensor<double, 2>>& lambda_iajb,
                          const std::vector<einsums::Tensor<double, 1>>& lambda_iajbkc,
-                         std::vector<einsums::Tensor<double, 3>>& Z_iajbkc, Lambda3RhoCache<1>* rho_cache);
+                         std::vector<einsums::Tensor<double, 3>>& Z_iajbkc, Lambda3Intermediates<1>* lambda3_ints);
     /// Forward T3 -> R2, or the adjoint of T3 -> (R1,R2) when Z_iajbkc is supplied.
     void contract_triples_doubles(std::vector<std::vector<einsums::Tensor<double, 2>>>* R_iajb_buffer,
                                   const std::vector<einsums::Tensor<double, 1>>& lambda_ia,
@@ -4564,7 +4595,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
                                    std::array<std::vector<einsums::Tensor<double, 3>>, 4>& R_iajbkc,
                                    const SpinFockNeighbors& weak_fock,
                                    const std::array<std::vector<einsums::Tensor<double, 1>>, 4>* lambda_iajbkc = nullptr,
-                                   Lambda3RhoCache<2>* rho_cache = nullptr);
+                                   Lambda3Intermediates<2>* lambda3_ints = nullptr);
     /// d(lambda_1 R_1 + lambda_2 R_2 + lambda_3 R_3)/dT_3 in stored residual coordinates.
     /// Also add d(lambda_2 Delta R_2 + lambda_3 R_3)/d(T_1,T_2) to the lower-rank residuals.
     /// Inputs are dual coefficients (include multiplicities), Z is a separate, preallocated output.
@@ -4577,7 +4608,7 @@ class PSI_API RO_DLPNOCCSDT : public RO_DLPNOCCSD_T {
                          const std::array<std::vector<einsums::Tensor<double, 1>>, 2>& lambda_ia,
                          const std::array<std::vector<einsums::Tensor<double, 2>>, 3>& lambda_iajb,
                          const std::array<std::vector<einsums::Tensor<double, 1>>, 4>& lambda_iajbkc,
-                         std::array<std::vector<einsums::Tensor<double, 3>>, 4>& Z_iajbkc, Lambda3RhoCache<2>* rho_cache);
+                         std::array<std::vector<einsums::Tensor<double, 3>>, 4>& Z_iajbkc, Lambda3Intermediates<2>* lambda3_ints);
     /// Forward T3 -> R2, or the adjoint of T3 -> (R1,R2) when Z_iajbkc is supplied.
     void contract_triples_doubles(const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
                                   std::array<std::vector<std::vector<einsums::Tensor<double, 2>>>, 3>* R_iajb_buffer,
