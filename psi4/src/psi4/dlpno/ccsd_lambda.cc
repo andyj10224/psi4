@@ -1830,7 +1830,7 @@ void DLPNOCCSD::diagonal_density_adjoint(const SinglesList& drho, SinglesList& a
 void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vector<Tensor<double, 2>>& L_iajb,
                                  bool run_triples,
                                  std::vector<Tensor<double, 1>>* L3_ia_cache,
-                                 std::vector<Tensor<double, 2>>* L3_iajb_cache) {
+                                 std::vector<Tensor<double, 2>>* L3_iajb_cache, Lambda3RhoCache<1>* rho_cache) {
     timer_on("DLPNO Lambda : L2 source");
     const int npair = ij_to_i_j_.size(), naocc = i_j_to_ij_.size();
     const bool singles = !L_ia.empty();
@@ -2207,7 +2207,7 @@ void DLPNOCCSD::schur_cc_adjoint(std::vector<Tensor<double, 1>>& L_ia, std::vect
             }
             cc.Z_ia_ = std::move(L_ia);
             cc.Z_iajb_ = std::move(L_iajb);
-            cc.compute_lambda3(lambda_ia_, L2, cc.lambda_iajbkc_, cc.Z_iajbkc_);
+            cc.compute_lambda3(lambda_ia_, L2, cc.lambda_iajbkc_, cc.Z_iajbkc_, rho_cache);
             L_ia = std::move(cc.Z_ia_);
             L_iajb = std::move(cc.Z_iajb_);
             if (L3_ia_cache && L3_iajb_cache) {
@@ -2487,6 +2487,12 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     std::vector<einsums::Tensor<double, 1>*> lambda3_amps;
     std::vector<const einsums::Tensor<double, 1>*> lambda3_res;
     if (cc) cc->initialize_lambda3(lambda3_amps, lambda3_res);
+    Lambda3RhoCache<1> rho_cache;
+    if (cc) {
+        const size_t words = rho_cache.plan(memory_, cc->lambda_peak_words_, cc->sorted_triplets_, weak_triplets_,
+                                            cc->n_tno_, cc->lmotriplet_to_lmos_);
+        print_memory_line("Retained Lambda triplet rho", words);
+    }
     // Restricted DIIS (Matthews, Mol. Phys. 2020, Sec. 2.4). Only the
     // registration lists change. Lambda3 and its residual remain live.
     if (lambda_diis_max_rank_ < 3) {
@@ -2553,7 +2559,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
             if (transpose) {
                 schur_cc_adjoint(L_ia, L_iajb, miter == 0,
                                  cache_triples ? &L3_ia_cache : nullptr,
-                                 cache_triples ? &L3_iajb_cache : nullptr);
+                                 cache_triples ? &L3_iajb_cache : nullptr, &rho_cache);
             } else if (update_lambda2) {
                 // Density intermediates entering both residuals (Toth Eqs. 53--54).
                 form_goo();
@@ -3054,6 +3060,13 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
         for (auto& spin : N_ma) spin.resize(npair);
     }
     if (include_singles) print_memory_line("Retained RO Lambda M_mc and N_ma", cache_mn ? mn_words : 0);
+    Lambda3RhoCache<2> rho_cache;
+    if (cc) {
+        const size_t peak = checked_add_size(peak_words, cache_mn ? mn_words : 0);
+        const size_t words = rho_cache.plan(memory_, peak, cc->sorted_triplets_ro_, weak_triplets_,
+                                            cc->n_tno_ro_, cc->lmotriplet_to_lmos_ro_);
+        print_memory_line("Retained RO Lambda triplet rho", words);
+    }
 
     outfile->Printf("                      Pseudoenergy    Delta E    Max RMS1   Max RMS2 %s Time (s)\n", triples ? " Max RMS3 " : "");
     double previous = 0.0;
@@ -3767,7 +3780,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                 }
                 cc->Z_ia_ = std::move(L_ia);
                 cc->Z_iajb_ = std::move(L_iajb);
-                cc->compute_lambda3(F_lmo_pao, lambda_ia_spin_, L2, cc->lambda_iajbkc_, cc->Z_iajbkc_);
+                cc->compute_lambda3(F_lmo_pao, lambda_ia_spin_, L2, cc->lambda_iajbkc_, cc->Z_iajbkc_, &rho_cache);
                 L_ia = std::move(cc->Z_ia_);
                 L_iajb = std::move(cc->Z_iajb_);
                 rms3 = cc->update_lambda3(0.0);

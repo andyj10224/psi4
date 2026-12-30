@@ -2696,7 +2696,7 @@ void RO_DLPNOCCSDT::compute_lambda3(const std::array<Tensor<double, 2>, 2>& F_lm
                                     const std::array<std::vector<Tensor<double, 1>>, 2>& lambda_ia,
                                     const std::array<std::vector<Tensor<double, 2>>, 3>& lambda_iajb,
                                     const std::array<std::vector<Tensor<double, 1>>, 4>& lambda_iajbkc,
-                                    std::array<std::vector<Tensor<double, 3>>, 4>& Z_iajbkc) {
+                                    std::array<std::vector<Tensor<double, 3>>, 4>& Z_iajbkc, Lambda3RhoCache<2>* rho_cache) {
     // Transpose the residual masks before projecting to the triplet domain.
     std::array<std::vector<Tensor<double, 1>>, 2> L_ia;
     std::array<std::vector<Tensor<double, 2>>, 3> L_iajb;
@@ -2722,7 +2722,7 @@ void RO_DLPNOCCSDT::compute_lambda3(const std::array<Tensor<double, 2>, 2>& F_lm
     contract_triples_doubles(F_lmo_pao_spin, nullptr, L_ia, L_iajb, &Z_iajbkc);
     timer_off("RO-DLPNO Lambda : L3 from L1/L2");
     timer_on("RO-DLPNO Lambda : R3 adjoint");
-    ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, Z_iajbkc, {}, &lambda_iajbkc);
+    ro_ccsdt_compute_R_iajbkc(F_lmo_pao_spin, Z_iajbkc, {}, &lambda_iajbkc, rho_cache);
     timer_off("RO-DLPNO Lambda : R3 adjoint");
 
 #pragma omp parallel for schedule(dynamic, 1)
@@ -3448,7 +3448,7 @@ ROTriplesStripedLocks& ro_triples_striped_locks() {
 void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>, 2>& F_lmo_pao_spin,
                                               std::array<std::vector<Tensor<double, 3>>, 4>& R_iajbkc,
                                               const SpinFockNeighbors& weak_fock,
-                                              const std::array<std::vector<Tensor<double, 1>>, 4>* lambda_iajbkc) {
+                                              const std::array<std::vector<Tensor<double, 1>>, 4>* lambda_iajbkc, Lambda3RhoCache<2>* rho_cache) {
     auto drho = lambda_iajbkc && !triplet_density_.empty() ? diagonal_density() : SinglesList{};
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
@@ -3861,8 +3861,10 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
         // K_ldme, rho_dbck (T2 part), rho_ljck (T2 part), and all spin-resolved chi intermediates.
         // Zero-copy TensorViews into T_lm_spin and q_ov_s stay alive through graph.execute().
         std::array<std::array<Tensor<double, 4>, 2>, 2> K_ldme;
-        std::array<std::array<std::array<Tensor<double, 3>, 3>, 2>, 2> rho_dbck;
-        std::array<std::array<std::array<Tensor<double, 2>, 6>, 2>, 2> rho_ljck;
+        Lambda3RhoCache<2>::Block local_rho;
+        auto& rho = rho_cache ? rho_cache->get(ijk, local_rho) : local_rho;
+        auto& rho_dbck = rho.dbck;
+        auto& rho_ljck = rho.ljck;
         std::array<Tensor<double, 2>, 2> chi_ad;
         std::array<std::array<Tensor<double, 1>, 3>, 2> chi_li;
         std::array<Tensor<double, 4>, 2> chi_bcde_ss;
@@ -3892,14 +3894,17 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             for (int s2 = 0; s2 < 2; ++s2) {
                 K_ldme[s1][s2] = Tensor<double, 4>("RO K_ldme", nlmo_ijk, ntno_ijk, nlmo_ijk, ntno_ijk);
                 for (int p = 0; p < 3; ++p) {
-                    rho_dbck[s1][s2][p] = Tensor<double, 3>(s1 == s2 ? "RO rho_dbck_ss" : "RO rho_dbck_ab",
-                                                            ntno_ijk, ntno_ijk, ntno_ijk);
-                    rho_dbck[s1][s2][p].zero();
+                    if (!rho.ready) {
+                        rho_dbck[s1][s2][p] = Tensor<double, 3>(s1 == s2 ? "RO rho_dbck_ss" : "RO rho_dbck_ab",
+                                                               ntno_ijk, ntno_ijk, ntno_ijk);
+                        rho_dbck[s1][s2][p].zero();
+                    }
                     chi_ladi_dir[s1][s2][p] = Tensor<double, 3>("RO chi_ladi_dir", nlmo_ijk, ntno_ijk, ntno_ijk);
                     chi_ladi_dir[s1][s2][p].zero();
                     chi_lida_exch[s1][s2][p] = Tensor<double, 3>("RO chi_lida_exch", nlmo_ijk, ntno_ijk, ntno_ijk);
                     chi_lida_exch[s1][s2][p].zero();
                 }
+                if (rho.ready) continue;
                 for (int pid = 0; pid < 6; ++pid) {
                     rho_ljck[s1][s2][pid] = Tensor<double, 2>(s1 == s2 ? "RO rho_ljck_ss" : "RO rho_ljck_ab",
                                                               nlmo_ijk, ntno_ijk);
@@ -3960,7 +3965,9 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                 chi_tpl.graph.bind_commit();
                 chi_tpl.graph.execute();
             }
+        }
 
+        if (!rho.ready) {
             Tensor<double, 3> buf_cube("RO buf_cube", ntno_ijk, ntno_ijk, ntno_ijk);
             Tensor<double, 3> t_bc_buf("RO t_bc_buf", ntno_ijk, ntno_ijk, ntno_ijk);
             Tensor<double, 3> K_lmd("RO K_lmd", nlmo_ijk, nlmo_ijk, ntno_ijk);
@@ -4044,6 +4051,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                 }
             }
 
+            Tensor<double, 3> q_le_int("RO q_le_int", naux_ijk, nlmo_ijk, ntno_ijk);
             // => Step 4: Build rho_ljck[s1][s2][pair_idx](l, c) (T2 terms) for ordered pairs (p_j, p_k) <= //
             //   Same-spin (s, s):   (l, p_j, c, p_k) all spin s; antisymmetric in (p_j, p_k).
             //   Mixed-spin (s, sb): (l, p_j) spin s, (c, p_k) spin sb.
@@ -4058,7 +4066,6 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                 }
             }
 
-            Tensor<double, 3> q_le_int("RO q_le_int", naux_ijk, nlmo_ijk, ntno_ijk);
             for (int pid = 0; pid < 6; ++pid) {
                 const int pj = ordered_pairs[pid].first;
                 const int pk = ordered_pairs[pid].second;
@@ -4105,7 +4112,9 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     }
                 }
             }
-
+        }
+        {
+            Tensor<double, 3> q_le_int("RO q_le_int", naux_ijk, nlmo_ijk, ntno_ijk);
             // => Step 5: Build remaining spin-resolved chi intermediates (analogue of Jiang Eqs. (45)-(50)/(104)-(109)) <= //
             // 5a. chi_li[s][p](l) (chi_ad[s], chi_bcde_ss[s], chi_bcde_ab already computed by RoTripletChiGraph)
             Tensor<double, 2> chi_li_tmp("RO chi_li_tmp", naux_ijk, ntno_ijk);
@@ -4186,10 +4195,11 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             enforce_tno_mat_vv(chi_ad[s], sp_s, sp_s, ntno_ijk, nsomo);
             for (int p = 0; p < 3; ++p) {
                 const int o = occ[p];
+                if (s == 0 || o < nbocc) enforce_tno_vec_o(chi_li[s][p], lmos_ijk, sp_s, nbocc);
+                if (rho.ready) continue;
                 const int oo = i_j_to_ij_[o][o];
                 const auto& S_ijk_oo = get_S_pno(oo);
                 if (!(s == 1 && o >= nbocc)) {
-                    enforce_tno_vec_o(chi_li[s][p], lmos_ijk, sp_s, nbocc);
                     // + factorized T3 contribution from diagonal PNO domain oo
                     project_3d_tno_into(rho_dbck_cont[s][s][o], S_ijk_oo, n_pno_[oo], ntno_ijk, 1.0, 1.0,
                                        TensorView<double, 3>(rho_dbck[s][s][p].data(), tno3_dim));
@@ -4227,7 +4237,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
 
         // Complete rho_ljck (+ cross-domain T3 neighbor contractions, spin enforcement, and pj > pk antisymmetry).
         Tensor<double, 3> T_proj_buf("RO T_proj_buf", ntno_ijk, ntno_ijk, ntno_ijk);
-        {
+        if (!rho.ready) {
             for (int pid = 0; pid < 6; ++pid) {
                 const int pj = ordered_pairs[pid].first;
                 const int pk = ordered_pairs[pid].second;
@@ -4313,8 +4323,11 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             if (!projection) projection.emplace();
             // d(T2 rho) = dT2 rho + T2 d(rho). Retain the full right rho,
             // including its cross-domain T3 contraction, for the first term.
-            const auto rho_p = std::move(rho_dbck);
-            const auto rho_h = std::move(rho_ljck);
+            rho.ready = true;
+            const auto& rho_p = rho_dbck;
+            const auto& rho_h = rho_ljck;
+            Lambda3RhoCache<2>::Particle D_dbck;
+            Lambda3RhoCache<2>::Hole D_ljck;
             std::vector<TriplesAdjoint> density;
             density.reserve(2);
             for (int s = 0; s < 2; ++s) {
@@ -4334,15 +4347,15 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             // D. A. Matthews, Ph.D. dissertation, UT Austin (2014), Appendix B,
             // Eqs. (B.1)-(B.3), (B.5). Use the stored dual metric throughout.
             // Reverse Eqs. (41)-(42) of the RO-CCSDT notes in spatial blocks.
-            // rho now holds dL/d(rho), the T2-Lambda3 density intermediates
+            // Separate scratch holds dL/d(rho), the T2-Lambda3 density intermediates
             // of Matthews (2014), Appendix B, Eq. (B.3) at CCSDT.
             for (int s = 0; s < 2; ++s) {
                 for (int t = 0; t < 2; ++t) {
-                    for (auto& D : rho_dbck[s][t]) {
+                    for (auto& D : D_dbck[s][t]) {
                         D = Tensor<double, 3>("D_dbck", ntno_ijk, ntno_ijk, ntno_ijk);
                         D.zero();
                     }
-                    for (auto& D : rho_ljck[s][t]) {
+                    for (auto& D : D_ljck[s][t]) {
                         D = Tensor<double, 2>("D_ljck", nlmo_ijk, ntno_ijk);
                         D.zero();
                     }
@@ -4375,7 +4388,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         const auto [p, q, r] = p_k_ij[idx];
                         const double sign = r == 2 ? 1.0 : -1.0;
                         auto dT_pq = density[s].dT[s](occ_pos[p], occ_pos[q], All, All);
-                        cg::einsum("dbc <- ad ; abc", 1.0, &rho_dbck[s][s][r], 3.0 * sign, get_T_pq(s, s, p, q), L_ijk);
+                        cg::einsum("dbc <- ad ; abc", 1.0, &D_dbck[s][s][r], 3.0 * sign, get_T_pq(s, s, p, q), L_ijk);
                         cg::einsum("ad <- dbc ; abc", 1.0, &dT_pq, 3.0 * sign, rho_p[s][s][r], L_ijk);
                     }
                     // V^T: particle and particle-particle terms in the home domain via Einsums cg::einsum.
@@ -4387,21 +4400,21 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         const auto [p, q, r] = p_i_jk[idx];
                         const double sign = p == 0 ? -1.0 : 1.0;
                         auto dT_pl = density[s].dT[s](occ_pos[p], All, All, All);
-                        cg::einsum("lc <- lab ; abc", 1.0, &rho_ljck[s][s][pair_id[q][r]], 3.0 * sign, get_T_om(s, s, p), L_ijk);
+                        cg::einsum("lc <- lab ; abc", 1.0, &D_ljck[s][s][pair_id[q][r]], 3.0 * sign, get_T_om(s, s, p), L_ijk);
                         cg::einsum("lab <- lc ; abc", 1.0, &dT_pl, 3.0 * sign, rho_h[s][s][pair_id[q][r]], L_ijk);
                     }
                     density[s].ladder(D_bcde_ss, density[s]);
                 } else {
                     auto dT_ij = density[s].dT[s](occ_pos[0], occ_pos[1], All, All);
-                    cg::einsum("dbc <- ad ; abc", 1.0, &rho_dbck[s][sb][2], 2.0, get_T_pq(s, s, 0, 1), L_ijk);
+                    cg::einsum("dbc <- ad ; abc", 1.0, &D_dbck[s][sb][2], 2.0, get_T_pq(s, s, 0, 1), L_ijk);
                     cg::einsum("ad <- dbc ; abc", 1.0, &dT_ij, 2.0, rho_p[s][sb][2], L_ijk);
                     for (int p = 0; p < 2; ++p) {
                         const int q = 1 - p;
                         const double sign = p == 0 ? 1.0 : -1.0;
                         auto dT_pk = density[s].dT[sb](occ_pos[p], occ_pos[2], All, All);
-                        cg::einsum("dcb <- ad ; abc", 1.0, &rho_dbck[sb][s][q], 2.0 * sign, get_T_pq(s, sb, p, 2), L_ijk);
+                        cg::einsum("dcb <- ad ; abc", 1.0, &D_dbck[sb][s][q], 2.0 * sign, get_T_pq(s, sb, p, 2), L_ijk);
                         cg::einsum("ad <- dcb ; abc", 1.0, &dT_pk, 2.0 * sign, rho_p[sb][s][q], L_ijk);
-                        cg::einsum("dab <- dc ; abc", 1.0, &rho_dbck[s][s][q], sign, get_T_pq(s, sb, p, 2), L_ijk);
+                        cg::einsum("dab <- dc ; abc", 1.0, &D_dbck[s][s][q], sign, get_T_pq(s, sb, p, 2), L_ijk);
                         cg::einsum("dc <- dab ; abc", 1.0, &dT_pk, sign, rho_p[s][s][q], L_ijk);
                     }
                     // V^T: particle and particle-particle terms in the home domain via Einsums cg::einsum.
@@ -4425,7 +4438,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     }
 
                     auto dT_lk = density[s].dT[sb](All, occ_pos[2], All, All);
-                    cg::einsum("lb <- lac ; abc", 1.0, &rho_ljck[s][s][pair_id[0][1]], -2.0, get_T_lo(s, sb, 2), L_ijk);
+                    cg::einsum("lb <- lac ; abc", 1.0, &D_ljck[s][s][pair_id[0][1]], -2.0, get_T_lo(s, sb, 2), L_ijk);
                     cg::einsum("lac <- lb ; abc", 1.0, &dT_lk, -2.0, rho_h[s][s][pair_id[0][1]], L_ijk);
 
                     for (int p = 0; p < 2; ++p) {
@@ -4433,9 +4446,9 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                         const double sign = p == 0 ? 1.0 : -1.0;
                         auto dT_pl = density[s].dT[s](occ_pos[p], All, All, All);
                         auto dT_pl_mix = density[s].dT[sb](occ_pos[p], All, All, All);
-                        cg::einsum("lc <- lab ; abc", 1.0, &rho_ljck[s][sb][pair_id[q][2]], -sign, get_T_om(s, s, p), L_ijk);
+                        cg::einsum("lc <- lab ; abc", 1.0, &D_ljck[s][sb][pair_id[q][2]], -sign, get_T_om(s, s, p), L_ijk);
                         cg::einsum("lab <- lc ; abc", 1.0, &dT_pl, -sign, rho_h[s][sb][pair_id[q][2]], L_ijk);
-                        cg::einsum("lb <- lac ; abc", 1.0, &rho_ljck[sb][s][pair_id[2][q]], -2.0 * sign, get_T_om(s, sb, p), L_ijk);
+                        cg::einsum("lb <- lac ; abc", 1.0, &D_ljck[sb][s][pair_id[2][q]], -2.0 * sign, get_T_om(s, sb, p), L_ijk);
                         cg::einsum("lac <- lb ; abc", 1.0, &dT_pl_mix, -2.0 * sign, rho_h[sb][s][pair_id[2][q]], L_ijk);
                     }
                     density[s].ladder(D_bcde_ss, density[s]);
@@ -4602,7 +4615,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     for (int p = 0; p < 3; ++p) {
                         const int o = occ[p], oo = i_j_to_ij_[o][o];
                         if (t == 1 && o >= nbocc) continue;
-                        auto& D = rho_dbck[s][t][p];
+                        auto& D = D_dbck[s][t][p];
                         enforce_tno_cube_vvv(D, sp, sp, tp, ntno_ijk, nsomo);
                         const auto& D_oo = projection->run(D, get_S_pno(oo));
 #ifdef _OPENMP
@@ -4622,8 +4635,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     for (const auto& [p, q] : ordered_pairs) {
                         const int oj = occ[p], ok = occ[q];
                         if ((s == t && (p > q || oj == ok)) || (s == 1 && oj >= nbocc) || (t == 1 && ok >= nbocc)) continue;
-                        auto& D = rho_ljck[s][t][pair_id[p][q]];
-                        if (s == t) D -= rho_ljck[s][t][pair_id[q][p]];
+                        auto& D = D_ljck[s][t][pair_id[p][q]];
+                        if (s == t) D -= D_ljck[s][t][pair_id[q][p]];
                         enforce_tno_mat_ov(D, lmos_ijk, sp, tp, nbocc, ntno_ijk, nsomo);
                         holes[p][q] = &D;
                         density[s].rho_hole(p, q, D, density[t]);
