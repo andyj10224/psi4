@@ -2207,6 +2207,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     size_t triples_iteration_memory = 0;
     size_t integral_workspace_per_thread = 0;
     size_t contraction_workspace_per_thread = 0;
+    size_t lambda_qc_per_thread = 0;
 
     for (size_t ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         const size_t naux = lmotriplet_to_ribfs_ro_[ijk].size();
@@ -2236,6 +2237,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
             std::max(naux * nlmo * ntno, naux * ntno2);
         integral_workspace_per_thread = std::max(integral_workspace_per_thread, integral_workspace);
 
+        lambda_qc_per_thread = std::max(lambda_qc_per_thread, 6 * naux * ntno);
         const size_t r3_workspace =
             4 * ntno4 + 8 * nlmo2 * ntno2 + 24 * ntno3 + 24 * nlmo * ntno2 +
             12 * nlmo2 * ntno + 6 * naux * ntno2 + 6 * naux * nlmo * ntno + 12 * naux * (nlmo + ntno);
@@ -2304,9 +2306,10 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
         const size_t lambda_amp_res_memory = dense_triples + 2 * (triples_amplitude_memory +
             rho_intermediate_memory + projected_triples) + 2 * (singles + doubles) + ro_lambda_workspace_doubles_;
         const size_t lambda_diis_memory = lambda_disk_diis_ro_ ? lambda_disk : lambda_history;
+        const size_t lambda_contraction = contraction + nthreads * lambda_qc_per_thread;
         const size_t lambda_peak = solve_left ? checked_add_size(common_memory + lambda_amp_res_memory +
             (lambda_dynamic_damping_ ? triples_amplitude_memory + 2 * singles : 0),
-            lambda_disk_diis_ro_ ? std::max(lambda_disk, contraction) : checked_add_size(lambda_history, contraction)) : 0;
+            lambda_disk_diis_ro_ ? std::max(lambda_disk, lambda_contraction) : checked_add_size(lambda_history, lambda_contraction)) : 0;
         lambda_peak_words_ro_ = lambda_peak;
         const size_t iteration_peak = std::max(right_iteration_peak, lambda_peak);
         required_memory = std::max(integral_peak, iteration_peak);
@@ -4313,6 +4316,13 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             std::vector<TriplesAdjoint> density;
             density.reserve(2);
             for (int s = 0; s < 2; ++s) {
+                // After the chi build Qiv can hold Qc for both rho adjoints.
+                // Sum the two allowed spin channels once per occupied position.
+                for (int p = 0; p < 3; ++p) {
+                    if (s == 1 && occ[p] >= nbocc) continue;
+                    for (int u = 0; u < 2; ++u)
+                        cg::einsum("Qc <- Qme ; mec", 1.0, &q_iv_t1[s][p], 1.0, q_ov_s[u], get_T_lo(u, s, p));
+                }
                 density.emplace_back(s, 2, occ_pos, q_ov_s[s], q_vv_t1[s], F_ld[s],
                     std::array<const Tensor<double, 2>*, 3>{&q_io_t1[s][0], &q_io_t1[s][1], &q_io_t1[s][2]},
                     std::array<const Tensor<double, 2>*, 3>{&q_iv_t1[s][0], &q_iv_t1[s][1], &q_iv_t1[s][2]},
@@ -4586,12 +4596,12 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             for (int s = 0; s < 2; ++s) {
                 for (int t = 0; t < 2; ++t) {
                     const auto sp = static_cast<SpinCase>(s), tp = static_cast<SpinCase>(t);
+                    std::array<const Tensor<double, 3>*, 3> exchange_sources{};
                     for (int p = 0; p < 3; ++p) {
                         const int o = occ[p], oo = i_j_to_ij_[o][o];
                         if (t == 1 && o >= nbocc) continue;
                         auto& D = rho_dbck[s][t][p];
                         enforce_tno_cube_vvv(D, sp, sp, tp, ntno_ijk, nsomo);
-                        density[s].rho_particle(p, D, density[t], density);
                         const auto& D_oo = projection->run(D, get_S_pno(oo));
 #ifdef _OPENMP
                         {
@@ -4603,14 +4613,17 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
 #else
                         D_dbck_cont[s][t][o] += D_oo;
 #endif
+                        density[s].rho_particle(p, D, density[t]);
+                        exchange_sources[p] = &D;
                     }
+                    density[s].rho_exchange(exchange_sources, density[t]);
                     for (const auto& [p, q] : ordered_pairs) {
                         const int oj = occ[p], ok = occ[q];
                         if ((s == t && (p > q || oj == ok)) || (s == 1 && oj >= nbocc) || (t == 1 && ok >= nbocc)) continue;
                         auto& D = rho_ljck[s][t][pair_id[p][q]];
                         if (s == t) D -= rho_ljck[s][t][pair_id[q][p]];
                         enforce_tno_mat_ov(D, lmos_ijk, sp, tp, nbocc, ntno_ijk, nsomo);
-                        density[s].rho_hole(p, q, D, density[t], density);
+                        density[s].rho_hole(p, q, D, density[t]);
                         for (int u = 0; u < nlmo_ijk; ++u) {
                             const int m = lmos_ijk[u];
                             for (int sm = 0; sm < 2; ++sm) {
@@ -4642,6 +4655,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             for (int s = 0; s < 2; ++s) {
                 auto& D = density[s];
                 const auto spin = static_cast<SpinCase>(s);
+                D.reverse_dressed_virtual(density);
                 enforce_tno_mat_vv(D.dFad, spin, spin, ntno_ijk, nsomo);
                 enforce_tno_mat_ov(D.dFld, lmos_ijk, spin, spin, nbocc, ntno_ijk, nsomo);
                 enforce_tno_df_qvv(D.dQvv, spin, ntno_ijk, nsomo);

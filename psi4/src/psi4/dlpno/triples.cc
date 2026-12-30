@@ -2805,6 +2805,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
     size_t triples_iteration_resident_memory = 0;
     size_t integral_workspace_per_thread = 0;
     size_t contraction_workspace_per_thread = 0;
+    size_t lambda_qc_per_thread = 0;
 
     // The per-thread expressions below are conservative upper bounds built from the tensors
     // simultaneously scoped in compute_integrals() and the R1/R2/R3 residual builders. They
@@ -2853,6 +2854,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
 
         // R3 includes the long-permutation W tensors, short-permutation V tensors,
         // rho/chi intermediates, T_lm/K_ldme blocks, and T1-dressed DF work arrays.
+        lambda_qc_per_thread = std::max(lambda_qc_per_thread, 3 * naux * ntno);
         const size_t r3_workspace =
             3 * ntno4 + 5 * nlmo2 * ntno2 + 24 * ntno3 + 14 * nlmo * ntno2 +
             6 * nlmo2 * ntno + 3 * nlmo2 + 3 * naux * ntno2 +
@@ -2937,7 +2939,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
         const size_t lambda_amp_res_memory = solve_left ? triples_amplitude_memory + 2 * lambda3_words +
             2 * (singles_words + doubles_words) + 2 * rho_intermediate_memory : 0;
         const size_t lambda_diis_memory = lambda_disk_diis_ ? lambda_disk : lambda_history;
-        const size_t lambda_workspace = nthreads * contraction_workspace_per_thread;
+        const size_t lambda_workspace = nthreads * (contraction_workspace_per_thread + lambda_qc_per_thread);
         // Matthews (2020), Eq. (31). One packed Delta Lambda3 and the preconditioned U3,1.
         const size_t monitor = lambda_dynamic_damping_ ? lambda3_words + singles_words : 0;
         const size_t lambda_peak = solve_left ? checked_add_size(common_memory + triples_iteration_resident_memory +
@@ -3352,10 +3354,10 @@ void DLPNOCCSDT::accumulate_lambda3(std::optional<Lambda3Projection>& projection
 // D below denotes the derivative of L3.R3 with respect to a rho or chi block.
 TriplesAdjoint::TriplesAdjoint(int spin, int spins, const std::array<int, 3>& positions, const Cube& Q_ov,
                                const Cube& Q_vv, const Matrix& F_ld, std::array<const Matrix*, 3> Q_io,
-                               std::array<const Matrix*, 3> Q_iv, std::array<const Quartet*, 2> T_lm,
+                               std::array<const Matrix*, 3> Q_c, std::array<const Quartet*, 2> T_lm,
                                std::array<const Quartet*, 2> K_ldme)
     : s(spin), nspin(spins), o(F_ld.dim(0)), v(F_ld.dim(1)), naux(Q_ov.dim(0)), pos(positions),
-      Qov(Q_ov), Qvv(Q_vv), Fld(F_ld), Qio(Q_io), Qiv(Q_iv), T(T_lm), K(K_ldme),
+      Qov(Q_ov), Qvv(Q_vv), Fld(F_ld), Qio(Q_io), Qc(Q_c), T(T_lm), K(K_ldme),
       dFld("dF_ld", o, v), dFad("dF_ad", v, v), dQvv("dQ_vv", naux, v, v) {
     dFld.zero();
     dFad.zero();
@@ -3366,6 +3368,8 @@ TriplesAdjoint::TriplesAdjoint(int spin, int spins, const std::array<int, 3>& po
         dFli[p] = Vector("dF_li", o);
         dQio[p].zero();
         dQiv[p].zero();
+        dQc[p] = Matrix("dQ_c", naux, v);
+        dQc[p].zero();
         dFli[p].zero();
     }
     for (int t = 0; t < nspin; ++t) {
@@ -3376,34 +3380,31 @@ TriplesAdjoint::TriplesAdjoint(int spin, int spins, const std::array<int, 3>& po
 
 // Qc = Qiv(k) + sum_u Qov(u) T_mk(ut) occurs in both rho blocks.
 // RHF replaces the spin sum with U_mk = 2 T_mk - T_mk^T.
-TriplesAdjoint::Matrix TriplesAdjoint::dressed_virtual(int k, const Matrix& dQc, std::vector<TriplesAdjoint>& spins) {
-    Matrix Qc = *Qiv[k];
-    cg::axpy(1.0, dQc, &dQiv[k]);
-    const double weight = nspin == 1 ? 2.0 : 1.0;
-    for (auto& u : spins) {
-        const auto t_view = (*u.T[s])(All, pos[k], All, All);
-        auto dt_view = u.dT[s](All, pos[k], All, All);
-        cg::einsum("Qc <- Qme ; mec", 1.0, &Qc, weight, u.Qov, t_view);
-        cg::einsum("mec <- Qme ; Qc", 1.0, &dt_view, weight, u.Qov, dQc);
-        if (nspin == 1) {
-            cg::einsum("Qc <- Qme ; mce", 1.0, &Qc, -1.0, Qov, t_view);
-            cg::einsum("mce <- Qme ; Qc", 1.0, &dt_view, -1.0, Qov, dQc);
+// Collect both rho derivatives first. The ring contribution to dQiv is
+// independent of the T2 dressing and must not feed back through this term.
+void TriplesAdjoint::reverse_dressed_virtual(std::vector<TriplesAdjoint>& spins) {
+    for (int k = 0; k < 3; ++k) {
+        cg::axpy(1.0, dQc[k], &dQiv[k]);
+        for (auto& u : spins) {
+            auto dt = u.dT[s](All, pos[k], All, All);
+            if (nspin == 1) {
+                cg::einsum("mec <- Qme ; Qc", 1.0, &dt,  2.0, u.Qov, dQc[k]);
+                cg::einsum("mce <- Qme ; Qc", 1.0, &dt, -1.0, u.Qov, dQc[k]);
+            } else {
+                cg::einsum("mec <- Qme ; Qc", 1.0, &dt, 1.0, u.Qov, dQc[k]);
+            }
         }
     }
-    return Qc;
 }
 
 // Eq. (101). Only the direct and first exchange terms carry A(bc).
-void TriplesAdjoint::rho_particle(int k, const Cube& D, TriplesAdjoint& t, std::vector<TriplesAdjoint>& spins) {
+void TriplesAdjoint::rho_particle(int k, Cube& D, TriplesAdjoint& t) {
     const bool same = nspin == 2 && s == t.s;
     const auto T_lk = (*T[t.s])(All, pos[k], All, All);
     auto dT_lk = dT[t.s](All, pos[k], All, All);
 
     Tensor<double, 3> K_lmd("K_lmd", o, o, v);
     Tensor<double, 3> K_lmd_adj("K_lmd_adj", o, o, v);
-    Tensor<double, 2> dQc("dQ_c", naux, v);
-    Tensor<double, 2> Qc("Q_c", naux, v);
-
     cg::einsum("ld <- dbc ; lbc", 1.0, &dFld, -1.0, D, T_lk);
     cg::einsum("lbc <- dbc ; ld", 1.0, &dT_lk, -1.0, D, Fld);
     cg::einsum("lmd <- Qld ; Qm", &K_lmd, Qov, *t.Qio[k]);
@@ -3411,61 +3412,57 @@ void TriplesAdjoint::rho_particle(int k, const Cube& D, TriplesAdjoint& t, std::
     cg::einsum("lmd <- dbc ; lmbc", &K_lmd_adj, D, *T[t.s]);
     cg::einsum("Qm <- lmd ; Qld", 1.0, &t.dQio[k], 1.0, K_lmd_adj, Qov);
 
-    Cube D_bc_buf;
-    const Cube* D_bc_ptr = &D;
+    // The raw D has already supplied the diagonal PNO source. Keep A(bc)D
+    // for both the direct contraction and the deferred same-spin exchange.
     if (same) {
-        D_bc_buf = Cube("D_bc", v, v, v);
-        cg::permute("dbc <- dbc", 0.0, &D_bc_buf,  1.0, D);
-        cg::permute("dbc <- dcb", 1.0, &D_bc_buf, -1.0, D);
-        D_bc_ptr = &D_bc_buf;
+        Cube D_bc("D_bc", v, v, v);
+        cg::permute("dbc <- dcb", 0.0, &D_bc, 1.0, D);
+        cg::axpy(-1.0, D_bc, &D);
     }
-    cg::einsum("Qc <- dbc ; Qdb", &dQc, *D_bc_ptr, Qvv);
-    Qc = *t.Qiv[k];
-    cg::axpy(1.0, dQc, &t.dQiv[k]);
-    const double weight = nspin == 1 ? 2.0 : 1.0;
-    for (auto& u : spins) {
-        const auto t_spin = (*u.T[t.s])(All, t.pos[k], All, All);
-        auto dt_spin = u.dT[t.s](All, t.pos[k], All, All);
-        cg::einsum("Qc <- Qme ; mec", 1.0, &Qc, weight, u.Qov, t_spin);
-        cg::einsum("mec <- Qme ; Qc", 1.0, &dt_spin, weight, u.Qov, dQc);
-        if (nspin == 1) {
-            cg::einsum("Qc <- Qme ; mce", 1.0, &Qc, -1.0, t.Qov, t_spin);
-            cg::einsum("mce <- Qme ; Qc", 1.0, &dt_spin, -1.0, t.Qov, dQc);
-        }
-    }
-    cg::einsum("Qdb <- dbc ; Qc", 1.0, &dQvv, 1.0, *D_bc_ptr, Qc);
+    cg::einsum("Qc <- dbc ; Qdb", 1.0, &t.dQc[k], 1.0, D, Qvv);
+    cg::einsum("Qdb <- dbc ; Qc", 1.0, &dQvv, 1.0, D, *t.Qc[k]);
+}
 
-    // Slice exchange terms over occupied index l (~20) instead of auxiliary Q (~400):
-    // O(o v^4 + naux o v^3) with contiguous Level-3 BLAS GEMMs.
-    Cube DT1("DT1_dbe", v, v, v);
-    Cube G1("G1_deb", v, v, v);
-    Cube DT2, G2;
-    if (!same) {
-        DT2 = Cube("DT2_dce", v, v, v);
-        G2 = Cube("G2_dec", v, v, v);
-    }
-    for (int l = 0; l < o; ++l) {
-        const auto qov_l = Qov(All, l, All);
-        const auto tlk_l = T_lk(l, All, All);
-        auto dtlk_l = dT_lk(l, All, All);
-        cg::einsum("dbe <- dbc ; ec", &DT1, *D_bc_ptr, tlk_l);
-        cg::einsum("Qeb <- Qd ; dbe", 1.0, &dQvv, -1.0, qov_l, DT1);
-
-        cg::einsum("deb <- Qd ; Qeb", &G1, qov_l, Qvv);
-        cg::einsum("ec <- deb ; dbc", 1.0, &dtlk_l, -1.0, G1, *D_bc_ptr);
-
-        if (!same) {
-            cg::einsum("dce <- dbc ; be", &DT2, *D_bc_ptr, tlk_l);
-            cg::einsum("Qec <- Qd ; dce", 1.0, &t.dQvv, -1.0, qov_l, DT2);
-
-            cg::einsum("dec <- Qd ; Qec", &G2, qov_l, t.Qvv);
-            cg::einsum("be <- dbc ; dec", 1.0, &dtlk_l, -1.0, *D_bc_ptr, G2);
+// Reverse the factorized exchange of Eq. (101) as in TripletMainGraph.
+// K(d,b,l,e) = sum_Q Qov(Q,l,d) Qvv(Q,e,b) is independent of the occupied
+// position k. Sum its adjoint over k before returning to the auxiliary basis.
+void TriplesAdjoint::rho_exchange(const std::array<const Cube*, 3>& D, TriplesAdjoint& t) {
+    if (!D[0] && !D[1] && !D[2]) return;
+    const bool mixed = nspin == 2 && s != t.s;
+    // Overwrite K with its derivative. Bound the tile by the old per-worker
+    // exchange scratch (two v^3 cubes for like spin, four otherwise).
+    const int block = nspin == 2 && !mixed ? 2 : 4;
+    Quartet K_dble("K_dble", v, v, std::min(o, block), v);
+    for (int l = 0; l < o; l += block) {
+        const int end = std::min(l + block, o);
+        const einsums::Range rows{l, end};
+        const auto Qld = Qov(All, rows, All);
+        K_dble.resize(v, v, end - l, v);
+        // RHF combines the two exchanges. RO same spin already carries A(bc).
+        // The second mixed-spin exchange uses the opposite-spin Qvv.
+        for (int leg = 0; leg <= mixed; ++leg) {
+            auto& u = leg == 0 ? *this : t;
+            cg::einsum("dble <- Qld ; Qeb", &K_dble, Qld, u.Qvv);
+            for (int k = 0; k < 3; ++k) {
+                if (!D[k]) continue;
+                auto dT_lk = dT[t.s](rows, pos[k], All, All);
+                if (leg == 0) cg::einsum("lec <- dble ; dbc", 1.0, &dT_lk, -1.0, K_dble, *D[k]);
+                if (leg == 1 || nspin == 1) cg::einsum("lce <- dble ; dcb", 1.0, &dT_lk, -1.0, K_dble, *D[k]);
+            }
+            K_dble.zero();
+            for (int k = 0; k < 3; ++k) {
+                if (!D[k]) continue;
+                const auto T_lk = (*T[t.s])(rows, pos[k], All, All);
+                if (leg == 0) cg::einsum("dble <- dbc ; lec", 1.0, &K_dble, -1.0, *D[k], T_lk);
+                if (leg == 1 || nspin == 1) cg::einsum("dble <- dcb ; lce", 1.0, &K_dble, -1.0, *D[k], T_lk);
+            }
+            cg::einsum("Qeb <- Qld ; dble", 1.0, &u.dQvv, 1.0, Qld, K_dble);
         }
     }
 }
 
 // Eq. (102). For equal spins the direct and exchange terms are antisymmetric in j,k.
-void TriplesAdjoint::rho_hole(int j, int k, const Matrix& D, TriplesAdjoint& t, std::vector<TriplesAdjoint>& spins) {
+void TriplesAdjoint::rho_hole(int j, int k, const Matrix& D, TriplesAdjoint& t) {
     const bool same = nspin == 2 && s == t.s;
     const auto T_jk = (*T[t.s])(pos[j], pos[k], All, All);
     auto dT_jk = dT[t.s](pos[j], pos[k], All, All);
@@ -3478,28 +3475,13 @@ void TriplesAdjoint::rho_hole(int j, int k, const Matrix& D, TriplesAdjoint& t, 
     cg::einsum("Qdc <- Qld ; lc", &D_Qdc, Qov, D);
     cg::einsum("ed <- Qec ; Qdc", 1.0, &dT_jk, 1.0, D_Qdc, t.Qvv);
     cg::einsum("Qdc <- Qec ; ed", 1.0, &t.dQvv, 1.0, D_Qdc, T_jk);
-    Matrix dQc("dQ_c", naux, v);
-    Matrix Qc("Q_c", naux, v);
-    const double weight = nspin == 1 ? 2.0 : 1.0;
     for (int swap = 0; swap <= same; ++swap) {
         const int p = swap ? k : j, q = swap ? j : k;
         const double sign = swap ? -1.0 : 1.0;
         const auto t_mq = (*T[t.s])(All, pos[q], All, All);
         auto dt_mq = dT[t.s](All, pos[q], All, All);
-        cg::einsum("Qc <- Ql ; lc", 0.0, &dQc, sign, *Qio[p], D);
-        Qc = *t.Qiv[q];
-        cg::axpy(1.0, dQc, &t.dQiv[q]);
-        for (auto& u : spins) {
-            const auto t_spin = (*u.T[t.s])(All, t.pos[q], All, All);
-            auto dt_spin = u.dT[t.s](All, t.pos[q], All, All);
-            cg::einsum("Qc <- Qme ; mec", 1.0, &Qc, weight, u.Qov, t_spin);
-            cg::einsum("mec <- Qme ; Qc", 1.0, &dt_spin, weight, u.Qov, dQc);
-            if (nspin == 1) {
-                cg::einsum("Qc <- Qme ; mce", 1.0, &Qc, -1.0, t.Qov, t_spin);
-                cg::einsum("mce <- Qme ; Qc", 1.0, &dt_spin, -1.0, t.Qov, dQc);
-            }
-        }
-        cg::einsum("Ql <- lc ; Qc", 1.0, &dQio[p], sign, D, Qc);
+        cg::einsum("Qc <- Ql ; lc", 1.0, &t.dQc[q], sign, *Qio[p], D);
+        cg::einsum("Ql <- lc ; Qc", 1.0, &dQio[p], sign, D, *t.Qc[q]);
         cg::einsum("Qm <- Qdc ; mdc", 1.0, &dQio[p], -sign, D_Qdc, t_mq);
         cg::einsum("mdc <- Qdc ; Qm", 1.0, &dt_mq, -sign, D_Qdc, *Qio[p]);
         if (!same) {
@@ -4870,6 +4852,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 cg::einsum("lda <- Qld ; Qa", &chi_ldai_list[idx], q_ov_[ijk], q_iv_t1_list[idx]);
                 cg::einsum("lda <- lemd ; mea", 1.0, &chi_ldai_list[idx], -1.0, K_ldme, T_mi_views[idx]);
                 cg::einsum("lda <- ldme ; mea", 1.0, &chi_ldai_list[idx],  1.0, K_ldme, U_mi_views[idx]);
+                // Last use of Qiv. Keep Qc = Qiv + Qov U_mi for both rho adjoints.
+                cg::axpy(1.0, q_c_U[idx], &q_iv_t1_list[idx]);
             }
         }
 
@@ -4976,7 +4960,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                            1.0, &dT_il, -1.0, rho_ljck_list[idx], L_ijk);
                 cg::einsum(cg::EinsumFormatString(std::string("lc <- lab ; ") + w_lbl),
                            0.0, &D_jk, -1.0, T_im_views[i_idx], L_ijk);
-                D.rho_hole(j_idx, k_idx, D_jk, D, densities);
+                D.rho_hole(j_idx, k_idx, D_jk, D);
                 for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
                     int m = lmos_ijk[m_ijk];
                     const int mjk = connected_triplet(i_j_k_to_ijk_, triplet_key(m, p_j, p_k, naocc));
@@ -5109,7 +5093,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             auto& D = densities[0];
             for (int p = 0; p < 3; ++p) {
                 const int ok = ijk_idx[p];
-                D.rho_particle(p, D_dbck[p], D, densities);
+                D.rho_particle(p, D_dbck[p], D);
                 const int kk = i_j_to_ij_[ok][ok];
                 const auto& S_ijk_kk = pno_overlap_cache.at(kk);
                 const auto& D_kk = projection->run(D_dbck[p], S_ijk_kk);
@@ -5122,6 +5106,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 D_dbck_cont[ok] += D_kk;
 #endif
             }
+            D.rho_exchange({&D_dbck[0], &D_dbck[1], &D_dbck[2]}, D);
+            D.reverse_dressed_virtual(densities);
             auto& dT_n = dT_n_ijk_[ijk];
             gamma_Q.zero();
             D.singles(T_n_ijk_[ijk], q_vv_[ijk], q_io_list, dT_n, gamma_Q);

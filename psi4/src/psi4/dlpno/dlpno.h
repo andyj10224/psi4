@@ -4256,20 +4256,21 @@ struct TriplesAdjoint {
     std::array<int, 3> pos;
     const Cube &Qov, &Qvv;
     const Matrix& Fld;
-    std::array<const Matrix*, 3> Qio, Qiv;
+    std::array<const Matrix*, 3> Qio, Qc;
     std::array<const Quartet*, 2> T, K;
     std::array<Quartet, 2> dT;
     Matrix dFld, dFad;
     std::array<Vector, 3> dFli;
-    std::array<Matrix, 3> dQio, dQiv;
+    std::array<Matrix, 3> dQio, dQiv, dQc;
     Cube dQvv;
 
     TriplesAdjoint(int spin, int spins, const std::array<int, 3>& positions, const Cube& Q_ov, const Cube& Q_vv,
-                    const Matrix& F_ld, std::array<const Matrix*, 3> Q_io, std::array<const Matrix*, 3> Q_iv,
+                    const Matrix& F_ld, std::array<const Matrix*, 3> Q_io, std::array<const Matrix*, 3> Q_c,
                     std::array<const Quartet*, 2> T_lm, std::array<const Quartet*, 2> K_ldme);
-    Matrix dressed_virtual(int k, const Matrix& dQc, std::vector<TriplesAdjoint>& spins);
-    void rho_particle(int k, const Cube& D, TriplesAdjoint& t, std::vector<TriplesAdjoint>& spins);
-    void rho_hole(int j, int k, const Matrix& D, TriplesAdjoint& t, std::vector<TriplesAdjoint>& spins);
+    void reverse_dressed_virtual(std::vector<TriplesAdjoint>& spins);
+    void rho_particle(int k, Cube& D, TriplesAdjoint& t);
+    void rho_exchange(const std::array<const Cube*, 3>& D, TriplesAdjoint& t);
+    void rho_hole(int j, int k, const Matrix& D, TriplesAdjoint& t);
     void ladder(int j, int k, const Matrix& D, TriplesAdjoint& t);
     void ladder(const Quartet& D, TriplesAdjoint& t);
     void direct_ring(int i, const Cube& direct, TriplesAdjoint& t);
