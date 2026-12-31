@@ -330,7 +330,7 @@ void DLPNO::common_init() {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-6;
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.9;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.9;
-            if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1e-3;
+            if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 5e-4;
             if (!T_CUT_PRE_changed) T_CUT_PRE_ = 1.0e-7;
 
             if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1e-8;
@@ -344,7 +344,7 @@ void DLPNO::common_init() {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 3.33e-7;
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.99;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.99;
-            if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 1e-4;
+            if (!T_CUT_PAIRS_changed) T_CUT_PAIRS_ = 3.33e-5;
             if (!T_CUT_PRE_changed) T_CUT_PRE_ = 1.0e-7;
 
             if (!T_CUT_PNO_MP2_changed) T_CUT_PNO_MP2_ = 1.0e-9;
