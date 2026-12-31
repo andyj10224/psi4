@@ -1687,17 +1687,18 @@ struct DlpnoRoQuadUpdateGraph {
 };
 
 /// Reusable Einsums ComputeGraph Pulay DIIS driver backed by cg::DiisAccelerator<double>
-/// and a captured cg::Graph containing cg::diis_step.
+/// and a captured cg::Graph containing cg::accelerator_step.
 /// Eliminates flattening/copying into Psi4 Vectors for all in-core DLPNO iterative solves.
 /// All registered amplitude/residual tensors must keep stable storage across iterations.
 struct DlpnoDiisGraph {
     std::string name_;
     int max_vecs_ = 0;
     bool finalized_ = false;
-    std::shared_ptr<einsums::compute_graph::DiisAccelerator<double>> acc_;
-    std::unique_ptr<einsums::compute_graph::Graph> graph_;
+    // Destroy the graph and accelerator before the views registered with them.
     std::vector<einsums::RuntimeTensorView<double>> amp_views_;
     std::vector<einsums::RuntimeTensorView<double>> err_views_;
+    std::shared_ptr<einsums::compute_graph::DiisAccelerator<double>> acc_;
+    std::unique_ptr<einsums::compute_graph::Graph> graph_;
 
     DlpnoDiisGraph(int max_vecs, std::string name)
         : name_(std::move(name)), max_vecs_(max_vecs) {}
@@ -1859,12 +1860,12 @@ struct DlpnoDiisGraph {
         namespace cg = einsums::compute_graph;
         acc_ = std::make_shared<cg::DiisAccelerator<double>>(max_vecs_);
         for (size_t i = 0; i < amp_views_.size(); ++i) {
-            cg::diis_add_pair(acc_.get(), &amp_views_[i], &err_views_[i]);
+            cg::accelerator_add_pair(acc_.get(), &amp_views_[i], &err_views_[i]);
         }
         graph_ = std::make_unique<cg::Graph>(name_);
         {
             cg::CaptureGuard const guard(*graph_);
-            cg::diis_step(acc_);
+            cg::accelerator_step(acc_);
         }
     }
 

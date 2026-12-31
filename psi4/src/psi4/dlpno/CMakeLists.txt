@@ -27,13 +27,13 @@ int main() {
     g.annotate_dims(A, {\"n\", \"n\"});
     g.annotate_dims(B, {\"n\", \"n\"});
     g.bind(\"A\", A, \"B\", B);
-    auto acc = std::make_shared<cg::DiisAccelerator<double>>(4);
     einsums::RuntimeTensorView<double> va(A), vb(B);
-    cg::diis_add_pair(acc.get(), &va, &vb);
+    auto acc = std::make_shared<cg::DiisAccelerator<double>>(4);
+    cg::accelerator_add_pair(acc.get(), &va, &vb);
     cg::Graph dg(\"diis_probe\");
     {
         cg::CaptureGuard const guard(dg);
-        cg::diis_step(acc);
+        cg::accelerator_step(acc);
     }
     (void)sizeof(einsums::tensor_io::TensorFile);
 #if defined(EINSUMS_HAVE_PROFILER)
@@ -41,15 +41,16 @@ int main() {
 #endif
     return 0;
 }
-" PSI4_DLPNO_EINSUMS_API_OK)
+" PSI4_DLPNO_EINSUMS_ACCELERATOR_API_OK)
 cmake_pop_check_state()
 
-if(NOT PSI4_DLPNO_EINSUMS_API_OK)
+if(NOT PSI4_DLPNO_EINSUMS_ACCELERATOR_API_OK)
     message(FATAL_ERROR
         "Installed Einsums::Einsums failed the Psi4 DLPNO API compile/link check "
         "(requires cg::potrf, cg::trtrs, symbolic Graph::bind, cg::DiisAccelerator, "
+        "cg::accelerator_add_pair, cg::accelerator_step, "
         "TensorIO::TensorFile, and <Einsums/Profile/Profile.hpp>). "
-        "Update Einsums to commit 4e38e0292178a6a72672db485ecd445a2f3ebd36 or newer.")
+        "Update Einsums to commit 602f2b35be2a76679fef3645743860a7f490b101 or newer.")
 endif()
 
 list(APPEND sources
