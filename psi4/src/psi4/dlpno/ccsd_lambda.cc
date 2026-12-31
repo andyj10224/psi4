@@ -48,6 +48,9 @@
 
 #include <algorithm>
 #include <chrono>
+#include <charconv>
+#include <filesystem>
+#include <cstdlib>
 #include <cstdint>
 #include <cstring>
 #include <optional>
@@ -1725,11 +1728,61 @@ void DLPNOCCSD::clear_lambda_intermediates() {
     K_ijmb_bar_.clear();
 }
 
+namespace {
+// Prototype-only limits in MiB. A zero disk ceiling disables spill.
+// The RAM ceiling applies solely to ladders and cannot raise the solver budget.
+size_t chi_limit_words(const char* name, size_t fallback) {
+    const char* value = std::getenv(name);
+    if (!value) return fallback;
+    const char* end = value + std::strlen(value);
+    size_t mib = 0;
+    const auto parsed = std::from_chars(value, end, mib);
+    if (parsed.ec != std::errc{} || parsed.ptr != end)
+        throw PSIEXCEPTION(std::string(name) + " must be a nonnegative integer in MiB.");
+    return checked_mul_size(mib, 1048576 / sizeof(double));
+}
+
+template <size_t Spins>
+size_t plan_lambda_chi(Lambda3Intermediates<Spins>& fixed, size_t memory, size_t peak, int threads,
+                       const std::vector<int>& order, const std::vector<uint8_t>& weak,
+                       const std::vector<int>& ranks, const SparseMap& domains,
+                       const std::vector<einsums::Tensor<double, 2>>& q_io, int maxiter) {
+    const size_t ram = chi_limit_words("PSI4_DLPNO_CHI_RAM_MIB", std::numeric_limits<size_t>::max());
+    size_t disk = chi_limit_words("PSI4_DLPNO_CHI_DISK_MIB", memory / sizeof(double));
+    std::string path;
+    if (disk) {
+        path = dlpno_etn_scratch_path("dlpno_lambda_chi", PSIF_DLPNO_QIA_TNO, &fixed);
+        // Bound automatic scratch to one quarter of free space, at most
+        // the job memory by default. An unavailable estimate disables spill.
+        std::error_code error;
+        const auto space = std::filesystem::space(std::filesystem::path(path).parent_path(), error);
+        disk = error || space.available == static_cast<std::uintmax_t>(-1)
+                   ? 0 : std::min<std::uintmax_t>(disk, space.available / (4 * sizeof(double)));
+    }
+    const size_t words = fixed.plan(memory, peak, order, weak, ranks, domains, threads, ram, disk, q_io, maxiter);
+    if (fixed.chi_store) {
+        try {
+            fixed.open_chi(path);
+        } catch (const std::exception& e) {
+            // The first sweep has not started. Keep the RAM plan and rebuild
+            // the optional disk subset. Later I/O errors must propagate.
+            for (auto& block : fixed.blocks)
+                if (block) block->chi_rank = 0;
+            fixed.chi_store.reset();
+            fixed.disk_ladders = fixed.disk_words = 0;
+            outfile->Printf("    Rebuilding Lambda ladders after scratch setup failed (%s).\n", e.what());
+            return words;
+        }
+        outfile->Printf("    Triplet domains storing four-virtual chi on disk: %zu (%.6f GiB payload)\n",
+                        fixed.disk_ladders, fixed.disk_words * sizeof(double) / 1073741824.0);
+    }
+    return words;
+}
+
 // Several ij residuals contribute to one kl multiplier. Keep the projections
 // thread-local and synchronize only the final accumulation via striped target
 // locks so updates to distinct targets proceed concurrently.
 #ifdef _OPENMP
-namespace {
 struct StripedOmpLocks {
     static constexpr size_t kNumLocks = 64;
     std::array<omp_lock_t, kNumLocks> locks;
@@ -1747,8 +1800,8 @@ StripedOmpLocks& adjoint_locks() {
     static StripedOmpLocks pool;
     return pool;
 }
-}  // namespace
 #endif
+}  // namespace
 
 static void add_adjoint_t(Tensor<double, 2>& target, const Tensor<double, 2>& term, double scale = 1.0) {
     if (term.size() == 0 || target.size() == 0) return;
@@ -2487,10 +2540,12 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     std::vector<einsums::Tensor<double, 1>*> lambda3_amps;
     std::vector<const einsums::Tensor<double, 1>*> lambda3_res;
     if (cc) cc->initialize_lambda3(lambda3_amps, lambda3_res);
+    const int max_iteration = options_.get_int("DLPNO_MAXITER");
     Lambda3Intermediates<1> lambda3_ints;
     if (cc) {
-        const size_t words = lambda3_ints.plan(memory_, cc->lambda_peak_words_, cc->sorted_triplets_, weak_triplets_,
-                                               cc->n_tno_, cc->lmotriplet_to_lmos_);
+        const size_t words = plan_lambda_chi(lambda3_ints, memory_, cc->lambda_peak_words_, nthreads,
+                                             cc->sorted_triplets_, weak_triplets_,
+                                             cc->n_tno_, cc->lmotriplet_to_lmos_, cc->q_io_, max_iteration);
         print_memory_line("Retained Lambda triplet intermediates", words);
         outfile->Printf("    Triplet domains retaining four-virtual chi: %zu\n", lambda3_ints.retained_ladders);
     }
@@ -2501,7 +2556,6 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         lambda3_res.clear();
     }
     int iteration = 1;
-    const int max_iteration = options_.get_int("DLPNO_MAXITER");
     const double damping = options_.get_double("DLPNO_LAMBDA_DAMPING");
     // Left subiterations after Matthews, Mol. Phys. (2020), Sec. 2.4.
     // Seed the adjoint sources and check all ranks on the same first iterate.
@@ -3064,8 +3118,9 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
     Lambda3Intermediates<2> lambda3_ints;
     if (cc) {
         const size_t peak = checked_add_size(peak_words, cache_mn ? mn_words : 0);
-        const size_t words = lambda3_ints.plan(memory_, peak, cc->sorted_triplets_ro_, weak_triplets_,
-                                               cc->n_tno_ro_, cc->lmotriplet_to_lmos_ro_);
+        const size_t words = plan_lambda_chi(lambda3_ints, memory_, peak, Process::environment.get_n_threads(),
+                                             cc->sorted_triplets_ro_, weak_triplets_,
+                                             cc->n_tno_ro_, cc->lmotriplet_to_lmos_ro_, cc->q_io_ro_, maxiter);
         print_memory_line("Retained RO Lambda triplet intermediates", words);
         outfile->Printf("    Triplet domains retaining four-virtual chi: %zu\n", lambda3_ints.retained_ladders);
     }

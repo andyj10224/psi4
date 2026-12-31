@@ -176,6 +176,8 @@ inline size_t checked_add_size(size_t a, size_t b) {
     return a + b;
 }
 
+struct EtnTensorStore;
+
 // Stationary right-hand intermediates of Eqs. (101)-(109) for one Lambda solve.
 // Each triplet is owned by one worker per sweep. Fill the selected blocks on
 // the first visit, after T has converged. Adjoint sources always stay local.
@@ -200,17 +202,47 @@ struct Lambda3Intermediates {
         std::unique_ptr<Ring> ring;
         std::unique_ptr<Particle> dbck;
         std::unique_ptr<Ladder> ladder;
+        size_t chi_offset = 0;  // first double in the reserved ETN entry
+        int chi_rank = 0;       // zero unless this triplet spills
         bool ready = false;
     };
     std::vector<std::unique_ptr<Block>> blocks;
     size_t retained_ladders = 0;
+    size_t disk_ladders = 0, disk_words = 0;
+    std::unique_ptr<EtnTensorStore> chi_store;
+
+    void open_chi(const std::string& path);
+    void write_chi(int ijk, const Ladder& chi);
+    void read_chi(int ijk, int v, Ladder& chi) const;
+    void finish_chi(int threads);
+    // Estimate the saving per spin block in seconds. The two contractions
+    // cost about 2 v^4 (naux + nocc^2) flops. Each stored spin block needs
+    // one write and one read per subsequent visit. AA, BB and AB scale both
+    // costs equally. Use conservative local scratch estimates for this trial.
+    static double chi_saving(size_t v, size_t naux, size_t nocc, int workers, int maxiter) {
+        const int reuse = std::min(10, maxiter) - 1;
+        if (reuse <= 0 || !v || !naux) return 0.0;
+        const double elements = static_cast<double>(v) * v * v * v;
+        const double bytes = elements * sizeof(double);
+        const double flops = 2.0 * elements * (naux + static_cast<double>(nocc) * nocc);
+        const double rebuild = flops / (20.0e9 * std::max(1, workers));
+        const double read = 0.00025 + bytes / 1.25e9;
+        const double write = 0.00025 + bytes / 0.8e9;
+        return reuse * (rebuild - read) - write;
+    }
+
+    size_t plan_spill(size_t available, size_t scratch, int threads, const std::vector<int>& order,
+                      const std::vector<int>& ranks, const SparseMap& domains,
+                      const std::vector<einsums::Tensor<double, 2>>& q_io, int maxiter);
 
     // Give small blocks priority across all strong triplets before admitting
     // rings, particle rho and finally the four-virtual ladder. A triplet can
     // retain a prefix of these groups. The rest use the same local builders.
     // Include lookup and tensor objects in the 10% cap and the 90% peak limit.
     size_t plan(size_t memory, size_t peak_words, const std::vector<int>& order, const std::vector<uint8_t>& weak,
-                const std::vector<int>& ranks, const SparseMap& domains) {
+                const std::vector<int>& ranks, const SparseMap& domains,
+                int threads, size_t ladder_budget, size_t scratch,
+                const std::vector<einsums::Tensor<double, 2>>& q_io, int maxiter) {
         const size_t limit = static_cast<size_t>(0.9 * memory / sizeof(double));
         if (!peak_words || peak_words >= limit) return 0;
         const size_t budget = std::min(limit - peak_words, memory / (10 * sizeof(double)));
@@ -256,12 +288,16 @@ struct Lambda3Intermediates {
         for (const int ijk : order) {
             if (!blocks[ijk] || !blocks[ijk]->dbck) continue;
             const size_t v2 = checked_mul_size(ranks[ijk], ranks[ijk]);
-            const size_t remaining = budget - words;
+            const size_t remaining = std::min(budget - words, ladder_budget);
             if (remaining <= metadata || v2 > (remaining - metadata) / spin_blocks / v2) continue;
             blocks[ijk]->ladder = std::make_unique<Ladder>();
-            words += metadata + spin_blocks * v2 * v2;
+            const size_t cost = metadata + spin_blocks * v2 * v2;
+            ladder_budget -= cost;
+            words += cost;
             ++retained_ladders;
         }
+        if (scratch && maxiter > 1)
+            words += plan_spill(budget - words, scratch, threads, order, ranks, domains, q_io, maxiter);
         return words;
     }
 
@@ -2049,6 +2085,88 @@ struct EtnTensorStore {
         }
     }
 };
+
+// One reserved ETN entry for the entire solve. Count the stream and its
+// single directory entry per handle. Offsets are already part of Block.
+// The current triplet uses the same worker scratch as the ordinary builder.
+template <size_t Spins>
+size_t Lambda3Intermediates<Spins>::plan_spill(size_t available, size_t scratch, int threads,
+                                              const std::vector<int>& order, const std::vector<int>& ranks,
+                                              const SparseMap& domains,
+                                              const std::vector<einsums::Tensor<double, 2>>& q_io, int maxiter) {
+    const int workers = std::min<size_t>(std::max(threads, 1), order.size());
+#ifdef _OPENMP
+    threads = std::max(threads, omp_get_max_threads());
+#endif
+    const size_t handles = std::max(threads, 1) + 1UL;
+    constexpr size_t spins = std::tuple_size_v<Ladder>;
+    const size_t memory = checked_mul_size(handles, (65536 + 2048) / sizeof(double));
+    constexpr size_t header = 4096 / sizeof(double);
+    if (memory > available || scratch <= header) return 0;
+    scratch -= header;
+    for (const int ijk : order) {
+        auto& b = blocks[ijk];
+        if (!b || !b->dbck || b->ladder) continue;
+        const size_t v2 = checked_mul_size(ranks[ijk], ranks[ijk]);
+        if (!v2 || v2 > scratch / spins / v2) continue;
+        if (chi_saving(ranks[ijk], q_io[ijk].dim(0), domains[ijk].size(), workers, maxiter) <= 0.0) continue;
+        const size_t payload = spins * v2 * v2;
+        b->chi_offset = disk_words;
+        b->chi_rank = ranks[ijk];
+        disk_words += payload;
+        scratch -= payload;
+        ++disk_ladders;
+    }
+    if (!disk_ladders) return 0;
+    chi_store = std::make_unique<EtnTensorStore>();
+    return memory;
+}
+
+template <size_t Spins>
+void Lambda3Intermediates<Spins>::open_chi(const std::string& path) {
+    chi_store->open_write(path);
+    chi_store->writer->reserve<double>("chi", {disk_words});
+}
+
+template <size_t Spins>
+void Lambda3Intermediates<Spins>::write_chi(int ijk, const Ladder& chi) {
+    // One worker owns each triplet. Only disjoint slab writes occur between
+    // reserve and the OpenMP join. No worker changes the ETN directory.
+    const auto& block = *blocks[ijk];
+    size_t offset = block.chi_offset;
+    for (const auto& spin : chi) {
+        for (int axis = 0; axis < 4; ++axis)
+            if (spin.dim(axis) != static_cast<size_t>(block.chi_rank))
+                throw PSIEXCEPTION("Lambda3 ETN ladder extent mismatch for triplet " + std::to_string(ijk));
+        chi_store->writer->write_slab("chi", spin.data(), {{offset, offset + spin.size()}});
+        offset += spin.size();
+    }
+}
+
+template <size_t Spins>
+void Lambda3Intermediates<Spins>::read_chi(int ijk, int v, Ladder& chi) const {
+    const auto& block = *blocks[ijk];
+    if (block.chi_rank != v || v <= 0)
+        throw PSIEXCEPTION("Lambda3 ETN ladder rank mismatch for triplet " + std::to_string(ijk));
+    int tid = 0;
+#ifdef _OPENMP
+    tid = omp_get_thread_num();
+#endif
+    const auto& reader = chi_store->readers.at(tid);
+    const auto n = static_cast<size_t>(v);
+    const einsums::Dim<4> dims{n, n, n, n};
+    size_t offset = block.chi_offset;
+    for (auto& spin : chi) {
+        if (!spin.data() || spin.dims() != dims) spin = einsums::Tensor<double, 4>("chi_bdce", dims);
+        reader->read_slab("chi", spin.data(), {{offset, offset + spin.size()}});
+        offset += spin.size();
+    }
+}
+
+template <size_t Spins>
+void Lambda3Intermediates<Spins>::finish_chi(int threads) {
+    if (chi_store && chi_store->writer) chi_store->finish_writes_and_open_readers(threads);
+}
 
 /// Convert a Psi4 C1 Matrix to a row-major Einsums 2.0 Tensor<double, 2>.
 inline einsums::Tensor<double, 2> matrix_to_tensor(const Matrix& mat, const std::string& name = "") {

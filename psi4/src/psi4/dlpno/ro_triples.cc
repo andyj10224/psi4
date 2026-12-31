@@ -3564,6 +3564,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
         }
     };
 
+    OmpFirstError triplet_error;
 #pragma omp parallel
     {
         RoTripletChiGraph chi_tpl;
@@ -3572,6 +3573,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
     for (int ijk_sorted = 0; ijk_sorted < n_lmo_triplets; ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
         if (weak_triplets_[ijk]) continue;
+        if (triplet_error.has_error()) continue;
+        try {
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         const int ntno_ijk = n_tno_ro_[ijk];
 
@@ -3881,7 +3884,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
         auto& chi_bcde_ab = chi_bcde[2];  // BA uses the permuted AB block.
         const bool build_particle = !fixed.ready || !fixed.dbck;
         const bool build_ring = !fixed.ready || !fixed.ring;
-        const bool build_ladder = !fixed.ready || !fixed.ladder;
+        const bool build_ladder = !fixed.ready || (!fixed.ladder && !fixed.chi_rank);
+        if (fixed.ready && fixed.chi_rank) lambda3_ints->read_chi(ijk, ntno_ijk, local_ladder);
         std::array<std::array<Tensor<double, 4>, 2>, 2> K_ldme;
         constexpr std::array<std::pair<int, int>, 3> short_occ_pairs = {
             std::pair{1, 2}, {0, 2}, {0, 1}};
@@ -3997,6 +4001,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             chi_tpl.graph.bind_add("chi_bcde_ab", chi_bcde_ab);
             chi_tpl.graph.bind_commit();
             chi_tpl.graph.execute();
+            if (fixed.chi_rank) lambda3_ints->write_chi(ijk, local_ladder);
         }
 
         if (build_particle) {
@@ -5124,8 +5129,15 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             q_ov_ro_[ijk] = Tensor<double, 3>(q_ov_ro_[ijk].name(), 0, 0, 0);
             q_vv_ro_[ijk] = Tensor<double, 3>(q_vv_ro_[ijk].name(), 0, 0, 0);
         }
+        } catch (const std::exception& e) {
+            triplet_error.record("RO-CCSDT R3 triplet " + std::to_string(ijk), e);
+        } catch (...) {
+            triplet_error.record_unknown("RO-CCSDT R3 triplet " + std::to_string(ijk));
+        }
     }
     } // end omp parallel
+    triplet_error.rethrow_if_failed();
+    if (lambda3_ints) lambda3_ints->finish_chi(nthread_ro_);
     if (!drho.empty()) diagonal_density_adjoint(drho, Z_ia_[0], &Z_ia_[1]);
     if (lambda_iajbkc) ro_ccsdt_rho_dbck_contribution(D_dbck_cont, &R_iajbkc);
 }

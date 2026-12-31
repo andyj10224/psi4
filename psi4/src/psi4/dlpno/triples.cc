@@ -4790,7 +4790,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
         auto& chi_dbec = (fixed.ladder ? *fixed.ladder : local_ladder)[0];
         const bool build_particle = !fixed.ready || !fixed.dbck;
         const bool build_ring = !fixed.ready || !fixed.ring;
-        const bool build_ladder = !fixed.ready || !fixed.ladder;
+        const bool build_ladder = !fixed.ready || (!fixed.ladder && !fixed.chi_rank);
+        if (fixed.ready && fixed.chi_rank) lambda3_ints->read_chi(ijk, ntno_ijk, local_ladder);
         if (!fixed.ready) {
             chi_ad = F_ad;
             for (int idx = 0; idx < 3; ++idx) {
@@ -4882,6 +4883,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             if (build_ladder) {
                 cg::einsum("debc <- Qdb ; Qec", &chi_dbec, q_vv_t1, q_vv_t1);
                 cg::einsum("debc <- ldme ; lmbc", 1.0, &chi_dbec, 1.0, K_ldme, T_lm);
+                if (fixed.chi_rank) lambda3_ints->write_chi(ijk, local_ladder);
             }
             if (build_ring) {
                 for (int idx = 0; idx < 3; ++idx) {
@@ -5198,6 +5200,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
     } // end ijk
     } // end omp parallel
     adj_err.rethrow_if_failed();
+    if (lambda3_ints) lambda3_ints->finish_chi(nthread_);
     if (!drho.empty()) diagonal_density_adjoint(drho, Z_ia_);
     rho_dbck_contribution(D_dbck_cont, &R_iajbkc);
 }
