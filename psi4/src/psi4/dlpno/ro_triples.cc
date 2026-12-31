@@ -3497,8 +3497,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
     constexpr std::array<std::array<int, 3>, 3> pair_id = {
         std::array<int, 3>{-1, 0, 1}, std::array<int, 3>{2, -1, 3}, std::array<int, 3>{4, 5, -1}};
 
-    // Jiang Eqs. (45)-(50)/(104)-(109). The adjoint needs K_ldme and the
-    // virtual ladders on every sweep, even when chi_ad is already available.
+    // Jiang Eqs. (45)-(50)/(104)-(109). The adjoint always needs K_ldme,
+    // even when all three virtual ladders are stationary and already built.
     struct RoTripletChiGraph {
         cg::Graph integrals{"ro_ccsdt_K_ldme"};
         cg::Graph graph{"ro_ccsdt_chi_tpl"};
@@ -3864,6 +3864,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
         Intermediates::Block local;
         Intermediates::Particle local_particle;
         Intermediates::Ring local_ring;
+        Intermediates::Ladder local_ladder;
         auto& fixed = lambda3_ints ? lambda3_ints->get(ijk, local) : local;
         auto& rho_ljck = fixed.ljck;
         auto& chi_li = fixed.li;
@@ -3876,16 +3877,20 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
         // Mixed blocks are indexed by the first spin. The other spin is always 1-s.
         auto& chi_ladi_dir = ring_chi.direct;
         auto& chi_lida_exch = ring_chi.exchange;
-        std::array<Tensor<double, 4>, 2> chi_bcde_ss;
+        auto& chi_bcde = fixed.ladder ? *fixed.ladder : local_ladder;
+        auto& chi_bcde_ab = chi_bcde[2];  // BA uses the permuted AB block.
         const bool build_particle = !fixed.ready || !fixed.dbck;
         const bool build_ring = !fixed.ready || !fixed.ring;
+        const bool build_ladder = !fixed.ready || !fixed.ladder;
         std::array<std::array<Tensor<double, 4>, 2>, 2> K_ldme;
         constexpr std::array<std::pair<int, int>, 3> short_occ_pairs = {
             std::pair{1, 2}, {0, 2}, {0, 1}};
 
-        for (int s = 0; s < 2; ++s)
-            chi_bcde_ss[s] = Tensor<double, 4>("RO chi_bcde_ss", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
-        Tensor<double, 4> chi_bcde_ab("RO chi_bcde_ab", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
+        if (build_ladder) {
+            for (int s = 0; s < 2; ++s)
+                chi_bcde[s] = Tensor<double, 4>("RO chi_bcde_ss", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
+            chi_bcde_ab = Tensor<double, 4>("RO chi_bcde_ab", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
+        }
         for (int s1 = 0; s1 < 2; ++s1) {
             if (!fixed.ready) {
                 chi_ad[s1] = F_ad[s1];
@@ -3976,21 +3981,23 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                 cg::einsum("ad <- ldme ; lmae", 1.0, &chi_ad[s], -1.0, K_ldme[s][sb], T_lm_spin[s][sb]);
             }
         }
-        chi_tpl.graph.clear_bindings();
-        chi_tpl.graph.bind_begin();
-        for (int s = 0; s < 2; ++s) {
-            const std::string ss = std::to_string(s);
-            chi_tpl.graph.bind_add("q_vv_" + ss, q_vv_t1[s]);
-            chi_tpl.graph.bind_add("chi_bcde_ss_" + ss, chi_bcde_ss[s]);
-            for (int s2 = s; s2 < 2; ++s2) {
-                const std::string tag = ss + std::to_string(s2);
-                chi_tpl.graph.bind_add("T_lm_" + tag, T_lm_spin[s][s2]);
-                chi_tpl.graph.bind_add("K_ldme_" + tag, K_ldme[s][s2]);
+        if (build_ladder) {
+            chi_tpl.graph.clear_bindings();
+            chi_tpl.graph.bind_begin();
+            for (int s = 0; s < 2; ++s) {
+                const std::string ss = std::to_string(s);
+                chi_tpl.graph.bind_add("q_vv_" + ss, q_vv_t1[s]);
+                chi_tpl.graph.bind_add("chi_bcde_ss_" + ss, chi_bcde[s]);
+                for (int s2 = s; s2 < 2; ++s2) {
+                    const std::string tag = ss + std::to_string(s2);
+                    chi_tpl.graph.bind_add("T_lm_" + tag, T_lm_spin[s][s2]);
+                    chi_tpl.graph.bind_add("K_ldme_" + tag, K_ldme[s][s2]);
+                }
             }
+            chi_tpl.graph.bind_add("chi_bcde_ab", chi_bcde_ab);
+            chi_tpl.graph.bind_commit();
+            chi_tpl.graph.execute();
         }
-        chi_tpl.graph.bind_add("chi_bcde_ab", chi_bcde_ab);
-        chi_tpl.graph.bind_commit();
-        chi_tpl.graph.execute();
 
         if (build_particle) {
             Tensor<double, 3> buf_cube("RO buf_cube", ntno_ijk, ntno_ijk, ntno_ijk);
@@ -4420,7 +4427,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     }
                     // V^T: particle and particle-particle terms in the home domain via Einsums cg::einsum.
                     cg::einsum("dbc <- ad ; abc", 0.0, &work_cube, mult, chi_ad[s], L_ijk);
-                    cg::einsum("ade <- bcde ; abc", 1.0, &work_cube, 3.0, chi_bcde_ss[s], L_ijk);
+                    cg::einsum("ade <- bcde ; abc", 1.0, &work_cube, 3.0, chi_bcde[s], L_ijk);
                     cg::einsum("ad <- dbc ; abc", 1.0, &density[s].dFad, mult, T3, L_ijk);
                     cg::einsum("bcde <- ade ; abc", 0.0, &D_bcde_ss, 3.0, T3, L_ijk);
                     for (int idx = 0; idx < 3; ++idx) {
@@ -4447,7 +4454,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
                     // V^T: particle and particle-particle terms in the home domain via Einsums cg::einsum.
                     cg::einsum("dbc <- ad ; abc", 0.0, &work_cube, mult, chi_ad[s], L_ijk);
                     cg::einsum("abd <- cd ; abc", 1.0, &work_cube, 1.0, chi_ad[sb], L_ijk);
-                    cg::einsum("dec <- abde ; abc", 1.0, &work_cube, 1.0, chi_bcde_ss[s], L_ijk);
+                    cg::einsum("dec <- abde ; abc", 1.0, &work_cube, 1.0, chi_bcde[s], L_ijk);
                     cg::einsum("ad <- dbc ; abc", 1.0, &density[s].dFad, mult, T3, L_ijk);
                     cg::einsum("cd <- abd ; abc", 1.0, &density[sb].dFad, 1.0, T3, L_ijk);
                     cg::einsum("abde <- dec ; abc", &D_bcde_ss, T3, L_ijk);
@@ -4831,7 +4838,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
 
             // V3 local: 1-body chi_ad and 2-body chi_bcde
             cg::einsum("abc <- ad ; dbc", 0.0, &work_cube, 1.0, chi_ad[s], T3_ijk);
-            cg::einsum("abc <- bcde ; ade", 1.0, &work_cube, 1.0, chi_bcde_ss[s], T3_ijk);
+            cg::einsum("abc <- bcde ; ade", 1.0, &work_cube, 1.0, chi_bcde[s], T3_ijk);
             cg::axpy(1.0, work_cube, &R_cur);
             cg::permute("abc <- bac", 1.0, &R_cur, -1.0, work_cube);
             cg::permute("abc <- cba", 1.0, &R_cur, -1.0, work_cube);
@@ -4984,7 +4991,7 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_R_iajbkc(const std::array<Tensor<double, 2>
             cg::axpy(1.0, work_cube, &R_cur);
             cg::permute("abc <- bac", 1.0, &R_cur, -1.0, work_cube);
             cg::einsum("abc <- cd ; abd", 1.0, &R_cur, 1.0, chi_ad[sb], T3_ijk);
-            cg::einsum("abc <- abde ; dec", 1.0, &R_cur, 1.0, chi_bcde_ss[s], T3_ijk);
+            cg::einsum("abc <- abde ; dec", 1.0, &R_cur, 1.0, chi_bcde[s], T3_ijk);
 
             // (4) V3: 1-body chi_li and 2-body ring chi_ladi / chi_lida
             //   (4a) Replace i or j (P(ij)):

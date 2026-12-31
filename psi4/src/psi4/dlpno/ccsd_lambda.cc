@@ -2492,6 +2492,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
         const size_t words = lambda3_ints.plan(memory_, cc->lambda_peak_words_, cc->sorted_triplets_, weak_triplets_,
                                                cc->n_tno_, cc->lmotriplet_to_lmos_);
         print_memory_line("Retained Lambda triplet intermediates", words);
+        outfile->Printf("    Triplet domains retaining four-virtual chi: %zu\n", lambda3_ints.retained_ladders);
     }
     // Restricted DIIS (Matthews, Mol. Phys. 2020, Sec. 2.4). Only the
     // registration lists change. Lambda3 and its residual remain live.
@@ -3066,6 +3067,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
         const size_t words = lambda3_ints.plan(memory_, peak, cc->sorted_triplets_ro_, weak_triplets_,
                                                cc->n_tno_ro_, cc->lmotriplet_to_lmos_ro_);
         print_memory_line("Retained RO Lambda triplet intermediates", words);
+        outfile->Printf("    Triplet domains retaining four-virtual chi: %zu\n", lambda3_ints.retained_ladders);
     }
 
     outfile->Printf("                      Pseudoenergy    Delta E    Max RMS1   Max RMS2 %s Time (s)\n", triples ? " Max RMS3 " : "");

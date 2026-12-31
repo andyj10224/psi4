@@ -185,6 +185,7 @@ struct Lambda3Intermediates {
     using SpinBlocks = std::conditional_t<Spins == 1, T, std::array<std::array<T, Spins>, Spins>>;
     using Particle = SpinBlocks<std::array<einsums::Tensor<double, 3>, 3>>;
     using Hole = SpinBlocks<std::array<einsums::Tensor<double, 2>, 6>>;
+    using Ladder = std::array<einsums::Tensor<double, 4>, Spins == 1 ? 1 : 3>;  // RHF or AA, BB, AB
     struct Ring {
         using Positions = std::array<einsums::Tensor<double, 3>, 3>;
         std::array<Positions, Spins> direct, exchange;
@@ -198,12 +199,14 @@ struct Lambda3Intermediates {
         std::array<std::array<einsums::Tensor<double, 2>, 2>, Spins == 1 ? 0 : 2> lmjk_mix;
         std::unique_ptr<Ring> ring;
         std::unique_ptr<Particle> dbck;
+        std::unique_ptr<Ladder> ladder;
         bool ready = false;
     };
     std::vector<std::unique_ptr<Block>> blocks;
+    size_t retained_ladders = 0;
 
     // Give small blocks priority across all strong triplets before admitting
-    // rings and then particle rho. Keep four-virtual ladders local. A triplet can
+    // rings, particle rho and finally the four-virtual ladder. A triplet can
     // retain a prefix of these groups. The rest use the same local builders.
     // Include lookup and tensor objects in the 10% cap and the 90% peak limit.
     size_t plan(size_t memory, size_t peak_words, const std::vector<int>& order, const std::vector<uint8_t>& weak,
@@ -245,6 +248,19 @@ struct Lambda3Intermediates {
             if (cost > budget - words) continue;
             blocks[ijk]->dbck = std::make_unique<Particle>();
             words += cost;
+        }
+        // Only after all particle rho candidates have been considered. Test
+        // against the remaining words before forming the quartic product.
+        constexpr size_t spin_blocks = std::tuple_size_v<Ladder>;
+        constexpr size_t metadata = (sizeof(Ladder) + sizeof(double) - 1) / sizeof(double);
+        for (const int ijk : order) {
+            if (!blocks[ijk] || !blocks[ijk]->dbck) continue;
+            const size_t v2 = checked_mul_size(ranks[ijk], ranks[ijk]);
+            const size_t remaining = budget - words;
+            if (remaining <= metadata || v2 > (remaining - metadata) / spin_blocks / v2) continue;
+            blocks[ijk]->ladder = std::make_unique<Ladder>();
+            words += metadata + spin_blocks * v2 * v2;
+            ++retained_ladders;
         }
         return words;
     }

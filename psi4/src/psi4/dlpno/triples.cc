@@ -4777,6 +4777,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
         Intermediates::Block local;
         Intermediates::Particle local_particle;
         Intermediates::Ring local_ring;
+        Intermediates::Ladder local_ladder;
         auto& fixed = lambda3_ints ? lambda3_ints->get(ijk, local) : local;
         auto& rho_ljck_list = fixed.ljck;
         auto& chi_li_list = fixed.li[0];
@@ -4786,8 +4787,10 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
         auto& ring_chi = fixed.ring ? *fixed.ring : local_ring;
         auto& chi_lida_list = ring_chi.exchange[0];
         auto& chi_ldai_list = ring_chi.direct[0];
+        auto& chi_dbec = (fixed.ladder ? *fixed.ladder : local_ladder)[0];
         const bool build_particle = !fixed.ready || !fixed.dbck;
         const bool build_ring = !fixed.ready || !fixed.ring;
+        const bool build_ladder = !fixed.ready || !fixed.ladder;
         if (!fixed.ready) {
             chi_ad = F_ad;
             for (int idx = 0; idx < 3; ++idx) {
@@ -4799,7 +4802,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
         if (build_particle) {
             for (auto& block : rho_dbck_list) block = Tensor<double, 3>("rho_dbck_list", ntno_ijk, ntno_ijk, ntno_ijk);
         }
-        Tensor<double, 4> chi_dbec("chi_dbec", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
+        if (build_ladder) chi_dbec = Tensor<double, 4>("chi_dbec", ntno_ijk, ntno_ijk, ntno_ijk, ntno_ijk);
         if (build_ring) {
             for (int idx = 0; idx < 3; ++idx) {
                 chi_lida_list[idx] = Tensor<double, 3>("chi_lida", nlmo_ijk, ntno_ijk, ntno_ijk);
@@ -4876,8 +4879,10 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     cg::einsum("lm <- Qle ; Qme", 1.0, &chi_jk_list[idx], 1.0, chi_jk_temp, q_ov_[ijk]);
                 }
             }
-            cg::einsum("debc <- Qdb ; Qec", &chi_dbec, q_vv_t1, q_vv_t1);
-            cg::einsum("debc <- ldme ; lmbc", 1.0, &chi_dbec, 1.0, K_ldme, T_lm);
+            if (build_ladder) {
+                cg::einsum("debc <- Qdb ; Qec", &chi_dbec, q_vv_t1, q_vv_t1);
+                cg::einsum("debc <- ldme ; lmbc", 1.0, &chi_dbec, 1.0, K_ldme, T_lm);
+            }
             if (build_ring) {
                 for (int idx = 0; idx < 3; ++idx) {
                     cg::einsum("lda <- Ql ; Qda", &chi_lida_list[idx], q_io_t1_list[idx], q_vv_t1);
