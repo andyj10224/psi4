@@ -90,7 +90,7 @@ RO_DLPNOCCSD_T::RO_DLPNOCCSD_T(SharedWavefunction ref_wfn, Options& options) : R
 RO_DLPNOCCSD_T::~RO_DLPNOCCSD_T() = default;
 
 void RO_DLPNOCCSD_T::ro_print_header() {
-    const bool t0_only = options_.get_bool("T0_APPROXIMATION");
+    const bool t0_only = !is_post_ccsd_t() && options_.get_bool("T0_APPROXIMATION");
     const std::string triples_algorithm = t0_only ? "SEMICANONICAL (T0)" : "ITERATIVE (T)";
     const double t_cut_tno = options_.get_double("T_CUT_TNO");
 
@@ -430,7 +430,7 @@ Tensor<double, 2> RO_DLPNOCCSD_T::project_T2(int ijk, int p, int q, SpinCase spi
 }
 
 double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 4>* de_tno_spin,
-                                           size_t tno_cache_words) {
+                                           size_t tno_cache_words, const std::vector<uint8_t>& reuse) {
     timer_on("RO LCCSD(T0)");
 
     const int naocc = nalpha_ - nfrzc();
@@ -458,7 +458,8 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
     if (lambda_requested_) e_ijk_lambda_.assign(ntriplets, 0.0);
     // Construct a frozen source exactly once, alongside the iterative seed.
     // A standalone (T0) has no subsequent seed pass.
-    const bool defer_frozen = !save_memory && !options_.get_bool("T0_APPROXIMATION") && has_active_triplets();
+    const bool defer_frozen = !save_memory && has_active_triplets() &&
+                              (is_post_ccsd_t() || !options_.get_bool("T0_APPROXIMATION"));
     std::vector<double> de_tno_left(de_tno_spin && lambda_requested_ ? ntriplets : 0);
     std::vector<std::array<double, 4>> de_tno_ijk(de_tno_spin ? ntriplets : 0);
 
@@ -628,7 +629,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
 #pragma omp for schedule(dynamic, 1)
     for (int rank = 0; rank < ntriplets; ++rank) {
         const int ijk = ijk_cost_tuple[rank].first;
-        if (defer_frozen && weak_triplets_[ijk]) continue;
+        if ((defer_frozen && weak_triplets_[ijk]) || (!save_memory && !reuse.empty() && reuse[ijk])) continue;
         const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
         const std::array<int, 3> occ = {i, j, k};
         const int ntno = n_tno_ro_[ijk];
@@ -1715,7 +1716,7 @@ void RO_DLPNOCCSD_T::post_ccsd_correction(DLPNOCCSDPhase phase) {
     compute_ro_triples_correction();
     swap_ro_pair_space();
     lambda_requested_ = solve_left;
-    const std::string suffix = options_.get_bool("T0_APPROXIMATION") ? "(T0)" : "(T)";
+    const std::string suffix = !is_post_ccsd_t() && options_.get_bool("T0_APPROXIMATION") ? "(T0)" : "(T)";
     if (phase == DLPNOCCSDPhase::FinalBrueckner && algorithm_ == DLPNOMethod::CCSD_T) {
         set_scalar_variable("B(T) CORRECTION ENERGY", scalar_variable("(T) CORRECTION ENERGY"));
         set_scalar_variable("BCCD" + suffix + " TOTAL ENERGY", scalar_variable("CCSD(T) TOTAL ENERGY"));
@@ -1786,83 +1787,76 @@ double RO_DLPNOCCSD_T::compute_ro_triples_correction() {
     de_lccsd_t_screened_spin_ro_.fill(0.0);
     ro_triples_sparsity();
     const bool t0_only = !full_triples_follow && options_.get_bool("T0_APPROXIMATION");
-    const bool correct_tno = !full_triples_follow && options_.get_bool("DLPNO_TNO_CORRECTION");
+    const bool correct_tno = options_.get_bool("DLPNO_TNO_CORRECTION");
     std::array<double, 4> de_tno_spin{};
     std::array<double, 4> E_T_final_spin{};
-    double E_T0 = 0.0;
-    double E_lambda = 0.0;
-
-    if (full_triples_follow) {
-        // Full open-shell triples iterate directly in the T_CUT_TNO_FULL space without
-        // evaluating a separate tight-TNO (T0) truncation-error pass.
-        const double t_cut_tno_full = options_.get_double("T_CUT_TNO_FULL");
-        outfile->Printf("\n  ==> Computing Iterative RO-DLPNO-(T) Initial Guess for Full Triples <==\n\n");
-        outfile->Printf("     T_CUT_TNO set to %6.3e for iterative RO-CCSDT triplets\n\n", t_cut_tno_full);
-        ro_tno_transform(t_cut_tno_full);
-        timer_on("RO-DLPNO-CCSDT : Estimate Memory");
+    const bool iterate = !t0_only && has_active_triplets();
+    TensorOrbitalEigenpairs tno_cache;
+    ro_tno_transform(t_cut_tno, iterate ? &tno_cache : nullptr);
+    // Use the seed for both energies when the occupation cuts provably retain
+    // the same space. The optional mixed PAO/TNO correction needs its own pass.
+    const auto reuse = full_triples_follow && iterate && !correct_tno
+                           ? reusable_tnos(tno_cache, n_tno_ro_)
+                           : std::vector<uint8_t>{};
+    const auto additional = std::count(weak_triplets_.begin(), weak_triplets_.end(), 0) -
+                            std::count(reuse.begin(), reuse.end(), 1);
+    const bool shared = full_triples_follow && additional == 0;
+    if (shared) tno_cache.clear();
+    if (full_triples_follow)
+        outfile->Printf("    Additional (T0) domains at T_CUT_TNO: %td\n", additional);
+    size_t tno_cache_words = 0;
+    for (const auto& [X_tno_ijk, tno_occ] : tno_cache)
+        if (X_tno_ijk) tno_cache_words += X_tno_ijk->size() + tno_occ->size();
+    if (shared) {
         estimate_ccsdt_memory();
-        timer_off("RO-DLPNO-CCSDT : Estimate Memory");
         ro_estimate_memory();
-
-        E_T0 = compute_ro_lccsd_t0(true);
-        E_T_ro_ = ro_lccsd_t_iterations();
-        if (lambda_requested_)
-            E_lambda = de_screened_lambda_ + std::accumulate(e_ijk_lambda_.begin(), e_ijk_lambda_.end(), 0.0);
-        e_lccsd_t_ro_ = e_lccsd_ + E_T_ro_ + de_lccsd_t_screened_ro_;
-        for (int ts = 0; ts < 4; ++ts) {
-            E_T_final_spin[ts] = de_lccsd_t_screened_spin_ro_[ts];
-            for (const double energy : e_ijk_spin_[ts]) E_T_final_spin[ts] += energy;
-        }
-        outfile->Printf("    RO-DLPNO-(T0) at T_CUT_TNO_FULL:    %16.12f\n", E_T0);
-        outfile->Printf("    RO-DLPNO-(T)  at T_CUT_TNO_FULL:    %16.12f\n", E_T_ro_);
-        outfile->Printf("    Net iterative triples increment:    %16.12f\n\n", E_T_ro_ - E_T0);
-    } else {
-        TensorOrbitalEigenpairs tno_cache;
-        ro_tno_transform(t_cut_tno, t0_only ? nullptr : &tno_cache);
-        size_t tno_cache_words = 0;
-        for (const auto& [X_tno_ijk, tno_occ] : tno_cache)
-            if (X_tno_ijk) tno_cache_words += X_tno_ijk->size() + tno_occ->size();
-        E_T0 = compute_ro_lccsd_t0(false, correct_tno ? &de_tno_spin : nullptr, tno_cache_words);
-
-        E_lambda = de_screened_lambda_ + std::accumulate(e_ijk_lambda_.begin(), e_ijk_lambda_.end(), 0.0);
-        for (int ts = 0; ts < 4; ++ts) {
-            E_T_final_spin[ts] = de_lccsd_t_screened_spin_ro_[ts];
-            for (const double energy : e_ijk_spin_[ts]) E_T_final_spin[ts] += energy;
-        }
-        e_lccsd_t_ro_ = e_lccsd_ + E_T0 + de_lccsd_t_screened_ro_;
-
-        if (!t0_only && has_active_triplets()) {
-            outfile->Printf("\n  ==> Computing Full Iterative RO-DLPNO-(T) <==\n\n");
-            ro_sort_triplets(E_T0);
-            ro_tno_transform(t_cut_tno, &tno_cache);
-            ro_estimate_memory();
-
-            const double E_T0_crude = compute_ro_lccsd_t0(true);
-            e_lccsd_t_ro_ += de_lccsd_t_screened_ro_;
-            E_lambda += de_screened_lambda_;
-            for (int ts = 0; ts < 4; ++ts) E_T_final_spin[ts] += de_lccsd_t_screened_spin_ro_[ts];
-            std::array<double, 4> E_T0_crude_spin{};
-            for (int ts = 0; ts < 4; ++ts)
-                for (const double energy : e_ijk_spin_[ts]) E_T0_crude_spin[ts] += energy;
-
-            release_df_integrals();
-            E_lambda -= std::accumulate(e_ijk_lambda_.begin(), e_ijk_lambda_.end(), 0.0);
-            E_T_ro_ = ro_lccsd_t_iterations();
-            E_lambda += std::accumulate(e_ijk_lambda_.begin(), e_ijk_lambda_.end(), 0.0);
-            std::array<double, 4> E_T_spin{};
-            for (int ts = 0; ts < 4; ++ts)
-                for (const double energy : e_ijk_spin_[ts]) E_T_spin[ts] += energy;
-
-            // E(T) = E(T0)_tight + [E(T)_crude - E(T0)_crude] + Delta E_TNO
-            const double dE_T = E_T_ro_ - E_T0_crude;
-            e_lccsd_t_ro_ += dE_T;
-            for (int ts = 0; ts < 4; ++ts) E_T_final_spin[ts] += E_T_spin[ts] - E_T0_crude_spin[ts];
-
-            outfile->Printf("    RO-DLPNO-(T0), iterative TNO space: %16.12f\n", E_T0_crude);
-            outfile->Printf("    RO-DLPNO-(T),  iterative TNO space: %16.12f\n", E_T_ro_);
-            outfile->Printf("    Net iterative triples increment:    %16.12f\n\n", dE_T);
-        }
     }
+    double E_T0 = compute_ro_lccsd_t0(shared, correct_tno ? &de_tno_spin : nullptr, tno_cache_words, reuse);
+    double E_lambda = std::accumulate(e_ijk_lambda_.begin(), e_ijk_lambda_.end(), 0.0);
+    for (int ts = 0; ts < 4; ++ts)
+        for (const double energy : e_ijk_spin_[ts]) E_T_final_spin[ts] += energy;
+    double dE_T = 0.0;
+
+    if (iterate) {
+        outfile->Printf("\n  ==> Computing Full Iterative RO-DLPNO-(T) <==\n\n");
+        double E_T0_iter = E_T0;
+        if (!shared) {
+            if (full_triples_follow)
+                tno_cutoff_ro_.assign(n_tno_ro_.size(), options_.get_double("T_CUT_TNO_FULL"));
+            else
+                ro_sort_triplets(E_T0);
+            ro_tno_transform(t_cut_tno, &tno_cache);
+            if (full_triples_follow) estimate_ccsdt_memory();
+            ro_estimate_memory();
+            E_T0_iter = compute_ro_lccsd_t0(true);
+            for (size_t ijk = 0; ijk < reuse.size(); ++ijk) {
+                if (!reuse[ijk]) continue;
+                E_T0 += e_ijk_ro_[ijk];
+                for (int ts = 0; ts < 4; ++ts) E_T_final_spin[ts] += e_ijk_spin_[ts][ijk];
+            }
+        }
+        std::array<double, 4> E_T0_iter_spin{};
+        for (int ts = 0; ts < 4; ++ts)
+            for (const double energy : e_ijk_spin_[ts]) E_T0_iter_spin[ts] += energy;
+
+        if (!full_triples_follow) release_df_integrals();
+        E_lambda -= std::accumulate(e_ijk_lambda_.begin(), e_ijk_lambda_.end(), 0.0);
+        E_T_ro_ = ro_lccsd_t_iterations();
+        E_lambda += std::accumulate(e_ijk_lambda_.begin(), e_ijk_lambda_.end(), 0.0);
+        // Apply the iterative difference in the same space, separately for every spin.
+        dE_T = E_T_ro_ - E_T0_iter;
+        for (int ts = 0; ts < 4; ++ts) {
+            const auto& energies = e_ijk_spin_[ts];
+            E_T_final_spin[ts] += std::accumulate(energies.begin(), energies.end(), 0.0) - E_T0_iter_spin[ts];
+        }
+        outfile->Printf("    RO-DLPNO-(T0) at T_CUT_TNO:         %16.12f\n", E_T0);
+        outfile->Printf("    RO-DLPNO-(T0), iterative TNO space: %16.12f\n", E_T0_iter);
+        outfile->Printf("    RO-DLPNO-(T),  iterative TNO space: %16.12f\n", E_T_ro_);
+        outfile->Printf("    Net iterative triples increment:    %16.12f\n\n", E_T_ro_ - E_T0_iter);
+    }
+    e_lccsd_t_ro_ = e_lccsd_ + E_T0 + dE_T + de_lccsd_t_screened_ro_;
+    E_lambda += de_screened_lambda_;
+    for (int ts = 0; ts < 4; ++ts) E_T_final_spin[ts] += de_lccsd_t_screened_spin_ro_[ts];
 
     // Add the accurate-space increment once, after the iterative energy difference.
     if (correct_tno) {
@@ -1950,7 +1944,7 @@ void RO_DLPNOCCSD_T::ro_print_results() {
     outfile->Printf("\n  Total RO-DLPNO-CCSD(T) Correlation Energy: %16.12f\n", total_correlation);
     outfile->Printf("    RO-DLPNO-CCSD contribution:              %16.12f\n", ccsd_correlation);
     outfile->Printf("    RO-DLPNO-(T) contribution:               %16.12f\n", triples);
-    if (algorithm_ == DLPNOMethod::CCSD_T && options_.get_bool("DLPNO_TNO_CORRECTION"))
+    if (options_.get_bool("DLPNO_TNO_CORRECTION"))
         outfile->Printf("      TNO Truncation Error (included):       %16.12f\n", scalar_variable("DLPNO TNO TRUNCATION ERROR"));
     outfile->Printf("      AAA: %16.12f\n", scalar_variable("AAA (T) CORRECTION ENERGY"));
     outfile->Printf("      AAB: %16.12f\n", scalar_variable("AAB (T) CORRECTION ENERGY"));

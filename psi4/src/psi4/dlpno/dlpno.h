@@ -3703,6 +3703,8 @@ class PSI_API DLPNOCCSD : public DLPNO {
     static einsums::Tensor<double, 3> matmul_3d_permuted(const einsums::Tensor<double, 3>& A,
                                                          const einsums::Tensor<double, 2>& X,
                                                          int dim_old, int dim_new, int i, int j, int k);
+    // Domains unchanged by the FULL cutoff can use the iteration seed for both energies.
+    std::vector<uint8_t> reusable_tnos(const TensorOrbitalEigenpairs& cache, const std::vector<int>& ranks) const;
     virtual einsums::Tensor<double, 2> tno_pair_density(int ij);
     void build_tnos(const std::vector<std::tuple<int, int, int>>& ijk_to_i_j_k, const SparseMap& lmotriplet_to_paos,
                      const einsums::Tensor<double, 2>& F_pao, int nsomo, size_t words,
@@ -4407,7 +4409,8 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
     std::pair<double, double> compute_t_iteration_energy();
 
     /// Form right and left triples moments and their semicanonical (T0)/(T0)_L energies.
-    std::pair<double, double> compute_lccsd_t0(bool save_memory = false, bool correct_tno = false);
+    std::pair<double, double> compute_lccsd_t0(bool save_memory = false, bool correct_tno = false,
+                                               const std::vector<uint8_t>& reuse = {});
     /// A function to estimate (T) memory costs
     void estimate_triples_memory();
     /// L_CCSD(T) iterations (Jiang Eq. 111-112)
@@ -4484,7 +4487,7 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     einsums::Tensor<double, 3> load_ro_triples_tensor(const std::string& name, int n);
 
     double compute_ro_lccsd_t0(bool save_memory = false, std::array<double, 4>* de_tno_spin = nullptr,
-                               size_t tno_cache_words = 0);
+                               size_t tno_cache_words = 0, const std::vector<uint8_t>& reuse = {});
     double compute_ro_t_iteration_energy();
     double ro_lccsd_t_iterations();
 
@@ -4884,7 +4887,7 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     /// Partition surviving spatial domains into strong (90% energy) and weak for iterative (Q).
     void ro_sort_quadruplets();
     /// Construct ONE shared SOMO-augmented QNO basis per spatial quadruplet domain.
-    void ro_qno_transform(double qno_tolerance, bool use_tuple_cutoffs = false);
+    void ro_qno_transform(double qno_tolerance, bool use_tuple_cutoffs = false, std::vector<uint8_t>* reuse = nullptr);
     /// Estimate resident and per-thread peaks for iterative RO-(Q) and select disk backing.
     void ro_q_estimate_memory(bool q0_only = false);
 
@@ -4895,7 +4898,7 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     ROQuadrupletEnergyIntermediates load_ro_quadruplet_energy_intermediates(int q_dom);
 
     /// Build Gamma4 and semicanonical T4 across all active spin quadruplets in one pass over shared domains.
-    double ro_compute_gamma_ijkl(bool store_amplitudes = false);
+    double ro_compute_gamma_ijkl(bool store_amplitudes = false, const std::vector<uint8_t>& reuse = {});
     /// Evaluate E_[Q] + E_Q6v + E_Q6o + E_Fov for all spin quadruplets sharing spatial domain q_dom.
     double ro_compute_domain_energy(int q_dom, const ROQuadrupletEnergyIntermediates& intermediates,
                                     const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
@@ -5068,7 +5071,7 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     /// Create sparsity maps for quadruples
     void quadruples_sparsity();
     /// Create QNOs (Quadruplet Natural Orbitals) for DLPNO-(Q)
-    void qno_transform(double qno_tolerance, bool use_tuple_cutoffs = false);
+    void qno_transform(double qno_tolerance, bool use_tuple_cutoffs = false, std::vector<uint8_t>* reuse = nullptr);
     /// Sort quadruplets to split between "strong" and "weak" quadruplets (for (Q) iterations)
     void sort_quadruplets();
 
@@ -5087,7 +5090,7 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
 
     /// Form Gamma and semicanonical T4 (canonical Eqs. (19)-(20), DLPNO Algorithms 1-2)
     /// and return the semicanonical (Q0) energy of Eqs. (25)-(26).
-    double compute_gamma_ijkl(bool store_amplitudes=false);
+    double compute_gamma_ijkl(bool store_amplitudes = false, const std::vector<uint8_t>& reuse = {});
     /// Non-HF left-moment contribution <T3|F_ov T4> to (Q)/(Q0).
     double compute_quadruplet_fock_energy(int ijkl, const einsums::Tensor<double, 4>& T4);
     /// Evaluate the [Q] and (Q) energy contractions (canonical Eqs. (25)-(26), Algorithms 3-4).

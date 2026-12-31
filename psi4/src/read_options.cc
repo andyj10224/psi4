@@ -2928,7 +2928,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
         /*- SUBSECTION DLPNO-CCSD(T) Specific Options -*/
 
-        /*- Occupation number threshold for removing TNOs -*/
+        /*- TNO occupation cutoff for (T0), also in CCSDT and higher methods. -*/
         options.add_double("T_CUT_TNO", 1e-9);
         /*- Add the experimental mixed PAO/TNO direct correction to DLPNO-(T0) and (T)
             for RHF and ROHF, including asymmetric triples for both references. !expert -*/
@@ -2985,7 +2985,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
         /*- SUBSECTION DLPNO Full-Triples (CCSDT) Options -*/
 
-        /*- Occupation number threshold for removing TNOs with full triples. !expert -*/
+        /*- TNO cutoff for the connected triples and the iterative (T) increment in CCSDT
+            and higher methods. The CCSD(T) stage adds that increment to (T0) at T_CUT_TNO. !expert -*/
         options.add_double("T_CUT_TNO_FULL", 3.33e-8);
         /*- Number of T1/T2 microiteration updates per full-triples iteration
             (increase this value for systems with strong multireference character) !expert -*/
@@ -2999,7 +3000,7 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
         /*- SUBSECTION DLPNO-CCSDT(Q) Specific Options -*/
 
-        /*- Occupation number threshold for removing QNOs !expert -*/
+        /*- QNO occupation cutoff for (Q0), also in CCSDTQ. !expert -*/
         options.add_double("T_CUT_QNO", 3.33e-7);
         /*- How much to scale T_CUT_QNO by for quadruplets containing two of the same orbitals (iijk) !expert -*/
         options.add_double("T_CUT_QNO_DIAG_SCALE", 1.0);
@@ -3025,7 +3026,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
         /*- SUBSECTION DLPNO Full-Quadruples (CCSDTQ) Options -*/
 
-        /*- Occupation number threshold for removing QNOs with full quadruples. !expert -*/
+        /*- QNO cutoff for the connected quadruples and the iterative (Q) increment in CCSDTQ.
+            The CCSDT(Q) stage adds that increment to (Q0) at T_CUT_QNO. !expert -*/
         options.add_double("T_CUT_QNO_FULL", 3.33e-6);
         /*- Occupation number threshold for extended pair natural orbitals (XPNOs) !expert -*/
         options.add_double("T_CUT_XPNO", 9.99e-6);

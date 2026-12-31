@@ -891,7 +891,8 @@ void RO_DLPNOCCSDT_Q::ro_sort_quadruplets() {
     timer_off("RO Sort Quadruplets");
 }
 
-void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs) {
+void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs,
+                                       std::vector<uint8_t>* reuse) {
     timer_on("RO QNO transform");
 
     const int naocc = nalpha_ - nfrzc();
@@ -902,6 +903,8 @@ void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs)
     const int min_qnos_ext = std::max(1, options_.get_int("MIN_QNOS") - nsomo);
     const double preliminary = options_.get_double("T_CUT_QNO_PRE");
     const double t_cut_qno_diag_scale = options_.get_double("T_CUT_QNO_DIAG_SCALE");
+    const double full = options_.get_double("T_CUT_QNO_FULL");
+    if (reuse) reuse->assign(n_domains, 0);
 
     if (use_tuple_cutoffs && static_cast<int>(qno_cutoff_ro_.size()) != n_domains) {
         throw PSIEXCEPTION(
@@ -993,11 +996,18 @@ void RO_DLPNOCCSDT_Q::ro_qno_transform(double t_cut_qno, bool use_tuple_cutoffs)
 
         double qno_cutoff = use_tuple_cutoffs ? qno_cutoff_ro_[q_dom] : t_cut_qno;
         if (weak_quadruplets_[q_dom]) qno_cutoff = preliminary;
-        if (i == j || i == k || i == l || j == k || j == l || k == l) qno_cutoff *= t_cut_qno_diag_scale;
+        const bool repeated = i == j || i == k || i == l || j == k || j == l || k == l;
+        if (repeated) qno_cutoff *= t_cut_qno_diag_scale;
 
         const int minimum_ext = std::min(nvir_ext, min_qnos_ext);
         int nqno_ext = minimum_ext;
         while (nqno_ext < nvir_ext && qno_occ(nqno_ext) >= qno_cutoff) ++nqno_ext;
+        // Check both boundaries, including a user-specified _FULL tighter than (Q0).
+        if (reuse && !weak_quadruplets_[q_dom]) {
+            const double cutoff = repeated ? full * t_cut_qno_diag_scale : full;
+            (*reuse)[q_dom] = (nqno_ext == minimum_ext || qno_occ(nqno_ext - 1) >= cutoff) &&
+                               (nqno_ext == nvir_ext || qno_occ(nqno_ext) < cutoff);
+        }
 
         double occ_curr = 0.0;
         for (int a = 0; a < nqno_ext; ++a) occ_curr += std::max(0.0, qno_occ(a));
@@ -1601,10 +1611,10 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
     return e_dom_total;
 }
 
-double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
+double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes, const std::vector<uint8_t>& reuse) {
     // Evaluate frozen (Q0) just once, when its T4 can be retained as an iterative source.
-    const bool defer_frozen = !store_amplitudes && !options_.get_bool("Q0_APPROXIMATION") &&
-                              has_active_quadruplets();
+    const bool defer_frozen = !store_amplitudes && has_active_quadruplets() &&
+                              (algorithm_ == DLPNOMethod::CCSDTQ || !options_.get_bool("Q0_APPROXIMATION"));
     if (!store_amplitudes) ro_q_estimate_memory(true);
     timer_on("RO gamma ijkl");
 
@@ -1726,7 +1736,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
 #pragma omp for schedule(dynamic, 1)
     for (int dom_sorted = 0; dom_sorted < n_domains; ++dom_sorted) {
         const int q_dom = sorted_quadruplets_ro_[dom_sorted];
-        if (defer_frozen && weak_quadruplets_[q_dom]) continue;
+        if ((defer_frozen && weak_quadruplets_[q_dom]) || (!reuse.empty() && reuse[q_dom])) continue;
         const int nqno = n_qno_ro_[q_dom];
 
         int thread = 0;
@@ -3012,117 +3022,68 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
     const bool full_quadruples_follow = (algorithm_ == DLPNOMethod::CCSDTQ);
     const bool q0_only = (algorithm_ == DLPNOMethod::CCSDT_Q) && options_.get_bool("Q0_APPROXIMATION");
     const double lower_rank_corr = scalar_variable("CCSDT CORRELATION ENERGY");
-    double q0_energy = 0.0;
-    double e_ccsdt_q_corr = 0.0;
-    double e_ccsdt_q_total = 0.0;
-    std::array<double, 5> e_spin_final{};
     de_qno_ro_ = 0.0;
 
-    if (full_quadruples_follow) {
-        // Full open-shell quadruples iterate directly in the T_CUT_QNO_FULL space without
-        // evaluating a separate tight-QNO (Q0) truncation-error pass.
-        const double t_cut_qno_full = options_.get_double("T_CUT_QNO_FULL");
-        outfile->Printf("\n\n  ==> Computing Iterative RO-(Q) Initial Guess for Full Quadruples <==\n\n");
-        outfile->Printf("     T_CUT_QNO set to %6.3e \n", t_cut_qno_full);
-        outfile->Printf("     T_CUT_DO  set to %6.3e \n", T_CUT_DO_);
-        outfile->Printf("     T_CUT_MKN set to %6.3e \n\n", T_CUT_MKN_);
-
-        const size_t n_domains = ijkl_to_i_j_k_l_ro_.size();
-        qno_cutoff_ro_.assign(n_domains, t_cut_qno_full);
-        ro_qno_transform(t_cut_qno_full, false);
+    // Algorithm 5, Eqs. (62)-(63). Evaluate the accurate (Q0) once and take
+    // the difference in the iteration space (_FULL for CCSDTQ).
+    const bool iterate = !q0_only && has_active_quadruplets();
+    std::vector<uint8_t> reuse;
+    ro_qno_transform(t_cut_qno, false, full_quadruples_follow ? &reuse : nullptr);
+    const auto additional = std::count(weak_quadruplets_.begin(), weak_quadruplets_.end(), 0) -
+                            std::count(reuse.begin(), reuse.end(), 1);
+    const bool shared = full_quadruples_follow && additional == 0;
+    if (full_quadruples_follow)
+        outfile->Printf("    Additional (Q0) domains at T_CUT_QNO: %td\n", additional);
+    double q0_energy = 0.0;
+    if (!shared) {
+        q0_energy = ro_compute_gamma_ijkl(false, reuse);
+    }
+    e_lccsdt_q_ro_ = q0_energy;
+    std::array<double, 5> e_spin_final = e_spin_ro_;
+    if (iterate || full_quadruples_follow) {
+        if (!shared) {
+            if (full_quadruples_follow)
+                qno_cutoff_ro_.assign(n_qno_ro_.size(), options_.get_double("T_CUT_QNO_FULL"));
+            else
+                ro_sort_quadruplets();
+            ro_qno_transform(t_cut_qno, true);
+        }
         ro_q_estimate_memory();
-
         ScopedPsioFile quads_psio;
         if (write_quadruples_intermediates_ro_) {
             quads_psio.open(psio_, PSIF_DLPNO_QUADS, PSIO_OPEN_NEW, false);
         }
-
         const double E_Q0_iter = ro_compute_gamma_ijkl(true);
-        q0_energy = E_Q0_iter;
-        const double E_Q = ro_lccsdt_q_iterations();
-        e_lccsdt_q_ro_ = E_Q;
-        e_spin_final = e_spin_ro_;
-
+        const auto e_spin_q0_iter = e_spin_ro_;
+        if (shared) {
+            q0_energy = E_Q0_iter;
+            e_spin_final = e_spin_q0_iter;
+        } else {
+            for (size_t ijkl = 0; ijkl < reuse.size(); ++ijkl) {
+                if (!reuse[ijkl]) continue;
+                q0_energy += e_ijkl_ro_[ijkl];
+                for (const int sq : domain_to_spin_quads_[ijkl])
+                    e_spin_final[static_cast<int>(spin_quadruplets_[sq].spin)] += e_sq_ro_[sq];
+            }
+        }
+        const double E_Q = iterate ? ro_lccsdt_q_iterations() : E_Q0_iter;
+        const double dE_Q = E_Q - E_Q0_iter;
+        e_lccsdt_q_ro_ = q0_energy + dE_Q;
+        for (int qs = 0; qs < 5; ++qs) e_spin_final[qs] += e_spin_ro_[qs] - e_spin_q0_iter[qs];
         if (write_quadruples_intermediates_ro_) quads_psio.close(false);
-
         gamma_sq_ro_.clear();
         quadruplet_energy_intermediates_ro_.clear();
+        if (!full_quadruples_follow) T_sq_ro_.clear();
 
-        outfile->Printf("\n");
-        outfile->Printf("    RO-DLPNO-(Q0)%s energy at T_CUT_QNO_FULL:   %16.12f\n", left, E_Q0_iter);
-        outfile->Printf("    RO-DLPNO-(Q)%s  energy at T_CUT_QNO_FULL:   %16.12f\n", left, E_Q);
-        outfile->Printf("    * Net Iterative RO-(Q) contribution:        %16.12f\n\n", E_Q - E_Q0_iter);
-
-        e_ccsdt_q_corr = E_Q + de_lccsdt_q_screened_ro_ + lower_rank_corr;
-        e_ccsdt_q_total = reference_energy_ + e_ccsdt_q_corr;
-        outfile->Printf("\n\n  @Total RO-DLPNO-CCSDT(Q)%s Energy: %16.12f\n", left, e_ccsdt_q_total);
-    } else {
-        outfile->Printf("     T_CUT_QNO (re)set to %6.3e \n", t_cut_qno);
-        outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", T_CUT_DO_);
-        outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", T_CUT_MKN_);
-
-        ro_qno_transform(t_cut_qno);
-        const double E_Q0 = ro_compute_gamma_ijkl(false);
-        q0_energy = E_Q0;
-        const std::array<double, 5> e_spin_q0 = e_spin_ro_;
-        e_lccsdt_q_ro_ = E_Q0;
-
-        e_ccsdt_q_corr = E_Q0 + de_lccsdt_q_screened_ro_ + lower_rank_corr;
-        e_ccsdt_q_total = reference_energy_ + e_ccsdt_q_corr;
-        const bool iterate = !q0_only && has_active_quadruplets();
-        if (!iterate)
-            outfile->Printf("\n\n  @Total RO-DLPNO-CCSDT(Q0)%s Energy: %16.12f\n", left, e_ccsdt_q_total);
-
-        e_spin_final = e_spin_q0;
-        if (iterate) {
-            // Step 3: iterative non-semicanonical open-shell (Q), Algorithm 5 and Eq. (62)
-            const double t_cut_qno_leading = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Leading);
-            const double t_cut_qno_tail = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Tail);
-            outfile->Printf("\n\n  ==> Computing Full Iterative RO-(Q) <==\n\n");
-            outfile->Printf("     T_CUT_QNO set to %6.3e for leading quadruplet domains \n", t_cut_qno_leading);
-            outfile->Printf("     T_CUT_QNO set to %6.3e for tail quadruplet domains   \n\n", t_cut_qno_tail);
-
-            ro_sort_quadruplets();
-            ro_qno_transform(t_cut_qno, true);
-            ro_q_estimate_memory();
-
-            ScopedPsioFile quads_psio;
-            if (write_quadruples_intermediates_ro_) {
-                quads_psio.open(psio_, PSIF_DLPNO_QUADS, PSIO_OPEN_NEW, false);
-            }
-
-            const double E_Q0_iter_domains = ro_compute_gamma_ijkl(true);
-            const std::array<double, 5> e_spin_q0_iter = e_spin_ro_;
-            const double E_Q = ro_lccsdt_q_iterations();
-            const double dE_Q = E_Q - E_Q0_iter_domains;
-            e_lccsdt_q_ro_ = E_Q0 + dE_Q;
-            for (int qs = 0; qs < 5; ++qs) {
-                e_spin_final[qs] = e_spin_q0[qs] + (e_spin_ro_[qs] - e_spin_q0_iter[qs]);
-            }
-
-            if (write_quadruples_intermediates_ro_) {
-                quads_psio.close(false);
-            }
-
-            gamma_sq_ro_.clear();
-            quadruplet_energy_intermediates_ro_.clear();
-            T_sq_ro_.clear();
-
-            outfile->Printf("\n");
-            outfile->Printf("    RO-DLPNO-(Q0)%s energy at looser tolerance:   %16.12f\n", left, E_Q0_iter_domains);
-            outfile->Printf("    RO-DLPNO-(Q)%s  energy at looser tolerance:   %16.12f\n", left, E_Q);
-            outfile->Printf("    * Net Iterative RO-(Q) contribution:        %16.12f\n\n", dE_Q);
-            outfile->Printf("    (Total) RO-DLPNO-(Q)%s Correlation Energy:    %16.12f\n", left,
-                            E_Q0 + dE_Q + de_lccsdt_q_screened_ro_);
-            outfile->Printf("    * RO-DLPNO-(Q0) Contribution:               %16.12f\n", E_Q0);
-            outfile->Printf("    * RO-DLPNO-(Q) Iterative Contribution:      %16.12f\n", dE_Q);
-            outfile->Printf("    * Screened Quadruplets Contribution:        %16.12f\n", de_lccsdt_q_screened_ro_);
-
-            e_ccsdt_q_corr = E_Q0 + dE_Q + de_lccsdt_q_screened_ro_ + lower_rank_corr;
-            e_ccsdt_q_total = reference_energy_ + e_ccsdt_q_corr;
-            outfile->Printf("\n\n  @Total RO-DLPNO-CCSDT(Q)%s Energy: %16.12f\n", left, e_ccsdt_q_total);
-        }
+        outfile->Printf("    RO-DLPNO-(Q0)%s at T_CUT_QNO:                 %16.12f\n", left, q0_energy);
+        outfile->Printf("    RO-DLPNO-(Q0)%s in iterative space:           %16.12f\n", left, E_Q0_iter);
+        outfile->Printf("    RO-DLPNO-(Q)%s  in iterative space:           %16.12f\n", left, E_Q);
+        outfile->Printf("    * Net Iterative (Q) contribution:         %16.12f\n\n", dE_Q);
     }
+
+    const double e_ccsdt_q_corr = lower_rank_corr + e_lccsdt_q_ro_ + de_lccsdt_q_screened_ro_;
+    const double e_ccsdt_q_total = reference_energy_ + e_ccsdt_q_corr;
+    outfile->Printf("\n  @Total RO-DLPNO-CCSDT%s%s Energy: %16.12f\n", q0_only ? "(Q0)" : "(Q)", left, e_ccsdt_q_total);
     outfile->Printf("  RO-DLPNO-CCSDT(Q)%s computation complete.\n\n", left);
 
     for (int qs = 0; qs < 5; ++qs) {

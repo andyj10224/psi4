@@ -5532,6 +5532,12 @@ double DLPNOCCSD::compute_energy_impl() {
         set_scalar_variable("DLPNO MP2 STAGE TOTAL ENERGY", variables_.at("MP2 TOTAL ENERGY"));
         set_scalar_variable("DLPNO CCSD STAGE CORRELATION ENERGY", variables_.at("CCSD CORRELATION ENERGY"));
         set_scalar_variable("DLPNO CCSD STAGE TOTAL ENERGY", variables_.at("CCSD TOTAL ENERGY"));
+        // As for (Q0), expose a stage total without changing CURRENT ENERGY or the CBS labels.
+        const double t0 = variables_.at("DLPNO SEMICANONICAL (T0) ENERGY") +
+                          (options_.get_bool("DLPNO_TNO_CORRECTION") ? variables_.at("DLPNO TNO TRUNCATION ERROR") : 0.0);
+        set_scalar_variable("DLPNO (T0) STAGE CORRECTION ENERGY", t0);
+        set_scalar_variable("DLPNO CCSD(T0) STAGE CORRELATION ENERGY", variables_.at("CCSD CORRELATION ENERGY") + t0);
+        set_scalar_variable("DLPNO CCSD(T0) STAGE TOTAL ENERGY", variables_.at("CCSD TOTAL ENERGY") + t0);
         set_scalar_variable("DLPNO CCSD(T) STAGE CORRELATION ENERGY", variables_.at("CCSD(T) CORRELATION ENERGY"));
         set_scalar_variable("DLPNO CCSD(T) STAGE TOTAL ENERGY", variables_.at("CCSD(T) TOTAL ENERGY"));
         set_scalar_variable("DLPNO (T) STAGE CORRECTION ENERGY", variables_.at("(T) CORRECTION ENERGY"));

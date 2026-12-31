@@ -677,6 +677,30 @@ void DLPNOCCSD_T::sort_triplets(double e_total) {
     timer_off("Sort Triplets");
 }
 
+// Reuse the occupation spectrum already cached by build_tnos. A cache miss
+// requires the ordinary accurate evaluation unless MIN_TNOS fixes the rank.
+std::vector<uint8_t> DLPNOCCSD::reusable_tnos(const TensorOrbitalEigenpairs& cache,
+                                              const std::vector<int>& ranks) const {
+    const double tight = options_.get_double("T_CUT_TNO");
+    const double full = options_.get_double("T_CUT_TNO_FULL");
+    const int nsomo = nalpha_ - nbeta_;
+    const int minimum = std::max(1, options_.get_int("MIN_TNOS") - nsomo);
+    std::vector<uint8_t> reuse(ranks.size());
+    for (size_t ijk = 0; ijk < ranks.size(); ++ijk) {
+        if (weak_triplets_[ijk]) continue;
+        if (tight == full || (full >= tight && ranks[ijk] - nsomo <= minimum)) {
+            reuse[ijk] = 1;
+        } else if (full > tight && cache[ijk].second) {
+            const auto& occ = *cache[ijk].second;
+            int n = 0;
+            for (int a = 0; a < occ.dim(0); ++a)
+                if (a < minimum || std::abs(occ(a)) >= full) ++n;
+            reuse[ijk] = n + nsomo == ranks[ijk];
+        }
+    }
+    return reuse;
+}
+
 // The external triplet density lives in the span of the three projected pair spaces.
 Tensor<double, 2> DLPNOCCSD::tno_pair_density(int ij) {
     // D_ij = (Tt_ij T_ij^T + Tt_ij^T T_ij) / (1 + delta_ij)
@@ -1323,7 +1347,8 @@ Tensor<double, 3> DLPNOCCSD_T::load_triples_tensor(const std::string& label, int
     return tensor;
 }
 
-std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool correct_tno) {
+std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool correct_tno,
+                                                        const std::vector<uint8_t>& reuse) {
     // The asymmetric correction contracts L with the same right-hand T3 as ordinary (T).
     timer_on("LCCSD(T0)");
 
@@ -1332,7 +1357,8 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
     double E_T0 = 0.0, E_T_L0 = 0.0, de_tno = 0.0, de_tno_l = 0.0;
     // Construct a frozen source exactly once, alongside the iterative seed.
     // A standalone (T0) has no subsequent seed pass.
-    const bool defer_frozen = !save_memory && !options_.get_bool("T0_APPROXIMATION") && has_active_triplets();
+    const bool defer_frozen = !save_memory && has_active_triplets() &&
+                              (is_post_ccsd_t() || !options_.get_bool("T0_APPROXIMATION"));
 
     if (save_memory) {
         W_iajbkc_.clear();
@@ -1437,7 +1463,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         // Triplets assigned to threads dynamically, sorted in descending order of cost
         // This maximizes parallel efficiency
         const int ijk = ijk_cost_tuple[ijk_idx].first;
-        if (defer_frozen && weak_triplets_[ijk]) continue;
+        if ((defer_frozen && weak_triplets_[ijk]) || (!save_memory && !reuse.empty() && reuse[ijk])) continue;
 
         const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
         int ij = i_j_to_ij_[i][j], jk = i_j_to_ij_[j][k], ik = i_j_to_ij_[i][k];
@@ -2453,98 +2479,68 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     triples_sparsity();
 
     const bool full_triples_follow = algorithm_ != DLPNOMethod::CCSD_T;
-    const bool correct_tno = !full_triples_follow && options_.get_bool("DLPNO_TNO_CORRECTION");
+    const bool correct_tno = options_.get_bool("DLPNO_TNO_CORRECTION");
     const bool t0_only = !full_triples_follow && options_.get_bool("T0_APPROXIMATION");
     de_tno_ = 0.0;
     de_tno_l_ = 0.0;
 
-    double E_T0 = 0.0, E_T_L0 = 0.0;
-    if (full_triples_follow) {
-        // Full triples (CCSDT and higher) iterate directly in the T_CUT_TNO_FULL space
-        // without computing a separate tight-TNO (T0) truncation-error pass.
-        const double t_cut_tno_full = options_.get_double("T_CUT_TNO_FULL");
-        outfile->Printf("\n\n  ==> Computing Iterative (T) Initial Guess for Full Triples <==\n\n");
-        outfile->Printf("     T_CUT_TNO set to %6.3e \n", t_cut_tno_full);
-        outfile->Printf("     T_CUT_DO  set to %6.3e \n", T_CUT_DO_);
-        outfile->Printf("     T_CUT_MKN set to %6.3e \n\n", T_CUT_MKN_);
-
-        const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
-        tno_cutoff_.assign(n_lmo_triplets, t_cut_tno_full);
-        tno_transform(t_cut_tno_full, false);
-        timer_on("DLPNO-CCSDT : Estimate Memory");
+    const bool iterate = !t0_only && has_active_triplets();
+    TensorOrbitalEigenpairs tno_cache;
+    tno_transform(t_cut_tno, false, iterate ? &tno_cache : nullptr);
+    // Use the seed for both energies when the occupation cuts provably retain
+    // the same space. The optional mixed PAO/TNO correction needs its own pass.
+    const auto reuse = full_triples_follow && iterate && !correct_tno
+                           ? reusable_tnos(tno_cache, n_tno_)
+                           : std::vector<uint8_t>{};
+    const auto additional = std::count(weak_triplets_.begin(), weak_triplets_.end(), 0) -
+                            std::count(reuse.begin(), reuse.end(), 1);
+    const bool shared = full_triples_follow && additional == 0;
+    if (shared) tno_cache.clear();
+    if (full_triples_follow)
+        outfile->Printf("    Additional (T0) domains at T_CUT_TNO: %td\n", additional);
+    if (shared) {
         estimate_ccsdt_memory();
-        timer_off("DLPNO-CCSDT : Estimate Memory");
         estimate_triples_memory();
+    }
+    auto [E_T0, E_T_L0] = compute_lccsd_t0(shared, correct_tno, reuse);
+    double dE_T = 0.0, dE_T_L = 0.0;
 
-        std::tie(E_T0, E_T_L0) = compute_lccsd_t0(true);
-        auto [E_T, E_T_L] = lccsd_t_iterations();
-        // As in RO-CCSDT, only the converged T3 guess enters the full solve.
+    if (iterate) {
+        outfile->Printf("\n\n  ==> Computing Full Iterative (T) <==\n\n");
+        double E_T0_iter = E_T0, E_T_L0_iter = E_T_L0;
+        if (!shared) {
+            if (full_triples_follow)
+                tno_cutoff_.assign(n_tno_.size(), options_.get_double("T_CUT_TNO_FULL"));
+            else
+                sort_triplets(lambda_requested_ ? E_T_L0 : E_T0);
+            tno_transform(t_cut_tno, true, &tno_cache);
+            if (full_triples_follow) estimate_ccsdt_memory();
+            estimate_triples_memory();
+            std::tie(E_T0_iter, E_T_L0_iter) = compute_lccsd_t0(true);
+            for (size_t ijk = 0; ijk < reuse.size(); ++ijk)
+                if (reuse[ijk]) E_T0 += e_ijk_right_[ijk];
+        }
+        if (!full_triples_follow) release_df_integrals();
+        std::tie(E_T_, E_T_L_) = lccsd_t_iterations();
+        dE_T = E_T_ - E_T0_iter;
+        outfile->Printf("    DLPNO-CCSD(T0) at T_CUT_TNO:              %16.12f\n", E_T0);
+        outfile->Printf("    DLPNO-CCSD(T0) in iterative space:        %16.12f\n", E_T0_iter);
+        outfile->Printf("    DLPNO-CCSD(T)  in iterative space:        %16.12f\n", E_T_);
+        outfile->Printf("    * Net Iterative (T) contribution:         %16.12f\n\n", E_T_ - E_T0_iter);
+        if (lambda_requested_) {
+            dE_T_L = E_T_L_ - E_T_L0_iter;
+            outfile->Printf("    DLPNO-%s(T0)_L in iterative space:       %16.12f\n", reference_method.c_str(), E_T_L0_iter);
+            outfile->Printf("    DLPNO-%s(T)_L  in iterative space:       %16.12f\n", reference_method.c_str(), E_T_L_);
+            outfile->Printf("    * Net Iterative (T)_L contribution:       %16.12f\n\n", E_T_L_ - E_T_L0_iter);
+        }
+    }
+    e_lccsd_t_ = e_lccsd_ + E_T0 + dE_T + de_lccsd_t_screened_;
+    if (lambda_requested_) e_lccsd_t_l_ = e_lccsd_ + E_T_L0 + dE_T_L + de_lccsd_t_l_screened_;
+
+    if (full_triples_follow) {
         W_iajbkc_.clear();
         V_iajbkc_.clear();
         L_iajbkc_.clear();
-        E_T_ = E_T;
-        E_T_L_ = E_T_L;
-        e_lccsd_t_ = e_lccsd_ + E_T_ + de_lccsd_t_screened_;
-        if (lambda_requested_) e_lccsd_t_l_ = e_lccsd_ + E_T_L_ + de_lccsd_t_l_screened_;
-
-        outfile->Printf("\n");
-        outfile->Printf("    DLPNO-CCSD(T0) energy at T_CUT_TNO_FULL:   %16.12f\n", E_T0);
-        outfile->Printf("    DLPNO-CCSD(T)  energy at T_CUT_TNO_FULL:   %16.12f\n", E_T_);
-        outfile->Printf("    * Net Iterative (T) contribution:          %16.12f\n\n", E_T_ - E_T0);
-    } else {
-        outfile->Printf("     T_CUT_TNO (re)set to %6.3e \n", t_cut_tno);
-        outfile->Printf("     T_CUT_DO  (re)set to %6.3e \n", T_CUT_DO_);
-        outfile->Printf("     T_CUT_MKN (re)set to %6.3e \n\n", T_CUT_MKN_);
-
-        TensorOrbitalEigenpairs tno_cache;
-        tno_transform(t_cut_tno, false, t0_only ? nullptr : &tno_cache);
-        // Only the accurate pass uses the mixed space. Leave screening and sorting unchanged.
-        std::tie(E_T0, E_T_L0) = compute_lccsd_t0(false, correct_tno);
-        e_lccsd_t_ = e_lccsd_ + E_T0 + de_lccsd_t_screened_;
-        if (lambda_requested_) e_lccsd_t_l_ = e_lccsd_ + E_T_L0 + de_lccsd_t_l_screened_;
-        if (!t0_only && has_active_triplets()) {
-            outfile->Printf("\n\n  ==> Computing Full Iterative (T) <==\n\n");
-
-            sort_triplets(lambda_requested_ ? E_T_L0 : E_T0);
-
-            const double t_cut_tno_leading =
-                iterative_no_cutoff("T_CUT_TNO", EnergyClass::Leading);
-            const double t_cut_tno_tail =
-                iterative_no_cutoff("T_CUT_TNO", EnergyClass::Tail);
-            outfile->Printf("     T_CUT_TNO set to %6.3e for leading triplets \n", t_cut_tno_leading);
-            outfile->Printf("     T_CUT_TNO set to %6.3e for tail triplets   \n\n", t_cut_tno_tail);
-
-            tno_transform(t_cut_tno, true, tno_cache.empty() ? nullptr : &tno_cache);
-            estimate_triples_memory();
-
-            auto [E_T0_crude, E_T_L0_crude] = compute_lccsd_t0(true);
-            e_lccsd_t_ += de_lccsd_t_screened_;
-            if (lambda_requested_) e_lccsd_t_l_ += de_lccsd_t_l_screened_;
-            release_df_integrals();
-            auto [E_T, E_T_L] = lccsd_t_iterations();
-            E_T_ = E_T;
-            E_T_L_ = E_T_L;
-
-            const double dE_T = E_T_ - E_T0_crude;
-            const double dE_T_L = E_T_L_ - E_T_L0_crude;
-
-            outfile->Printf("\n");
-            outfile->Printf("    DLPNO-CCSD(T0) energy at looser tolerance: %16.12f\n", E_T0_crude);
-            outfile->Printf("    DLPNO-CCSD(T)  energy at looser tolerance: %16.12f\n", E_T_);
-            outfile->Printf("    * Net Iterative (T) contribution:          %16.12f\n\n", dE_T);
-
-            e_lccsd_t_ += dE_T;
-
-            if (lambda_requested_) {
-                outfile->Printf("\n");
-                outfile->Printf("    DLPNO-%s(T0)_L energy at looser tolerance: %16.12f\n",
-                                reference_method.c_str(), E_T_L0_crude);
-                outfile->Printf("    DLPNO-%s(T)_L  energy at looser tolerance: %16.12f\n", reference_method.c_str(),
-                                E_T_L_);
-                outfile->Printf("    * Net Iterative (T)_L contribution:       %16.12f\n\n", dE_T_L);
-                e_lccsd_t_l_ += dE_T_L;
-            }
-        }
     }
 
     if (correct_tno) {
@@ -2627,11 +2623,11 @@ void DLPNOCCSD_T::post_ccsd_correction(DLPNOCCSDPhase phase) {
 }
 
 void DLPNOCCSD_T::print_results(DLPNOCCSDPhase phase) {
-    const bool correct_tno = algorithm_ == DLPNOMethod::CCSD_T && options_.get_bool("DLPNO_TNO_CORRECTION");
+    const bool correct_tno = options_.get_bool("DLPNO_TNO_CORRECTION");
     const double de_tno = correct_tno ? de_tno_ : 0.0;
     const bool bccd_result = brueckner_orbs_ && phase == DLPNOCCSDPhase::FinalBrueckner;
     const std::string reference_method = bccd_result ? "BCCD" : "CCSD";
-    const std::string triples_suffix = options_.get_bool("T0_APPROXIMATION") ? "(T0)" : "(T)";
+    const std::string triples_suffix = !is_post_ccsd_t() && options_.get_bool("T0_APPROXIMATION") ? "(T0)" : "(T)";
     const std::string right_method = "DLPNO-" + reference_method + triples_suffix;
     const double reference_corr = e_lccsd_ + de_weak_ + de_lmp2_eliminated_ + de_pno_total_ + de_dipole_;
     const double right_corr = e_lccsd_t_ + de_weak_ + de_lmp2_eliminated_ + de_pno_total_ + de_dipole_;

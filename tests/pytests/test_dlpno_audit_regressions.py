@@ -337,21 +337,8 @@ def test_dlpno_nested_pulay(reference, geometry, method):
         assert energy == pytest.approx(energies[0], abs=1.e-9, rel=0.0)
 
 
-@pytest.mark.parametrize("reference,charge_spin,last_h,pair_cutoff", [
-    ("rhf", "0 1", "H 3.5 0.47 0.52", 1.e-4),
-    ("rohf", "0 2", "", 3.e-4),
-])
-@pytest.mark.parametrize("method,rank,correction", [
-    ("dlpno-ccsd(t)", "T", "(T) CORRECTION ENERGY"),
-    ("dlpno-ccsd(t)_l", "T", "A-(T) CORRECTION ENERGY"),
-    ("dlpno-ccsdt", "T", "DLPNO (T) STAGE CORRECTION ENERGY"),
-    ("dlpno-ccsdt(q)", "Q", "(Q) CORRECTION ENERGY"),
-    ("dlpno-ccsdt(q)_l", "Q", "(Q)_L CORRECTION ENERGY"),
-    ("dlpno-ccsdtq", "Q", "DLPNO (Q) STAGE CORRECTION ENERGY"),
-])
-@pytest.mark.parametrize("schur", [True, False])
-def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, rank, correction, schur):
-    """Frozen T3/T4 enter their own rank only through off-diagonal Fock coupling."""
+def _mixed_domain_molecule(reference, charge_spin, last_h, pair_cutoff):
+    """H6 or H5 with both active and frozen triplets and quadruplets."""
     psi4.core.clean()
     psi4.core.clean_options()
     mol = psi4.geometry(f"""
@@ -375,6 +362,70 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
         "dlpno_somo_orbitals": "localized", "scf__e_convergence": 1.e-10,
         "scf__d_convergence": 1.e-8, "e_convergence": 1.e-8, "r_convergence": 1.e-8,
     })
+    return mol
+
+
+@pytest.mark.parametrize("reference,charge_spin,last_h,pair_cutoff", [
+    ("rhf", "0 1", "H 3.5 0.47 0.52", 1.e-4),
+    ("rohf", "0 2", "", 3.e-4),
+])
+def test_dlpno_perturbative_stages(reference, charge_spin, last_h, pair_cutoff):
+    """Use unequal ranks and frozen sources. Only the guesses pass to the connected solves."""
+    mol = _mixed_domain_molecule(reference, charge_spin, last_h, pair_cutoff)
+    psi4.set_options({
+        "e_convergence": 1.e-10, "r_convergence": 1.e-9,
+        "min_tnos": 2, "min_qnos": 2, "t_cut_tno": 1.e-10, "t_cut_qno": 1.e-9,
+        "t_cut_tno_leading": 1.e-6, "t_cut_tno_tail": 1.e-5, "t_cut_tno_full": 1.e-5,
+        "t_cut_qno_leading": 1.e-6, "t_cut_qno_tail": 1.e-5, "t_cut_qno_full": 1.e-5,
+    })
+    try:
+        energy, wfn = psi4.energy("dlpno-ccsdtq", molecule=mol, return_wfn=True)
+        assert wfn.variable("CURRENT ENERGY") == pytest.approx(energy, abs=1.e-12, rel=0.)
+        for domains in ("TRIPLETS", "QUADRUPLETS"):
+            assert wfn.variable(f"DLPNO FROZEN {domains}") > 0
+        # Standalone iterations need matching cutoffs. The higher method overrides
+        # both energy classes with _FULL while retaining the tight (T0)/(Q0).
+        psi4.set_options({"t_cut_tno_leading": 1.e-5, "t_cut_qno_leading": 1.e-5})
+        for label in ("CCSD(T0)", "CCSD(T)", "CCSDT(Q0)", "CCSDT(Q)"):
+            stage = wfn.variable(f"DLPNO {label} STAGE TOTAL ENERGY")
+            psi4.core.clean()
+            standalone = psi4.energy("dlpno-" + label.lower(), molecule=mol)
+            assert stage == pytest.approx(standalone, abs=1.e-10, rel=0.), label
+
+        # Move both perturbative cutoffs without changing either connected space.
+        psi4.core.clean()
+        psi4.set_options({"t_cut_tno": 1.e-5, "t_cut_qno": 1.e-5})
+        repeat, other = psi4.energy("dlpno-ccsdtq", molecule=mol, return_wfn=True)
+        assert repeat == pytest.approx(energy, abs=1.e-9, rel=0.)
+        assert other.variable("DLPNO CCSDT STAGE TOTAL ENERGY") == pytest.approx(
+            wfn.variable("DLPNO CCSDT STAGE TOTAL ENERGY"), abs=1.e-9, rel=0.)
+        for rank in ("T", "Q"):
+            stage = f"DLPNO ({rank}) STAGE CORRECTION ENERGY"
+            semicanonical = f"DLPNO ({rank}0) STAGE CORRECTION ENERGY"
+            shift = other.variable(semicanonical) - wfn.variable(semicanonical)
+            assert abs(shift) > 1.e-9
+            assert other.variable(stage) - wfn.variable(stage) == pytest.approx(shift, abs=1.e-10, rel=0.)
+    finally:
+        psi4.core.clean()
+        psi4.core.clean_options()
+
+
+@pytest.mark.parametrize("reference,charge_spin,last_h,pair_cutoff", [
+    ("rhf", "0 1", "H 3.5 0.47 0.52", 1.e-4),
+    ("rohf", "0 2", "", 3.e-4),
+])
+@pytest.mark.parametrize("method,rank,correction", [
+    ("dlpno-ccsd(t)", "T", "(T) CORRECTION ENERGY"),
+    ("dlpno-ccsd(t)_l", "T", "A-(T) CORRECTION ENERGY"),
+    ("dlpno-ccsdt", "T", "DLPNO (T) STAGE CORRECTION ENERGY"),
+    ("dlpno-ccsdt(q)", "Q", "(Q) CORRECTION ENERGY"),
+    ("dlpno-ccsdt(q)_l", "Q", "(Q)_L CORRECTION ENERGY"),
+    ("dlpno-ccsdtq", "Q", "DLPNO (Q) STAGE CORRECTION ENERGY"),
+])
+@pytest.mark.parametrize("schur", [True, False])
+def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, rank, correction, schur):
+    """Frozen T3/T4 enter their own rank only through off-diagonal Fock coupling."""
+    mol = _mixed_domain_molecule(reference, charge_spin, last_h, pair_cutoff)
     # Exercise the default with both references and check the explicit opt-out.
     assert psi4.core.get_option("DLPNO", "DLPNO_SCHUR")
     if not schur:
