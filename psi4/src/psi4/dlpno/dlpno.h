@@ -1893,7 +1893,10 @@ struct EtnTensorStore {
 
     // Each TensorFile::write rewrites the directory. Coalesce small immutable DF blocks
     // into flat records and read just the requested slab through the existing worker handle.
+    // Larger blocks have their own named record. Keep the original dimensions
+    // here so both sizes can use contiguous ETN storage in native memory order.
     struct Block {
+        static constexpr size_t standalone = std::numeric_limits<size_t>::max();
         size_t record, offset;
         einsums::Dim<3> dims;
     };
@@ -1942,6 +1945,13 @@ struct EtnTensorStore {
                     blocks.insert_or_assign(std::string(name), Block{record, buffer.size(), tensor.dims()});
                     buffer.insert(buffer.end(), tensor.data(), tensor.data() + tensor.size());
                     ++pending;
+                    return;
+                }
+                if (tensor.size()) {
+                    // A rank-one view avoids the row-to-column-major conversion of
+                    // every Qia and Qab tensor without staging a second copy.
+                    writer->write(name, tensor.to_rank_1_view().impl());
+                    blocks.insert_or_assign(std::string(name), Block{Block::standalone, 0, tensor.dims()});
                     return;
                 }
                 blocks.erase(std::string(name));
@@ -2004,7 +2014,12 @@ struct EtnTensorStore {
                 const auto& [id, offset, dims] = it->second;
                 if (!tensor.data() || tensor.dims() != dims)
                     tensor = einsums::Tensor<double, 3>("etn_read_buf", dims);
-                readers[tid]->read_slab("DF_" + std::to_string(id), tensor.data(), {{offset, offset + tensor.size()}});
+                if (id == Block::standalone) {
+                    auto flat = tensor.to_rank_1_view();
+                    readers[tid]->read(name, flat.impl());
+                } else {
+                    readers[tid]->read_slab("DF_" + std::to_string(id), tensor.data(), {{offset, offset + tensor.size()}});
+                }
                 return;
             }
         }
