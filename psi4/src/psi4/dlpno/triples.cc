@@ -80,7 +80,11 @@ namespace linear_algebra = einsums::linear_algebra;
 // For a two-body Hamiltonian, <0|(H_N exp(T))_C|0> depends directly only on
 // T1 and T2. Frozen T3/T4 sources already enter their projected equations.
 // Call only for a rank included in the coupled solve, never for (T) or (Q).
-double DLPNO::screened_cc_contribution(double screened) const {
+double DLPNO::screened_cc_contribution(double screened, double remainder) const {
+    // Experimental leading-order completion: the left energy moment is linear
+    // in the lower-rank amplitudes. Keep only targets excluded from the solve.
+    // No partition by number of weak pairs, and no change to the right source.
+    if (frozen_remainder_) return remainder;
     return schur_ && options_.get_bool("DLPNO_FROZEN_CC_ENERGY") ? 0.0 : screened;
 }
 
@@ -957,8 +961,9 @@ void DLPNOCCSD_T::estimate_triples_memory() {
         // six L permutations and two left moments. Q_vv is released earlier.
         const size_t df = q * (3 * p + 3 * o + 6 * v);
         const size_t integrals = q * vv + 2 * q * q + p * (p + v) + 3 * cube;
-        const size_t moments = (lambda_requested_ ? 20 : 12) * cube + 6 * o * v +
-                               ((lambda_requested_ ? 2 : 1) * (o + 6) + 3) * vv;
+        const bool left_moment = lambda_requested_ || (frozen_remainder_ && weak_triplets_[ijk]);
+        const size_t moments = (left_moment ? 20 : 12) * cube + 6 * o * v +
+                               ((left_moment ? 2 : 1) * (o + 6) + 3) * vv;
         workspace[ijk] = checked_add_size(df, std::max(integrals, moments));
     }
     // Distinct initialization tasks run concurrently. The Eq. 111 sweep
@@ -1088,9 +1093,10 @@ Tensor<double, 2> DLPNOCCSD::tno_q_vv(const std::vector<int>& paos_ijk, const st
     Tensor<double, 2> Q_half("Q_half", npao_ijk, ntno_ijk);
     Tensor<double, 2> Q_bc("Q_bc", ntno_ijk, ntno_ijk);
     for (size_t q_ijk = 0; q_ijk < ribfs_ijk.size(); ++q_ijk) {
-        const auto& pao_pairs = riatom_to_pao_pairs_dense_[ribasis_->function_to_center(ribfs_ijk[q_ijk])];
+        const int centerq = ribasis_->function_to_center(ribfs_ijk[q_ijk]);
         const auto& qab_q = qab_[ribfs_ijk[q_ijk]];
-        gather_df_uv(Q_uv, qab_q, pao_pairs, paos_ijk, paos_ijk);
+        gather_df_uv(Q_uv, qab_q, riatom_to_pao_pairs_dense_[centerq], riatom_to_paos_ext_dense_[centerq],
+                     paos_ijk, paos_ijk);
         // (Q_{ijk} | a_{ijk} b_{ijk}) = sum_{uv} X_{ua}^{ijk} (Q_{ijk}|uv) X_{vb}^{ijk}
         // Leading cost: naux_{ijk} * npao_{ijk}^{2} * ntno_{ijk}
         cg::gemm<false, false>(1.0, Q_uv, X_tno_ijk, 0.0, &Q_half);
@@ -1357,6 +1363,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
     e_ijk_.resize(n_lmo_triplets, 0.0);
     e_ijk_right_.clear();
     e_ijk_right_.resize(n_lmo_triplets, 0.0);
+    std::vector<double> remainder(frozen_remainder_ ? n_lmo_triplets : 0);
 
     const auto time_start = std::chrono::steady_clock::now();
     auto time_lap = time_start;
@@ -1569,8 +1576,12 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         std::string w_name = "W " + std::to_string(ijk);
         Tensor<double, 3> W_ijk(w_name, ntno_ijk, ntno_ijk, ntno_ijk);
 
+        // Jiang Eqs. 109-110. Evaluate the same linear left moment with
+        // (0, P_weak T2) on frozen triplets. Singles are always solved.
+        const bool weak_left = frozen_remainder_ && weak_triplets_[ijk];
+        const bool left_moment = lambda_requested_ || weak_left;
         Tensor<double, 3> L_ijk;
-        if (lambda_requested_) {
+        if (left_moment) {
             // L_ijk mirrors the W/V construction with converged Lambda1/2 in
             // place of the corresponding right-hand CCSD amplitudes.
             L_ijk = Tensor<double, 3>("L " + std::to_string(ijk), ntno_ijk, ntno_ijk, ntno_ijk);
@@ -1584,7 +1595,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             for (auto& block : coulomb.T_pl) block[0].reserve(nlmo_ijk);
         }
         std::vector<Tensor<double, 3>> Lperms;
-        if (lambda_requested_) Lperms.resize(perms.size());
+        if (left_moment) Lperms.resize(perms.size());
 
         std::array<const Tensor<double, 3>*, 6> K_ovvv_list = {
             &K_ivvv, &K_ivvv, &K_jvvv, &K_jvvv, &K_kvvv, &K_kvvv};
@@ -1615,10 +1626,13 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
 
         Tensor<double, 2> lambda_ij, lambda_jk, lambda_ik, lambda_jk_T, lambda_ik_T, lambda_ij_T;
         std::array<const Tensor<double, 2>*, 6> lambda_kj_list = {};
-        if (lambda_requested_) {
-            lambda_ij = tensor_project(S_ij_ijk, lambda_iajb_[ij], true, "lambda_ij");
-            lambda_jk = tensor_project(S_jk_ijk, lambda_iajb_[jk], true, "lambda_jk");
-            lambda_ik = tensor_project(S_ik_ijk, lambda_iajb_[ik], true, "lambda_ik");
+        if (left_moment) {
+            lambda_ij = weak_left ? T_ij : tensor_project(S_ij_ijk, lambda_iajb_[ij], true, "lambda_ij");
+            if (weak_left && i_j_to_ij_weak_[i][j] == -1) lambda_ij.zero();
+            lambda_jk = weak_left ? T_jk : tensor_project(S_jk_ijk, lambda_iajb_[jk], true, "lambda_jk");
+            if (weak_left && i_j_to_ij_weak_[j][k] == -1) lambda_jk.zero();
+            lambda_ik = weak_left ? T_ik : tensor_project(S_ik_ijk, lambda_iajb_[ik], true, "lambda_ik");
+            if (weak_left && i_j_to_ij_weak_[i][k] == -1) lambda_ik.zero();
             lambda_jk_T = transpose_tensor(lambda_jk, "lambda_jk_T");
             lambda_ik_T = transpose_tensor(lambda_ik, "lambda_ik_T");
             lambda_ij_T = transpose_tensor(lambda_ij, "lambda_ij_T");
@@ -1628,17 +1642,17 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         const size_t ntno2 = static_cast<size_t>(ntno_ijk) * ntno_ijk;
         Tensor<double, 3> T_il_ab("T_il_ab", nlmo_ijk, ntno_ijk, ntno_ijk);
         Tensor<double, 3> lambda_il_ab;
-        if (lambda_requested_) lambda_il_ab = Tensor<double, 3>("lambda_il_ab", nlmo_ijk, ntno_ijk, ntno_ijk);
+        if (left_moment) lambda_il_ab = Tensor<double, 3>("lambda_il_ab", nlmo_ijk, ntno_ijk, ntno_ijk);
         for (size_t idx = 0; idx < perms.size(); ++idx) {
             const auto& [pi, pj, pk] = perms[idx];
             // Repeated occupied labels give the same unpermuted moment.
             const size_t prev_perm = std::find(perms.begin(), perms.begin() + idx, perms[idx]) - perms.begin();
             if (prev_perm < idx) {
                 Wperms[idx] = Wperms[prev_perm];
-                if (lambda_requested_) Lperms[idx] = Lperms[prev_perm];
+                if (left_moment) Lperms[idx] = Lperms[prev_perm];
                 if (coulomb.X_pao.size() > 0 && idx % 2 == 0) {
                     coulomb.T_pl[idx / 2][0] = coulomb.T_pl[prev_perm / 2][0];
-                    if (lambda_requested_) coulomb.lambda_pl[idx / 2][0] = coulomb.lambda_pl[prev_perm / 2][0];
+                    if (left_moment) coulomb.lambda_pl[idx / 2][0] = coulomb.lambda_pl[prev_perm / 2][0];
                 }
                 continue;
             }
@@ -1657,8 +1671,9 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
                     auto T_il = tensor_project(S_il_ijk, T_iajb_[il], true, "T_il");
                     ::memcpy(&T_il_ab(l_ijk, 0, 0), T_il.data(), ntno2 * sizeof(double));
                     if (coulomb.X_pao.size() > 0) coulomb.T_pl[idx / 2][0].push_back(std::move(T_il));
-                    if (lambda_requested_) {
-                        auto lambda_il = tensor_project(S_il_ijk, lambda_iajb_[il], true, "lambda_il");
+                    if (left_moment) {
+                        auto lambda_il = weak_left ? T_il : tensor_project(S_il_ijk, lambda_iajb_[il], true, "lambda_il");
+                        if (weak_left && i_j_to_ij_weak_[pi][lmotriplet_to_lmos_[ijk][l_ijk]] == -1) lambda_il.zero();
                         ::memcpy(&lambda_il_ab(l_ijk, 0, 0), lambda_il.data(), ntno2 * sizeof(double));
                         if (coulomb.X_pao.size() > 0) coulomb.lambda_pl[idx / 2][0].push_back(std::move(lambda_il));
                     }
@@ -1672,7 +1687,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             Wperms[idx] = Tensor<double, 3>("Wperm", ntno_ijk, ntno_ijk, ntno_ijk);
             cg::einsum("abc <- abd ; cd", 0.0, &Wperms[idx], 1.0, *K_ovvv_list[idx], *T_kj_list[idx]);
             cg::einsum("abc <- lab ; lc", 1.0, &Wperms[idx], -1.0, T_il_ab, *K_ooov_list[idx]);
-            if (lambda_requested_) {
+            if (left_moment) {
                 Lperms[idx] = Tensor<double, 3>("Lperm", ntno_ijk, ntno_ijk, ntno_ijk);
                 cg::einsum("abc <- abd ; cd", 0.0, &Lperms[idx], 1.0, *K_ovvv_list[idx], *lambda_kj_list[idx]);
                 cg::einsum("abc <- lab ; lc", 1.0, &Lperms[idx], -1.0, lambda_il_ab, *K_ooov_list[idx]);
@@ -1701,15 +1716,18 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             cg::einsum("a <- da ; d", &T_i, S_ii_ijk, T_ia_[i]); // (i, a_{ii}) -> (i, a_{ijk})
             cg::einsum("a <- da ; d", &T_j, S_jj_ijk, T_ia_[j]); // (j, b_{jj}) -> (j, b_{ijk})
             cg::einsum("a <- da ; d", &T_k, S_kk_ijk, T_ia_[k]); // (k, c_{kk}) -> (k, c_{ijk})
-            if (lambda_requested_) {
+            if (left_moment) {
                 // Lambda1 projections supply the left counterparts of the T1
                 // terms in the V moment.
                 lambda_i = Tensor<double, 1>("lambda_i", ntno_ijk);
                 lambda_j = Tensor<double, 1>("lambda_j", ntno_ijk);
                 lambda_k = Tensor<double, 1>("lambda_k", ntno_ijk);
-                cg::einsum("a <- da ; d", &lambda_i, S_ii_ijk, lambda_ia_[i]); // (i, a_{ii}) -> (i, a_{ijk})
-                cg::einsum("a <- da ; d", &lambda_j, S_jj_ijk, lambda_ia_[j]); // (j, b_{jj}) -> (j, b_{ijk})
-                cg::einsum("a <- da ; d", &lambda_k, S_kk_ijk, lambda_ia_[k]); // (k, c_{kk}) -> (k, c_{ijk})
+                if (weak_left) lambda_i.zero();
+                else cg::einsum("a <- da ; d", &lambda_i, S_ii_ijk, lambda_ia_[i]); // (i, a_{ii}) -> (i, a_{ijk})
+                if (weak_left) lambda_j.zero();
+                else cg::einsum("a <- da ; d", &lambda_j, S_jj_ijk, lambda_ia_[j]); // (j, b_{jj}) -> (j, b_{ijk})
+                if (weak_left) lambda_k.zero();
+                else cg::einsum("a <- da ; d", &lambda_k, S_kk_ijk, lambda_ia_[k]); // (k, c_{kk}) -> (k, c_{ijk})
             }
         }
 
@@ -1752,7 +1770,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         wv_tpl.graph.bind_commit();
         wv_tpl.graph.execute();
 
-        if (lambda_requested_) {
+        if (left_moment) {
             // Complete the asymmetric left triples moment with its
             // Lambda1-integral and F_ov-Lambda2 contributions using the same symbolic ComputeGraph.
             Tensor<double, 3> L_raw("L_raw", ntno_ijk, ntno_ijk, ntno_ijk);
@@ -1830,6 +1848,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         const double e_t0_ijk = prefactor * cg::dot(V_ijk, T_ijk);
         E_T0 += e_t0_ijk;
         e_ijk_right_[ijk] = e_t0_ijk;
+        if (weak_left) remainder[ijk] = prefactor * cg::dot(spin_sum(L_ijk, i, j, k), T_ijk);
 
         if (lambda_requested_) {
             // Asymmetric triples contraction of Toth et al.
@@ -1893,6 +1912,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
     for (int ijk = 0; ijk < n_lmo_triplets; ++ijk) {
         if (!weak_triplets_[ijk]) continue;
         de_lccsd_t_screened_ += e_ijk_right_[ijk];
+        if (frozen_remainder_) frozen_t3_energy_ += remainder[ijk];
         E_T0 -= e_ijk_right_[ijk];
         if (lambda_requested_) {
             de_lccsd_t_l_screened_ += e_ijk_[ijk];
@@ -2445,6 +2465,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     e_ijk_.clear();
     e_ijk_right_.clear();
     tno_cutoff_.clear();
+    frozen_t3_energy_ = 0.0;
     de_lccsd_t_screened_ = 0.0;
     de_lccsd_t_l_screened_ = 0.0;
     e_lccsd_t_ = 0.0;
@@ -2574,6 +2595,7 @@ void DLPNOCCSD_T::compute_triples_correction(DLPNOCCSDPhase phase) {
     if (bccd_result) set_scalar_variable("B(T) CORRECTION ENERGY", right_correction);
 
     set_scalar_variable("DLPNO SEMICANONICAL (T0) ENERGY", E_T0 + de_lccsd_t_screened_);
+    if (frozen_remainder_) set_scalar_variable("DLPNO FROZEN TRIPLES REMAINDER ENERGY", frozen_t3_energy_);
     set_scalar_variable("DLPNO SCREENED TRIPLETS ENERGY", de_lccsd_t_screened_);
     if (t0_only) {
         set_scalar_variable(reference_method + "(T0) CORRELATION ENERGY", right_corr);
@@ -2856,7 +2878,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
         // rho/chi intermediates, T_lm/K_ldme blocks, and T1-dressed DF work arrays.
         lambda_qc_per_thread = std::max(lambda_qc_per_thread, 3 * naux * ntno);
         const size_t r3_workspace =
-            3 * ntno4 + 5 * nlmo2 * ntno2 + 24 * ntno3 + 14 * nlmo * ntno2 +
+            3 * ntno4 + 5 * nlmo2 * ntno2 + (24 + (lambda_requested_ ? t3_neighbor_slots + 1 : 0)) * ntno3 + 14 * nlmo * ntno2 +
             6 * nlmo2 * ntno + 3 * nlmo2 + 3 * naux * ntno2 +
             4 * naux * nlmo * ntno + 2 * naux * nlmo2 + 6 * naux * (nlmo + ntno) +
             static_cast<size_t>(basisset_->nbf()) * ntno;
@@ -3110,7 +3132,7 @@ void DLPNOCCSDT::compute_integrals() {
             auto q_ov_tno = tensor_gemm<false, false>(q_ov_tmp, X_tno_[ijk], "q_ov_tno");
             ::memcpy(&q_ov_raw(q_ijk, 0, 0), q_ov_tno.data(), ov_slice_bytes);
 
-            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq],
+            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq], riatom_to_paos_ext_dense_[centerq],
                          lmotriplet_to_paos_[ijk], lmotriplet_to_paos_[ijk]);
             auto q_vv_tno = tensor_overlap(X_tno_[ijk], q_vv_tmp, X_tno_[ijk], "q_vv_tno");
             ::memcpy(&q_vv_raw(q_ijk, 0, 0), q_vv_tno.data(), vv_slice_bytes);
@@ -4931,17 +4953,19 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 }
                 return it_s->second;
             };
+            // The self block aliases T_iajbkc_. Only one additional neighbor is
+            // consumed at a time once the bounded cache fills.
+            Tensor<double, 3> streamed_t3;
             std::unordered_map<int, Tensor<double, 3>> T_tno_proj_cache;
             auto get_t3_in_tno = [&](int nbr) -> const Tensor<double, 3>& {
                 if (nbr == ijk) return T_iajbkc_[ijk];
-                auto it = T_tno_proj_cache.find(nbr);
-                if (it == T_tno_proj_cache.end()) {
-                    Tensor<double, 3> proj("T_nbr_tno", ntno_ijk, ntno_ijk, ntno_ijk);
-                    project_3d_tno_into(T_iajbkc_[nbr], get_tno_overlap(nbr), n_tno_[nbr], ntno_ijk, 1.0, 0.0,
-                                        TensorView<double, 3>(proj.data(), tno3_dim));
-                    it = T_tno_proj_cache.emplace(nbr, std::move(proj)).first;
-                }
-                return it->second;
+                const auto it = T_tno_proj_cache.find(nbr);
+                if (it != T_tno_proj_cache.end()) return it->second;
+                auto& proj = T_tno_proj_cache.size() < t3_neighbor_slots ? T_tno_proj_cache[nbr] : streamed_t3;
+                if (!proj.data()) proj = Tensor<double, 3>("T_nbr_tno", ntno_ijk, ntno_ijk, ntno_ijk);
+                project_3d_tno_into(T_iajbkc_[nbr], get_tno_overlap(nbr), n_tno_[nbr], ntno_ijk, 1.0, 0.0,
+                                    TensorView<double, 3>(proj.data(), tno3_dim));
+                return proj;
             };
 
             if (!fixed.ready) {
@@ -5861,7 +5885,7 @@ double DLPNOCCSDT::compute_full_triples_energy() {
     timer_off("DLPNO-CCSDT");
 
     double e_scf = reference_energy_;
-    double e_ccsdt_corr = e_lccsdt_ + screened_cc_contribution(de_lccsd_t_screened_) + de_weak_ + de_lmp2_eliminated_ +
+    double e_ccsdt_corr = e_lccsdt_ + screened_cc_contribution(de_lccsd_t_screened_, frozen_t3_energy_) + de_weak_ + de_lmp2_eliminated_ +
                           de_dipole_ + de_pno_total_;
     double e_ccsdt_total = e_scf + e_ccsdt_corr;
 
@@ -5908,7 +5932,7 @@ void DLPNOCCSDT::print_results() {
     outfile->Printf("  \n");
     outfile->Printf("  Total DLPNO-CCSDT Correlation Energy: %16.12f \n", e_total);
     outfile->Printf("    LCCSDT Correlation Energy:          %16.12f \n", e_lccsdt_);
-    outfile->Printf("    Applied screened triplets:         %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_));
+    outfile->Printf("    Applied screened triplets:         %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_, frozen_t3_energy_));
     outfile->Printf("    CCSDT - CCSD Energy:                %16.12f \n", ccsdt_minus_ccsd);
     outfile->Printf("    CCSDT - CCSD(T) Energy:             %16.12f \n", ccsdt_minus_ccsd_t);
     outfile->Printf("\n\n  @Total DLPNO-CCSDT Energy: %16.12f \n", e_ccsdt_total);

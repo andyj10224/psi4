@@ -176,6 +176,9 @@ DLPNOCCSD::DLPNOCCSD(SharedWavefunction ref_wfn, Options& options) : DLPNO(ref_w
     onepdm_requested_ = options_.get_bool("DLPNO_DO_ONEPDM");
     if (schur_ && onepdm_requested_)
         throw PSIEXCEPTION("DLPNO_SCHUR does not include the response of the MP2 completion in the OPDM.");
+    if (onepdm_requested_)
+        outfile->Printf("    Warning: DLPNO properties require complete pairs and disable Schur coupling.\n"
+                        "    The resulting energy can differ from a standalone energy calculation.\n");
     lambda_requested_ = lambda_requested_ || onepdm_requested_;
 }
 DLPNOCCSD::~DLPNOCCSD() {}
@@ -186,11 +189,17 @@ const Tensor<double, 2>& DLPNOCCSD::stored_pno_overlap(int ij, int mn) const {
     const auto& [i, j] = ij_to_i_j_[ij];
     const auto& [m, n] = ij_to_i_j_[mn];
     const int ji = ij_to_ji_[ij];
-    if (i == m) return S_pno_ij_kj_[ji][n];  // S(ij,in) = S(ji,ni)
-    if (i == n) return S_pno_ij_kj_[ji][m];
-    if (j == m) return S_pno_ij_kj_[ij][n];
-    if (j == n) return S_pno_ij_kj_[ij][m];
-    if (m == n) return S_pno_ij_nn_[i > j ? ji : ij][m];
+    // The jj domain contains every k with a retained kj, even if ik was screened.
+    if (i == m) return S_pno_ij_kj_[ji][lmopair_to_lmos_dense_[i_j_to_ij_[i][i]][n]];
+    if (i == n) return S_pno_ij_kj_[ji][lmopair_to_lmos_dense_[i_j_to_ij_[i][i]][m]];
+    if (j == m) return S_pno_ij_kj_[ij][lmopair_to_lmos_dense_[i_j_to_ij_[j][j]][n]];
+    if (j == n) return S_pno_ij_kj_[ij][lmopair_to_lmos_dense_[i_j_to_ij_[j][j]][m]];
+    if (m == n) {
+        const int slot = lmopair_to_lmos_dense_[ij][m];
+        // Preserve the empty slot of a screened diagonal outside the intersection.
+        static const Tensor<double, 2> empty;
+        return slot < 0 ? empty : S_pno_ij_nn_[i > j ? ji : ij][slot];
+    }
 
     const int m_ij = lmopair_to_lmos_dense_[ij][m], n_ij = lmopair_to_lmos_dense_[ij][n];
     const size_t nlmo = lmopair_to_lmos_[ij].size();
@@ -298,8 +307,6 @@ void DLPNO::project_pno_row(int ij, const std::vector<Tensor<double, 2>>& X,
 }
 
 void DLPNOCCSD::compute_pno_overlaps() {
-
-    const int naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();
 
     S_pno_ij_kj_.clear();
@@ -313,17 +320,13 @@ void DLPNOCCSD::compute_pno_overlaps() {
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
 
-        S_pno_ij_kj_[ij].resize(naocc);
-
+        const auto& partners = lmopair_to_lmos_[i_j_to_ij_[j][j]];
+        S_pno_ij_kj_[ij].resize(partners.size());
         std::vector<std::pair<int, Tensor<double, 2>*>> overlaps;
         const int nlmo_ij = lmopair_to_lmos_[ij].size();
-
-        for (int k = 0; k < naocc; ++k) {
-            int kj = i_j_to_ij_[k][j];
-
-            if (kj == -1) continue;
-
-            overlaps.emplace_back(kj, &S_pno_ij_kj_[ij][k]);
+        for (size_t slot = 0; slot < partners.size(); ++slot) {
+            const int kj = i_j_to_ij_[partners[slot]][j];
+            overlaps.emplace_back(kj, &S_pno_ij_kj_[ij][slot]);
         }
 
         if (i > j) {
@@ -331,12 +334,12 @@ void DLPNOCCSD::compute_pno_overlaps() {
             continue;
         }
 
-        S_pno_ij_nn_[ij].resize(naocc);
+        S_pno_ij_nn_[ij].resize(nlmo_ij);
 
         for (const int k : lmopair_to_lmos_[ij]) {
             int kk = i_j_to_ij_[k][k];
 
-            overlaps.emplace_back(kk, &S_pno_ij_nn_[ij][k]);
+            overlaps.emplace_back(kk, &S_pno_ij_nn_[ij][lmopair_to_lmos_dense_[ij][k]]);
         }
 
         if (!low_memory_overlap_) {
@@ -371,6 +374,10 @@ size_t DLPNOCCSD::df_memory() {
     for (const auto& Q : qia_) qia_memory_ += Q.size();
 
     size_t words = qij_memory_ + qia_memory_;
+    for (const auto* rows : {&riatom_to_lmos_ext_dense_, &riatom_to_paos_ext_dense_, &lmopair_to_lmos_dense_})
+        for (const auto& row : *rows) words += (row.bytes() + sizeof(double) - 1) / sizeof(double);
+    for (const auto& address : riatom_to_pao_pairs_dense_)
+        words += (address.capacity() * sizeof(int) + sizeof(double) - 1) / sizeof(double);
     words += full_metric_.size() + C_lmo_.size() + C_pao_.size() + S_pao_.size() +
              F_lmo_.size() + F_pao_.size() + F_lmo_pao_.size() + F_lmo_a_.size() + F_lmo_b_.size();
     return words;
@@ -482,6 +489,12 @@ void DLPNOCCSD::estimate_memory() {
 
         // S(ij,kj) is stored for every ordered pair. S(ij,kk) and S(ij,kl)
         // share the ij and ji frames (Jiang Eq. 65).
+        constexpr size_t header = (sizeof(Tensor<double, 2>) + sizeof(double) - 1) / sizeof(double);
+        overlaps += header * lmopair_to_lmos_[i_j_to_ij_[j][j]].size();
+        if (i <= j) {
+            overlaps += header * o;
+            general_overlaps += header * o * o;
+        }
         for (const int k : lmopair_to_lmos_[i_j_to_ij_[j][j]]) overlaps += v * n_pno_[i_j_to_ij_[k][j]];
         const size_t row = row_paos[j] * (p + v);
         const size_t buffer = row > memory_ / (20 * nthreads * sizeof(double))
@@ -2103,8 +2116,7 @@ void DLPNOCCSD::recompute_pnos() {
     timer_off("Compute PNOs (CCSD)");
 }
 
-// Adaptive multilevel local correlation, Project 01 (Level I, frozen source),
-// Magyarorszag 2027 research notes. Pair projections follow Jiang et al.,
+// Frozen dipole source. Pair projections follow Jiang et al.,
 // J. Chem. Phys. 161, 082502 (2024), Eqs. 65 and 102.
 // One forward substitution in the dipole -> SC-LMP2 -> PNO-LMP2 hierarchy.
 // Recover the SIGNED dipole integral before squaring (cf. compute_dipole_ints,
@@ -3025,7 +3037,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             ::memcpy(&q_iv(q_ij, 0), &Q_ma(i_ij, 0), static_cast<size_t>(npno_ij) * sizeof(double));
             ::memcpy(&q_jv(q_ij, 0), &Q_ma(j_ij, 0), static_cast<size_t>(npno_ij) * sizeof(double));
 
-            gather_df_uv(Q_uv, qab_[q], riatom_to_pao_pairs_dense_[centerq], paos, pao_v);
+            gather_df_uv(Q_uv, qab_[q], riatom_to_pao_pairs_dense_[centerq], riatom_to_paos_ext_dense_[centerq], paos, pao_v);
             cg::gemm<true, false>(1.0, X_pno_[ij], Q_uv, 0.0, &Q_av);
             if (is_strong_pair) {
                 ::memcpy(&q_vv_partial(q_ij, 0, 0), Q_av.data(),
@@ -5018,14 +5030,15 @@ DLPNOCCSD::OrbitalRows DLPNOCCSD::brueckner_doubles_action(
             // ij and ji share a PNO frame. Higher-rank stages may have released the CCSD overlaps.
             Tensor<double, 2> Si, Sj;
             const bool cached = !S_pno_ij_kj_.empty() && !S_pno_ij_kj_[ij].empty() &&
-                                !S_pno_ij_kj_[ji].empty() && S_pno_ij_kj_[ij][j].size() && S_pno_ij_kj_[ji][i].size();
+                                !S_pno_ij_kj_[ji].empty() && stored_pno_overlap(ij, jj).size() &&
+                                stored_pno_overlap(ij, ii).size();
             if (!cached) {
                 const auto& paos = lmopair_to_paos_[ij];
                 Si = tensor_overlap(X_pno_[ij], subtensor_rows_and_cols(S_pao_, paos, lmopair_to_paos_[ii]), X_pno_[ii]);
                 Sj = tensor_overlap(X_pno_[ij], subtensor_rows_and_cols(S_pao_, paos, lmopair_to_paos_[jj]), X_pno_[jj]);
             }
-            const auto& S_ij_ii = cached ? S_pno_ij_kj_[ji][i] : Si;
-            const auto& S_ij_jj = cached ? S_pno_ij_kj_[ij][j] : Sj;
+            const auto& S_ij_ii = cached ? stored_pno_overlap(ij, ii) : Si;
+            const auto& S_ij_jj = cached ? stored_pno_overlap(ij, jj) : Sj;
             Tensor<double, 1> v("x_j in ij", n), w("T2_ij x_j", n);
             cg::einsum("b <- bc ; c", 0.0, &v, 1.0, S_ij_jj, x[j]);
             if (!t.aa) {

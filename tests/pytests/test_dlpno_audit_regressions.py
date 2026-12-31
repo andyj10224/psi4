@@ -423,6 +423,24 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
     psi4.core.clean()
     psi4.set_options({"dlpno_frozen_cc_energy": False})
 
+    if schur and method in ("dlpno-ccsdtq", "dlpno-ccsdt(q)_l"):
+        # The weak left moment changes only the final energy of solved ranks.
+        # In particular it must not replace the right-hand screened (T0)/(Q0)
+        # or change the asymmetric (Q) increment.
+        psi4.set_options({"dlpno_frozen_cc_remainder": True})
+        partial = psi4.energy(method, molecule=mol)
+        t = psi4.variable("DLPNO FROZEN TRIPLES REMAINDER ENERGY")
+        q = 0.0
+        if method == "dlpno-ccsdtq":
+            q = psi4.variable("DLPNO FROZEN QUADRUPLES REMAINDER ENERGY")
+            assert abs(q) > 1.e-10
+        assert abs(t) > 1.e-10
+        assert partial - projected == pytest.approx(t + q, abs=1.e-10, rel=0.)
+        assert psi4.variable(preliminary) == pytest.approx(initial, abs=1.e-10, rel=0.)
+        assert psi4.variable(correction) == pytest.approx(iterative, abs=1.e-10, rel=0.)
+        psi4.core.clean()
+        psi4.set_options({"dlpno_frozen_cc_remainder": False})
+
     psi4.set_options({limit: 0})
     active_energy = psi4.energy(method, molecule=mol)
     assert psi4.variable(f"DLPNO FROZEN {domains}") == 0
@@ -688,3 +706,39 @@ def test_dlpno_no_sieve(reference, geometry):
 def test_dlpno_retired_brueckner_option(prefix):
     with pytest.raises(psi4.ValidationError, match="Remove DLPNO_BRUECKNER_N_MICRO_ITER"):
         psi4.set_options({prefix + "dlpno_brueckner_n_micro_iter": 1})
+
+
+@pytest.mark.parametrize("reference,charge_spin,last_h", [
+    ("rhf", "0 1", "H 3.5 0.47 0.52"),
+    ("rohf", "0 2", ""),
+])
+def test_lambda3_disk_ladders(reference, charge_spin, last_h, request):
+    """Force the chi RAM cap to zero and verify actual ETN use and Lambda3 parity."""
+    threads = psi4.get_num_threads()
+    request.addfinalizer(lambda: psi4.set_num_threads(threads))
+    psi4.set_num_threads(1)
+    results = []
+    for disk_mib in (0, 512):
+        psi4.core.clean()
+        psi4.core.clean_options()
+        mol = psi4.geometry(f"""
+        {charge_spin}
+        H 0 0 -0.37
+        H 0 0 0.37
+        H 1.3 0 -0.37
+        H 1.40 0.15 0.38
+        H 3.35 0.3 -0.19
+        {last_h}
+        symmetry c1
+        no_com
+        no_reorient
+        """)
+        psi4.set_options(dict(reference=reference, basis="6-311g", scf_type="df", freeze_core=True,
+                              df_basis_scf="cc-pvqz-jkfit", df_basis_cc="cc-pvqz-ri",
+                              e_convergence=1.e-8, r_convergence=1.e-8, pno_convergence="normal",
+                              dlpno_chi_ram_mib=0, dlpno_chi_disk_mib=disk_mib))
+        energy, wfn = psi4.energy("dlpno-ccsdt(q)_l", molecule=mol, return_wfn=True)
+        assert (wfn.variable("DLPNO LAMBDA3 DISK LADDERS") > 0) == bool(disk_mib)
+        results.append((energy, wfn.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY"),
+                        wfn.variable("(Q)_L CORRECTION ENERGY")))
+    assert results[0] == pytest.approx(results[1], abs=1.e-10, rel=0.)

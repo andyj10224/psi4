@@ -276,6 +276,8 @@ void DLPNOCCSD::set_quadruples_energies(double q0, double screened, double corre
     const bool q0_only = algorithm_ == DLPNOMethod::CCSDT_Q && options_.get_bool("Q0_APPROXIMATION");
     const double correction = total - variables_.at("CCSDT TOTAL ENERGY");
     set_scalar_variable("DLPNO SEMICANONICAL (Q0) ENERGY", q0 + screened);
+    if (frozen_remainder_ && algorithm_ == DLPNOMethod::CCSDTQ)
+        set_scalar_variable("DLPNO FROZEN QUADRUPLES REMAINDER ENERGY", frozen_t4_energy_);
     set_scalar_variable("DLPNO SCREENED QUADRUPLETS ENERGY", screened);
     if (!q0_only) {
         const double q0_corr = variables_.at("CCSDT CORRELATION ENERGY") + q0 + screened;
@@ -1945,6 +1947,8 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
     // in core or in PSIF_DLPNO_QUADS according to estimate_memory().
     quadruplet_energy_intermediates_.clear();
     e_ijkl_.assign(n_lmo_quadruplets, 0.0);
+    const bool partition = frozen_remainder_ && algorithm_ == DLPNOMethod::CCSDTQ;
+    std::vector<double> remainder(partition ? n_lmo_quadruplets : 0);
 
     gamma_ijkl_.clear();
     T_iajbkcld_.clear();
@@ -2035,7 +2039,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                 auto q_ov_slice = q_ov_raw(q_ijkl, All, All);
                 cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_[ijkl], 0.0, &q_ov_slice);
 
-                gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq],
+                gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq], riatom_to_paos_ext_dense_[centerq],
                              lmoquadruplet_to_paos_[ijkl], lmoquadruplet_to_paos_[ijkl]);
                 auto q_vv_slice = q_vv_raw(q_ijkl, All, All);
                 cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_[ijkl], 0.0, &q_vv_half);
@@ -2256,6 +2260,16 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
                 ijkl, T_ijkl, energy_intermediates, lambda_requested_ ? nullptr : &T_mkl_list);
             for (auto& t : T_mkl_list) t = Tensor<double, 4>("released", 0, 0, 0, 0);
 
+            // Algorithms 3-4 are linear in the left U2 and T3. A frozen domain
+            // never reuses this energy bundle, so mask it after the ordinary
+            // (Q0) contraction. Regenerate only weak T3 slots, including F_ov.
+            if (partition && weak_quadruplets_[ijkl]) {
+                for (int p = 0; p < 4; ++p)
+                    for (int s = p; s < 4; ++s)
+                        if (i_j_to_ij_weak_[ijkl_list[p]][ijkl_list[s]] == -1)
+                            energy_intermediates.U_iajb[pair_position(p, s)].zero();
+                remainder[ijkl] = compute_quadruplet_energy(ijkl, T_ijkl, energy_intermediates, nullptr, true);
+            }
             e_ijkl_[ijkl] = e_q;
             E_Q0 += e_q;
             if (store_amplitudes && !weak_quadruplets_[ijkl]) {
@@ -2299,6 +2313,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
     for (size_t ijkl = 0; ijkl < weak_quadruplets_.size(); ++ijkl) {
         if (!weak_quadruplets_[ijkl]) continue;
         de_lccsdt_q_screened_ += e_ijkl_[ijkl];
+        if (partition) frozen_t4_energy_ += remainder[ijkl];
         E_Q0 -= e_ijkl_[ijkl];
         e_ijkl_[ijkl] = 0.0;
     }
@@ -2326,7 +2341,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes) {
     return E_Q0;
 }
 
-double DLPNOCCSDT_Q::compute_quadruplet_fock_energy(int ijkl, const Tensor<double, 4>& T4) {
+double DLPNOCCSDT_Q::compute_quadruplet_fock_energy(int ijkl, const Tensor<double, 4>& T4, bool weak_left) {
     // General-reference (Q) left moment: <0|T3^dagger F_ov T4|0>.
     // For spin-free T_n = (1/n!) t E...E, the spin trace of the four
     // excitation lines is sum_P (-1)^P 2^{cycles(P)} P_virtual T4.
@@ -2365,7 +2380,7 @@ double DLPNOCCSDT_Q::compute_quadruplet_fock_energy(int ijkl, const Tensor<doubl
         for (int p = 0, q = 0; p < 4; ++p) if (p != omitted) triple[q++] = occupied[p];
         const size_t key = triplet_key(triple[0], triple[1], triple[2], i_j_to_ij_.size());
         const int ijk = domain_index(i_j_k_to_ijk_, key);
-        if (ijk == -1) continue;
+        if (ijk == -1 || (weak_left && !weak_triplets_[ijk])) continue;
         auto S = tensor_overlap(
             X_qno_[ijkl],
             subtensor_rows_and_cols(S_pao_, lmoquadruplet_to_paos_[ijkl], lmotriplet_to_paos_[ijk]),
@@ -2384,7 +2399,7 @@ double DLPNOCCSDT_Q::compute_quadruplet_fock_energy(int ijkl, const Tensor<doubl
 double DLPNOCCSDT_Q::compute_quadruplet_energy(
     int ijkl, const Tensor<double, 4>& T4,
     const QuadrupletEnergyIntermediates& intermediates,
-    const std::array<Tensor<double, 4>, 10>* preprojected_T_mkl) {
+    const std::array<Tensor<double, 4>, 10>* preprojected_T_mkl, bool weak_left) {
 
     const int naocc = i_j_to_ij_.size();
     const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
@@ -2395,7 +2410,7 @@ double DLPNOCCSDT_Q::compute_quadruplet_energy(
     const int nqno_ijkl = n_qno_[ijkl];
     const auto& lmos_ijkl = lmoquadruplet_to_lmos_[ijkl];
 
-    double quadruplet_energy = compute_quadruplet_fock_energy(ijkl, T4);
+    double quadruplet_energy = compute_quadruplet_fock_energy(ijkl, T4, weak_left);
 
     // Assign each distinct occupied permutation to its unordered first-pair schedule slot.
     std::array<std::vector<size_t>, 10> pair_permutation_schedule;
@@ -2468,7 +2483,7 @@ double DLPNOCCSDT_Q::compute_quadruplet_energy(
         for (int m_ijkl = 0; m_ijkl < nlmo_ijkl; ++m_ijkl) {
             const int m = lmos_ijkl[m_ijkl];
             const int ijm = domain_index(i_j_k_to_ijk_, triplet_key(pair_i, pair_j, m, naocc));
-            if (ijm == -1) continue;
+            if (ijm == -1 || (weak_left && !weak_triplets_[ijm])) continue;
             const auto& L3 = lambda_requested_ && !weak_triplets_[ijm] ? L_iajbkc_q_ : T_iajbkc_;
             const bool shared_across_pairs = (m == i || m == j || m == k || m == l);
             Tensor<double, 3> T_proj_local;
@@ -3089,6 +3104,7 @@ double DLPNOCCSDT_Q::compute_quadruples_correction_energy() {
     }
 
     const double t_cut_qno = options_.get_double("T_CUT_QNO");
+    frozen_t4_energy_ = 0.0;
     de_lccsdt_q_screened_ = 0.0;
     quadruples_sparsity();
     const bool full_quadruples_follow = algorithm_ == DLPNOMethod::CCSDTQ;
@@ -3256,7 +3272,7 @@ void DLPNOCCSDT_Q::print_results() {
     outfile->Printf("    LCCSDT Correlation Energy:             %16.12f \n", e_lccsdt_);
     outfile->Printf("    %-38s %16.12f \n", quadruples_label.c_str(), e_lccsdt_q_);
     outfile->Printf("    Screened Quadruplets Contribution:     %16.12f \n", de_lccsdt_q_screened_);
-    outfile->Printf("    Applied screened triplets:            %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_));
+    outfile->Printf("    Applied screened triplets:            %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_, frozen_t3_energy_));
     outfile->Printf("    Weak Pair Contribution:                %16.12f \n", de_weak_);
     outfile->Printf("    Eliminated Pair MP2 Correction:        %16.12f \n", de_lmp2_eliminated_);
     outfile->Printf("    Dipole Pair Correction:                %16.12f \n", de_dipole_);
@@ -3928,7 +3944,7 @@ void DLPNOCCSDTQ::compute_integrals() {
             auto q_ov_slice = q_ov_raw(q_ijkl, All, All);
             cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_[ijkl], 0.0, &q_ov_slice);
 
-            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq],
+            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq], riatom_to_paos_ext_dense_[centerq],
                          lmoquadruplet_to_paos_[ijkl], lmoquadruplet_to_paos_[ijkl]);
             auto q_vv_slice = q_vv_raw(q_ijkl, All, All);
             cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_[ijkl], 0.0, &q_vv_half);
@@ -6235,8 +6251,8 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
             auto tau = T_iajb_[ij];
             Tensor<double, 1> tia_temp("tia_temp", n_pno_[ij]);
             Tensor<double, 1> tjb_temp("tjb_temp", n_pno_[ij]);
-            cg::einsum("a <- ap ; p", &tia_temp, S_pno_ij_nn_[ij_idx][i], T_ia_[i]);
-            cg::einsum("b <- bp ; p", &tjb_temp, S_pno_ij_nn_[ij_idx][j], T_ia_[j]);
+            cg::einsum("a <- ap ; p", &tia_temp, stored_pno_overlap(ij_idx, i_j_to_ij_[i][i]), T_ia_[i]);
+            cg::einsum("b <- bp ; p", &tjb_temp, stored_pno_overlap(ij_idx, i_j_to_ij_[j][j]), T_ia_[j]);
             cg::einsum("ab <- a ; b", 1.0, &tau, 1.0, tia_temp, tjb_temp);
 
             double e_ij = cg::dot(tau, L_iajb_[ij]);
@@ -6344,8 +6360,8 @@ double DLPNOCCSDTQ::compute_full_quadruples_energy() {
 
     double e_scf = reference_energy_;
     const double e_ccsdtq_corr =
-        e_lccsdtq_ + screened_cc_contribution(de_lccsdt_q_screened_) +
-        screened_cc_contribution(de_lccsd_t_screened_) + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
+        e_lccsdtq_ + screened_cc_contribution(de_lccsdt_q_screened_, frozen_t4_energy_) +
+        screened_cc_contribution(de_lccsd_t_screened_, frozen_t3_energy_) + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     const double e_ccsdtq_total = e_scf + e_ccsdtq_corr;
 
     if (schur_) set_scalar_variable("DLPNO LMP2 WEAK PAIR ENERGY", de_weak_);
@@ -6380,8 +6396,8 @@ void DLPNOCCSDTQ::print_results() {
     outfile->Printf("  \n");
     outfile->Printf("  Total DLPNO-CCSDTQ Correlation Energy: %16.12f \n", total_correlation);
     outfile->Printf("    LCCSDTQ Correlation Energy:           %16.12f \n", e_lccsdtq_);
-    outfile->Printf("    Applied screened triplets:           %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_));
-    outfile->Printf("    Applied screened quadruplets:        %16.12f \n", screened_cc_contribution(de_lccsdt_q_screened_));
+    outfile->Printf("    Applied screened triplets:           %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_, frozen_t3_energy_));
+    outfile->Printf("    Applied screened quadruplets:        %16.12f \n", screened_cc_contribution(de_lccsdt_q_screened_, frozen_t4_energy_));
     outfile->Printf("    CCSDTQ - CCSDT Energy:                %16.12f \n", ccsdtq_minus_ccsdt);
     outfile->Printf("    CCSDTQ - CCSDT(Q) Energy:             %16.12f \n", ccsdtq_minus_ccsdt_q);
     outfile->Printf("\n\n  @Total DLPNO-CCSDTQ Energy: %16.12f \n", total_energy);

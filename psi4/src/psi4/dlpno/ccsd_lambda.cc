@@ -26,6 +26,11 @@
  * @END LICENSE
  */
 
+#ifdef __linux__
+#include <linux/magic.h>
+#include <sys/vfs.h>
+#endif
+
 #include "dlpno.h"
 #include "sparse.h"
 
@@ -1729,10 +1734,16 @@ void DLPNOCCSD::clear_lambda_intermediates() {
 }
 
 namespace {
-// Prototype-only limits in MiB. A zero disk ceiling disables spill.
+// Explicit Psi4 limits take precedence over the original environment variables.
 // The RAM ceiling applies solely to ladders and cannot raise the solver budget.
-size_t chi_limit_words(const char* name, size_t fallback) {
-    const char* value = std::getenv(name);
+size_t chi_limit_words(Options& options, const std::string& key, size_t fallback) {
+    if (options[key].has_changed()) {
+        const int mib = options.get_int(key);
+        if (mib < -1) throw PSIEXCEPTION(key + " must be -1 or a nonnegative integer in MiB.");
+        return mib == -1 ? fallback : checked_mul_size(mib, 1048576 / sizeof(double));
+    }
+    const auto name = "PSI4_" + key;
+    const char* value = std::getenv(name.c_str());
     if (!value) return fallback;
     const char* end = value + std::strlen(value);
     size_t mib = 0;
@@ -1743,19 +1754,28 @@ size_t chi_limit_words(const char* name, size_t fallback) {
 }
 
 template <size_t Spins>
-size_t plan_lambda_chi(Lambda3Intermediates<Spins>& fixed, size_t memory, size_t peak, int threads,
+size_t plan_lambda_chi(Lambda3Intermediates<Spins>& fixed, Options& options, size_t memory, size_t peak, int threads,
                        const std::vector<int>& order, const std::vector<uint8_t>& weak,
                        const std::vector<int>& ranks, const SparseMap& domains,
                        const std::vector<einsums::Tensor<double, 2>>& q_io, int maxiter) {
-    const size_t ram = chi_limit_words("PSI4_DLPNO_CHI_RAM_MIB", std::numeric_limits<size_t>::max());
-    size_t disk = chi_limit_words("PSI4_DLPNO_CHI_DISK_MIB", memory / sizeof(double));
+    const size_t ram = chi_limit_words(options, "DLPNO_CHI_RAM_MIB", std::numeric_limits<size_t>::max());
+    size_t disk = chi_limit_words(options, "DLPNO_CHI_DISK_MIB", memory / sizeof(double));
     std::string path;
     if (disk) {
         path = dlpno_etn_scratch_path("dlpno_lambda_chi", PSIF_DLPNO_QIA_TNO, &fixed);
         // Bound automatic scratch to one quarter of free space, at most
         // the job memory by default. An unavailable estimate disables spill.
         std::error_code error;
-        const auto space = std::filesystem::space(std::filesystem::path(path).parent_path(), error);
+        const auto directory = std::filesystem::path(path).parent_path();
+#ifdef __linux__
+        // Automatic spills to tmpfs compete with the solver for RAM. An explicit
+        // disk budget still permits a user-managed RAM-backed scratch area.
+        struct statfs fs {};
+        if (options.get_int("DLPNO_CHI_DISK_MIB") == -1 && !std::getenv("PSI4_DLPNO_CHI_DISK_MIB") &&
+            statfs(directory.c_str(), &fs) == 0 && (fs.f_type == TMPFS_MAGIC || fs.f_type == RAMFS_MAGIC))
+            disk = 0;
+#endif
+        const auto space = std::filesystem::space(directory, error);
         disk = error || space.available == static_cast<std::uintmax_t>(-1)
                    ? 0 : std::min<std::uintmax_t>(disk, space.available / (4 * sizeof(double)));
     }
@@ -2543,10 +2563,11 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
     const int max_iteration = options_.get_int("DLPNO_MAXITER");
     Lambda3Intermediates<1> lambda3_ints;
     if (cc) {
-        const size_t words = plan_lambda_chi(lambda3_ints, memory_, cc->lambda_peak_words_, nthreads,
+        const size_t words = plan_lambda_chi(lambda3_ints, options_, memory_, cc->lambda_peak_words_, nthreads,
                                              cc->sorted_triplets_, weak_triplets_,
                                              cc->n_tno_, cc->lmotriplet_to_lmos_, cc->q_io_, max_iteration);
         print_memory_line("Retained Lambda triplet intermediates", words);
+        set_scalar_variable("DLPNO LAMBDA3 DISK LADDERS", lambda3_ints.disk_ladders);
         outfile->Printf("    Triplet domains retaining four-virtual chi: %zu\n", lambda3_ints.retained_ladders);
     }
     // Restricted DIIS (Matthews, Mol. Phys. 2020, Sec. 2.4). Only the
@@ -3118,10 +3139,11 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
     Lambda3Intermediates<2> lambda3_ints;
     if (cc) {
         const size_t peak = checked_add_size(peak_words, cache_mn ? mn_words : 0);
-        const size_t words = plan_lambda_chi(lambda3_ints, memory_, peak, Process::environment.get_n_threads(),
+        const size_t words = plan_lambda_chi(lambda3_ints, options_, memory_, peak, Process::environment.get_n_threads(),
                                              cc->sorted_triplets_ro_, weak_triplets_,
                                              cc->n_tno_ro_, cc->lmotriplet_to_lmos_ro_, cc->q_io_ro_, maxiter);
         print_memory_line("Retained RO Lambda triplet intermediates", words);
+        set_scalar_variable("DLPNO LAMBDA3 DISK LADDERS", lambda3_ints.disk_ladders);
         outfile->Printf("    Triplet domains retaining four-virtual chi: %zu\n", lambda3_ints.retained_ladders);
     }
 
@@ -4212,32 +4234,39 @@ SharedMatrix DLPNOCCSD::compute_ao_opdm() {
     // Correlated occupied-occupied block (Toth Eq. A2).
     cg::axpy(1.0, tensor_project(C_lmo_, Doo_, false), &D_ao);
 
-    // Correlated pair virtual-virtual blocks (Toth Eq. A4).
+    // Toth Eqs. A4 and A5. Scatter X_ij D_ij X_ij^T in the pair PAOs
+    // before applying the common C_pao transformation. The ii pair also
+    // carries the singles density. Both orientations of ij contribute.
+    const size_t npao = C_pao_.dim(1);
+    Tensor<double, 2> D_pao("PAO virtual density", npao, npao);
+    D_pao.zero();
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        const auto C_pno = tensor_gemm<false, false>(
-            subtensor_cols(C_pao_, lmopair_to_paos_[ij]), X_pno_[ij]);
-        cg::axpy(1.0, tensor_project(C_pno, Dvv_pair_[ij], false), &D_ao);
+        const auto& [i, j] = ij_to_i_j_[ij];
+        const auto& paos = lmopair_to_paos_[ij];
+        auto D_pair = tensor_project(X_pno_[ij], Dvv_pair_[ij], false);
+        if (i == j) cg::axpy(1.0, tensor_project(X_pno_[ij], Dvv_singles_[i], false), &D_pair);
+        for (size_t u = 0; u < paos.size(); ++u)
+            for (size_t v = 0; v < paos.size(); ++v)
+                D_pao.data()[paos[u] * npao + paos[v]] += D_pair.data()[u * paos.size() + v];
     }
+    const auto C_D = tensor_gemm<false, false>(C_pao_, D_pao);
+    cg::gemm<false, true>(1.0, C_D, C_pao_, 1.0, &D_ao);
 
+    // Toth Eq. A3 and the opposite-direction Lambda1 block. Hermitize
+    // after the common AO transformation as for the virtual density.
+    Tensor<double, 2> D_ip("LMO-PAO density", naocc, npao);
+    D_ip.zero();
     for (int i = 0; i < naocc; ++i) {
         const int ii = i_j_to_ij_[i][i];
-        const auto C_i = subtensor_cols(C_lmo_, std::vector<int>{i});
-        const auto C_pno = tensor_gemm<false, false>(
-            subtensor_cols(C_pao_, lmopair_to_paos_[ii]), X_pno_[ii]);
-
-        // Correlated occupied-virtual block (Toth Eq. A3), plus Lambda1 as
-        // the opposite-direction block. Hermitization supplies the transpose
-        // without changing contractions with Hermitian one-electron operators.
         Tensor<double, 1> Dov_total(Dov_[i]);
         cg::axpy(1.0, lambda_ia_[i], &Dov_total);
-        Tensor<double, 1> C_pno_d("C_pno_d", C_pno.dim(0));
-        cg::einsum("m <- ma ; a", 0.0, &C_pno_d, 1.0, C_pno, Dov_total);
-        const auto C_i_col = C_i(All, 0);
-        cg::einsum("mn <- m ; n", 1.0, &D_ao, 1.0, C_i_col, C_pno_d);
-
-        // Correlated singles virtual-virtual block (Toth Eq. A5).
-        cg::axpy(1.0, tensor_project(C_pno, Dvv_singles_[i], false), &D_ao);
+        const auto& paos = lmopair_to_paos_[ii];
+        Tensor<double, 1> D_i("D_i", paos.size());
+        cg::einsum("u <- ua ; a", 0.0, &D_i, 1.0, X_pno_[ii], Dov_total);
+        for (size_t u = 0; u < paos.size(); ++u) D_ip.data()[i * npao + paos[u]] += D_i.data()[u];
     }
+    const auto D_imu = tensor_gemm<false, true>(D_ip, C_pao_);
+    cg::gemm<false, false>(1.0, C_lmo_, D_imu, 1.0, &D_ao);
 
     Tensor<double, 2> D_sym("D_sym", D_ao.dim(0), D_ao.dim(1));
     cg::permute("mn <- mn", 0.0, &D_sym, 0.5, D_ao);

@@ -77,9 +77,7 @@ def test_dlpno_post_ccsd_t_preserves_weak_pairs():
         "r_convergence": 1.0e-5,
         "pno_convergence": "very_tight",
         "t_cut_pairs_mp2": 0.0,
-        # Frozen domains may contain rows outside the final sparse DF maps.
-        "t_cut_mkn_pre": 0.0,
-        "t_cut_do_pre": 0.0,
+        # Keep consistent preliminary and final DF thresholds from the preset.
         "t_cut_pre": 0.0,
         "t_cut_pairs": 1.0e-4,
     })

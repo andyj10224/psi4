@@ -2819,6 +2819,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_int("DLPNO_DIIS_MAX_RANK", 4);
         /*- Highest excitation rank in DLPNO Lambda DIIS (2 or 3) !expert -*/
         options.add_int("DLPNO_LAMBDA_DIIS_MAX_RANK", 3);
+        /*- Maximum MiB for persistent Lambda3 four-virtual ladders in RAM.
+            Zero rebuilds or spills. Minus one uses the automatic solver budget. !expert -*/
+        options.add_int("DLPNO_CHI_RAM_MIB", -1);
+        /*- Upper limit in MiB for cost-selected Lambda3 Tensor I/O. Zero disables disk ladders.
+            Minus one uses the job memory size and avoids automatic spills to Linux tmpfs or ramfs.
+            Free-space checks still apply. Explicit Psi4 limits override PSI4_DLPNO_CHI_DISK_MIB. !expert -*/
+        options.add_int("DLPNO_CHI_DISK_MIB", -1);
         /*- Experimental Matthews partial-energy damping of T3 or T4, or pair damping in CCSD !expert -*/
         options.add_bool("DLPNO_DYNAMIC_DAMPING", false);
         /*- Experimental Matthews pseudoenergy damping of Lambda3, or pair damping in Lambda-CCSD !expert -*/
@@ -2935,6 +2942,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             Omit the additive screened (T0) estimate after full triples and the screened
             (Q0) estimate after full quadruples. Perturbative increments are unchanged. !expert -*/
         options.add_bool("DLPNO_FROZEN_CC_ENERGY", false);
+        /*- Experimental Schur completion for solved triples and quadruples. Apply the
+            semicanonical left moment restricted to frozen lower-rank targets, with
+            unmodified right amplitudes. Mutually exclusive with DLPNO_FROZEN_CC_ENERGY.
+            Does not alter the (T), (Q) or Lambda increments. !expert -*/
+        options.add_bool("DLPNO_FROZEN_CC_REMAINDER", false);
 
         /*- Singles space for Coulomb Fock dressing in CCSD and connected triples and quadruples.
             COULOMB uses diagonal-pair singles. NONE projects singles into the target space.

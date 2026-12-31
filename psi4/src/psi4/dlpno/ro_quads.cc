@@ -1288,7 +1288,7 @@ static void add_perm_ab(Tensor<double, 3>& dst, const Tensor<double, 3>& src, do
 double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
     int q_dom, const ROQuadrupletEnergyIntermediates& intermediates,
     const std::array<Tensor<double, 2>, 2>& F_lmo_pao_spin,
-    const std::vector<Tensor<double, 4>>* T4_override) {
+    const std::vector<Tensor<double, 4>>* T4_override, bool weak_left) {
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;
@@ -1357,7 +1357,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
             if (p == q || p >= nbocc || q >= nbocc) return out;
         }
         const int t_idx = domain_index(i_j_k_to_ijk_spin_[ts], triplet_key(p, q, r, naocc));
-        if (t_idx == -1) return out;
+        if (t_idx == -1 || (weak_left && !weak_triplets_[t_idx])) return out;
         const auto& canon = get_canon_t3(spin, t_idx);
         const char* order = (spin == TripleSpinCase::AAA || spin == TripleSpinCase::BBB)
                                 ? DLPNOCCSDT::triples_perm_order(p, q, r)
@@ -1593,11 +1593,11 @@ double RO_DLPNOCCSDT_Q::ro_compute_domain_energy(
         }
 
         const double e_sq = e_q5 + e_q6v + e_q6o + e_fov;
-        e_sq_ro_[sq] = e_sq;
+        if (!weak_left) e_sq_ro_[sq] = e_sq;
         e_dom_total += e_sq;
     }
 
-    e_ijkl_ro_[q_dom] = e_dom_total;
+    if (!weak_left) e_ijkl_ro_[q_dom] = e_dom_total;
     return e_dom_total;
 }
 
@@ -1617,6 +1617,8 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
 
     quadruplet_energy_intermediates_ro_.clear();
     e_ijkl_ro_.assign(n_domains, 0.0);
+    const bool partition = frozen_remainder_ && algorithm_ == DLPNOMethod::CCSDTQ;
+    std::vector<double> remainder(partition ? n_domains : 0);
     e_sq_ro_.assign(n_spin_quads, 0.0);
     e_spin_ro_.fill(0.0);
 
@@ -1777,7 +1779,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
             auto q_ov_slice = q_ov_raw(q_idx, All, All);
             cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_ro_[q_dom], 0.0, &q_ov_slice);
 
-            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq],
+            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq], riatom_to_paos_ext_dense_[centerq],
                          paos_dom, paos_dom);
             auto q_vv_slice = q_vv_raw(q_idx, All, All);
             cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_ro_[q_dom], 0.0, &q_vv_half);
@@ -2442,6 +2444,16 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
         const double e_dom = ro_compute_domain_energy(
             q_dom, energy_ints, F_lmo_pao_spin,
             (!retain_t4 || write_t4_to_disk()) ? &local_T4 : nullptr);
+        // Preserve the unmasked spin energies and T4. Reuse the same (Q0)
+        // contraction on weak AA, AB and BB pairs and frozen T3 domains.
+        if (partition && weak_quadruplets_[q_dom]) {
+            for (int p = 0; p < 4; ++p)
+                for (int q = 0; q < 4; ++q)
+                    if (i_j_to_ij_weak_[dom_occ[p]][dom_occ[q]] == -1)
+                        for (auto& spin : energy_ints.T2_qno) spin[p * 4 + q].zero();
+            remainder[q_dom] = ro_compute_domain_energy(
+                q_dom, energy_ints, F_lmo_pao_spin, (!retain_t4 || write_t4_to_disk()) ? &local_T4 : nullptr, true);
+        }
         E_Q0 += e_dom;
 
         if (store_amplitudes && !weak_quadruplets_[q_dom]) {
@@ -2468,6 +2480,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes) {
     for (size_t q_dom = 0; q_dom < weak_quadruplets_.size(); ++q_dom) {
         if (!weak_quadruplets_[q_dom]) continue;
         de_lccsdt_q_screened_ro_ += e_ijkl_ro_[q_dom];
+        if (partition) frozen_t4_energy_ += remainder[q_dom];
         E_Q0 -= e_ijkl_ro_[q_dom];
         e_ijkl_ro_[q_dom] = 0.0;
         for (const int sq : domain_to_spin_quads_[q_dom]) {
@@ -3006,6 +3019,7 @@ double RO_DLPNOCCSDT_Q::compute_ro_quadruples_correction_energy() {
         retained_lower_rank_memory_ = std::max(retained_lower_rank_memory_, ro_ccsdt_resident_memory_doubles_);
 
     const double t_cut_qno = options_.get_double("T_CUT_QNO");
+    frozen_t4_energy_ = 0.0;
     de_lccsdt_q_screened_ro_ = 0.0;
     de_lccsdt_q_screened_spin_ro_.fill(0.0);
     ro_quadruples_sparsity();
@@ -3164,7 +3178,7 @@ void RO_DLPNOCCSDT_Q::ro_q_print_results() {
     for (const auto spin : kQuadSpins)
         outfile->Printf("      %s %-4s Contribution:                  %16.12f \n", quad_spin_label(spin), suffix,
                         e_spin_ro_[static_cast<int>(spin)]);
-    outfile->Printf("    Applied screened triplets:               %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_ro_));
+    outfile->Printf("    Applied screened triplets:               %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_ro_, frozen_t3_energy_));
     outfile->Printf("    Weak Pair Contribution:                   %16.12f \n", de_weak_);
     outfile->Printf("    Eliminated Pair MP2 Correction:           %16.12f \n", de_lmp2_eliminated_);
     outfile->Printf("    Dipole Pair Correction:                   %16.12f \n", de_dipole_);
@@ -3772,7 +3786,7 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
             auto q_ov_slice = q_ov_raw(q_loc, All, All);
             cg::gemm<false, false>(1.0, q_ov_tmp, X_qno_ro_[q_dom], 0.0, &q_ov_slice);
 
-            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq],
+            gather_df_uv(q_vv_tmp, qab_[q], riatom_to_pao_pairs_dense_[centerq], riatom_to_paos_ext_dense_[centerq],
                          paos_dom, paos_dom);
             auto q_vv_slice = q_vv_raw(q_loc, All, All);
             cg::gemm<false, false>(1.0, q_vv_tmp, X_qno_ro_[q_dom], 0.0, &q_vv_half);
@@ -7099,8 +7113,8 @@ double RO_DLPNOCCSDTQ::compute_ro_full_quadruples_energy() {
     timer_off("RO-DLPNO-CCSDTQ");
 
     const double e_ccsdtq_corr =
-        e_lccsdtq_ro_ + screened_cc_contribution(de_lccsdt_q_screened_ro_) +
-        screened_cc_contribution(de_lccsd_t_screened_ro_) + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
+        e_lccsdtq_ro_ + screened_cc_contribution(de_lccsdt_q_screened_ro_, frozen_t4_energy_) +
+        screened_cc_contribution(de_lccsd_t_screened_ro_, frozen_t3_energy_) + de_weak_ + de_lmp2_eliminated_ + de_dipole_ + de_pno_total_;
     const double e_ccsdtq_total = reference_energy_ + e_ccsdtq_corr;
 
     set_scalar_variable("CURRENT REFERENCE ENERGY", reference_energy_);
@@ -7132,8 +7146,8 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_print_results() {
 
     outfile->Printf("\n  Total RO-DLPNO-CCSDTQ Correlation Energy: %16.12f \n", total_correlation);
     outfile->Printf("    RO-LCCSDTQ Correlation Energy:            %16.12f \n", e_lccsdtq_ro_);
-    outfile->Printf("    Applied screened triplets:               %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_ro_));
-    outfile->Printf("    Applied screened quadruplets:            %16.12f \n", screened_cc_contribution(de_lccsdt_q_screened_ro_));
+    outfile->Printf("    Applied screened triplets:               %16.12f \n", screened_cc_contribution(de_lccsd_t_screened_ro_, frozen_t3_energy_));
+    outfile->Printf("    Applied screened quadruplets:            %16.12f \n", screened_cc_contribution(de_lccsdt_q_screened_ro_, frozen_t4_energy_));
     outfile->Printf("    Weak Pair Contribution:                   %16.12f \n", de_weak_);
     outfile->Printf("    Eliminated Pair MP2 Correction:           %16.12f \n", de_lmp2_eliminated_);
     outfile->Printf("    Dipole Pair Correction:                   %16.12f \n", de_dipole_);

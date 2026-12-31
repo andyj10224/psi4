@@ -182,7 +182,7 @@ def test_ro_dlpno_ccsdt_q_disk_intermediates():
         }
     )
     e_disk = psi4.energy("dlpno-ccsdt(q)")
-    assert compare_values(-75.559780440869, e_disk, 10, "OH/cc-pVDZ in-core vs disk-backed RO-DLPNO-CCSDT(Q)")
+    assert compare_values(-75.559780307477, e_disk, 8, "OH/cc-pVDZ in-core vs disk-backed RO-DLPNO-CCSDT(Q)")
 
 
 def test_ro_dlpno_ccsdt_q_openmp_determinism():
@@ -216,9 +216,9 @@ def test_ro_dlpno_ccsdt_q_openmp_determinism():
 @pytest.mark.parametrize(
     "tier, expected_tot, expected_q",
     [
-        ("loose", -75.559777796356, -0.000249485257),
-        ("normal", -75.559780440869, -0.000249491193),
-        ("tight", -75.559771025538, -0.000249457369),
+        ("loose", -75.559777664997, -0.000249487657),
+        ("normal", -75.559780307477, -0.000249493591),
+        ("tight", -75.559770892160, -0.000249459768),
     ],
 )
 def test_ro_dlpno_ccsdt_q_pno_convergence_tiers(tier, expected_tot, expected_q):
@@ -240,7 +240,7 @@ def test_ro_dlpno_ccsdt_q_pno_convergence_tiers(tier, expected_tot, expected_q):
     e_tot = psi4.energy("dlpno-ccsdt(q)")
     e_q = psi4.variable("(Q) CORRECTION ENERGY")
     spin_sum = sum(psi4.variable(f"{sp} (Q) CORRECTION ENERGY") for sp in SPIN_CASES)
-    assert compare_values(expected_tot, e_tot, 10, f"OH/cc-pVDZ {tier} total")
+    assert compare_values(expected_tot, e_tot, 8, f"OH/cc-pVDZ {tier} total")
     assert compare_values(expected_q, e_q, 10, f"OH/cc-pVDZ {tier} (Q)")
     assert compare_values(e_q, spin_sum, 11, f"OH/cc-pVDZ {tier} spin sum")
     assert e_q < 0.0

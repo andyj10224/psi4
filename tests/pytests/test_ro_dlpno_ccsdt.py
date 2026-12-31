@@ -153,8 +153,10 @@ def test_ro_dlpno_bccdt_beh_exact_df():
 @pytest.mark.parametrize(
     "method, expected, extra_opts",
     [
-        ("dlpno-ccsdt", -75.5595309497, {}),
-        ("dlpno-bccdt", -75.5595458750, {"brueckner_orbs_r_convergence": 1.0e-5}),
+        ("dlpno-ccsdt", -75.559530813886, {}),
+        # The earlier -75.5595458750 was not reproduced. The parent and revised
+        # solvers agree at the stable BCCDT fixed point with max |T1| = 1.29e-6.
+        ("dlpno-bccdt", -75.559523297838, {"brueckner_orbs_r_convergence": 1.0e-5}),
     ],
 )
 def test_ro_dlpno_ccsdt_oh_normal_tier(method, expected, extra_opts):
@@ -177,6 +179,8 @@ def test_ro_dlpno_ccsdt_oh_normal_tier(method, expected, extra_opts):
     assert e_oh == pytest.approx(expected, abs=1.0e-8)
     if method == "dlpno-bccdt":
         assert wfn.variable("BRUECKNER ORBITAL RESIDUAL MAX") < 1.0e-5
+        assert wfn.variable("BRUECKNER STABILITY CONVERGED") == 1
+        assert wfn.variable("BRUECKNER STABILITY MAX CURVATURE") < 0.0
 
 
 def test_ro_dlpno_ccsdt_openmp_determinism():

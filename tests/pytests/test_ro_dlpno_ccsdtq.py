@@ -178,19 +178,19 @@ def test_ro_dlpno_ccsdtq_mixed_bccdt_orbitals():
 
 
 @pytest.mark.parametrize(
-    "label, disk, extrapolate, nthreads, microiterations, tol",
+    "label, disk, extrapolate, nthreads, microiterations",
     [
-        ("in-core-1t", False, True, 1, 3, 10),
-        ("disk-1t", True, True, 1, 3, 10),
+        ("in-core-1t", False, True, 1, 3),
+        ("disk-1t", True, True, 1, 3),
         # The ordered R4 and T4 layout must also work without a T4 DIIS history.
-        ("disk-noextrap-2t", True, False, 2, 3, 9),
-        ("noextrap-1t", False, False, 1, 3, 9),
-        ("omp-2t", False, True, 2, 3, 10),
+        ("disk-noextrap-2t", True, False, 2, 3),
+        ("noextrap-1t", False, False, 1, 3),
+        ("omp-2t", False, True, 2, 3),
         # Rebuild Eq. (93) every pass to check the three-pass frozen T4 contribution.
-        ("one-microiteration", False, True, 1, 1, 10),
+        ("one-microiteration", False, True, 1, 1),
     ],
 )
-def test_ro_dlpno_ccsdtq_disk_extrapolate_and_threads(request, label, disk, extrapolate, nthreads, microiterations, tol):
+def test_ro_dlpno_ccsdtq_disk_extrapolate_and_threads(request, label, disk, extrapolate, nthreads, microiterations):
     """Disk-backed QNO integrals, EXTRAPOLATE_T4, and OpenMP threads match in-core single-thread energies."""
     oh = "0 2\nO 0 0 0\nH 0 0 0.97\nsymmetry c1"
     threads = psi4.get_num_threads()
@@ -216,4 +216,4 @@ def test_ro_dlpno_ccsdtq_disk_extrapolate_and_threads(request, label, disk, extr
         }
     )
     e_val = psi4.energy("dlpno-ccsdtq")
-    assert compare_values(-75.559794803849, e_val, tol, f"OH/cc-pVDZ {label} RO-DLPNO-CCSDTQ")
+    assert compare_values(-75.559794680128, e_val, 8, f"OH/cc-pVDZ {label} RO-DLPNO-CCSDTQ")

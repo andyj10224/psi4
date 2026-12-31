@@ -277,7 +277,7 @@ def energy(name, **kwargs):
     +-------------------------+---------------------------------------------------------------------------------------------------------------------------------------+
     | dlpno-ccsd(t)_l         | local CCSD with asymmetric perturbative triples (DLPNO) :ref:`[manual] <sec:dlpnocc>`                                                 |
     +-------------------------+---------------------------------------------------------------------------------------------------------------------------------------+
-    | dlpno-ccsd(at)          | alias for DLPNO-CCSD(T)_L :ref:`[manual] <sec:dlpnocc>`                                                                              |
+    | dlpno-ccsd(at)          | alias for DLPNO-CCSD(T)_L :ref:`[manual] <sec:dlpnocc>`                                                                               |
     +-------------------------+---------------------------------------------------------------------------------------------------------------------------------------+
     | dlpno-bccd(t)           | local Brueckner CCD(T) with pair natural orbital domains (DLPNO) :ref:`[manual] <sec:dlpnocc>`                                        |
     +-------------------------+---------------------------------------------------------------------------------------------------------------------------------------+
@@ -711,10 +711,10 @@ def properties(*args, **kwargs):
     +--------------------+-----------------------------------------------+----------------+---------------------------------------------------------------+
     | ccsd               | Coupled cluster singles and doubles (CCSD)    | RHF            | dipole, quadrupole, polarizability, rotation, roa_tensor      |
     +--------------------+-----------------------------------------------+----------------+---------------------------------------------------------------+
-    | dlpno-ccsd          | Local CCSD with pair natural orbitals (DLPNO) | RHF            | dipole, quadrupole                                             |
+    | dlpno-ccsd         | Local CCSD with pair natural orbitals (DLPNO) | RHF            | dipole, quadrupole                                            |
     +--------------------+-----------------------------------------------+----------------+---------------------------------------------------------------+
-    | dlpno-bccd          | Local Brueckner CCD with pair natural        | RHF            | dipole, quadrupole                                             |
-    |                    | orbital domains (DLPNO)                      |                |                                                               |
+    | dlpno-bccd         | Local Brueckner CCD with pair natural         | RHF            | dipole, quadrupole                                            |
+    |                    | orbital domains (DLPNO)                       |                |                                                               |
     +--------------------+-----------------------------------------------+----------------+---------------------------------------------------------------+
     | dct                | density cumulant (functional) theory          | RHF/UHF        | Listed :ref:`here <sec:oeprop>`                               |
     |                    | :ref:`[manual] <sec:dct>`                     |                |                                                               |

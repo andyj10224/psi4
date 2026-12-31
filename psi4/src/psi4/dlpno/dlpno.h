@@ -1347,11 +1347,44 @@ struct QuadT4ToR3ParticleGraph : DlpnoSymbolicGraph {
     }
 };
 
+// Invert the sorted domains built by invert_map, chain_maps and the ij
+// intersection. Use direct addressing for compact spans and binary search
+// on the original labels when a few remote orbitals would dominate storage.
+class DomainIndex {
+    std::vector<int> entries_;
+    int first_ = -1;
+
+   public:
+    void reset(const std::vector<int>& labels) {
+        assert(std::is_sorted(labels.begin(), labels.end()));
+        const size_t span = labels.empty() ? 0 : static_cast<size_t>(labels.back() - labels.front()) + 1;
+        if (span == 0 || span > 4 * labels.size()) {
+            first_ = -1;
+            entries_ = labels;
+        } else {
+            first_ = labels.front();
+            entries_.assign(span, -1);
+            for (size_t i = 0; i < labels.size(); ++i) entries_[labels[i] - first_] = i;
+        }
+    }
+
+    int operator[](int global) const {
+        if (first_ >= 0) {
+            const size_t offset = static_cast<size_t>(global) - first_;
+            return offset < entries_.size() ? entries_[offset] : -1;
+        }
+        const auto it = std::lower_bound(entries_.begin(), entries_.end(), global);
+        return it != entries_.end() && *it == global ? static_cast<int>(it - entries_.begin()) : -1;
+    }
+
+    size_t bytes() const { return sizeof(*this) + entries_.capacity() * sizeof(int); }
+};
+
 /// Gather one sparse DF row into a contiguous Einsums tensor. Index only
 /// the active domain, without constructing a dynamic index vector per element.
 inline void gather_df_row(einsums::Tensor<double, 2>& dest, size_t row,
                           const einsums::Tensor<double, 2>& src, int source_row,
-                          const std::vector<int>& domain, const std::vector<int>& dense) {
+                          const std::vector<int>& domain, const DomainIndex& dense) {
     assert(domain.size() == dest.dim(1));
     auto* out = dest.data() + row * dest.dim(1);
     // A screened row or column is a structural zero, as in gather_df_uv.
@@ -1366,10 +1399,16 @@ inline void gather_df_row(einsums::Tensor<double, 2>& dest, size_t row,
     }
 }
 
+// Symmetric PAO address within one RI center, after translating both global indices.
+inline size_t local_pao_pair(size_t u, size_t v) {
+    const size_t hi = std::max(u, v);
+    return hi * (hi + 1) / 2 + std::min(u, v);
+}
+
 /// Expand (Q|uv) from the symmetric sparse PAO-pair map. Both triangles
 /// share one lookup. The extended CCSD domain can also be rectangular.
 inline void gather_df_uv(einsums::Tensor<double, 2>& Q_uv, const einsums::Tensor<double, 1>& packed,
-                         const std::vector<std::vector<int>>& pairs, const std::vector<int>& paos_u,
+                         const std::vector<int>& pairs, const DomainIndex& local, const std::vector<int>& paos_u,
                          const std::vector<int>& paos_v) {
     const bool symmetric = &paos_u == &paos_v;
     const size_t nv = paos_v.size();
@@ -1377,16 +1416,21 @@ inline void gather_df_uv(einsums::Tensor<double, 2>& Q_uv, const einsums::Tensor
     const auto* values = packed.data();
     auto* out = Q_uv.data();
     for (size_t u = 0; u < paos_u.size(); ++u) {
-        const auto& row = pairs[paos_u[u]];
+        const int a = local[paos_u[u]];
         const size_t end = symmetric ? u + 1 : nv;
         for (size_t v = 0; v < end; ++v) {
-            const int uv = row[paos_v[v]];
+            const int b = local[paos_v[v]];
+            const int uv = a < 0 || b < 0 ? -1 : pairs[local_pao_pair(a, b)];
             const double value = uv < 0 ? 0.0 : values[uv];
             out[u * nv + v] = value;
             if (symmetric) out[v * nv + u] = value;
         }
     }
 }
+
+// Retain at most this many neighbor projections per spin and one shared streaming buffer.
+// The self block is pinned separately because it spans multiple neighbor contractions.
+inline constexpr size_t t3_neighbor_slots = 4;
 
 /// Per-worker upper bound in doubles. Count the source, both QNO
 /// permutations, all symbolic scratch and up to one overlap per (n,x).
@@ -3204,7 +3248,7 @@ class DLPNO : public Wavefunction {
     /// Energy classes of active domains are independent of the weak-pair mask.
     enum class EnergyClass { Leading, Tail };
     double iterative_no_cutoff(const std::string& prefix, EnergyClass group) const;
-    double screened_cc_contribution(double screened) const;
+    double screened_cc_contribution(double screened, double remainder) const;
 
     int ccsdt_microiterations_, ccsdtq_microiterations_;
     int t1_per_t2_, t3_per_t4_, lambda1_per_lambda2_, lambda2_per_lambda3_;
@@ -3314,6 +3358,8 @@ class DLPNO : public Wavefunction {
     // used to screen out and estimate weakly interacting LMO/LMO pairs
     // One-center data for reconstructing distant amplitudes on demand.
     bool schur_ = true;
+    bool frozen_remainder_ = false;
+    double frozen_t3_energy_ = 0.0, frozen_t4_energy_ = 0.0;
     SparseMap dipole_paos_, fock_neighbors_;
 
     // Pinski Eq. (13). Only retained Fock couplings have a PNO overlap.
@@ -3418,17 +3464,17 @@ class DLPNO : public Wavefunction {
     /* Takes an atom index and a global LMO index 
     to return the sparse LMO index on that atom,
     (-1) if that LMO is not on the riatom's extended domain */
-    std::vector<std::vector<int>> riatom_to_lmos_ext_dense_;
+    std::vector<DomainIndex> riatom_to_lmos_ext_dense_;
     /* Takes an atom index and a global PAO index 
     to return the sparse PAO index on that atom,
     (-1) if that PAO is not on the riatom's extended domain */
-    std::vector<std::vector<int>> riatom_to_paos_ext_dense_;
+    std::vector<DomainIndex> riatom_to_paos_ext_dense_;
     std::vector<std::vector<bool>> riatom_to_atoms1_dense_;
     std::vector<std::vector<bool>> riatom_to_atoms2_dense_;
-    std::vector<std::vector<int>> lmopair_to_lmos_dense_;
+    std::vector<DomainIndex> lmopair_to_lmos_dense_;
 
     std::vector<std::vector<std::pair<int,int>>> riatom_to_pao_pairs_; ///< Which (u,v) pao pairs belong to an riatom
-    std::vector<std::vector<std::vector<int>>> riatom_to_pao_pairs_dense_; ///< For each riatom, returns the index of the element in qab tensor
+    std::vector<std::vector<int>> riatom_to_pao_pairs_dense_; ///< Packed Qab addresses in each RI center's extended PAO triangle
 
     void common_init();
 
@@ -4862,7 +4908,8 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     /// Evaluate E_[Q] + E_Q6v + E_Q6o + E_Fov for all spin quadruplets sharing spatial domain q_dom.
     double ro_compute_domain_energy(int q_dom, const ROQuadrupletEnergyIntermediates& intermediates,
                                     const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
-                                    const std::vector<einsums::Tensor<double, 4>>* T4_override = nullptr);
+                                    const std::vector<einsums::Tensor<double, 4>>* T4_override = nullptr,
+                                    bool weak_left = false);
     /// Iterate the non-semicanonical open-shell T4 equations using full spin-dependent F_qno and F_lmo.
     double ro_lccsdt_q_iterations();
 
@@ -5052,14 +5099,14 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     /// and return the semicanonical (Q0) energy of Eqs. (25)-(26).
     double compute_gamma_ijkl(bool store_amplitudes=false);
     /// Non-HF left-moment contribution <T3|F_ov T4> to (Q)/(Q0).
-    double compute_quadruplet_fock_energy(int ijkl, const einsums::Tensor<double, 4>& T4);
+    double compute_quadruplet_fock_energy(int ijkl, const einsums::Tensor<double, 4>& T4, bool weak_left);
     /// Evaluate the [Q] and (Q) energy contractions (canonical Eqs. (25)-(26), Algorithms 3-4).
     /// When preprojected_T_mkl is provided (from compute_gamma_ijkl in (Q0)), reuses the already
     /// QNO-projected triplets T_{mkl} -> T_{klm} without rebuilding S_ijkl_ext or re-projecting.
     double compute_quadruplet_energy(
         int ijkl, const einsums::Tensor<double, 4>& T4,
         const QuadrupletEnergyIntermediates& intermediates,
-        const std::array<einsums::Tensor<double, 4>, 10>* preprojected_T_mkl = nullptr);
+        const std::array<einsums::Tensor<double, 4>, 10>* preprojected_T_mkl = nullptr, bool weak_left = false);
     /// Estimate iterative-(Q) resident and thread-workspace peaks and select disk backing.
     void estimate_memory(bool q0_only = false);
     /// Iterate the non-semicanonical T4 equations (canonical Eqs. (23)-(24), DLPNO Algorithm 5).

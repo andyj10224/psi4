@@ -402,6 +402,10 @@ void DLPNO::common_init() {
     schur_ = algorithm_ != DLPNOMethod::MP2 && options_.get_bool("DLPNO_SCHUR") &&
              (!options_.get_bool("DLPNO_DO_ONEPDM") || options_["DLPNO_SCHUR"].has_changed());
 
+    frozen_remainder_ = schur_ && is_post_ccsd_t() && options_.get_bool("DLPNO_FROZEN_CC_REMAINDER");
+    if (frozen_remainder_ && options_.get_bool("DLPNO_FROZEN_CC_ENERGY"))
+        throw PSIEXCEPTION("Choose only one frozen CC energy treatment: projected energy or weak-target remainder.");
+
     // Use the same preliminary domains at each rank. Preserve the original
     // crude pair multipliers and resolve them only after preset selection.
     T_CUT_DO_PRE_ = options_["T_CUT_DO_PRE"].has_changed() || algorithm_ == DLPNOMethod::MP2
@@ -1295,9 +1299,47 @@ void DLPNO::lmo_canonicalize() {
     C_lmo_ = tensor_horzcat(C_occ[0], C_occ[1], "C_lmo");
 }
 
+// Only discard columns that vanish identically on the grid block. A localized
+// orbital can have tails outside its parent atom, even after AO screening.
+static std::vector<int> grid_orbitals(const einsums::Tensor<double, 2>& C, const std::vector<int>& bfs) {
+    std::vector<int> orbitals;
+    const size_t n = C.dim(1);
+    orbitals.reserve(n);
+    for (size_t a = 0; a < n; ++a) {
+        for (int mu : bfs) {
+            if (C.data()[mu * n + a] == 0.0) continue;
+            orbitals.push_back(a);
+            break;
+        }
+    }
+    return orbitals;
+}
+
+// Accumulate sum_p w_p phi_i(p)^2 phi_j(p)^2 with at most 128 rows of
+// temporary output per worker. Lock only the scatter, never the contraction.
+static void accumulate_doi(const einsums::Tensor<double, 2>& weighted, const einsums::Tensor<double, 2>& phi,
+                           const std::vector<int>& rows, const std::vector<int>& cols,
+                           einsums::Tensor<double, 2>& doi, std::array<std::mutex, 64>& locks) {
+    if (cols.empty()) return;
+    constexpr size_t tile = 128;
+    for (size_t first = 0; first < rows.size(); first += tile) {
+        const size_t count = std::min(tile, rows.size() - first);
+        einsums::Tensor<double, 2> panel("DOI rows", weighted.dim(0), count);
+        for (size_t p = 0; p < weighted.dim(0); ++p)
+            std::copy_n(weighted.data() + p * rows.size() + first, count, panel.data() + p * count);
+        const auto block = tensor_gemm<true, false>(panel, phi, "DOI contribution");
+        for (size_t i = 0; i < count; ++i) {
+            const size_t row = rows[first + i];
+            auto* out = doi.data() + row * doi.dim(1);
+            const auto* in = block.data() + i * cols.size();
+            std::lock_guard<std::mutex> guard(locks[row % locks.size()]);
+            for (size_t j = 0; j < cols.size(); ++j) out[cols[j]] += in[j];
+        }
+    }
+}
+
 void DLPNO::compute_overlap_ints() {
     using einsums::Tensor;
-    namespace la = einsums::linear_algebra;
 
     const int nbf = basisset_->nbf();
     const int naocc = nalpha_ - nfrzc();
@@ -1333,18 +1375,18 @@ void DLPNO::compute_overlap_ints() {
     nthread = omp_get_max_threads();
 #endif
     std::vector<std::shared_ptr<BasisFunctions>> point_funcs(nthread);
-    std::vector<Tensor<double, 2>> DOI_ij_temps(nthread);
-    std::vector<Tensor<double, 2>> DOI_iu_temps(nthread);
-    std::vector<Tensor<double, 2>> DOI_uv_temps(nthread);
-    for (size_t thread = 0; thread < nthread; thread++) {
-        point_funcs[thread] = std::make_shared<BasisFunctions>(basisset_, grid.max_points(), nbf);
-        DOI_ij_temps[thread] = Tensor<double, 2>("(i,j) Differential Overlap Integrals", naocc, naocc);
-        DOI_iu_temps[thread] = Tensor<double, 2>("(i,u) Differential Overlap Integrals", naocc, nbf);
-        DOI_uv_temps[thread] = Tensor<double, 2>("(u,v) Differential Overlap Integrals", nbf, nbf);
-        DOI_ij_temps[thread].zero();
-        DOI_iu_temps[thread].zero();
-        DOI_uv_temps[thread].zero();
-    }
+    for (auto& points : point_funcs)
+        points = std::make_shared<BasisFunctions>(basisset_, grid.max_points(), nbf);
+
+    // Only Qab consults the PAO-PAO DOI. MP2 and unscreened Qab need no uv grid contraction.
+    const bool need_uv = algorithm_ != DLPNOMethod::MP2 && options_.get_double("T_CUT_DO_UV") > 0.0;
+    DOI_ij_ = Tensor<double, 2>("(i,j) Differential Overlap Integrals", naocc, naocc);
+    DOI_iu_ = Tensor<double, 2>("(i,u) Differential Overlap Integrals", naocc, npao);
+    DOI_uv_ = Tensor<double, 2>("(u,v) Differential Overlap Integrals", need_uv ? npao : 0, need_uv ? npao : 0);
+    DOI_ij_.zero();
+    DOI_iu_.zero();
+    if (need_uv) DOI_uv_.zero();
+    std::array<std::mutex, 64> row_locks;
 
     timer_on("Integration");
 #pragma omp parallel for schedule(dynamic, 1)
@@ -1374,50 +1416,34 @@ void DLPNO::compute_overlap_ints() {
             ::memcpy(&point_values_trim(p, 0), pv_ptr[p], nbf_block * sizeof(double));
         }
 
-        const auto C_lmo_slice = subtensor_rows(C_lmo_, bf_map);  // bf_block x naocc
-        const auto C_pao_slice = subtensor_rows(C_pao_, bf_map);  // bf_block x npao
-
-        // value of mo at each point squared
-        auto phi_lmo = tensor_gemm<false, false>(point_values_trim, C_lmo_slice, "phi_lmo");  // points x naocc
-        auto phi_pao = tensor_gemm<false, false>(point_values_trim, C_pao_slice, "phi_pao");  // points x npao
-
-        Tensor<double, 2> phi_lmo_w("phi_lmo_w", npoints_block, naocc);
-        Tensor<double, 2> phi_pao_w("phi_pao_w", npoints_block, npao);
-        const double* w = block->w();
-        for (size_t p = 0; p < npoints_block; p++) {
-            const double wp = w[p];
-            for (int i = 0; i < naocc; ++i) {
-                const double val2 = phi_lmo(p, i) * phi_lmo(p, i);
-                phi_lmo(p, i) = val2;
-                phi_lmo_w(p, i) = wp * val2;
+        const auto lmos = grid_orbitals(C_lmo_, bf_map);
+        const auto paos = grid_orbitals(C_pao_, bf_map);
+        const auto C_lmo_slice = subtensor_rows_and_cols(C_lmo_, bf_map, lmos);
+        const auto C_pao_slice = subtensor_rows_and_cols(C_pao_, bf_map, paos);
+        auto phi_lmo = tensor_gemm<false, false>(point_values_trim, C_lmo_slice, "phi_lmo");
+        auto phi_pao = tensor_gemm<false, false>(point_values_trim, C_pao_slice, "phi_pao");
+        Tensor<double, 2> phi_lmo_w("phi_lmo_w", npoints_block, lmos.size());
+        Tensor<double, 2> phi_pao_w("phi_pao_w", npoints_block, need_uv ? paos.size() : 0);
+        for (size_t p = 0; p < npoints_block; ++p) {
+            const double wp = block->w()[p];
+            for (size_t i = 0; i < lmos.size(); ++i) {
+                const size_t pi = p * lmos.size() + i;
+                const double value = phi_lmo.data()[pi];
+                phi_lmo.data()[pi] = value * value;
+                phi_lmo_w.data()[pi] = wp * (value * value);
             }
-            for (int u = 0; u < npao; ++u) {
-                const double val2 = phi_pao(p, u) * phi_pao(p, u);
-                phi_pao(p, u) = val2;
-                phi_pao_w(p, u) = wp * val2;
+            for (size_t u = 0; u < paos.size(); ++u) {
+                const size_t pu = p * paos.size() + u;
+                const double value = phi_pao.data()[pu];
+                phi_pao.data()[pu] = value * value;
+                if (need_uv) phi_pao_w.data()[pu] = wp * (value * value);
             }
         }
-
-        if (naocc > 0) {
-            la::gemm<true, false>(1.0, phi_lmo_w, phi_lmo, 1.0, &DOI_ij_temps[thread]);  // naocc x naocc
-            la::gemm<true, false>(1.0, phi_lmo_w, phi_pao, 1.0, &DOI_iu_temps[thread]);  // naocc x npao
-        }
-        la::gemm<true, false>(1.0, phi_pao_w, phi_pao, 1.0, &DOI_uv_temps[thread]);  // npao x npao
+        accumulate_doi(phi_lmo_w, phi_lmo, lmos, lmos, DOI_ij_, row_locks);
+        accumulate_doi(phi_lmo_w, phi_pao, lmos, paos, DOI_iu_, row_locks);
+        if (need_uv) accumulate_doi(phi_pao_w, phi_pao, paos, paos, DOI_uv_, row_locks);
     }
     timer_off("Integration");
-
-    DOI_ij_ = Tensor<double, 2>("(i,j) Differential Overlap Integrals", naocc, naocc);
-    DOI_iu_ = Tensor<double, 2>("(i,u) Differential Overlap Integrals", naocc, nbf);
-    DOI_uv_ = Tensor<double, 2>("(u,v) Differential Overlap Integrals", nbf, nbf);
-    DOI_ij_.zero();
-    DOI_iu_.zero();
-    DOI_uv_.zero();
-
-    for (size_t thread = 0; thread < nthread; thread++) {
-        la::axpy(1.0, DOI_ij_temps[thread], &DOI_ij_);
-        la::axpy(1.0, DOI_iu_temps[thread], &DOI_iu_);
-        la::axpy(1.0, DOI_uv_temps[thread], &DOI_uv_);
-    }
 
     for (size_t idx = 0; idx < DOI_ij_.size(); ++idx) DOI_ij_.data()[idx] = std::sqrt(DOI_ij_.data()[idx]);
     for (size_t idx = 0; idx < DOI_iu_.size(); ++idx) DOI_iu_.data()[idx] = std::sqrt(DOI_iu_.data()[idx]);
@@ -1850,19 +1876,15 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 #pragma omp parallel for
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
-        lmopair_to_lmos_dense_[ij] = std::vector<int>(naocc, -1);
-
-        int m_ij = 0;
         for (int m = 0; m < naocc; ++m) {
             int im = i_j_to_ij_[i][m];
             int jm = i_j_to_ij_[j][m];
 
             if (im != -1 && jm != -1) {
                 lmopair_to_lmos_[ij].push_back(m);
-                lmopair_to_lmos_dense_[ij][m] = m_ij;
-                m_ij++;
             }
         }
+        lmopair_to_lmos_dense_[ij].reset(lmopair_to_lmos_[ij]);
     } // end ij
 
     print_aux_pair_domains();
@@ -1920,7 +1942,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     riatom_to_shells2_ = chain_maps(riatom_to_atoms2_, atom_to_shell_);
     riatom_to_bfs2_ = chain_maps(riatom_to_atoms2_, atom_to_bf_);
 
-    // Need dense versions of previous maps for quick lookup
+    // Invert the extended domains for DF lookups.
 
     // riatom_to_lmos_ext_dense_[riatom][lmo] is the index of lmo in riatom_to_lmos_ext_[riatom]
     //   (if present), else -1
@@ -1935,19 +1957,11 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     riatom_to_atoms2_dense_.resize(natom);
 
     for (int a_ri = 0; a_ri < natom; a_ri++) {
-        riatom_to_lmos_ext_dense_[a_ri] = std::vector<int>(naocc, -1);
-        riatom_to_paos_ext_dense_[a_ri] = std::vector<int>(npao, -1);
+        riatom_to_lmos_ext_dense_[a_ri].reset(riatom_to_lmos_ext_[a_ri]);
+        riatom_to_paos_ext_dense_[a_ri].reset(riatom_to_paos_ext_[a_ri]);
         riatom_to_atoms1_dense_[a_ri] = std::vector<bool>(natom, false);
         riatom_to_atoms2_dense_[a_ri] = std::vector<bool>(natom, false);
 
-        for (int i_ind = 0; i_ind < riatom_to_lmos_ext_[a_ri].size(); i_ind++) {
-            int i = riatom_to_lmos_ext_[a_ri][i_ind];
-            riatom_to_lmos_ext_dense_[a_ri][i] = i_ind;
-        }
-        for (int u_ind = 0; u_ind < riatom_to_paos_ext_[a_ri].size(); u_ind++) {
-            int u = riatom_to_paos_ext_[a_ri][u_ind];
-            riatom_to_paos_ext_dense_[a_ri][u] = u_ind;
-        }
         for (const int a_bf : riatom_to_atoms1_[a_ri]) {
             riatom_to_atoms1_dense_[a_ri][a_bf] = true;
         }
@@ -2269,14 +2283,8 @@ void DLPNO::compute_qia(bool build_qij) {
 
     timer_off("(mn|K) -> (ia|K)");
 
-    timer_on("(K|L)");
-
-    // Compute the full metric, don't invert
-    auto metric = FittingMetric(ribasis_, true);
-    metric.form_fitting_metric();
-    full_metric_ = matrix_to_tensor(*metric.get_metric(), "full_metric");
-
-    timer_off("(K|L)");
+    // The screening pass already built the metric for this auxiliary basis.
+    if (!full_metric_.size()) compute_metric();
 }
 
 
@@ -2286,7 +2294,6 @@ void DLPNO::compute_qab() {
 
     const int nbf = basisset_->nbf();
     const int naux = ribasis_->nbf();
-    const int npao = static_cast<int>(C_pao_.dim(1));
     const int natom = molecule_->natom();
     double ints_tolerance = options_.get_double("DLPNO_AO_INTS_TOL");
     const double T_CUT_DO_UV = options_.get_double("T_CUT_DO_UV");
@@ -2300,28 +2307,18 @@ void DLPNO::compute_qab() {
 
 #pragma omp parallel for schedule(dynamic, 1)
     for (int Qatom = 0; Qatom < natom; ++Qatom) {
-        riatom_to_pao_pairs_dense_[Qatom].resize(npao);
-
-        for (int u = 0; u < npao; ++u) {
-            riatom_to_pao_pairs_dense_[Qatom][u].resize(npao, -1);
-        }
-
-        int uv_idx = 0;
-        for (int u = 0; u < npao; ++u) {
-            int u_idx = riatom_to_paos_ext_dense_[Qatom][u];
-            if (u_idx == -1) continue;
-
-            for (int v = u; v < npao; ++v) {
-                int v_idx = riatom_to_paos_ext_dense_[Qatom][v];
-                if (v_idx == -1) continue;
-
+        const auto& paos = riatom_to_paos_ext_[Qatom];
+        auto& address = riatom_to_pao_pairs_dense_[Qatom];
+        auto& pairs = riatom_to_pao_pairs_[Qatom];
+        address.assign(local_pao_pair(paos.size(), 0), -1);
+        for (size_t a = 0; a < paos.size(); ++a) {
+            const int u = paos[a];
+            for (size_t b = a; b < paos.size(); ++b) {
+                const int v = paos[b];
                 if (u >= nbf || v >= nbf || T_CUT_DO_UV <= 0.0 || fabs(DOI_uv_(u, v)) > T_CUT_DO_UV) {
-                    riatom_to_pao_pairs_[Qatom].push_back(std::make_pair(u, v));
-                    riatom_to_pao_pairs_dense_[Qatom][u][v] = uv_idx;
-                    riatom_to_pao_pairs_dense_[Qatom][v][u] = uv_idx;
-                    ++uv_idx;
+                    address[local_pao_pair(a, b)] = pairs.size();
+                    pairs.emplace_back(u, v);
                 }
-
             }
         }
     }
@@ -2457,6 +2454,7 @@ void DLPNO::compute_qab() {
 }
 
 void DLPNO::compute_metric() {
+    if (full_metric_.size()) return;
     timer_on("(K|L)");
 
     // Compute the full metric, don't invert
