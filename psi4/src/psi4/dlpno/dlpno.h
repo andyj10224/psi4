@@ -1927,12 +1927,9 @@ struct EtnTensorStore {
     std::mutex write_mutex;
     std::exception_ptr write_error;
 
-    // Each TensorFile::write rewrites the directory. Coalesce small immutable DF blocks
-    // into flat records and read just the requested slab through the existing worker handle.
-    // Larger blocks have their own named record. Keep the original dimensions
-    // here so both sizes can use contiguous ETN storage in native memory order.
+    // Only packed DF blocks need a separate directory. Standalone entries
+    // carry their own rank, dimensions and storage order in the ETN file.
     struct Block {
-        static constexpr size_t standalone = std::numeric_limits<size_t>::max();
         size_t record, offset;
         einsums::Dim<3> dims;
     };
@@ -1983,14 +1980,15 @@ struct EtnTensorStore {
                     ++pending;
                     return;
                 }
-                if (tensor.size()) {
-                    // A rank-one view avoids the row-to-column-major conversion of
-                    // every Qia and Qab tensor without staging a second copy.
-                    writer->write(name, tensor.to_rank_1_view().impl());
-                    blocks.insert_or_assign(std::string(name), Block{Block::standalone, 0, tensor.dims()});
+                blocks.erase(std::string(name));
+                if (tensor.size() && tensor.is_row_major()) {
+                    // ETN stores the first axis fastest. Reverse only the on-disk
+                    // order so Qia and Qab transfer contiguously in their original shape.
+                    const size_t naux = tensor.dim(0), n1 = tensor.dim(1), n2 = tensor.dim(2);
+                    writer->reserve<double>(name, {naux, n1, n2}, {2, 1, 0});
+                    writer->write_slice(name, tensor, {{{0, naux}, {0, n1}, {0, n2}}});
                     return;
                 }
-                blocks.erase(std::string(name));
             }
             writer->write(name, tensor);
         } catch (...) {
@@ -2050,12 +2048,7 @@ struct EtnTensorStore {
                 const auto& [id, offset, dims] = it->second;
                 if (!tensor.data() || tensor.dims() != dims)
                     tensor = einsums::Tensor<double, 3>("etn_read_buf", dims);
-                if (id == Block::standalone) {
-                    auto flat = tensor.to_rank_1_view();
-                    readers[tid]->read(name, flat.impl());
-                } else {
-                    readers[tid]->read_slab("DF_" + std::to_string(id), tensor.data(), {{offset, offset + tensor.size()}});
-                }
+                readers[tid]->read_slab("DF_" + std::to_string(id), tensor.data(), {{offset, offset + tensor.size()}});
                 return;
             }
         }
