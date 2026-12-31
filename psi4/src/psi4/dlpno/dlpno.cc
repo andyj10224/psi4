@@ -402,10 +402,6 @@ void DLPNO::common_init() {
     schur_ = algorithm_ != DLPNOMethod::MP2 && options_.get_bool("DLPNO_SCHUR") &&
              (!options_.get_bool("DLPNO_DO_ONEPDM") || options_["DLPNO_SCHUR"].has_changed());
 
-    frozen_remainder_ = schur_ && is_post_ccsd_t() && options_.get_bool("DLPNO_FROZEN_CC_REMAINDER");
-    if (frozen_remainder_ && options_.get_bool("DLPNO_FROZEN_CC_ENERGY"))
-        throw PSIEXCEPTION("Choose only one frozen CC energy treatment: projected energy or weak-target remainder.");
-
     // Use the same preliminary domains at each rank. Preserve the original
     // crude pair multipliers and resolve them only after preset selection.
     T_CUT_DO_PRE_ = options_["T_CUT_DO_PRE"].has_changed() || algorithm_ == DLPNOMethod::MP2

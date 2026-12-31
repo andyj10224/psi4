@@ -351,7 +351,7 @@ def test_dlpno_nested_pulay(reference, geometry, method):
 ])
 @pytest.mark.parametrize("schur", [True, False])
 def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, rank, correction, schur):
-    """Only the Schur solve couples frozen sources into active equations."""
+    """Frozen T3/T4 enter their own rank only through off-diagonal Fock coupling."""
     psi4.core.clean()
     psi4.core.clean_options()
     mol = psi4.geometry(f"""
@@ -369,12 +369,16 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
     psi4.set_options({
         "reference": reference, "basis": "6-31g", "scf_type": "df",
         "df_basis_scf": "cc-pvdz-jkfit", "df_basis_cc": "cc-pvdz-ri",
-        "freeze_core": True, "pno_convergence": "normal", "dlpno_schur": schur,
+        "freeze_core": True, "pno_convergence": "normal",
         "t_cut_pairs": pair_cutoff, "t_cut_pairs_mp2": 0., "t_cut_pre": 0.,
         "dlpno_local_orbitals": "pipek_mezey", "dlpno_local_fock_weight": 1.0,
         "dlpno_somo_orbitals": "localized", "scf__e_convergence": 1.e-10,
         "scf__d_convergence": 1.e-8, "e_convergence": 1.e-8, "r_convergence": 1.e-8,
     })
+    # Exercise the default with both references and check the explicit opt-out.
+    assert psi4.core.get_option("DLPNO", "DLPNO_SCHUR")
+    if not schur:
+        psi4.set_options({"dlpno_schur": False})
     # Change just one rank. For (Q) the contributing T3 space must stay fixed.
     domains = "TRIPLETS" if rank == "T" else "QUADRUPLETS"
     limit = "triples_max_weak_pairs" if rank == "T" else "quads_max_weak_pairs"
@@ -384,18 +388,17 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
         # Mixed active/frozen domains. Check both the spin recoupling and the full R4 solve.
         # H5 references use the atomic Mulliken RI screen, checked with packed and factorized densities.
         reference_energy = {
-            ("rhf", True): -3.35237730980356,
+            ("rhf", True): -3.35237463483557,
             ("rhf", False): -3.35237438590856,
-            ("rohf", True): -2.70311589029437,
+            ("rohf", True): -2.70311357933188,
             ("rohf", False): -2.70311340035099,
         }
         assert energy == pytest.approx(reference_energy[reference, schur], abs=1.e-9, rel=0.)
     if rank == "Q":
         assert psi4.variable("DLPNO FROZEN TRIPLETS") > 0
     if schur and method == "dlpno-ccsdt(q)_l":
-        # Frozen T3 enters the dressed doubles residual. Its T1 derivative
-        # affects the left solution much more than the final (Q)_L energy.
-        pseudo = {"rhf": -0.080104854874, "rohf": -0.054871088383}
+        # Check the active-space adjoint independently of the (Q)_L increment.
+        pseudo = {"rhf": -0.080105003663, "rohf": -0.054871205067}
         assert psi4.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY") == pytest.approx(
             pseudo[reference], abs=1.e-9, rel=0.)
     assert psi4.variable(f"DLPNO FROZEN {domains}") > 0
@@ -405,41 +408,8 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
     # The (T0) sum is symmetric even in the asymmetric triples calculation.
     contribution = psi4.variable("DLPNO ASYMMETRIC SCREENED TRIPLETS ENERGY") if method == "dlpno-ccsd(t)_l" else screened
 
-    # Keep the same domains and amplitudes. Only solved ranks lose their additive
-    # estimate. In particular, (Q) and (Q)_L still include screened quadruplets.
-    shift = 0.0
-    if schur and (rank == "Q" or method == "dlpno-ccsdt"):
-        shift = psi4.variable("DLPNO SCREENED TRIPLETS ENERGY")
-        if method == "dlpno-ccsdtq":
-            shift += screened
+    assert psi4.variable("CURRENT ENERGY") == pytest.approx(energy, abs=1.e-11, rel=0.)
     psi4.core.clean()
-    psi4.set_options({"dlpno_frozen_cc_energy": True})
-    projected = psi4.energy(method, molecule=mol)
-    assert projected - energy == pytest.approx(-shift, abs=1.e-10)
-    assert psi4.variable("CURRENT ENERGY") == pytest.approx(projected, abs=1.e-11, rel=0.)
-    assert psi4.variable(preliminary) == pytest.approx(initial, abs=1.e-10, rel=0.)
-    assert psi4.variable(correction) == pytest.approx(iterative, abs=1.e-10, rel=0.)
-    assert psi4.variable(f"DLPNO SCREENED {domains} ENERGY") == pytest.approx(screened, abs=1.e-11, rel=0.)
-    psi4.core.clean()
-    psi4.set_options({"dlpno_frozen_cc_energy": False})
-
-    if schur and method in ("dlpno-ccsdtq", "dlpno-ccsdt(q)_l"):
-        # The weak left moment changes only the final energy of solved ranks.
-        # In particular it must not replace the right-hand screened (T0)/(Q0)
-        # or change the asymmetric (Q) increment.
-        psi4.set_options({"dlpno_frozen_cc_remainder": True})
-        partial = psi4.energy(method, molecule=mol)
-        t = psi4.variable("DLPNO FROZEN TRIPLES REMAINDER ENERGY")
-        q = 0.0
-        if method == "dlpno-ccsdtq":
-            q = psi4.variable("DLPNO FROZEN QUADRUPLES REMAINDER ENERGY")
-            assert abs(q) > 1.e-10
-        assert abs(t) > 1.e-10
-        assert partial - projected == pytest.approx(t + q, abs=1.e-10, rel=0.)
-        assert psi4.variable(preliminary) == pytest.approx(initial, abs=1.e-10, rel=0.)
-        assert psi4.variable(correction) == pytest.approx(iterative, abs=1.e-10, rel=0.)
-        psi4.core.clean()
-        psi4.set_options({"dlpno_frozen_cc_remainder": False})
 
     psi4.set_options({limit: 0})
     active_energy = psi4.energy(method, molecule=mol)
@@ -456,8 +426,8 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
 
     if schur:
         # Remove only the off-diagonal occupied Fock channel at this rank.
-        # The screened energy remains. In a full solve R1/R2 still see frozen
-        # sources, whereas the perturbative increment has no other route.
+        # At a solved rank the screened scalar must now be the entire
+        # difference as well. This detects feedback through R1 or R2.
         cutoff = "f_cut_t" if rank == "T" else "f_cut_q"
         psi4.set_options({cutoff: 100.})
         active_only = psi4.energy(method, molecule=mol)
@@ -467,11 +437,7 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
         with_frozen = psi4.energy(method, molecule=mol)
         assert psi4.variable(preliminary) == pytest.approx(initial, abs=1.e-10, rel=0.)
         assert psi4.variable(correction) - active_correction == pytest.approx(contribution, abs=1.e-10, rel=0.)
-        if method in ("dlpno-ccsdt", "dlpno-ccsdtq"):
-            assert abs(with_frozen - active_only - contribution) > 1.e-9
-            assert abs(with_frozen - energy) > 1.e-9
-        else:
-            assert with_frozen - active_only == pytest.approx(contribution, abs=1.e-10, rel=0.)
+        assert with_frozen - active_only == pytest.approx(contribution, abs=1.e-10, rel=0.)
         psi4.core.clean()
     psi4.core.clean_options()
 

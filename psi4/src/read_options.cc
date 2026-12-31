@@ -2933,20 +2933,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Add the experimental mixed PAO/TNO direct correction to DLPNO-(T0) and (T)
             for RHF and ROHF, including asymmetric triples for both references. !expert -*/
         options.add_bool("DLPNO_TNO_CORRECTION", false);
-        /*- Enable experimental pair completion and frozen feedback to singles and doubles.
-            Frozen triples and quadruples enter their own rank only through the bare
-            occupied Fock matrix. Both settings include eligible weak (T0) and (Q0)
-            energies. OPDM calculations default to false. -*/
+        /*- Enable pair completion and weak-pair feedback to singles and doubles.
+            Retain frozen triples and quadruples for perturbative moments and
+            off-diagonal occupied Fock coupling within their own rank. Exclude
+            them from lower-rank residuals and their Lambda transposes.
+            Both settings include eligible weak (T0) and (Q0) energies.
+            OPDM calculations default to false. -*/
         options.add_bool("DLPNO_SCHUR", true);
-        /*- Use the projected CC energy for frozen amplitudes coupled by DLPNO_SCHUR.
-            Omit the additive screened (T0) estimate after full triples and the screened
-            (Q0) estimate after full quadruples. Perturbative increments are unchanged. !expert -*/
-        options.add_bool("DLPNO_FROZEN_CC_ENERGY", false);
-        /*- Experimental Schur completion for solved triples and quadruples. Apply the
-            semicanonical left moment restricted to frozen lower-rank targets, with
-            unmodified right amplitudes. Mutually exclusive with DLPNO_FROZEN_CC_ENERGY.
-            Does not alter the (T), (Q) or Lambda increments. !expert -*/
-        options.add_bool("DLPNO_FROZEN_CC_REMAINDER", false);
 
         /*- Singles space for Coulomb Fock dressing in CCSD and connected triples and quadruples.
             COULOMB uses diagonal-pair singles. NONE projects singles into the target space.

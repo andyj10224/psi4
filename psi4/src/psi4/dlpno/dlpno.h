@@ -3248,7 +3248,6 @@ class DLPNO : public Wavefunction {
     /// Energy classes of active domains are independent of the weak-pair mask.
     enum class EnergyClass { Leading, Tail };
     double iterative_no_cutoff(const std::string& prefix, EnergyClass group) const;
-    double screened_cc_contribution(double screened, double remainder) const;
 
     int ccsdt_microiterations_, ccsdtq_microiterations_;
     int t1_per_t2_, t3_per_t4_, lambda1_per_lambda2_, lambda2_per_lambda3_;
@@ -3358,8 +3357,6 @@ class DLPNO : public Wavefunction {
     // used to screen out and estimate weakly interacting LMO/LMO pairs
     // One-center data for reconstructing distant amplitudes on demand.
     bool schur_ = true;
-    bool frozen_remainder_ = false;
-    double frozen_t3_energy_ = 0.0, frozen_t4_energy_ = 0.0;
     SparseMap dipole_paos_, fock_neighbors_;
 
     // Pinski Eq. (13). Only retained Fock couplings have a PNO overlap.
@@ -3876,9 +3873,6 @@ class PSI_API DLPNOCCSD : public DLPNO {
                                       double scale) const;
     void add_triplet_singles_row(const einsums::Tensor<double, 2>& S, const einsums::Tensor<double, 2>& dT_n,
                                  int l, einsums::Tensor<double, 1>& Z) const;
-    void add_frozen_triplet_singles(const std::vector<int>& lmos, const std::vector<int>& paos,
-                                     const einsums::Tensor<double, 2>& X, const einsums::Tensor<double, 2>& dT_n,
-                                     SinglesList& Z) const;
     bool diagonal_singles() const;
     std::vector<int> density_owners() const;
     SinglesList diagonal_density(const SinglesList* alpha = nullptr, const SinglesList* beta = nullptr) const;
@@ -3984,7 +3978,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
     bool quadruplet_source(size_t ijkl) const { return schur_ || !weak_quadruplets_[ijkl]; }
 
     // Connected R3/R4 contractions and their transposes use only active sources.
-    // Keep the complete maps for the moments, R1/R2 feedback and bare Fock action.
+    // Keep the complete maps for perturbative moments and same-rank bare Fock action.
+    // Include each frozen (T0)/(Q0) energy once. Exclude those amplitudes
+    // from lower-rank residuals and their transposes (local approximation).
     int connected_pair(int i, int j) const {
         return i_j_to_ij_strong_[i][j] >= 0 ? i_j_to_ij_[i][j] : -1;
     }
@@ -4026,11 +4022,6 @@ class PSI_API DLPNOCCSD : public DLPNO {
     bool has_active_quadruplets() const {
         return std::find(weak_quadruplets_.begin(), weak_quadruplets_.end(), 0) != weak_quadruplets_.end();
     }
-
-    // A frozen T4 enters the direct doubles term through (Q|ia) only.
-    void frozen_quadruplet_integrals(const std::array<int, 4>& occ, const std::vector<int>& ribfs,
-                                     const std::vector<int>& paos, const einsums::Tensor<double, 2>& X,
-                                     std::array<einsums::Tensor<double, 2>, 4>& q_iv) const;
 
     /// Zero-copy (in RAM) or lock-free .etn disk read of (Q_{ij}|m_{ij} a_{ij}) integrals.
     const einsums::Tensor<double, 3>& QIA_PNO(int ij, einsums::Tensor<double, 3>& scratch) const;
@@ -4908,8 +4899,7 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     /// Evaluate E_[Q] + E_Q6v + E_Q6o + E_Fov for all spin quadruplets sharing spatial domain q_dom.
     double ro_compute_domain_energy(int q_dom, const ROQuadrupletEnergyIntermediates& intermediates,
                                     const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
-                                    const std::vector<einsums::Tensor<double, 4>>* T4_override = nullptr,
-                                    bool weak_left = false);
+                                    const std::vector<einsums::Tensor<double, 4>>* T4_override = nullptr);
     /// Iterate the non-semicanonical open-shell T4 equations using full spin-dependent F_qno and F_lmo.
     double ro_lccsdt_q_iterations();
 
@@ -5099,14 +5089,14 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
     /// and return the semicanonical (Q0) energy of Eqs. (25)-(26).
     double compute_gamma_ijkl(bool store_amplitudes=false);
     /// Non-HF left-moment contribution <T3|F_ov T4> to (Q)/(Q0).
-    double compute_quadruplet_fock_energy(int ijkl, const einsums::Tensor<double, 4>& T4, bool weak_left);
+    double compute_quadruplet_fock_energy(int ijkl, const einsums::Tensor<double, 4>& T4);
     /// Evaluate the [Q] and (Q) energy contractions (canonical Eqs. (25)-(26), Algorithms 3-4).
     /// When preprojected_T_mkl is provided (from compute_gamma_ijkl in (Q0)), reuses the already
     /// QNO-projected triplets T_{mkl} -> T_{klm} without rebuilding S_ijkl_ext or re-projecting.
     double compute_quadruplet_energy(
         int ijkl, const einsums::Tensor<double, 4>& T4,
         const QuadrupletEnergyIntermediates& intermediates,
-        const std::array<einsums::Tensor<double, 4>, 10>* preprojected_T_mkl = nullptr, bool weak_left = false);
+        const std::array<einsums::Tensor<double, 4>, 10>* preprojected_T_mkl = nullptr);
     /// Estimate iterative-(Q) resident and thread-workspace peaks and select disk backing.
     void estimate_memory(bool q0_only = false);
     /// Iterate the non-semicanonical T4 equations (canonical Eqs. (23)-(24), DLPNO Algorithm 5).
