@@ -124,6 +124,7 @@ else()
     set(psi4_RPATH "$ORIGIN/${_rel}")
 endif()
 
+set(_has_staged_shared_lib OFF)
 foreach(_al ${_addons})
     get_filename_component(_ald ${_al} DIRECTORY)
 
@@ -148,6 +149,7 @@ foreach(_al ${_addons})
         endif()
 
         if(${_ald} STREQUAL ${_full_path_staged_libdir})
+            set(_has_staged_shared_lib ON)
             list(REMOVE_ITEM _addons ${_al})
             #message("rpath: ${_al} dropped because internal relative to core.so")
             continue()
@@ -169,7 +171,17 @@ set_target_properties(core
     # PREFIX "${PYTHON_MODULE_PREFIX}"  # for python module
     # SUFFIX "${PYTHON_MODULE_EXTENSION}" # for python module
     INSTALL_RPATH "${psi4_RPATH}"
-    BUILD_WITH_INSTALL_RPATH ON
     # PIC covered by add_library(... MODULE
     # POSITION_INDEPENDENT_CODE 1
   )
+
+# Conda's linker flags can prepend its lib directory ahead of $ORIGIN and
+# load an older libEinsums with the same SONAME. Let CMake rewrite the ELF
+# search path at install time, keeping the external directories in psi4_RPATH.
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND _has_staged_shared_lib)
+    set_target_properties(core PROPERTIES
+        BUILD_WITH_INSTALL_RPATH OFF
+        INSTALL_REMOVE_ENVIRONMENT_RPATH ON)
+else()
+    set_property(TARGET core PROPERTY BUILD_WITH_INSTALL_RPATH ON)
+endif()
