@@ -3218,6 +3218,30 @@ struct ROTriplesSpace {
 /// Identifies the point at which an optional post-CCSD correction is evaluated.
 enum class DLPNOCCSDPhase { SinglePoint, FinalBrueckner };
 
+// A pair can cross a discrete truncation boundary repeatedly as the
+// Brueckner orbitals move. On A -> B -> A (allowing repeated iterates),
+// retain the larger rank in the *current* eigensystem. A one-way change
+// never locks a rank. No old orbitals or amplitudes are carried forward.
+struct BruecknerPairRanks {
+    struct Rank {
+        int older = -1, last = -1, floor = 0;
+        bool raised = false;
+        int retain(int requested, int available) {
+            if (requested != last) {
+                if (requested == older && std::max(last, requested) > floor) {
+                    floor = std::max(last, requested);
+                    raised = true;
+                }
+                older = last;
+                last = requested;
+            }
+            return std::min(available, std::max(requested, floor));
+        }
+    };
+    int i = -1, j = -1;
+    Rank baseline, delta, guard;
+};
+
 class DLPNOOrbitalWriter;
 
 // Equations refer to Pinski et al. (JCP 143, 034108, 2015; DOI: 10.1063/1.4926879)
@@ -4036,6 +4060,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
     // while the non-crude splits up strong/weak pairs (see Riplinger 2016 for more details)
     template<bool crude> void pair_prescreening();
     template<bool crude> std::vector<double> compute_pair_energies();
+    bool track_brueckner_ranks_ = false;
+    std::vector<BruecknerPairRanks> brueckner_mp2_ranks_, brueckner_cc_ranks_;
+    void transport_pair_ranks(std::vector<BruecknerPairRanks>& ranks);
     struct MP2Parent {
         const TensorOrbitalEigenpairs& orbitals;
         SparseMap partners;

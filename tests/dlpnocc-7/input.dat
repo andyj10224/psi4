@@ -1,0 +1,86 @@
+#! The NormalPNO scaling runs diverged before triples. Test the MP2 and CCSD
+#! stages directly, rotating the two occupied pi doublets independently.
+
+import numpy as np
+
+memory 2 GB
+
+molecule carbon_dioxide {
+0 1
+C 0 0 0
+O 0 0 1.1626
+O 0 0 -1.1626
+symmetry c1
+no_com
+no_reorient
+}
+
+molecule cyanogen {
+0 1
+N 0 0 1.855199
+C 0 0 0.693922
+C 0 0 -0.693922
+N 0 0 -1.855199
+symmetry c1
+no_com
+no_reorient
+}
+
+molecule water_b {
+0 1
+O 1.350625 0.111469 0.0
+H 1.680398 -0.373741 -0.758561
+H 1.680398 -0.373741 0.758561
+symmetry c1
+no_com
+no_reorient
+}
+
+set {
+    reference rhf
+    basis cc-pvdz
+    df_basis_scf cc-pvqz-jkfit
+    df_basis_cc cc-pvqz-ri
+    freeze_core true
+    scf_type df
+    pno_convergence normal
+    e_convergence 1e-8
+    r_convergence 1e-8
+    dlpno_local_orbitals pipek_mezey
+    dlpno_local_fock_weight 1.0
+}
+set scf {
+    e_convergence 1e-10
+    d_convergence 1e-8
+}
+
+for mol in [carbon_dioxide, cyanogen]:
+    _, ref = energy('scf', molecule=mol, return_wfn=True)
+    eps = ref.epsilon_a().np[:ref.nalpha()]
+    starts = mol.natom() + np.flatnonzero(np.abs(np.diff(eps[mol.natom():])) < 1.e-8)
+    compare_integers(2, len(starts), 'Two occupied pi doublets')  #TEST
+    val, wfn0 = energy('dlpno-ccsd', molecule=mol, ref_wfn=ref, return_wfn=True)
+    mp2_0 = wfn0.variable('MP2 TOTAL ENERGY')
+    coeff = ref.Ca().np.copy()
+    for first, angle in zip(starts, (0.273, -0.691)):
+        c, s = np.cos(angle), np.sin(angle)
+        coeff[:, first:first+2] = coeff[:, first:first+2] @ np.array([[c, -s], [s, c]])
+    ref.Ca().np[:] = coeff
+    ref.Cb().np[:] = coeff
+    rotated, wfn1 = energy('dlpno-ccsd', molecule=mol, ref_wfn=ref, return_wfn=True)
+    compare_values(mp2_0, wfn1.variable('MP2 TOTAL ENERGY'), 1.e-8, 'MP2 pi frame invariance')  #TEST
+    compare_values(val, rotated, 1.e-8, 'CCSD pi frame invariance')  #TEST
+
+# S22 water dimer, monomer B, no ghosts. Keep the usual 20-step cap,
+# T1 stopping criterion, stability analysis and both Delta-PNO stages.
+set pno_convergence tight
+# Match the two iterative triples cutoffs in the S22 campaign.
+set t_cut_tno_leading 3.33e-8
+set t_cut_tno_tail 3.33e-8
+e_b, b = energy('dlpno-bccd(t)', molecule=water_b, return_wfn=True)
+compare_integers(1, int(b.variable('BRUECKNER ORBITAL RESIDUAL MAX') < 1.e-5), 'Tight water B singles')  #TEST
+compare_integers(1, int(b.variable('BRUECKNER ITERATIONS') <= 20), 'Water B rotation count')  #TEST
+compare_integers(1, int(b.variable('BRUECKNER STABILITY CONVERGED')), 'Final stability convergence')  #TEST
+compare_integers(1, int(b.variable('BRUECKNER STABILITY MAX CURVATURE') < 0), 'Water B orbital stability')  #TEST
+compare_values(-76.241046340669, e_b, 1.e-8, 'Water B Tight BCCD(T) regression')  #TEST
+compare_values(e_b, b.variable('BCCD(T) TOTAL ENERGY'), 1.e-9, 'Water B final energy')  #TEST

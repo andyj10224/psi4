@@ -63,6 +63,46 @@ namespace dlpno {
 
 namespace {
 
+// A C1 eigensolver can choose independent axes for degenerate occupied pi
+// shells. PM can then start in inequivalent frames, even for identical SCF
+// projectors. Within each degenerate block, pivot on the largest remaining
+// AO row norm (invariant under C -> C U), resolving numerical ties in AO
+// order. Givens rotations put that row along the positive first axis.
+// Repeating in its complement fixes the frame without forming C C^T.
+void align_degenerate_occupied(einsums::Tensor<double, 2>& C, const Vector& epsilon) {
+    const int nocc = C.dim(1);
+    const double tol = std::sqrt(std::numeric_limits<double>::epsilon());
+    for (int first = 0, end = 0; first < nocc; first = end) {
+        end = first + 1;
+        while (end < nocc && std::abs(epsilon.get(end) - epsilon.get(first)) <= tol) ++end;
+        if (end == first + 1) continue;
+        for (int i = first; i < end; ++i) {
+            size_t pivot = 0;
+            double largest = 0.0;
+            for (size_t mu = 0; mu < C.dim(0); ++mu) {
+                double norm2 = 0.0;
+                for (int j = i; j < end; ++j) norm2 += C(mu, j) * C(mu, j);
+                if (norm2 > largest * (1.0 + tol)) {
+                    largest = norm2;
+                    pivot = mu;
+                }
+            }
+            for (int j = i + 1; j < end; ++j) {
+                const double norm = std::hypot(C(pivot, i), C(pivot, j));
+                if (norm == 0.0) continue;
+                const double c = C(pivot, i) / norm, s = C(pivot, j) / norm;
+                for (size_t mu = 0; mu < C.dim(0); ++mu) {
+                    const double x = C(mu, i), y = C(mu, j);
+                    C(mu, i) = c * x + s * y;
+                    C(mu, j) = c * y - s * x;
+                }
+            }
+            if (C(pivot, i) < 0.0)
+                for (size_t mu = 0; mu < C.dim(0); ++mu) C(mu, i) = -C(mu, i);
+        }
+    }
+}
+
 /**
  * Find the column permutation that maximizes the sum of absolute diagonal
  * overlaps.  This is the square Hungarian algorithm applied to
@@ -952,6 +992,12 @@ void DLPNO::setup_orbitals() {
             for (int i = 0; i < nloc; ++i) {
                 transport_sigma_min = std::min(transport_sigma_min, sigma(i));
             }
+        }
+        // Only the initial RHF PM guess is in the energy-sorted SCF frame.
+        // Never rotate a transported Brueckner frame or mix spin blocks.
+        if (pm && !brueckner_iter_ && options_.get_str("REFERENCE") == "RHF") {
+            const auto epsilon = reference_wavefunction_->epsilon_a_subset("AO", "ACTIVE_OCC");
+            align_degenerate_occupied(C_localizer_input_t, *epsilon);
         }
         // The occupied projector fixes the SOMO space but its unit eigenvalues
         // do not fix a frame. Use the QRO spin average (Hansen, Liakos and Neese,

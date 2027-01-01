@@ -786,11 +786,58 @@ static double delta_pno_cutoff(Options& options) {
     return options.get_double("T_CUT_DELTA_PNO");
 }
 
+// Pair lists can shrink or reorder independently at the MP2 and CC stages.
+// Remap by matched LMO labels before parallel selection, with one writer
+// per unordered pair. Discard absent pairs and discontinuous frames.
+void DLPNOCCSD::transport_pair_ranks(std::vector<BruecknerPairRanks>& ranks) {
+    if (!track_brueckner_ranks_) return;
+    std::vector<BruecknerPairRanks> current(ij_to_i_j_.size());
+    if (brueckner_iter_ && !brueckner_localization_frame_discontinuous_) {
+        for (const auto& pair : ranks) {
+            if (pair.i < 0) continue;
+            const int ij = i_j_to_ij_[pair.i][pair.j];
+            if (ij >= 0) current[ij] = pair;
+        }
+    }
+    for (size_t ij = 0; ij < current.size(); ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        if (i > j) continue;
+        current[ij].i = i;
+        current[ij].j = j;
+        current[ij].baseline.raised = current[ij].delta.raised = current[ij].guard.raised = false;
+    }
+    constexpr size_t words = (sizeof(BruecknerPairRanks) + sizeof(double) - 1) / sizeof(double);
+    brueckner_memory_doubles_ -= words * ranks.capacity();
+    brueckner_memory_doubles_ = checked_add_size(brueckner_memory_doubles_, checked_mul_size(words, current.capacity()));
+    ranks.swap(current);
+}
+
+// Both signed density differences and guard densities are ranked by
+// decreasing magnitude. Never split a tied shell at the tail boundary.
+static size_t response_rank(const std::vector<double>& weights, double budget, BruecknerPairRanks::Rank* history,
+                            double& discarded) {
+    size_t keep = weights.size();
+    discarded = 0.0;
+    while (keep && discarded + weights[keep - 1] <= budget) discarded += weights[--keep];
+    const size_t requested = keep;
+    if (history) {
+        keep = history->retain(requested, weights.size());
+        // Never carry an old rank into the numerical null space of a new response.
+        const double tol = 64.0 * weights.size() * std::numeric_limits<double>::epsilon() * weights.front();
+        while (keep > requested && weights[keep - 1] <= tol) --keep;
+    }
+    const double tie = std::sqrt(std::numeric_limits<double>::epsilon());
+    while (keep && keep < weights.size() && weights[keep] > 0.0 &&
+           weights[keep - 1] - weights[keep] <= tie * weights[keep - 1]) ++keep;
+    if (keep != requested) discarded = std::accumulate(weights.begin() + keep, weights.end(), 0.0);
+    return keep;
+}
+
 // Both selectors use the same signed density difference and response guard.
 static void augment_delta_pnos(int i, int j, const Tensor<double, 2>& T, const Tensor<double, 2>& U,
                                 const Tensor<double, 2>& dT_ij, double tau_delta, bool delta_pno_guard,
                                 Tensor<double, 2>& X_pno_ij, int& nvir_ij_final, double& tail,
-                                const Tensor<double, 2>& density, double& trace) {
+                                const Tensor<double, 2>& density, double& trace, BruecknerPairRanks* ranks) {
     const size_t nvir_ij = T.dim(0);
     // Experimental Delta-PNO augmentation (Jiang & Gyori, Delta-PNOs, Secs. 2--4):
     // Exact spin-adapted RHF pair-density difference:
@@ -822,18 +869,9 @@ static void augment_delta_pnos(int i, int j, const Tensor<double, 2>& T, const T
     for (auto& col : abs_order)
         col = std::fabs(delta_evals(first)) >= std::fabs(delta_evals(last - 1)) ? first++ : --last;
 
-    double disc_delta = 0.0;
-    size_t r_delta = nvir_ij;
-    for (size_t idx = nvir_ij; idx-- > 0;) {
-        const double w = std::fabs(delta_evals(abs_order[idx]));
-        if (disc_delta + w <= tau_delta) {
-            disc_delta += w;
-            r_delta = idx;
-        } else {
-            break;
-        }
-    }
-    tail = disc_delta;
+    std::vector<double> delta_weights(nvir_ij), guard_weights;
+    for (size_t a = 0; a < nvir_ij; ++a) delta_weights[a] = std::abs(delta_evals(abs_order[a]));
+    const size_t r_delta = response_rank(delta_weights, tau_delta, ranks ? &ranks->delta : nullptr, tail);
 
     Tensor<double, 2> V_guard;
     size_t r_guard = 0;
@@ -843,17 +881,10 @@ static void augment_delta_pnos(int i, int j, const Tensor<double, 2>& T, const T
         cg::axpy(1.0, M_dT_t, &M_dT);
         Tensor<double, 1> guard_evals;
         V_guard = tensor_syev_descending(M_dT, guard_evals);
-        double disc_guard = 0.0;
-        r_guard = nvir_ij;
-        for (size_t idx = nvir_ij; idx-- > 0;) {
-            const double w = std::fabs(guard_evals(idx));
-            if (disc_guard + w <= tau_delta) {
-                disc_guard += w;
-                r_guard = idx;
-            } else {
-                break;
-            }
-        }
+        guard_weights.resize(nvir_ij);
+        for (size_t a = 0; a < nvir_ij; ++a) guard_weights[a] = std::abs(guard_evals(a));
+        double disc_guard;
+        r_guard = response_rank(guard_weights, tau_delta, ranks ? &ranks->guard : nullptr, disc_guard);
     }
 
     if (r_delta > 0 || r_guard > 0) {
@@ -867,10 +898,40 @@ static void augment_delta_pnos(int i, int j, const Tensor<double, 2>& T, const T
         size_t ncols = baseline_rank;
         std::vector<double> cand(nvir_ij);
 
+        // NCCN has degenerate response vectors straddling the MGS dependence
+        // test. LAPACK may rotate them arbitrarily. For a tied block V, resolve
+        // its directions by the singular values of Y = (I - X X^T) V. Form
+        // Y explicitly to avoid cancellation in I - V^T X X^T V near dependence.
+        const double tie = std::sqrt(std::numeric_limits<double>::epsilon());
+        Tensor<double, 2> resolved;
+        size_t begin = 0, end = 0;
         for (size_t idx = 0; idx < r_delta + r_guard && ncols < nvir_ij; ++idx) {
-            const auto& V_src = idx < r_delta ? V_delta : V_guard;
-            const size_t src_col = idx < r_delta ? abs_order[idx] : idx - r_delta;
-            for (size_t row = 0; row < nvir_ij; ++row) cand[row] = V_src(row, src_col);
+            const bool delta = idx < r_delta;
+            const auto& V_src = delta ? V_delta : V_guard;
+            if (idx == end) {
+                begin = idx;
+                const auto& w = delta ? delta_weights : guard_weights;
+                const size_t offset = delta ? 0 : r_delta;
+                const size_t limit = delta ? r_delta : r_delta + r_guard;
+                ++end;
+                while (end < limit && std::abs(w[idx - offset] - w[end - offset]) <= tie * w[idx - offset]) ++end;
+                if (end > begin + 1) {
+                    Tensor<double, 2> Y("Projected response shell", nvir_ij, end - begin);
+                    for (size_t a = begin; a < end; ++a) {
+                        const size_t src = delta ? abs_order[a] : a - offset;
+                        for (size_t row = 0; row < nvir_ij; ++row) Y(row, a - begin) = V_src(row, src);
+                    }
+                    const auto X = tensor_subcols(X_aug, ncols);
+                    const auto S = tensor_gemm<true, false>(X, Y);
+                    cg::gemm<false, false>(-1.0, X, S, 1.0, &Y);
+                    Tensor<double, 1> norm2;
+                    const auto U = tensor_syev_descending(tensor_gemm<true, false>(Y, Y), norm2);
+                    resolved = tensor_gemm<false, false>(Y, U);
+                }
+            }
+            const size_t src = delta ? abs_order[idx] : idx - r_delta;
+            for (size_t row = 0; row < nvir_ij; ++row)
+                cand[row] = end > begin + 1 ? resolved(row, idx - begin) : V_src(row, src);
             for (int pass = 0; pass < 2; ++pass) {
                 for (size_t col = 0; col < ncols; ++col) {
                     double proj = 0.0;
@@ -989,6 +1050,12 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
     // Make sure there is at least one PNO per pair :)
     nvir_ij_final = std::max(1, nvir_ij_final);
 
+    auto* ranks = track_brueckner_ranks_ ? &brueckner_mp2_ranks_[ij] : nullptr;
+    if (ranks) {
+        const int keep = ranks->baseline.retain(nvir_ij_final, nvir_ij);
+        while (nvir_ij_final < keep) occ_pno += pno_occ(nvir_ij_final++);
+    }
+
     // This transformation gives orbitals that are orthonormal but not canonical
     Tensor<double, 2> F_pao_ij("F_pao_diag", nvir_ij, nvir_ij);
     F_pao_ij.zero();
@@ -1026,7 +1093,7 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
                     dT(a, b) /= f_occ - e_pao_ij(a) - e_pao_ij(b);
             double tail = 0.0;
             augment_delta_pnos(i, j, T_pao_ij, Tt_pao_ij, dT, t_cut_scale * parent->budget,
-                               parent->guard, X_pno_ij, nvir_ij_final, tail, D_ij, occ_pno);
+                               parent->guard, X_pno_ij, nvir_ij_final, tail, D_ij, occ_pno, ranks);
         }
     }
 
@@ -1103,6 +1170,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     if constexpr (!crude) {
         outfile->Printf("\n  ==> Forming Pair Natural Orbitals (for LMP2) <==\n");
 
+        transport_pair_ranks(brueckner_mp2_ranks_);
         K_iajb_.clear();
         T_iajb_.clear();
         Tt_iajb_.clear();
@@ -1148,7 +1216,8 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
             if (!canonical_pao_ij[ij].first) shared = checked_add_size(shared, checked_add_size(pp, p));
         }
         // Pair projection, density, two eigensystems and orthogonalization are worker-local.
-        const size_t scratch = checked_mul_size(16, max_square);
+        // Include the projected tied response shell and its small Gram problem.
+        const size_t scratch = checked_mul_size(21, max_square);
         size_t workers = 1;
 #ifdef _OPENMP
         workers = Process::environment.get_n_threads();
@@ -1764,6 +1833,7 @@ void DLPNOCCSD::recompute_pnos() {
         U_ij_.resize(n_pno_.size());
     }
     timer_on("Compute PNOs (CCSD)");
+    transport_pair_ranks(brueckner_cc_ranks_);
 
     const int nbf = basisset_->nbf();
     const int n_lmo_pairs = ij_to_i_j_.size();
@@ -1969,6 +2039,12 @@ void DLPNOCCSD::recompute_pnos() {
         // Make sure there is at least one PNO per pair :)
         nvir_ij_final = std::max(1, nvir_ij_final);
 
+        auto* ranks = track_brueckner_ranks_ ? &brueckner_cc_ranks_[ij] : nullptr;
+        if (ranks) {
+            const int keep = ranks->baseline.retain(nvir_ij_final, nvir_ij);
+            while (nvir_ij_final < keep) occ_pno += pno_occ(nvir_ij_final++);
+        }
+
         // This transformation gives orbitals that are orthonormal but not canonical
         X_pno_ij = truncate_pair_density(X_pno_ij, pno_occ, F_pno_ij_init, nvir_ij_final);
 
@@ -1976,7 +2052,7 @@ void DLPNOCCSD::recompute_pnos() {
         if (use_delta_pno && dT_ij.size() && baseline < static_cast<int>(nvir_ij)) {
             double tail = 0.0;
             augment_delta_pnos(i, j, T_iajb_[ij], Tt_iajb_[ij], dT_ij, t_cut_scale * t_cut_delta_pno,
-                               delta_pno_guard, X_pno_ij, nvir_ij_final, tail, D_ij, occ_pno);
+                               delta_pno_guard, X_pno_ij, nvir_ij_final, tail, D_ij, occ_pno, ranks);
             const int added = nvir_ij_final - baseline;
             delta_pno_added_total += (i == j ? 1 : 2) * added;
             delta_pno_added_max = std::max(delta_pno_added_max, added);
@@ -5222,6 +5298,9 @@ double DLPNOCCSD::compute_energy_impl() {
 
         // After the initial set of T1s are computed, rotate the orbitals and recompute everything until convergence
         brueckner_converged_ = false;
+        track_brueckner_ranks_ = false;
+        std::vector<BruecknerPairRanks>().swap(brueckner_mp2_ranks_);
+        std::vector<BruecknerPairRanks>().swap(brueckner_cc_ranks_);
         int iteration = 0;
         double previous_T1_max = 0.0;
         bool previous_second_order = false;
@@ -5281,12 +5360,20 @@ double DLPNOCCSD::compute_energy_impl() {
             // BCCDT/BCCDTQ this includes the iterative T3/T4 feedback into T1.
             e_dlpno_ccsd = compute_orbital_reference_energy();
 
+            // A rank lock changes the local residual surface. Drop Pulay vectors
+            // once on each new lock, not every time the floor is subsequently used.
+            size_t locks = 0;
+            for (const auto* stage : {&brueckner_mp2_ranks_, &brueckner_cc_ranks_})
+                for (const auto& pair : *stage)
+                    if (pair.baseline.raised || pair.delta.raised || pair.guard.raised) ++locks;
+            if (locks) outfile->Printf("    Brueckner: stabilized %zu oscillating pair selections.\n", locks);
+
             // A localization branch change invalidates the local linear model
             // represented by both Pulay history and the preceding mixed T1
             // residual.  setup_orbitals() has already aligned harmless phase
             // and permutation changes; this flag is reserved for a genuinely
             // poor occupied-frame transport or maximum-overlap match.
-            if (brueckner_localization_frame_discontinuous_) {
+            if (locks || brueckner_localization_frame_discontinuous_) {
                 if (brueckner_diis.subspace_size() > 0) {
                     brueckner_diis.reset();
                     brueckner_diis_vectors_since_reset = 0;
@@ -5365,6 +5452,9 @@ double DLPNOCCSD::compute_energy_impl() {
             // A new frame has no usable history. Try the corrected direction first,
             // then on slow reduction or final approach. Fall back once after growth.
             const bool slow = previous_T1_max == 0.0 || T1_max >= 0.5 * previous_T1_max;
+            // Start watching only after a slow orbital step. A rank reversal
+            // must still be observed in subsequent matched frames.
+            if (!converged && previous_T1_max > 0.0 && slow) track_brueckner_ranks_ = true;
             const bool correct = !converged && (step == "SECOND_ORDER" ||
                 (step == "AUTO" && !(grew && previous_second_order) && (slow || T1_max < 10.0 * BRUECKNER_R_CONV)));
             std::vector<std::vector<int>> pairs(naocc);
