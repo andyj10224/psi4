@@ -275,7 +275,7 @@ struct TripletMainGraph {
     Tensor<double, 3> R_ijk{"R_ijk", 1, 1, 1};
 
     Tensor<double, 1> density_q{"density_q", 1};
-    explicit TripletMainGraph(bool shared) {
+    explicit TripletMainGraph(bool shared, bool source_rho) {
         constexpr std::array<const char*, 6> W_target_labels = {"abc", "acb", "bac", "cab", "bca", "cba"};
         constexpr std::array<const char*, 3> V_flush_specs = {"abc <- abc", "abc <- bac", "abc <- cba"};
         constexpr std::array<std::tuple<int, int, int>, 6> long_perms_idx = {
@@ -495,8 +495,8 @@ struct TripletMainGraph {
                 cg::axpy(-1.0, T_bac_l, &Z_proj_l);
                 cg::axpy(-1.0, T_cba_l, &Z_proj_l);
 
-                cg::einsum("mc <- mled ; ledc", 1.0, rho_ljck_list[lp_same], 1.0, K_mled, Z_proj_l);
-                cg::einsum("mc <- mled ; lecd", 1.0, rho_ljck_list[lp_swap], 1.0, K_mled, Z_proj_l);
+                if (!source_rho) cg::einsum("mc <- mled ; ledc", 1.0, rho_ljck_list[lp_same], 1.0, K_mled, Z_proj_l);
+                if (!source_rho) cg::einsum("mc <- mled ; lecd", 1.0, rho_ljck_list[lp_swap], 1.0, K_mled, Z_proj_l);
 
                 cg::einsum("abc <- lda ; ldbc", 1.0, Vperm_list[idx], -1.0, *chi_lida_eff_list[i_idx], T_proj_l[idx]);
                 cg::einsum("bac <- ldb ; ldac", 0.0, &W_ring_tmp,     -1.0, *chi_lida_list[i_idx], T_bac_l);
@@ -655,7 +655,11 @@ void DLPNOCCSD_T::sort_triplets(double e_total) {
         ijk_e_pairs[ijk] = std::make_pair(ijk, e_ijk_[ijk]);
     }
 
-    std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(), compare_pair_energy);
+    // Kevin Kong, DLPNO points to discuss II, Sec. 3. Classify each active
+    // triplet by its own |E(T0)|, independently of spectator fragments.
+    const double threshold = options_.get_double("T_CUT_TRIPLES_STRONG");
+    if (!std::isfinite(threshold) || threshold < 0.0) throw PSIEXCEPTION("Invalid T_CUT_TRIPLES_STRONG.");
+    if (threshold == 0.0) std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(), compare_pair_energy);
 
     double e_curr = 0.0;
     const double leading_cutoff = iterative_no_cutoff("T_CUT_TNO", EnergyClass::Leading);
@@ -664,11 +668,11 @@ void DLPNOCCSD_T::sort_triplets(double e_total) {
 
     int leading_count = 0;
     for (const auto& [ijk, energy] : ijk_e_pairs) {
-        if (weak_triplets_[ijk]) continue;
+        if (weak_triplets_[ijk] || (threshold > 0.0 && std::abs(energy) <= threshold)) continue;
         tno_cutoff_[ijk] = leading_cutoff;
         e_curr += energy;
         ++leading_count;
-        if (std::fabs(e_total) > 0.0 && std::fabs(e_curr / e_total) > 0.9) break;
+        if (threshold == 0.0 && std::fabs(e_total) > 0.0 && std::fabs(e_curr / e_total) > 0.9) break;
     }
 
     outfile->Printf("    Triplets in leading energy class: %6d, Total Triplets: %6d, Ratio: %.4f\n\n", leading_count, n_lmo_triplets,
@@ -2772,6 +2776,14 @@ void DLPNOCCSDT::print_header() {
     outfile->Printf("    WRITE_TRIPLES_AMPLITUDES   = %6s   \n\n", write_amplitudes_ ? "TRUE" : "FALSE");
 }
 
+// Limit the reusable projected cubes to 5% of the job budget. With less
+// space, replay the same projection graph on demand for uncached sources.
+static size_t xosv_cache_words(const std::vector<int>& ranks, size_t memory) {
+    size_t words = 0;
+    for (size_t n : ranks) words = checked_add_size(words, checked_mul_size(n, checked_mul_size(n, n)));
+    return std::min(memory / (20 * sizeof(double)), checked_mul_size(3, words));
+}
+
 void DLPNOCCSDT::estimate_ccsdt_memory() {
     const auto density_words = plan_densities(3, lmotriplet_to_ribfs_, lmotriplet_to_lmos_);
     nthread_ = 1;
@@ -2908,6 +2920,42 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
     }
     contraction_workspace_per_thread = std::max(contraction_workspace_per_thread, rho_workspace_per_thread);
 
+    // Bound the XOSV ranks by each spectator's PAO union. Only the overlaps persist.
+    size_t shared_words = 0;
+    if (options_.get_bool("DLPNO_SHARED_SPACES")) {
+        std::vector<std::vector<int>> domains(i_j_to_ij_.size());
+        for (size_t t = 0; t < ijk_to_i_j_k_.size(); ++t) {
+            if (weak_triplets_[t]) continue;
+            auto [i, j, k] = ijk_to_i_j_k_[t];
+            for (int o : {i, j, k}) domains[o] = merge_lists(domains[o], lmotriplet_to_paos_[t]);
+        }
+        size_t workspace = 0;
+        for (const auto& domain : domains) {
+            const size_t n = domain.size();
+            const size_t square = checked_mul_size(n, n), cube = checked_mul_size(square, n);
+            if (options_.get_bool("DLPNO_SOURCE_RHO"))
+                shared_words = checked_add_size(shared_words, checked_mul_size(solve_left ? 2 : 1, cube));
+            workspace = std::max(workspace, checked_add_size(checked_mul_size(12, square), checked_mul_size(6, cube)));
+        }
+        for (size_t t = 0; t < ijk_to_i_j_k_.size(); ++t) {
+            if (weak_triplets_[t]) continue;
+            auto [i, j, k] = ijk_to_i_j_k_[t];
+            for (int o : {i, j, k})
+                shared_words = checked_add_size(shared_words, checked_mul_size(domains[o].size(), n_tno_[t]));
+        }
+        shared_words = checked_add_size(shared_words, checked_mul_size(nthreads, workspace));
+        shared_words = checked_add_size(shared_words, xosv_cache_words(n_tno_, memory_));
+    }
+    if (options_.get_bool("DLPNO_SOURCE_RHO")) {
+        size_t workspace = 0;
+        for (size_t t = 0; t < ijk_to_i_j_k_.size(); ++t) {
+            if (weak_triplets_[t]) continue;
+            const size_t n = n_tno_[t], o = lmotriplet_to_lmos_[t].size();
+            shared_words = checked_add_size(shared_words, 12 * o * n);
+            workspace = std::max(workspace, o * n * (n + lmotriplet_to_ribfs_[t].size()) + 8 * n * n * n);
+        }
+        shared_words = checked_add_size(shared_words, workspace + rho_intermediate_memory);
+    }
     size_t in_core_disk_eligible_df_memory = disk_ints_ ? 0 : disk_eligible_df_memory;
     ccsdt_disk_diis_ = false;
     lambda_disk_diis_ = false;
@@ -2915,7 +2963,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
     const char* title = "DLPNO-CCSDT Memory Requirements";
     size_t required_memory;
     while (true) {
-        const size_t common_memory = density_words + ccsd_baseline_memory_doubles_ + tno_basis_memory +
+        const size_t common_memory = shared_words + density_words + ccsd_baseline_memory_doubles_ + tno_basis_memory +
                                      triples_amplitude_memory +
                                      inexpensive_df_memory + k_ovov_cache_memory +
                                      in_core_disk_eligible_df_memory;
@@ -2960,6 +3008,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
                                                 : "Lambda3 DIIS upper bound (in-core)",
                               lambda_diis_memory);
         }
+        if (shared_words) print_memory_line("Source rho and XOSV workspace (upper bound)", shared_words);
         print_memory_line("rho_dbck cross-domain intermediates", rho_intermediate_memory);
         print_memory_line("Integral workspace per thread (" + std::to_string(nthreads) + ")",
                           integral_workspace_per_thread);
@@ -3002,7 +3051,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
     }
 
     ccsdt_resident_memory_doubles_ =
-        density_words + ccsd_baseline_memory_doubles_ + tno_basis_memory + triples_amplitude_memory +
+        shared_words + density_words + ccsd_baseline_memory_doubles_ + tno_basis_memory + triples_amplitude_memory +
         inexpensive_df_memory + k_ovov_cache_memory +
         in_core_disk_eligible_df_memory +
         triples_iteration_resident_memory;
@@ -4053,7 +4102,7 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
     // it is the triples-amplitude contraction in the final update of rho_k. Forming that
     // contribution once in the diagonal PNO domain of k and projecting it into each TNO
     // domain avoids repeating the same contraction for every target triplet. This is an
-    // algebraic factorization of the published term, not a separate approximation.
+    // approximation when the diagonal virtual space is incomplete.
 
     const int naocc = i_j_to_ij_.size();
     prime_tensor_liveness_tokens(T_iajbkc_);
@@ -4121,6 +4170,97 @@ void DLPNOCCSDT::rho_dbck_contribution(std::vector<Tensor<double, 3>>& rho_dbck_
     } // end omp parallel
 }
 
+// Kevin Kong, Shared virtual spaces, Eqs. (4)-(5). Forward and reverse
+// use identical source TNO and occupied domains, frozen throughout Lambda.
+void DLPNOCCSDT::source_rho_blocks(std::vector<Tensor<double, 3>>& particle, std::vector<HoleBlocks>& hole,
+                                    std::vector<HoleBlocks>& d_hole, std::vector<Tensor<double, 3>>* adjoint) {
+    const bool reverse = adjoint != nullptr;
+    const bool rho_x = !S_tno_xosv_.empty();
+    const size_t n_lmo_triplets = ijk_to_i_j_k_.size();
+    Lambda3Projection projection;
+    for (size_t t = 0; t < n_lmo_triplets; ++t) {
+        if (weak_triplets_[t]) continue;
+        const auto& occ = lmotriplet_to_lmos_[t];
+        const size_t n = n_tno_[t], o = occ.size();
+        auto [a, b, c] = ijk_to_i_j_k_[t];
+        std::array<int, 3> order{a, b, c};
+        std::sort(order.begin(), order.end());
+        Tensor<double, 3> disk;
+        if (disk_ints_) {
+            disk = Tensor<double, 3>("qov_src", q_io_[t].dim(0), o, n);
+            tno_ints_etn_.read("qov_" + std::to_string(t), disk);
+        }
+        auto& Q = disk_ints_ ? disk : q_ov_[t];
+        Tensor<double, 3> G("G_meld", n, o, n);
+        Tensor<double, 3> T("T_src", n, n, n), Z("Z_src", n, n, n), Y("Y_src", n, n, n);
+        do {
+            const auto [m, j, k] = order;
+            const int kk = i_j_to_ij_[k][k];
+            const auto pos_m = std::find(occ.begin(), occ.end(), m) - occ.begin();
+            const auto pos_j = std::find(occ.begin(), occ.end(), j) - occ.begin();
+            if (pos_m == o || pos_j == o) throw PSIEXCEPTION("Source triplet missing a defining occupied orbital.");
+            const std::string perm = triples_perm_order(m, j, k);
+            const int pid = triples_perm_to_idx(perm.c_str());
+            Tensor<double, 2> S_kk;
+            if (!rho_x) S_kk = tensor_overlap(X_tno_[t],
+                subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_[t], lmopair_to_paos_[kk]), X_pno_[kk], "S_src_kk");
+            const auto& S = rho_x ? S_tno_xosv_[k].at(t) : S_kk;
+            auto B = Q(All, pos_m, All);
+            cg::einsum("eld <- Qe ; Qld", &G, B, Q);
+            auto g = G(All, pos_j, All);
+            if (!reverse) {
+                cg::permute(cg::PermuteFormatString("abc <- " + perm), 0.0, &T, 1.0, T_iajbkc_[t]);
+                cg::axpby(2.0, T, 0.0, &Z);
+                cg::permute("abc <- bac", 1.0, &Z, -1.0, T);
+                cg::permute("abc <- cba", 1.0, &Z, -1.0, T);
+                cg::einsum("dbc <- ed ; ebc", &Y, g, Z);
+                cg::axpy(-1.0, projection.run(Y, S), &particle[k]);
+                hole[t][pid] = Tensor<double, 2>("rho_jk_src", o, n);
+                cg::einsum("lc <- eld ; edc", &hole[t][pid], G, Z);
+                if (!d_hole.empty()) {
+                    d_hole[t][pid] = Tensor<double, 2>("D_jk_src", o, n);
+                    d_hole[t][pid].zero();
+                }
+            } else {
+                project_3d_tno_into(particle[k], S, S.dim(1), n, 1.0, 0.0,
+                                     TensorView<double, 3>(Y.data(), Dim<3>{n, n, n}));
+                cg::einsum("ebc <- ed ; dbc", 0.0, &Z, -1.0, g, Y);
+                cg::einsum("edc <- eld ; lc", 1.0, &Z, 1.0, G, d_hole[t][pid]);
+                cg::axpby(2.0, Z, 0.0, &T);
+                cg::permute("abc <- bac", 1.0, &T, -1.0, Z);
+                cg::permute("abc <- cba", 1.0, &T, -1.0, Z);
+                cg::permute(cg::PermuteFormatString(perm + " <- abc"), 1.0, &(*adjoint)[t], 1.0, T);
+            }
+        } while (std::next_permutation(order.begin(), order.end()));
+    }
+}
+
+// Common occupied rows only. Scatter through the same rectangular map in the adjoint.
+void DLPNOCCSDT::project_source_hole(int t, int m, int j, int k, const std::vector<int>& target,
+                                     const Tensor<double, 2>& S, Tensor<double, 2>& block,
+                                     std::vector<HoleBlocks>& rows_by_source, bool reverse) {
+    int pid = triples_perm_to_idx(triples_perm_order(m, j, k));
+    const auto& occ = lmotriplet_to_lmos_[t];
+    if (reverse) {
+        Tensor<double, 2> rows("D_rows", occ.size(), S.dim(0));
+        rows.zero();
+        for (size_t l = 0; l < target.size(); ++l) {
+            auto p = std::find(occ.begin(), occ.end(), target[l]);
+            if (p != occ.end()) std::copy_n(&block(l, 0), S.dim(0), &rows(p - occ.begin(), 0));
+        }
+        auto tmp = tensor_gemm<false, false>(rows, S, "D_src");
+#pragma omp critical(dlpno_source_hole)
+        { cg::axpy(1.0, tmp, &rows_by_source[t][pid]); }
+    } else {
+        auto rows = tensor_gemm<false, true>(rows_by_source[t][pid], S, "rho_rows");
+        for (size_t l = 0; l < target.size(); ++l) {
+            auto p = std::find(occ.begin(), occ.end(), target[l]);
+            if (p != occ.end())
+                for (size_t c = 0; c < S.dim(0); ++c) block(l, c) += rows(p - occ.begin(), c);
+        }
+    }
+}
+
 void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                                   const SpinFockNeighbors& weak_fock,
                                   const std::vector<Tensor<double, 1>>* lambda_iajbkc, Lambda3Intermediates<1>* lambda3_ints) {
@@ -4138,6 +4278,12 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
     prime_tensor_liveness_tokens(T_n_ijk_);
     if (lambda_iajbkc) prime_tensor_liveness_tokens(*lambda_iajbkc);
 
+    // Kevin Kong, Shared virtual spaces, Eqs. (4)-(5). Sum the contracted
+    // virtual legs in the source TNOs. At most six (l,c) rows per source.
+    const bool source_rho = options_.get_bool("DLPNO_SOURCE_RHO");
+    const bool rho_x = source_rho && !S_tno_xosv_.empty();
+    std::vector<HoleBlocks> hole(source_rho ? n_lmo_triplets : 0);
+    std::vector<HoleBlocks> d_hole(source_rho && lambda_iajbkc ? n_lmo_triplets : 0);
     // Compute the reusable part of rho_k(d,b,c), manuscript Eq. (101) / SI Algorithm S3.
     // During Lambda iterations T2 and T3 are stationary, so reuse rho_dbck_cont_lambda_
     // built once in initialize_lambda3() instead of recomputing it every iteration.
@@ -4147,21 +4293,41 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
         D_dbck_cont.resize(naocc);
 #pragma omp parallel for
         for (int k = 0; k < static_cast<int>(naocc); ++k) {
-            const int n = n_pno_[i_j_to_ij_[k][k]];
+            const size_t n = rho_x && !S_tno_xosv_[k].empty() ? S_tno_xosv_[k].begin()->second.dim(1)
+                                                                 : n_pno_[i_j_to_ij_[k][k]];
             D_dbck_cont[k] = Tensor<double, 3>("D_dbck_cont", n, n, n);
             D_dbck_cont[k].zero();
         }
-    } else {
+    }
+    if (!lambda_iajbkc || source_rho) {
         rho_dbck_cont_local.resize(naocc);
 #pragma omp parallel for
         for (int k = 0; k < static_cast<int>(naocc); ++k) {
-            const int n = n_pno_[i_j_to_ij_[k][k]];
+            const size_t n = rho_x && !S_tno_xosv_[k].empty() ? S_tno_xosv_[k].begin()->second.dim(1)
+                                                                 : n_pno_[i_j_to_ij_[k][k]];
             rho_dbck_cont_local[k] = Tensor<double, 3>("rho_dbck_cont", n, n, n);
             rho_dbck_cont_local[k].zero();
         }
-        rho_dbck_contribution(rho_dbck_cont_local, nullptr);
+        if (source_rho) source_rho_blocks(rho_dbck_cont_local, hole, d_hole, nullptr);
+        else rho_dbck_contribution(rho_dbck_cont_local, nullptr);
     }
-    const auto& rho_dbck_cont = lambda_iajbkc ? rho_dbck_cont_lambda_ : rho_dbck_cont_local;
+    const auto& rho_dbck_cont = lambda_iajbkc && !source_rho ? rho_dbck_cont_lambda_ : rho_dbck_cont_local;
+
+    // Eq. (3). One projection per source and spectator, shared by all targets.
+    const bool shared_ladder = !S_tno_xosv_.empty();
+    std::vector<std::unordered_map<int, Tensor<double, 3>>> T_x(S_tno_xosv_.size());
+    if (shared_ladder && !lambda_iajbkc) {
+        Lambda3Projection transform;
+        size_t available = xosv_cache_words(n_tno_, memory_);
+        for (size_t o = 0; o < naocc; ++o) {
+            for (const auto& [t, S] : S_tno_xosv_[o]) {
+                const size_t n = S.dim(1), words = checked_mul_size(n, checked_mul_size(n, n));
+                if (words > available) continue;
+                T_x[o].emplace(t, transform.run(T_iajbkc_[t], S));
+                available -= words;
+            }
+        }
+    }
 
     // === Forward CCSDT residual path: per-thread symbolic Einsums 2.0 ComputeGraph + bind() replay ===
     // Captures and optimizes TripletMainGraph ONCE per OpenMP thread (O(1) capture and planning
@@ -4178,7 +4344,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
 
 #pragma omp parallel
         {
-            TripletMainGraph main_tpl(!triplet_density_.empty());
+            TripletMainGraph main_tpl(!triplet_density_.empty(), source_rho);
+            std::optional<Lambda3Projection> streamed_x;
 
             // Per-thread reusable disk-read buffers (only allocated if disk_ints_ is enabled).
             Tensor<double, 3> q_ov_disk, q_vv_disk;
@@ -4301,7 +4468,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     const int o = ijk_idx[p];
                     const int oo = i_j_to_ij_[o][o];
                     rho_cont_list[p] = Tensor<double, 3>("rho_cont", ntno_ijk, ntno_ijk, ntno_ijk);
-                    project_3d_tno_into(rho_dbck_cont[o], pno_overlap_cache.at(oo),
+                    project_3d_tno_into(rho_dbck_cont[o], rho_x ? S_tno_xosv_[o].at(ijk) : pno_overlap_cache.at(oo),
                                         static_cast<int>(rho_dbck_cont[o].dim(0)), ntno_ijk, 1.0, 0.0,
                                         TensorView<double, 3>(rho_cont_list[p].data(),
                                                               Dim<3>{static_cast<size_t>(ntno_ijk), static_cast<size_t>(ntno_ijk), static_cast<size_t>(ntno_ijk)}));
@@ -4418,6 +4585,26 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 }
                 main_tpl.graph.bind_commit();
                 main_tpl.graph.execute();
+                if (source_rho) {
+                    constexpr std::array<const char*, 6> labels = {"abc", "acb", "bac", "cab", "bca", "cba"};
+                    constexpr int indices[6][3] = {{0,1,2},{0,2,1},{1,0,2},{1,2,0},{2,0,1},{2,1,0}};
+                    Tensor<double, 2> block("rho_jk", nlmo_ijk, ntno_ijk);
+                    for (int p = 0; p < 6; ++p) {
+                        const auto& [ip, jp, kp] = indices[p];
+                        const int pj = ijk_idx[jp], pk = ijk_idx[kp];
+                        block.zero();
+                        for (int m : lmos_ijk) {
+                            const int t = connected_triplet(i_j_k_to_ijk_, triplet_key(m, pj, pk, naocc));
+                            if (t < 0) continue;
+                            if (!tno_overlap_cache.count(t))
+                                tno_overlap_cache.emplace(t, build_overlap(lmotriplet_to_paos_[t], X_tno_[t], "S_target_src"));
+                            project_source_hole(t, m, pj, pk, lmos_ijk, tno_overlap_cache.at(t), block, hole, false);
+                        }
+                        cg::einsum(cg::EinsumFormatString(std::string(labels[p]) + " <- lab ; lc"),
+                                   1.0, &R_iajbkc[ijk], -1.0, T_im_list[ip], block);
+                    }
+                }
+
 
                 // Step 3: Hole-hole ladder V_Tilm (Eq. 103 / Eq. 109).
                 // Deduplicates unique neighbor domains ilm across all 3 short permutations into 6
@@ -4426,6 +4613,13 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 for (size_t idx = 0; idx < 3; ++idx) {
                     const int o0 = ijk_idx[idx];
                     const auto& chi_jk = chi_jk_list[idx];
+                    const int oj = ijk_idx[idx == 1 ? 0 : 1], ok = ijk_idx[idx == 2 ? 0 : 2];
+                    Tensor<double, 3> X_sum;
+                    if (shared_ladder) {
+                        const auto n = S_tno_xosv_[o0].at(ijk).dim(1);
+                        X_sum = Tensor<double, 3>("X_sum", n, n, n);
+                        X_sum.zero();
+                    }
                     for (int l_ijk = 0; l_ijk < nlmo_ijk; ++l_ijk) {
                         const int l = lmos_ijk[l_ijk];
                         for (int m_ijk = 0; m_ijk < nlmo_ijk; ++m_ijk) {
@@ -4435,6 +4629,16 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                             const int ilm = connected_triplet(i_j_k_to_ijk_, triplet_key(o0, l, m, naocc));
                             if (ilm == -1) continue;
                             const int canon_pid = compose_triples_flush_perm(static_cast<int>(idx), triples_perm_order(o0, l, m));
+                            // Keep all overlapping pairs in the original ring space.
+                            if (shared_ladder && l != oj && l != ok && m != oj && m != ok) {
+                                const auto it_x = T_x[o0].find(ilm);
+                                if (it_x == T_x[o0].end() && !streamed_x) streamed_x.emplace();
+                                const auto& source = it_x == T_x[o0].end()
+                                    ? streamed_x->run(T_iajbkc_[ilm], S_tno_xosv_[o0].at(ilm)) : it_x->second;
+                                cg::permute(cg::PermuteFormatString(std::string("abc <- ") + kTriplesPermStrs[canon_pid]),
+                                            1.0, &X_sum, val, source);
+                                continue;
+                            }
                             auto it = hh_coeffs.find(ilm);
                             if (it == hh_coeffs.end()) {
                                 it = hh_coeffs.emplace(ilm, std::array<double, 6>{0.0, 0.0, 0.0, 0.0, 0.0, 0.0}).first;
@@ -4444,6 +4648,11 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                                 tno_overlap_cache.emplace(ilm, build_overlap(lmotriplet_to_paos_[ilm], X_tno_[ilm], "S_ijk_ilm"));
                             }
                         }
+                    }
+                    if (shared_ladder) {
+                        const size_t n = ntno_ijk;
+                        project_3d_tno_into(X_sum, S_tno_xosv_[o0].at(ijk), X_sum.dim(0), n, 1.0, 1.0,
+                            TensorView<double, 3>(R_iajbkc[ijk].data(), Dim<3>{n, n, n}));
                     }
                 }
                 std::vector<std::pair<int, std::array<double, 6>>> hh_sorted(hh_coeffs.begin(), hh_coeffs.end());
@@ -4878,8 +5087,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
             for (int idx = 0; idx < 3; ++idx) {
                 const int o = ijk_idx[idx];
                 const int oo = i_j_to_ij_[o][o];
-                const auto& S_ijk_oo = pno_overlap_cache.at(oo);
-                project_3d_tno_into(rho_dbck_cont[o], S_ijk_oo, n_pno_[oo], ntno_ijk, 1.0, 1.0,
+                const auto& S_ijk_oo = rho_x ? S_tno_xosv_[o].at(ijk) : pno_overlap_cache.at(oo);
+                project_3d_tno_into(rho_dbck_cont[o], S_ijk_oo, S_ijk_oo.dim(1), ntno_ijk, 1.0, 1.0,
                                     TensorView<double, 3>(rho_dbck_list[idx].data(),
                                                           Dim<3>{static_cast<size_t>(ntno_ijk),
                                                                  static_cast<size_t>(ntno_ijk),
@@ -4928,6 +5137,10 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                         const int mjk = connected_triplet(i_j_k_to_ijk_, triplet_key(m, p_j, p_k, naocc));
                         if (mjk == -1) continue;
 
+                        if (source_rho) {
+                            project_source_hole(mjk, m, p_j, p_k, lmos_ijk, get_tno_overlap(mjk), rho_ljck_list[idx], hole, false);
+                            continue;
+                        }
                         const Tensor<double, 3>& T_base = get_t3_in_tno(mjk);
                         const char* ord = triples_perm_order(m, p_j, p_k);
                         const Tensor<double, 3>* T_ptr = &T_base;
@@ -4993,6 +5206,10 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     if (mjk == -1) continue;
 
                     const auto& S_ijk_mjk = get_tno_overlap(mjk);
+                    if (source_rho) {
+                        project_source_hole(mjk, m, p_j, p_k, lmos_ijk, S_ijk_mjk, D_jk, d_hole, true);
+                        continue;
+                    }
 
                     TensorView<double, 3> K_meld = K_ldme(m_ijk, All, All, All);
                     cg::einsum("edc <- eld ; lc", &D_edc, K_meld, D_jk);
@@ -5093,8 +5310,21 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 }
                 Tensor<double, 3> V_sum("V_sum", ntno_ijk, ntno_ijk, ntno_ijk);
                 for (const auto& [ilm, entries] : ilm_groups) {
-                    const Tensor<double, 3>& T_ilm_tno = get_t3_in_tno(ilm);
-                    const auto& S_ijk_ilm = get_tno_overlap(ilm);
+                    // Differentiate both the source T3 and chi using exactly the
+                    // same effective overlap as the disjoint forward ladder.
+                    const int l = lmos_ijk[entries.front().l_ijk], m = lmos_ijk[entries.front().m_ijk];
+                    const bool via_x = shared_ladder && l != pj && l != pk && m != pj && m != pk;
+                    Tensor<double, 2> S_eff;
+                    Tensor<double, 3> T_eff;
+                    if (via_x) {
+                        S_eff = tensor_gemm<false, true>(S_tno_xosv_[pi].at(ijk), S_tno_xosv_[pi].at(ilm), "S_eff");
+                        const size_t n = ntno_ijk;
+                        T_eff = Tensor<double, 3>("T_eff", n, n, n);
+                        project_3d_tno_into(T_iajbkc_[ilm], S_eff, n_tno_[ilm], n, 1.0, 0.0,
+                            TensorView<double, 3>(T_eff.data(), Dim<3>{n, n, n}));
+                    }
+                    const auto& T_ilm_tno = via_x ? T_eff : get_t3_in_tno(ilm);
+                    const auto& S_ijk_ilm = via_x ? S_eff : get_tno_overlap(ilm);
 
                     for (size_t e = 0; e < entries.size(); ++e) {
                         if (e == 0) {
@@ -5122,7 +5352,7 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 const int ok = ijk_idx[p];
                 D.rho_particle(p, D_dbck[p], D);
                 const int kk = i_j_to_ij_[ok][ok];
-                const auto& S_ijk_kk = pno_overlap_cache.at(kk);
+                const auto& S_ijk_kk = rho_x ? S_tno_xosv_[ok].at(ijk) : pno_overlap_cache.at(kk);
                 const auto& D_kk = projection->run(D_dbck[p], S_ijk_kk);
 #ifdef _OPENMP
                 omp_lock_t* lock = triples_striped_locks().for_ptr(&D_dbck_cont[ok]);
@@ -5177,7 +5407,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
     adj_err.rethrow_if_failed();
     if (lambda3_ints) lambda3_ints->finish_chi(nthread_);
     if (!drho.empty()) diagonal_density_adjoint(drho, Z_ia_);
-    rho_dbck_contribution(D_dbck_cont, &R_iajbkc);
+    if (source_rho) source_rho_blocks(D_dbck_cont, hole, d_hole, &R_iajbkc);
+    else rho_dbck_contribution(D_dbck_cont, &R_iajbkc);
 }
 
 void DLPNOCCSDT::project_triples_amplitudes(bool project_t3) {
@@ -5242,14 +5473,16 @@ void DLPNOCCSDT::initialize_lambda3(std::vector<Tensor<double, 1>*>& amplitudes,
     }
     const size_t naocc = i_j_to_ij_.size();
     rho_dbck_cont_lambda_.clear();
-    rho_dbck_cont_lambda_.resize(naocc);
+    if (!options_.get_bool("DLPNO_SOURCE_RHO")) {
+        rho_dbck_cont_lambda_.resize(naocc);
 #pragma omp parallel for
-    for (int k = 0; k < static_cast<int>(naocc); ++k) {
-        const int n = n_pno_[i_j_to_ij_[k][k]];
-        rho_dbck_cont_lambda_[k] = Tensor<double, 3>("rho_dbck_cont_lambda", n, n, n);
-        rho_dbck_cont_lambda_[k].zero();
+        for (int k = 0; k < static_cast<int>(naocc); ++k) {
+            const int n = n_pno_[i_j_to_ij_[k][k]];
+            rho_dbck_cont_lambda_[k] = Tensor<double, 3>("rho_dbck_cont_lambda", n, n, n);
+            rho_dbck_cont_lambda_[k].zero();
+        }
+        rho_dbck_contribution(rho_dbck_cont_lambda_, nullptr);
     }
-    rho_dbck_contribution(rho_dbck_cont_lambda_, nullptr);
     outfile->Printf("    Lambda3 + residual (%s DIIS): %8.3f [GiB]\n",
                     lambda_disk_diis_ ? "on-disk" : "in-core",
                     2.0 * BYTES_TO_GIB * sizeof(double) * words);
@@ -5312,7 +5545,68 @@ double DLPNOCCSDT::update_lambda3(double step, std::vector<Tensor<double, 1>>* i
     return max_rms;
 }
 
+// Kevin Kong, Shared virtual spaces, Eqs. (1)-(3). Freeze the metric and the
+// amplitude norms at the start of the right solve, including for Lambda3.
+void DLPNOCCSDT::build_xosv() {
+    S_tno_xosv_.clear();
+    if (!options_.get_bool("DLPNO_SHARED_SPACES")) return;
+    const double cutoff = options_.get_double("T_CUT_XOSV");
+    if (!(cutoff > 0.0) || !std::isfinite(cutoff)) throw PSIEXCEPTION("T_CUT_XOSV must be positive.");
+    const int naocc = i_j_to_ij_.size();
+    S_tno_xosv_.resize(naocc);
+    std::vector<std::vector<int>> sources(naocc);
+    std::vector<double> weights(ijk_to_i_j_k_.size());
+    for (int t = 0; t < static_cast<int>(weights.size()); ++t) {
+        if (weak_triplets_[t]) continue;
+        const auto [i, j, k] = ijk_to_i_j_k_[t];
+        sources[i].push_back(t);
+        if (j != i) sources[j].push_back(t);
+        if (k != i && k != j) sources[k].push_back(t);
+        weights[t] = std::sqrt(cg::dot(T_iajbkc_[t], T_iajbkc_[t]));
+    }
+    size_t total_rank = 0, largest = 0;
+    for (int o = 0; o < naocc; ++o) {
+        if (sources[o].empty()) continue;
+        std::vector<int> paos;
+        double norm = 0.0;
+        for (int t : sources[o]) {
+            paos = merge_lists(paos, lmotriplet_to_paos_[t]);
+            norm += weights[t];
+        }
+        auto X = canonical_paos_tensor(paos, F_pao_).first;
+        Tensor<double, 2> D("D_ext", X.dim(1), X.dim(1));
+        D.zero();
+        for (int t : sources[o]) {
+            const auto [i, j, k] = ijk_to_i_j_k_[t];
+            const double w = norm > 0.0 ? weights[t] / norm : 1.0 / sources[o].size();
+            for (int pair : {i_j_to_ij_[i][j], i_j_to_ij_[i][k], i_j_to_ij_[j][k]}) {
+                auto S = tensor_overlap(X_pno_[pair], subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[pair], paos),
+                                        X, "S_pair_ext");
+                auto D_pair = tensor_project(S, tno_pair_density(pair), true, "D_pair_ext");
+                cg::axpy(w / 3.0, D_pair, &D);
+            }
+        }
+        Tensor<double, 1> occ;
+        auto U = tensor_syev_descending(D, occ);
+        size_t n = 0;
+        while (n < occ.size() && occ(n) > cutoff) ++n;
+        // For an empty spectrum keep the leading vector rather than
+        // constructing zero-sized graphs for an otherwise active domain.
+        if (!n && occ.size()) n = 1;
+        if (!n) throw PSIEXCEPTION("No linearly independent PAOs in active XOSV domain.");
+        auto X_o = tensor_gemm<false, false>(X, tensor_subcols(U, n, "U_xosv"), "X_o");
+        for (int t : sources[o]) {
+            S_tno_xosv_[o].emplace(t, tensor_overlap(X_tno_[t],
+                subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_[t], paos), X_o, "S_tno_xosv"));
+        }
+        total_rank += n;
+        largest = std::max(largest, n);
+    }
+    outfile->Printf("    XOSV cutoff %.3e, total rank %zu, maximum rank %zu\n", cutoff, total_rank, largest);
+}
+
 void DLPNOCCSDT::lccsdt_iterations() {
+    build_xosv();
 
     const int naocc = i_j_to_ij_.size();
     const int n_lmo_pairs = ij_to_i_j_.size();

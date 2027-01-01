@@ -267,7 +267,11 @@ void RO_DLPNOCCSD_T::ro_sort_triplets(double E_T0) {
     const int ntriplets = ijk_to_i_j_k_ro_.size();
     std::vector<std::pair<int, double>> ijk_e_pairs(ntriplets);
     for (int ijk = 0; ijk < ntriplets; ++ijk) ijk_e_pairs[ijk] = {ijk, e_ijk_ro_[ijk]};
-    std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(), compare_pair_energy);
+    // Kevin Kong, DLPNO points to discuss II, Sec. 3. Classify each active
+    // triplet by its own |E(T0)|, independently of spectator fragments.
+    const double threshold = options_.get_double("T_CUT_TRIPLES_STRONG");
+    if (!std::isfinite(threshold) || threshold < 0.0) throw PSIEXCEPTION("Invalid T_CUT_TRIPLES_STRONG.");
+    if (threshold == 0.0) std::sort(ijk_e_pairs.begin(), ijk_e_pairs.end(), compare_pair_energy);
 
     const double leading_cutoff = iterative_no_cutoff("T_CUT_TNO", EnergyClass::Leading);
     const double tail_cutoff = iterative_no_cutoff("T_CUT_TNO", EnergyClass::Tail);
@@ -277,11 +281,11 @@ void RO_DLPNOCCSD_T::ro_sort_triplets(double E_T0) {
     int nleading = 0;
     const double e_target = 0.9 * std::fabs(E_T0);
     for (const auto& [ijk, energy] : ijk_e_pairs) {
-        if (weak_triplets_[ijk]) continue;
+        if (weak_triplets_[ijk] || (threshold > 0.0 && std::abs(energy) <= threshold)) continue;
         tno_cutoff_ro_[ijk] = leading_cutoff;
         e_curr += std::fabs(energy);
         ++nleading;
-        if (e_curr >= e_target) break;
+        if (threshold == 0.0 && e_curr >= e_target) break;
     }
     outfile->Printf("    RO triplets in leading energy class: %d of %d\n\n", nleading, ntriplets);
     timer_off("RO Sort Triplets");
@@ -5299,6 +5303,11 @@ double RO_DLPNOCCSDT::update_lambda3(double step, std::array<std::vector<Tensor<
 }
 
 void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
+    // ROHF retains the spin-resolved projections. Reject explicit RHF-only requests.
+    for (const auto* key : {"DLPNO_SHARED_SPACES", "DLPNO_SOURCE_RHO"}) {
+        if (options_[key].has_changed() && options_.get_bool(key))
+            throw PSIEXCEPTION(std::string(key) + " requires closed-shell connected triples.");
+    }
     const int naocc = nalpha_ - nfrzc();
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = naocc - nbocc;

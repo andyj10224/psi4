@@ -759,3 +759,42 @@ def test_lambda3_disk_ladders(reference, charge_spin, last_h, request):
         results.append((energy, wfn.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY"),
                         wfn.variable("(Q)_L CORRECTION ENERGY")))
     assert results[0] == pytest.approx(results[1], abs=1.e-10, rel=0.)
+
+
+def test_dlpno_pair_selection_defaults():
+    """Keep the energy classifiers separate from the virtual occupation cutoffs."""
+    psi4.core.clean_options()
+    for key, expected in {
+        "DLPNO_DIAGONAL_PAIR_DENSITY": True,
+        "DLPNO_DELTA_PNO": True,
+        "DLPNO_DELTA_PNO_TWO_STAGE": True,
+        "DLPNO_SHARED_SPACES": True,
+        "DLPNO_SOURCE_RHO": True,
+        "T_CUT_XOSV": 1.e-7,
+        "T_CUT_TRIPLES_STRONG": 1.e-5,
+        "T_CUT_QUADRUPLES_STRONG": 1.e-6,
+    }.items():
+        assert psi4.core.get_global_option(key) == expected
+
+
+def test_dlpno_source_rho_complete_spaces():
+    """Source and direct projections agree for complete virtual and occupied domains."""
+    results = []
+    try:
+        for shared in (False, True):
+            psi4.core.clean()
+            psi4.core.clean_options()
+            mol = psi4.geometry(H2O + "\nno_reorient\nno_com")
+            psi4.set_options(dict(reference="rhf", basis="6-31g", scf_type="df", freeze_core=True,
+                                  df_basis_scf="cc-pvqz-jkfit", df_basis_cc="cc-pvqz-ri", df_basis_mp2="cc-pvqz-ri",
+                                  t_cut_pno=0., t_cut_pno_mp2=0., t_cut_pairs=0., t_cut_xosv=1.e-13,
+                                  t_cut_do=0., t_cut_mkn=0., t_cut_do_pre=0., t_cut_mkn_pre=0.,
+                                  min_tnos=32, min_qnos=32, dlpno_naf=False,
+                                  dlpno_source_rho=shared, dlpno_shared_spaces=shared,
+                                  dlpno_ccsdt_disk_ints=shared, e_convergence=1.e-9, r_convergence=1.e-9))
+            energy = psi4.energy("dlpno-ccsdt(q)_l", molecule=mol)
+            results.append((energy, psi4.variable("(Q)_L CORRECTION ENERGY")))
+    finally:
+        psi4.core.clean()
+        psi4.core.clean_options()
+    assert results[1] == pytest.approx(results[0], abs=1.e-8, rel=0.)

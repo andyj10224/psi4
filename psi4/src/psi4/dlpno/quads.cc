@@ -1412,11 +1412,13 @@ void DLPNOCCSDT_Q::sort_quadruplets() {
         ijkl_e_pairs[ijkl] = std::make_pair(ijkl, e_ijkl_[ijkl]);
     }
 
-    std::sort(ijkl_e_pairs.begin(), ijkl_e_pairs.end(), compare_pair_energy);
-
+    // Extend Kong's local triplet criterion to |E(Q0)| per active quadruplet.
+    const double threshold = options_.get_double("T_CUT_QUADRUPLES_STRONG");
+    if (!std::isfinite(threshold) || threshold < 0.0) throw PSIEXCEPTION("Invalid T_CUT_QUADRUPLES_STRONG.");
     double e_magnitude_total = 0.0;
-    for (const auto& ijkl_e : ijkl_e_pairs) {
-        e_magnitude_total += std::fabs(ijkl_e.second);
+    if (threshold == 0.0) {
+        std::sort(ijkl_e_pairs.begin(), ijkl_e_pairs.end(), compare_pair_energy);
+        for (const auto& domain : ijkl_e_pairs) e_magnitude_total += std::fabs(domain.second);
     }
 
     double e_magnitude_curr = 0.0;
@@ -1426,13 +1428,11 @@ void DLPNOCCSDT_Q::sort_quadruplets() {
 
     int leading_count = 0;
     for (const auto& [ijkl, energy] : ijkl_e_pairs) {
-        if (weak_quadruplets_[ijkl]) continue;
+        if (weak_quadruplets_[ijkl] || (threshold > 0.0 && std::fabs(energy) <= threshold)) continue;
         qno_cutoff_[ijkl] = leading_cutoff;
         e_magnitude_curr += std::fabs(energy);
         ++leading_count;
-        // For an exactly zero energy distribution, retain the previous
-        // conservative behavior and retain every active quadruplet in the leading class.
-        if (e_magnitude_total > 0.0 && e_magnitude_curr / e_magnitude_total >= 0.9) break;
+        if (threshold == 0.0 && e_magnitude_total > 0.0 && e_magnitude_curr / e_magnitude_total >= 0.9) break;
     }
 
     outfile->Printf("    Quadruplets in leading energy class: %6d, Total Quadruplets: %6d, Ratio: %.4f\n\n", leading_count, n_lmo_quadruplets,

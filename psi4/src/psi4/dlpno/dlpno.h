@@ -4063,12 +4063,16 @@ class PSI_API DLPNOCCSD : public DLPNO {
     bool track_brueckner_ranks_ = false;
     std::vector<BruecknerPairRanks> brueckner_mp2_ranks_, brueckner_cc_ranks_;
     void transport_pair_ranks(std::vector<BruecknerPairRanks>& ranks);
+    void add_diagonal_density(int ij, const einsums::Tensor<double, 2>& X,
+                              const std::vector<einsums::Tensor<double, 2>>& diagonal,
+                              einsums::Tensor<double, 2>& density);
     struct MP2Parent {
         const TensorOrbitalEigenpairs& orbitals;
         SparseMap partners;
         std::vector<einsums::Tensor<double, 2>> amplitudes;
         double cutoff = 0.0, budget = 0.0;
         bool guard = false;
+        std::vector<einsums::Tensor<double, 2>> diagonal;
     };
     int select_mp2_pnos(int ij, const einsums::Tensor<double, 2>& X_pao_ij, const einsums::Tensor<double, 1>& e_pao_ij,
                         const einsums::Tensor<double, 2>& K_pao_ij, const einsums::Tensor<double, 2>& T_pao_ij,
@@ -4632,6 +4636,15 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
     /// Persistent in-core state at the end of the CCSDT stage, in doubles.
     /// The CCSDT(Q) estimator uses this when CCSDTQ must retain all lower-rank data.
     size_t ccsdt_resident_memory_doubles_ = 0;
+    // Frozen TNO-to-XOSV overlaps per occupied orbital, keyed by active triplet.
+    std::vector<std::unordered_map<int, einsums::Tensor<double, 2>>> S_tno_xosv_;
+    using HoleBlocks = std::array<einsums::Tensor<double, 2>, 6>;
+    void source_rho_blocks(std::vector<einsums::Tensor<double, 3>>& particle, std::vector<HoleBlocks>& hole,
+                           std::vector<HoleBlocks>& d_hole, std::vector<einsums::Tensor<double, 3>>* adjoint);
+    void project_source_hole(int t, int m, int j, int k, const std::vector<int>& target,
+                             const einsums::Tensor<double, 2>& S, einsums::Tensor<double, 2>& block,
+                             std::vector<HoleBlocks>& rows_by_source, bool reverse);
+    void build_xosv();
     /// Largest temporary lower-rank residual workspace required by a CCSDT iteration, in doubles.
     /// The CCSDTQ estimator combines this with its T4-dependent residual workspaces.
     size_t ccsdt_iteration_workspace_doubles_ = 0;

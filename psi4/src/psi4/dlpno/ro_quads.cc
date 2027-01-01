@@ -866,10 +866,14 @@ void RO_DLPNOCCSDT_Q::ro_sort_quadruplets() {
 
     std::vector<std::pair<int, double>> dom_e_pairs(n_domains);
     for (int q_dom = 0; q_dom < n_domains; ++q_dom) dom_e_pairs[q_dom] = {q_dom, e_ijkl_ro_[q_dom]};
-    std::sort(dom_e_pairs.begin(), dom_e_pairs.end(), compare_pair_energy);
-
+    // Extend Kong's local triplet criterion to |E(Q0)| per active quadruplet.
+    const double threshold = options_.get_double("T_CUT_QUADRUPLES_STRONG");
+    if (!std::isfinite(threshold) || threshold < 0.0) throw PSIEXCEPTION("Invalid T_CUT_QUADRUPLES_STRONG.");
     double e_magnitude_total = 0.0;
-    for (const auto& [q_dom, energy] : dom_e_pairs) e_magnitude_total += std::fabs(energy);
+    if (threshold == 0.0) {
+        std::sort(dom_e_pairs.begin(), dom_e_pairs.end(), compare_pair_energy);
+        for (const auto& domain : dom_e_pairs) e_magnitude_total += std::fabs(domain.second);
+    }
 
     const double leading_cutoff = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Leading);
     const double tail_cutoff = iterative_no_cutoff("T_CUT_QNO", EnergyClass::Tail);
@@ -878,11 +882,11 @@ void RO_DLPNOCCSDT_Q::ro_sort_quadruplets() {
     double e_magnitude_curr = 0.0;
     int leading_count = 0;
     for (const auto& [q_dom, energy] : dom_e_pairs) {
-        if (weak_quadruplets_[q_dom]) continue;
+        if (weak_quadruplets_[q_dom] || (threshold > 0.0 && std::fabs(energy) <= threshold)) continue;
         qno_cutoff_ro_[q_dom] = leading_cutoff;
         e_magnitude_curr += std::fabs(energy);
         ++leading_count;
-        if (e_magnitude_total > 0.0 && e_magnitude_curr / e_magnitude_total >= 0.9) break;
+        if (threshold == 0.0 && e_magnitude_total > 0.0 && e_magnitude_curr / e_magnitude_total >= 0.9) break;
     }
 
     outfile->Printf("    RO quadruplets in leading energy class: %6d, Total Domains: %6d, Ratio: %.4f\n\n",

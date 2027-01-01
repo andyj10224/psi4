@@ -769,6 +769,16 @@ static double pno_energy_increment(int a, const std::vector<int>& a_curr, const 
 
 // Preserve an explicit choice of an alternative adaptive metric. The
 // DELTA_PNO metric remains an alias for enriched occupation selection.
+// Alternative amplitude and residual metrics have their own density definitions.
+static bool diagonal_pair_density_enabled(Options& options) {
+    if (!options.get_bool("DLPNO_DIAGONAL_PAIR_DENSITY")) return false;
+    const auto metric = options.get_str("DLPNO_PNO_METRIC");
+    if (metric == "OCCUPATION" || metric == "DELTA_PNO") return true;
+    if (options["DLPNO_DIAGONAL_PAIR_DENSITY"].has_changed())
+        throw PSIEXCEPTION("Diagonal pair density requires OCCUPATION or DELTA_PNO.");
+    return false;
+}
+
 static bool delta_pno_enabled(Options& options) {
     const auto metric = options.get_str("DLPNO_PNO_METRIC");
     return metric == "DELTA_PNO" || (options.get_bool("DLPNO_DELTA_PNO") &&
@@ -987,6 +997,33 @@ static Tensor<double, 2> truncate_pair_density(const Tensor<double, 2>& X, const
     return retained;
 }
 
+// Kevin Kong, DLPNO points to discuss II, Eq. (1). Snapshot X_ii D_ii X_ii^T
+// in the diagonal PAOs before any parent is rotated. Only the selector sees
+// the extra density. Neither the amplitudes nor the energy gain another term.
+static Tensor<double, 2> diagonal_density_pao(const Tensor<double, 2>& X, const Tensor<double, 2>& T,
+                                               const Tensor<double, 2>& U, const Tensor<double, 2>* semi) {
+    Tensor<double, 2> density("D_ii", T.dim(0), T.dim(0));
+    cg::gemm<false, true>(0.5, U, T, 0.0, &density);
+    cg::gemm<true, false>(0.5, U, T, 1.0, &density);
+    if (semi && semi->size()) cg::gemm<false, true>(1.0, *semi, *semi, 1.0, &density);
+    return tensor_project(X, density);
+}
+
+void DLPNOCCSD::add_diagonal_density(int ij, const Tensor<double, 2>& X,
+                                     const std::vector<Tensor<double, 2>>& diagonal, Tensor<double, 2>& density) {
+    const auto [i, j] = ij_to_i_j_[ij];
+    if (i == j || diagonal.empty()) return;
+    double weight = 0.0;
+    for (size_t a = 0; a < density.dim(0); ++a) weight += density(a, a);
+    for (int k : {i, j}) {
+        const int kk = i_j_to_ij_[k][k];
+        const auto S = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[kk]);
+        const auto A = tensor_gemm<true, false>(X, S);
+        const auto AD = tensor_gemm<false, false>(A, diagonal[k]);
+        cg::gemm<false, true>(weight, AD, A, 1.0, &density);
+    }
+}
+
 int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const Tensor<double, 1>& e_pao_ij,
                         const Tensor<double, 2>& K_pao_ij, const Tensor<double, 2>& T_pao_ij,
                         const Tensor<double, 2>& Tt_pao_ij, double e_ij_initial, double e_ij_singles_initial,
@@ -1010,6 +1047,8 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
     cg::axpy(1.0, D_ij_t, &D_ij);
     if (i == j) cg::scale(0.5, &D_ij);
     if (nsomo_ij) cg::einsum("ab <- ap ; bp", 1.0, &D_ij, 1.0, T_iajS_[ij], T_iajS_[ij]);
+
+    if (parent) add_diagonal_density(ij, X_pao_ij, parent->diagonal, D_ij);
 
     // Diagonalization of pair density gives PNOs (in basis of the LMO's virtual domain) and PNO occ numbers
     Tensor<double, 1> pno_occ;
@@ -1064,7 +1103,7 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
 
     // Only baseline columns are eigenvectors of D. Report their cutoff and the augmented trace.
     const int baseline = nvir_ij_final;
-    if (parent && baseline < static_cast<int>(nvir_ij)) {
+    if (parent && !parent->partners.empty() && baseline < static_cast<int>(nvir_ij)) {
         // One simultaneous Jacobi step of Pinski Eq. (13) in the untruncated parent.
         // Visit existing kj and ik only. The reverse pair has the same frame and T_ji = T_ij^T.
         Tensor<double, 2> dT("Occupied Fock response", nvir_ij, nvir_ij);
@@ -1195,29 +1234,32 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 
     const bool use_delta = !crude && T_CUT_PNO_MP2_ > 0.0 &&
                            delta_pno_enabled(options_) && options_.get_bool("DLPNO_DELTA_PNO_TWO_STAGE");
+    const bool enrich = !crude && diagonal_pair_density_enabled(options_);
     MP2Parent parent{canonical_pao_ij, {}, {}};
-    if (use_delta) {
+    if (enrich) parent.diagonal.resize(i_j_to_ij_.size());
+    if (use_delta || enrich) {
         parent.budget = delta_pno_cutoff(options_);
         parent.guard = options_.get_bool("DLPNO_DELTA_PNO_GUARD");
         parent.cutoff = options_.get_double("F_CUT");
         parent.amplitudes.resize(n_lmo_pairs);
-        parent.partners.resize(i_j_to_ij_.size());
+        if (use_delta) parent.partners.resize(i_j_to_ij_.size());
         // Bound the additional shared parent by raw PAO sizes before forming K and T.
         // A repeated domain already owns its PAO frame. No edge stores an overlap.
         size_t shared = 0, max_square = 0;
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto [i, j] = ij_to_i_j_[ij];
-            parent.partners[i].push_back(j);
+            if (use_delta) parent.partners[i].push_back(j);
             if (i > j) continue;
             const size_t p = lmopair_to_paos_[ij].size();
             const size_t pp = checked_mul_size(p, p);
             max_square = std::max(max_square, pp);
+            if (enrich && i == j) shared = checked_add_size(shared, pp);
             shared = checked_add_size(shared, checked_mul_size(2, pp));
             if (!canonical_pao_ij[ij].first) shared = checked_add_size(shared, checked_add_size(pp, p));
         }
         // Pair projection, density, two eigensystems and orthogonalization are worker-local.
         // Include the projected tied response shell and its small Gram problem.
-        const size_t scratch = checked_mul_size(21, max_square);
+        const size_t scratch = checked_mul_size(enrich ? 24 : 21, max_square);
         size_t workers = 1;
 #ifdef _OPENMP
         workers = Process::environment.get_n_threads();
@@ -1366,12 +1408,15 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         }
 
         if constexpr (!crude) {
-            if (use_delta) {
+            if (use_delta || enrich) {
                 // Preserve immutable sources only once per unordered pair until the Jacobi step ends.
                 if (!canonical_pao_ij[ij].first) {
                     canonical_pao_ij[ij] = {std::make_shared<const Tensor<double, 2>>(std::move(local_pao_ij.first)),
                                             std::make_shared<const Tensor<double, 1>>(std::move(local_pao_ij.second))};
                 }
+                if (enrich && i == j)
+                    parent.diagonal[i] = diagonal_density_pao(*canonical_pao_ij[ij].first, T_pao_ij, Tt_pao_ij,
+                                                              nsomo_ij ? &T_iajS_[ij] : nullptr);
                 K_iajb_[ij] = std::move(K_pao_ij);
                 parent.amplitudes[ij] = std::move(T_pao_ij);
                 de_pno_singles[ij] = e_ij_singles_initial;
@@ -1384,9 +1429,10 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     check_parallel_errors(solve_errors);
 
     if constexpr (!crude) {
-        if (use_delta) {
+        if (use_delta || enrich) {
             timer_on("Delta-PNO MP2 selection");
             prime_tensor_liveness_tokens(parent.amplitudes);
+            prime_tensor_liveness_tokens(parent.diagonal);
             for (const auto& [X, eps] : canonical_pao_ij)
                 if (X) (void)X->liveness_token();
             size_t added = 0;
@@ -1411,7 +1457,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
             }
             timer_off("Delta-PNO MP2 selection");
             error.rethrow_if_failed();
-            outfile->Printf("    Delta-PNO MP2 added %zu directions (ordered pairs, tau = %.4e)\n", added, parent.budget);
+            if (use_delta) outfile->Printf("    Delta-PNO MP2 added %zu directions (ordered pairs, tau = %.4e)\n", added, parent.budget);
         }
         // Print out PNO domain information
         int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
@@ -1858,10 +1904,35 @@ void DLPNOCCSD::recompute_pnos() {
 
     // Complete all reads before rotating any parent. Only dT for i <= j crosses the barrier.
     const bool occupation = pno_metric == "OCCUPATION" || pno_metric == "DELTA_PNO";
+    std::vector<Tensor<double, 2>> diagonal;
+    size_t diagonal_words = 0;
+    if (diagonal_pair_density_enabled(options_)) {
+        diagonal.resize(i_j_to_ij_.size());
+        size_t largest = 0;
+        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+            const auto [i, j] = ij_to_i_j_[ij];
+            const auto n = lmopair_to_paos_[ij].size();
+            largest = std::max(largest, n);
+            if (i == j) diagonal_words = checked_add_size(diagonal_words, checked_mul_size(n, n));
+        }
+        diagonal_words = checked_add_size(diagonal_words, checked_mul_size(3 * Process::environment.get_n_threads(),
+                                                                          checked_mul_size(largest, largest)));
+        print_memory_line("Diagonal densities and projection workspace", diagonal_words);
+        if (checked_add_size(checked_add_size(retained_pair_memory(), df_memory()), diagonal_words) >
+            static_cast<size_t>(0.9 * memory_ / sizeof(double)))
+            throw PSIEXCEPTION("Insufficient memory for diagonal pair selection.");
+        for (size_t i = 0; i < diagonal.size(); ++i) {
+            const int ii = i_j_to_ij_[i][i];
+            if (ii < 0) throw PSIEXCEPTION("Diagonal pair missing during PNO selection.");
+            diagonal[i] = diagonal_density_pao(X_pno_[ii], T_iajb_[ii], Tt_iajb_[ii],
+                                               T_iajS_.empty() ? nullptr : &T_iajS_[ii]);
+        }
+        prime_tensor_liveness_tokens(diagonal);
+    }
     const bool need_response = pno_metric == "RESIDUAL" || (use_delta_pno && (!occupation || T_CUT_PNO_ > 0.0));
     std::vector<Tensor<double, 2>> response;
     if (need_response) {
-        size_t response_words = 0;
+        size_t response_words = diagonal_words;
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto [i, j] = ij_to_i_j_[ij];
             if (i <= j && (!occupation || n_pno_[ij] > MIN_PNOS))
@@ -1975,6 +2046,8 @@ void DLPNOCCSD::recompute_pnos() {
         // Keep the same semi-internal density in the parent PNO frame at the second selection.
         if (!T_iajS_.empty() && T_iajS_[ij].size())
             cg::einsum("ab <- ap ; bp", 1.0, &D_ij, 1.0, T_iajS_[ij], T_iajS_[ij]);
+
+        add_diagonal_density(ij, X_pno_[ij], diagonal, D_ij);
 
         // Diagonalization of pair density gives PNOs (in basis of the LMO's virtual domain) and PNO occ numbers
         Tensor<double, 1> pno_occ;

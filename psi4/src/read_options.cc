@@ -2949,6 +2949,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_int("QUADS_MAX_WEAK_PAIRS", 6);
         /*- Maximum weak pair occurrences in a retained triplet (0 to 3). !expert -*/
         options.add_int("TRIPLES_MAX_WEAK_PAIRS", 3);
+        /*- Active triples with absolute (T0) energy above this threshold in hartree
+            use the leading iterative (T) space. Zero restores the cumulative 90 percent rule.
+            This does not change frozen domains or the full iterative space. !expert -*/
+        options.add_double("T_CUT_TRIPLES_STRONG", 1.0e-5);
         /*- Multiplier that sets the leading-class iterative-(T) cutoff relative to
             T_CUT_TNO when T_CUT_TNO_LEADING is not explicitly set. Prefer the absolute option
             for new inputs. !expert -*/
@@ -2988,6 +2992,14 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- TNO cutoff for the connected triples and the iterative (T) increment in CCSDT
             and higher methods. The CCSD(T) stage adds that increment to (T0) at T_CUT_TNO. !expert -*/
         options.add_double("T_CUT_TNO_FULL", 3.33e-8);
+        /*- Contract the triples contributions to the particle and hole rho intermediates
+            in the source TNO space in closed-shell CCSDT and its Lambda equations. !expert -*/
+        options.add_bool("DLPNO_SOURCE_RHO", true);
+        /*- Use extended orbital-specific virtuals for disjoint hole-hole ladder links
+            and the open legs of the source-domain particle rho in closed-shell CCSDT. !expert -*/
+        options.add_bool("DLPNO_SHARED_SPACES", true);
+        /*- Occupation cutoff for the shared extended orbital-specific virtuals. !expert -*/
+        options.add_double("T_CUT_XOSV", 1.0e-7);
         /*- Number of T1/T2 microiteration updates per full-triples iteration
             (increase this value for systems with strong multireference character) !expert -*/
         options.add_int("DLPNO_CCSDT_MICROITERATIONS", 3);
@@ -3004,6 +3016,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_QNO", 3.33e-7);
         /*- How much to scale T_CUT_QNO by for quadruplets containing two of the same orbitals (iijk) !expert -*/
         options.add_double("T_CUT_QNO_DIAG_SCALE", 1.0);
+        /*- Active quadruples with absolute (Q0) energy above this threshold in hartree
+            use the leading iterative (Q) space. Zero restores the cumulative 90 percent rule.
+            This does not change frozen domains or the full iterative space. !expert -*/
+        options.add_double("T_CUT_QUADRUPLES_STRONG", 1.0e-6);
         /*- Absolute QNO occupation cutoff for leading active quadruplets in an iterative
             DLPNO-CCSDT(Q) calculation. Ignored when full quadruples are requested. !expert -*/
         options.add_double("T_CUT_QNO_LEADING", 3.33e-6);
@@ -3090,6 +3106,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             (M(T^MP2) + w M(delta T) beyond-MP2 response), or DELTA_PNO (exact spin-adapted
             signed pair-density difference Delta D_RHF augmentation with M(dT) safeguard). !expert -*/
         options.add_str("DLPNO_PNO_METRIC", "OCCUPATION", "OCCUPATION ABS_TRACE AMP_NORM RESIDUAL DELTA_PNO");
+        /*- Include trace-weighted projections of both diagonal-pair densities in the
+            initial and refined occupation-based PNO spaces, independently of Delta-PNO. !expert -*/
+        options.add_bool("DLPNO_DIAGONAL_PAIR_DENSITY", true);
         /*- Augment occupation-selected PNOs with signed pair-density changes in coupled
             cluster. DELTA_PNO as the PNO metric also enables enrichment. Other adaptive
             metrics require an explicit true value to add this correction. !expert -*/
