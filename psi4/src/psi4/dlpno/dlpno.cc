@@ -2567,6 +2567,85 @@ void DLPNO::compute_metric() {
     timer_off("(K|L)");
 }
 
+using einsums::Tensor;
+
+SparseMap DLPNO::repeated_domains(const SparseMap& domains, size_t words, bool pairs) const {
+    using Domain = std::vector<int>;
+    std::map<std::reference_wrapper<const Domain>, std::vector<int>, std::less<const Domain>> groups;
+    for (int p = 0; p < domains.size(); ++p) {
+        if (pairs && ij_to_i_j_[p].first > ij_to_i_j_[p].second) continue;
+        groups[domains[p]].push_back(p);
+    }
+    SparseMap repeated;
+    for (auto& [domain, group] : groups) {
+        const size_t n = domain.get().size();
+        if (group.size() < 2 || n > words / (n + 1)) continue;
+        words -= n * (n + 1);
+        repeated.push_back(std::move(group));
+    }
+    return repeated;
+}
+
+std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNO::canonical_paos_tensor(
+    const std::vector<int>& paos, const einsums::Tensor<double, 2>& F_pao) {
+    return orthocanonicalizer_tensor(subtensor_rows_and_cols(S_pao_, paos, paos),
+                                     subtensor_rows_and_cols(F_pao, paos, paos));
+}
+
+DLPNO::TensorOrbitalEigenpairs DLPNO::pair_pao_cache(size_t& words) {
+    const auto repeated = repeated_domains(lmopair_to_paos_, words, true);
+    TensorOrbitalEigenpairs X_pao(lmopair_to_paos_.size());
+#pragma omp parallel for schedule(dynamic, 1)
+    for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
+        auto orbitals = canonical_paos_tensor(lmopair_to_paos_[repeated[g].front()], F_pao_);
+        auto X_shared = std::make_shared<const Tensor<double, 2>>(std::move(orbitals.first));
+        auto e_shared = std::make_shared<const Tensor<double, 1>>(std::move(orbitals.second));
+        for (const int ij : repeated[g]) {
+            X_pao[ij] = {X_shared, e_shared};
+        }
+    }
+    size_t reused = 0;
+    for (const auto& group : repeated) {
+        const auto& [X, eps] = X_pao[group.front()];
+        words -= X->size() + eps->size();
+        reused += group.size() - 1;
+        (void)X->liveness_token();
+        (void)eps->liveness_token();
+    }
+    if (print_ > 1) outfile->Printf("    Reused %zu canonical PAO frames across %zu domains.\n", reused, repeated.size());
+    return X_pao;
+}
+
+// A minimum rank can cut through the numerical null space of the pair
+// density (e.g. the two perpendicular pi orbitals of O2). Tiny changes in D
+// then select unrelated virtual directions. Resolve only that null space
+// by increasing projected Fock energy, retaining a whole tied shell.
+Tensor<double, 2> truncate_pair_density(const Tensor<double, 2>& X, const Tensor<double, 1>& occ,
+                                       const Tensor<double, 2>& F, int& keep) {
+    const int n = occ.size();
+    const double eps = 64.0 * n * std::numeric_limits<double>::epsilon();
+    if (keep >= n || keep < 1) return tensor_subcols(X, keep, "X_pno_trunc");
+    const double tol = eps * tensor_absmax(occ);
+    if (std::abs(occ(keep - 1)) > tol || std::abs(occ(keep)) > tol)
+        return tensor_subcols(X, keep, "X_pno_trunc");
+
+    int first = keep - 1;
+    while (first > 0 && std::abs(occ(first - 1)) <= tol) --first;
+    const auto null_space = tensor_col_block(X, first, n - first, "PNO null space");
+    auto projected = tensor_project(null_space, F, true);
+    einsums::compute_graph::scale(-1.0, &projected);
+    Tensor<double, 1> minus_energy;
+    const auto U = tensor_syev_descending(projected, minus_energy);
+    const double shell_tol = eps * std::max(1.0, tensor_absmax(minus_energy));
+    while (keep < n && std::abs(minus_energy(keep - first) - minus_energy(keep - first - 1)) <= shell_tol)
+        ++keep;
+    const auto extra = tensor_gemm<false, false>(null_space, tensor_subcols(U, keep - first));
+    auto retained = tensor_subcols(X, keep, "X_pno_trunc");
+    for (int a = 0; a < n; ++a)
+        std::copy_n(extra.data() + a * extra.dim(1), extra.dim(1), retained.data() + a * keep + first);
+    return retained;
+}
+
 void DLPNO::pno_transform() {
     const int nbf = basisset_->nbf();
     const int n_lmo_pairs = ij_to_i_j_.size();
@@ -2596,6 +2675,8 @@ void DLPNO::pno_transform() {
     de_pno_os_.resize(n_lmo_pairs);  // opposite-spin contributions to de_pno_
     de_pno_ss_.resize(n_lmo_pairs);  // same-spin contributions to de_pno_
 
+    size_t cache_words = memory_ / (50 * sizeof(double));
+    const auto canonical_pao_ij = pair_pao_cache(cache_words);
     std::vector<std::string> solve_errors(n_lmo_pairs);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -2620,14 +2701,10 @@ void DLPNO::pno_transform() {
         for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
             int q = lmopair_to_ribfs_[ij][q_ij];
             int centerq = ribasis_->function_to_center(q);
-            for (int a_ij = 0; a_ij < npao_ij; a_ij++) {
-                int a = lmopair_to_paos_[ij][a_ij];
-                // riatom_to_lmos_ext_dense_ and riatom_to_paos_ext_dense are guaranteed to not be -1, by construction
-                // since the auxiliary index q is derived from the lmo pair ij, and corresponding PAOs of pair ij are guaranteed
-                // to be in the local, extended domain of the riatom
-                i_qa(q_ij, a_ij) = qia_[q](riatom_to_lmos_ext_dense_[centerq][i], riatom_to_paos_ext_dense_[centerq][a]);
-                j_qa(q_ij, a_ij) = qia_[q](riatom_to_lmos_ext_dense_[centerq][j], riatom_to_paos_ext_dense_[centerq][a]);
-            }
+            const auto& lmo = riatom_to_lmos_ext_dense_[centerq];
+            const auto& pao = riatom_to_paos_ext_dense_[centerq];
+            gather_df_row(i_qa, q_ij, qia_[q], lmo[i], lmopair_to_paos_[ij], pao);
+            gather_df_row(j_qa, q_ij, qia_[q], lmo[j], lmopair_to_paos_[ij], pao);
         }
 
         const auto A_solve = subtensor_rows_and_cols(full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
@@ -2644,10 +2721,13 @@ void DLPNO::pno_transform() {
         // ==> Canonicalize PAOs of pair ij <== //
         //                                      //
 
-        const auto S_pao_ij = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-        auto F_pao_ij = subtensor_rows_and_cols(F_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[ij]);
-
-        auto [X_pao_ij, e_pao_ij] = orthocanonicalizer_tensor(S_pao_ij, F_pao_ij);
+        const auto& paos = lmopair_to_paos_[ij];
+        auto F_pao_ij = subtensor_rows_and_cols(F_pao_, paos, paos);
+        const auto& [X_shared, e_shared] = canonical_pao_ij[ij];
+        std::pair<Tensor<double, 2>, Tensor<double, 1>> local;
+        if (!X_shared) local = orthocanonicalizer_tensor(subtensor_rows_and_cols(S_pao_, paos, paos), F_pao_ij);
+        const auto& X_pao_ij = X_shared ? *X_shared : local.first;
+        const auto& e_pao_ij = e_shared ? *e_shared : local.second;
 
         F_pao_ij = tensor_project(X_pao_ij, F_pao_ij, true, "F_pao_can");
         K_pao_ij = tensor_project(X_pao_ij, K_pao_ij, true, "K_pao_can");
@@ -2680,9 +2760,7 @@ void DLPNO::pno_transform() {
         const double e_ij_ss_initial = e_ij_initial - e_ij_os_initial;
 
         // Construct pair density from amplitudes
-        auto D_ij = tensor_gemm<false, true>(Tt_pao_ij, T_pao_ij, "D_ij");
-        const auto D_ij_t = tensor_gemm<true, false>(Tt_pao_ij, T_pao_ij);
-        einsums::compute_graph::axpy(1.0, D_ij_t, &D_ij);
+        auto D_ij = pair_density(Tt_pao_ij, T_pao_ij);
 
         // Diagonalization of pair density gives PNOs (in basis of the LMO's virtual domain) and PNO occ numbers
         einsums::Tensor<double, 1> pno_occ;
@@ -2691,7 +2769,7 @@ void DLPNO::pno_transform() {
         double pno_scale = 1.0;
         if (i < ncore_ || j < ncore_) pno_scale *= T_CUT_PNO_CORE_SCALE_;
 
-        size_t nvir_ij_final = std::min(MIN_PNO, nvir_ij);
+        int nvir_ij_final = static_cast<int>(std::min(MIN_PNO, nvir_ij));
         for (size_t a = MIN_PNO; a < nvir_ij; ++a) {
             if (fabs(pno_occ(a)) >= pno_scale * T_CUT_PNO_) {
                 nvir_ij_final++;
@@ -2699,7 +2777,7 @@ void DLPNO::pno_transform() {
         }
 
         // This transformation gives orbitals that are orthonormal but not canonical
-        X_pno_ij = tensor_subcols(X_pno_ij, nvir_ij_final, "X_pno_trunc");
+        X_pno_ij = truncate_pair_density(X_pno_ij, pno_occ, F_pao_ij, nvir_ij_final);
 
         auto [pno_canon, e_pno_ij] = canonicalizer_tensor(X_pno_ij, F_pao_ij);
 
@@ -2726,7 +2804,7 @@ void DLPNO::pno_transform() {
         T_iajb_[ij] = std::move(T_pno_ij);
         X_pno_[ij] = std::move(X_pno_ij);
         e_pno_[ij] = std::move(e_pno_ij);
-        n_pno_[ij] = static_cast<int>(nvir_ij_final);
+        n_pno_[ij] = nvir_ij_final;
         de_pno_[ij] = de_pno_ij;
         de_pno_os_[ij] = de_pno_ij_os;
         de_pno_ss_[ij] = de_pno_ij_ss;

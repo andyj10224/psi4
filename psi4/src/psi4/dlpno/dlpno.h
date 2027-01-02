@@ -1385,7 +1385,8 @@ class DomainIndex {
 inline void gather_df_row(einsums::Tensor<double, 2>& dest, size_t row,
                           const einsums::Tensor<double, 2>& src, int source_row,
                           const std::vector<int>& domain, const DomainIndex& dense) {
-    assert(domain.size() == dest.dim(1));
+    // A semi-internal block may follow the gathered PAOs in the destination.
+    assert(domain.size() <= dest.dim(1));
     auto* out = dest.data() + row * dest.dim(1);
     // A screened row or column is a structural zero, as in gather_df_uv.
     if (source_row < 0) {
@@ -2389,6 +2390,19 @@ inline einsums::Tensor<double, 2> tensor_overlap(const MatL& X_left, const MatM&
     return out;
 }
 
+/// Pair density before spin or diagonal scaling (DOI 10.1063/1.3086717, Eqs. 17--24).
+/// Accumulate U T^T + U^T T without a second square temporary.
+inline einsums::Tensor<double, 2> pair_density(const einsums::Tensor<double, 2>& U,
+                                               const einsums::Tensor<double, 2>& T) {
+    auto D = tensor_gemm<false, true>(U, T, "D_ij");
+    if (D.size()) einsums::compute_graph::gemm<true, false>(1.0, U, T, 1.0, &D);
+    return D;
+}
+
+einsums::Tensor<double, 2> truncate_pair_density(const einsums::Tensor<double, 2>& X,
+                                                  const einsums::Tensor<double, 1>& occ,
+                                                  const einsums::Tensor<double, 2>& F, int& keep);
+
 /// Zero-dimension-safe similarity transform S * A * S^T (transpose_S=false) or S^T * A * S (transpose_S=true).
 template <typename MatS, typename MatA>
 inline einsums::Tensor<double, 2> tensor_project(const MatS& S, const MatA& A, bool transpose_S = false,
@@ -2772,6 +2786,19 @@ struct LocalMetricFactor {
         }
         return out;
     }
+
+    // Preserve the original RHS for the LU fallback, including on a cache hit.
+    bool try_solve(einsums::Tensor<double, 2>& rhs) const {
+        if (!use_cholesky) return false;
+        einsums::Tensor<double, 2> tmp(rhs);
+        whiten_2d_inplace(tmp);
+        auto solved = solve_from_whitened(tmp, rhs.name());
+        for (size_t k = 0; k < solved.size(); ++k) {
+            if (!std::isfinite(solved.data()[k])) return false;
+        }
+        rhs = std::move(solved);
+        return true;
+    }
 };
 
 /// Solve SPD linear system A X = B in place (overwriting B) using Cholesky (when mode != Spectral)
@@ -2790,26 +2817,9 @@ struct LocalMetricFactor {
     }
     if (n == 0 || B.dim(1) == 0) return 0;
     const auto fac = LocalMetricFactor::build(A, mode);
-    if (!fac.use_cholesky) {
-        if (fell_back) *fell_back = true;
-        return solve_linear_system(A, B, error_msg);
-    }
-    einsums::Tensor<double, 2> tmp(B);
-    fac.whiten_2d_inplace(tmp);
-    auto sol = fac.solve_from_whitened(tmp, B.name());
-    bool finite_ok = true;
-    for (size_t k = 0; k < sol.size(); ++k) {
-        if (!std::isfinite(sol.data()[k])) {
-            finite_ok = false;
-            break;
-        }
-    }
-    if (!finite_ok) {
-        if (fell_back) *fell_back = true;
-        return solve_linear_system(A, B, error_msg);
-    }
-    B = std::move(sol);
-    return 0;
+    if (fac.try_solve(B)) return 0;
+    if (fell_back) *fell_back = true;
+    return solve_linear_system(A, B, error_msg);
 }
 
 /// Optional binary snapshot writer for Experiment 04 (T3/T4 Tucker/SVD compressibility analysis).
@@ -3609,6 +3619,17 @@ class DLPNO : public Wavefunction {
     std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> orthocanonicalizer_tensor(
         const einsums::Tensor<double, 2>& S, const einsums::Tensor<double, 2>& F);
 
+    using SharedTensor2 = std::shared_ptr<const einsums::Tensor<double, 2>>;
+    using SharedTensor1 = std::shared_ptr<const einsums::Tensor<double, 1>>;
+    /// Shared immutable PAO coefficients/energies or TNO coefficients/eigenvalues (one payload per repeated group).
+    using TensorOrbitalEigenpairs = std::vector<std::pair<SharedTensor2, SharedTensor1>>;
+
+    /// Cache only repeated ordered domains within the memory budget. The caller builds uncached blocks.
+    SparseMap repeated_domains(const SparseMap& domains, size_t words, bool pairs) const;
+    std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> canonical_paos_tensor(
+        const std::vector<int>& paos, const einsums::Tensor<double, 2>& F_pao);
+    TensorOrbitalEigenpairs pair_pao_cache(size_t& words);
+
     /// Pack/scatter arbitrary contiguous blocks through bounded DIIS vectors.
     std::vector<SharedVector> flatten_diis_blocks(
         const std::vector<std::pair<const double*, size_t>>& blocks,
@@ -3811,10 +3832,6 @@ class PSI_API DLPNOCCSD : public DLPNO {
 
     using TripletTensors = std::array<einsums::Tensor<double, 2>, 3>;
     using TripletVecs = std::array<einsums::Tensor<double, 1>, 3>;
-    using SharedTensor2 = std::shared_ptr<const einsums::Tensor<double, 2>>;
-    using SharedTensor1 = std::shared_ptr<const einsums::Tensor<double, 1>>;
-    /// Shared immutable PAO coefficients/energies or TNO coefficients/eigenvalues (one payload per repeated group).
-    using TensorOrbitalEigenpairs = std::vector<std::pair<SharedTensor2, SharedTensor1>>;
     /// Return the source-axis label ordering ("abc", ..., "cba") for P_(i,j,k).
     static const char* triples_perm_order(int i, int j, int k);
     /// Transform all three virtual indices of a rank-3 tensor between orbital spaces via Einsums 2.0.
@@ -3870,6 +3887,10 @@ class PSI_API DLPNOCCSD : public DLPNO {
     [[nodiscard]] int solve_metric_tensor(const einsums::Tensor<double, 2>& metric,
                                           std::initializer_list<einsums::Tensor<double, 2>*> blocks,
                                           std::string* error_msg = nullptr);
+    using PairMetricFactors = std::vector<std::shared_ptr<const LocalMetricFactor>>;
+    PairMetricFactors pair_metric_factors(MetricSolveMode mode, size_t words, size_t& fallbacks) const;
+    int solve_pair_metric(int ij, einsums::Tensor<double, 2>& rhs, MetricSolveMode mode,
+                          const PairMetricFactors& factors, std::string& error) const;
     std::vector<SharedTensor2> metric_cache_tensor(const SparseMap& domains, bool pairs);
     einsums::Tensor<double, 2> tno_q_vv(const std::vector<int>& paos_ijk, const std::vector<int>& ribfs_ijk,
                                         const einsums::Tensor<double, 2>& X_tno_ijk);
@@ -4079,12 +4100,6 @@ class PSI_API DLPNOCCSD : public DLPNO {
     einsums::Tensor<double, 2> S_PNO(const int ij, const int mn);
     /// Half-transform the PAO overlap once per target pair for Jiang Eqs. 77, 85 and the Lambda equations.
     einsums::Tensor<double, 2> half_transform_overlap(int ij, std::vector<int>& paos) const;
-
-    /// Cache only repeated ordered domains within the memory budget. The caller builds uncached blocks.
-    SparseMap repeated_domains(const SparseMap& domains, size_t words, bool pairs) const;
-    std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> canonical_paos_tensor(
-        const std::vector<int>& paos, const einsums::Tensor<double, 2>& F_pao);
-    TensorOrbitalEigenpairs pair_pao_cache();
 
     /// Count pair occurrences, including both copies of a weak pair for repeated spatial indices.
     int triplet_weak_pairs(int i, int j, int k) const {

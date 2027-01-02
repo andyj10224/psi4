@@ -927,3 +927,26 @@ def test_dlpno_diagonal_ri_lambda(reference, geometry, tmp_path):
     assert results[0] == pytest.approx(results[1], abs=1.e-9, rel=0.)
     assert results[2] == pytest.approx(results[3], abs=1.e-9, rel=0.)
     assert abs(results[0][0] - results[2][0]) > 1.e-9
+
+
+def test_dlpno_mp2_minimum_rank_threads():
+    """Three water pairs have rank 3 but keep 5 PNOs. Rebuild the SCF reference for each thread count."""
+    old_threads = psi4.get_num_threads()
+    energies = []
+    try:
+        for threads in (1, 2):
+            psi4.core.clean()
+            psi4.core.clean_options()
+            psi4.set_num_threads(threads)
+            mol = psi4.geometry(H2O + "\nno_com\nno_reorient")
+            psi4.set_options(dict(reference="rhf", basis="3-21g", scf_type="df", freeze_core=True,
+                                  df_basis_scf="cc-pvdz-jkfit", df_basis_mp2="cc-pvdz-ri",
+                                  pno_convergence="tight", min_pnos=5, e_convergence=1.e-9, r_convergence=1.e-9))
+            energies.append(psi4.energy("dlpno-mp2", molecule=mol))
+    finally:
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.set_num_threads(old_threads)
+    # Check the low-Fock-energy completion even if both SCF runs happen to be identical.
+    assert energies[0] == pytest.approx(-75.705892162760, abs=1.e-10, rel=0.)
+    assert energies[1] == pytest.approx(energies[0], abs=1.e-11, rel=0.)

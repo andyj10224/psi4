@@ -540,7 +540,8 @@ void DLPNOCCSD::estimate_memory() {
             ++domains;
             fock += 2 * q;  // Current spin sum and its replacement or adjoint
         }
-        const size_t transform = q * (1 + 4 * (o + v) + ov + vv) + p * ext + (strong ? q * v * ext : 0);
+        const size_t gather = (p * ext * sizeof(int) + sizeof(double) - 1) / sizeof(double);
+        const size_t transform = q * (1 + 4 * (o + v) + ov + vv) + p * ext + gather + (strong ? q * v * ext : 0);
         const size_t naf_scratch = use_naf ? naf_workspace(q) : 0;
         eri_buffer = std::max(eri_buffer, transform + q * q + std::max({q * ov, q * vv, 2 * ov * ext, naf_scratch}));
         if (!strong) continue;
@@ -888,9 +889,7 @@ static void augment_delta_pnos(int i, int j, const Tensor<double, 2>& T, const T
     Tensor<double, 2> V_guard;
     size_t r_guard = 0;
     if (delta_pno_guard) {
-        auto M_dT = tensor_gemm<false, true>(dT_ij, dT_ij, "M_dT");
-        const auto M_dT_t = tensor_gemm<true, false>(dT_ij, dT_ij);
-        cg::axpy(1.0, M_dT_t, &M_dT);
+        auto M_dT = pair_density(dT_ij, dT_ij);
         Tensor<double, 1> guard_evals;
         V_guard = tensor_syev_descending(M_dT, guard_evals);
         guard_weights.resize(nvir_ij);
@@ -969,36 +968,6 @@ static void augment_delta_pnos(int i, int j, const Tensor<double, 2>& T, const T
     }
 }
 
-// A minimum rank can cut through the numerical null space of the pair
-// density (e.g. the two perpendicular pi orbitals of O2). Tiny changes in D
-// then select unrelated virtual directions. Resolve only that null space
-// by increasing projected Fock energy, retaining a whole tied shell.
-static Tensor<double, 2> truncate_pair_density(const Tensor<double, 2>& X, const Tensor<double, 1>& occ,
-                                               const Tensor<double, 2>& F, int& keep) {
-    const int n = occ.size();
-    const double eps = 64.0 * n * std::numeric_limits<double>::epsilon();
-    if (keep >= n || keep < 1) return tensor_subcols(X, keep, "X_pno_trunc");
-    const double tol = eps * tensor_absmax(occ);
-    if (std::abs(occ(keep - 1)) > tol || std::abs(occ(keep)) > tol)
-        return tensor_subcols(X, keep, "X_pno_trunc");
-
-    int first = keep - 1;
-    while (first > 0 && std::abs(occ(first - 1)) <= tol) --first;
-    const auto null_space = tensor_col_block(X, first, n - first, "PNO null space");
-    auto projected = tensor_project(null_space, F, true);
-    cg::scale(-1.0, &projected);
-    Tensor<double, 1> minus_energy;
-    const auto U = tensor_syev_descending(projected, minus_energy);
-    const double shell_tol = eps * std::max(1.0, tensor_absmax(minus_energy));
-    while (keep < n && std::abs(minus_energy(keep - first) - minus_energy(keep - first - 1)) <= shell_tol)
-        ++keep;
-    const auto extra = tensor_gemm<false, false>(null_space, tensor_subcols(U, keep - first));
-    auto retained = tensor_subcols(X, keep, "X_pno_trunc");
-    for (int a = 0; a < n; ++a)
-        std::copy_n(extra.data() + a * extra.dim(1), extra.dim(1), retained.data() + a * keep + first);
-    return retained;
-}
-
 // Kevin Kong, DLPNO points to discuss II, Eq. (1). Snapshot X_ii D_ii X_ii^T
 // in the diagonal PAOs before any parent is rotated. Only the selector sees
 // the extra density. Neither the amplitudes nor the energy gain another term.
@@ -1044,9 +1013,7 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
     // PNOs defined in (DOI: 10.1063/1.3086717), EQ 17 through EQ 24
 
     // Construct pair density from amplitudes
-    auto D_ij = tensor_gemm<false, true>(Tt_pao_ij, T_pao_ij, "D_ij");
-    const auto D_ij_t = tensor_gemm<true, false>(Tt_pao_ij, T_pao_ij);
-    cg::axpy(1.0, D_ij_t, &D_ij);
+    auto D_ij = pair_density(Tt_pao_ij, T_pao_ij);
     if (i == j) cg::scale(0.5, &D_ij);
     if (nsomo_ij) cg::einsum("ab <- ap ; bp", 1.0, &D_ij, 1.0, T_iajS_[ij], T_iajS_[ij]);
 
@@ -1232,7 +1199,8 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = T_iajS_.empty() ? 0 : nalpha_ - nbeta_;
-    auto canonical_pao_ij = pair_pao_cache();
+    size_t cache_words = memory_ / (50 * sizeof(double));
+    auto canonical_pao_ij = pair_pao_cache(cache_words);
 
     const bool use_delta = !crude && T_CUT_PNO_MP2_ > 0.0 &&
                            delta_pno_enabled(options_) && options_.get_bool("DLPNO_DELTA_PNO_TWO_STAGE");
@@ -1247,7 +1215,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         if (use_delta) parent.partners.resize(i_j_to_ij_.size());
         // Bound the additional shared parent by raw PAO sizes before forming K and T.
         // A repeated domain already owns its PAO frame. No edge stores an overlap.
-        size_t shared = 0, max_square = 0;
+        size_t shared = memory_ / (50 * sizeof(double)) - cache_words, max_square = 0;
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto [i, j] = ij_to_i_j_[ij];
             if (use_delta) parent.partners[i].push_back(j);
@@ -1269,7 +1237,10 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         print_memory_line("Delta-PNO MP2 parent (upper bound)", shared);
         print_memory_line("Delta-PNO selection scratch per worker (estimate)", scratch);
         const size_t storage = checked_add_size(shared, checked_mul_size(workers, scratch));
-        if (checked_add_size(df_memory(), storage) > static_cast<size_t>(0.9 * memory_ / sizeof(double))) {
+        const size_t available = static_cast<size_t>(0.9 * memory_ / sizeof(double));
+        const size_t required = checked_add_size(df_memory(), storage);
+        cache_words = std::min(cache_words, required < available ? available - required : 0);
+        if (required > available) {
             if (toggle_memory_ || is_post_ccsd_t())
                 throw PSIEXCEPTION("Delta-PNO MP2 parent estimate exceeds available memory.");
             outfile->Printf("    Warning: Delta-PNO MP2 parent estimate exceeds 90%% of available memory.\n");
@@ -1277,6 +1248,10 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     }
 
     // Step 1: compute SC-LMP2 pair energies
+    const auto metric_mode = parse_metric_solve_mode(options_.get_str("DLPNO_METRIC_SOLVE"));
+    size_t fallbacks = 0;
+    const auto factors = pair_metric_factors(metric_mode, cache_words, fallbacks);
+    if (fallbacks) outfile->Printf("    Repeated metric domains requiring LU fallback: %zu\n", fallbacks);
     std::vector<std::string> solve_errors(n_lmo_pairs);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -1303,13 +1278,11 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
             int q = lmopair_to_ribfs_[ij][q_ij];
             int centerq = ribasis_->function_to_center(q);
-            for (int a_ij = 0; a_ij < npao_ij; a_ij++) {
-                int a = lmopair_to_paos_[ij][a_ij];
-                i_qa(q_ij, a_ij) = qia_[q](riatom_to_lmos_ext_dense_[centerq][i], riatom_to_paos_ext_dense_[centerq][a]);
-                j_qa(q_ij, a_ij) = qia_[q](riatom_to_lmos_ext_dense_[centerq][j], riatom_to_paos_ext_dense_[centerq][a]);
-            }
-            // Include (iS|Q) in the same metric solve as (ia|Q).
             const auto& lmo = riatom_to_lmos_ext_dense_[centerq];
+            const auto& pao = riatom_to_paos_ext_dense_[centerq];
+            gather_df_row(i_qa, q_ij, qia_[q], lmo[i], lmopair_to_paos_[ij], pao);
+            gather_df_row(j_qa, q_ij, qia_[q], lmo[j], lmopair_to_paos_[ij], pao);
+            // Include (iS|Q) in the same metric solve as (ia|Q).
             for (int S = 0; S < nsomo_ij; ++S) {
                 const int s = lmo[nbocc + S];
                 i_qa(q_ij, npao_ij + S) = s < 0 ? 0.0 : qij_[q](lmo[i], s);
@@ -1317,10 +1290,8 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
             }
         }
 
-        const auto A_solve = subtensor_rows_and_cols(full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
-        const auto metric_mode = parse_metric_solve_mode(options_.get_str("DLPNO_METRIC_SOLVE"));
         std::string err;
-        if (solve_spd_linear_system(A_solve, i_qa, metric_mode, &err) != 0) {
+        if (solve_pair_metric(ij, i_qa, metric_mode, factors, err) != 0) {
             solve_errors[ij] = "DLPNOCCSD::compute_pair_energies failed for pair (" + std::to_string(i) + "," +
                                std::to_string(j) + ") [ij=" + std::to_string(ij) + "]: " + err;
             continue;
@@ -2029,19 +2000,13 @@ void DLPNOCCSD::recompute_pnos() {
         if (pno_metric == "AMP_NORM" || pno_metric == "RESIDUAL") {
             // Metric B: positive semidefinite amplitude-norm density M(T) = T T^T + T^T T
             // satisfying ||T - P T P||_F^2 <= Tr[(I - P) M(T)].
-            D_ij = tensor_gemm<false, true>(T_iajb_[ij], T_iajb_[ij], "M_ij");
-            const auto M_ij_t = tensor_gemm<true, false>(T_iajb_[ij], T_iajb_[ij]);
-            cg::axpy(1.0, M_ij_t, &D_ij);
+            D_ij = pair_density(T_iajb_[ij], T_iajb_[ij]);
             if (pno_metric == "RESIDUAL") {
-                auto M_dT = tensor_gemm<false, true>(dT_ij, dT_ij, "M_dT");
-                const auto M_dT_t = tensor_gemm<true, false>(dT_ij, dT_ij);
-                cg::axpy(1.0, M_dT_t, &M_dT);
+                auto M_dT = pair_density(dT_ij, dT_ij);
                 cg::axpy(residual_weight, M_dT, &D_ij);
             }
         } else {
-            D_ij = tensor_gemm<false, true>(Tt_iajb_[ij], T_iajb_[ij], "D_ij");
-            const auto D_ij_t = tensor_gemm<true, false>(Tt_iajb_[ij], T_iajb_[ij]);
-            cg::axpy(1.0, D_ij_t, &D_ij);
+            D_ij = pair_density(Tt_iajb_[ij], T_iajb_[ij]);
             if (i == j) cg::scale(0.5, &D_ij);
         }
 
@@ -2683,46 +2648,37 @@ void DLPNOCCSD::print_memory_line(const std::string& label, size_t words) const 
     outfile->Printf("    %-52s : %8.3f [GiB]\n", label.c_str(), words * DOUBLES_TO_GIB);
 }
 
-SparseMap DLPNOCCSD::repeated_domains(const SparseMap& domains, size_t words, bool pairs) const {
-    using Domain = std::vector<int>;
-    std::map<std::reference_wrapper<const Domain>, std::vector<int>, std::less<const Domain>> groups;
-    for (int p = 0; p < domains.size(); ++p) {
-        if (pairs && ij_to_i_j_[p].first > ij_to_i_j_[p].second) continue;
-        groups[domains[p]].push_back(p);
+// Share a factor only within a single sparsity pass. The ordered RI basis
+// must match exactly, including any extra diagonal-pair fitting centers.
+DLPNOCCSD::PairMetricFactors DLPNOCCSD::pair_metric_factors(MetricSolveMode mode, size_t words,
+                                                            size_t& fallbacks) const {
+    if (mode == MetricSolveMode::Spectral || !words) return {};
+    const auto groups = repeated_domains(lmopair_to_ribfs_, words, true);
+    if (groups.empty()) return {};
+    PairMetricFactors factors(lmopair_to_ribfs_.size());
+    size_t reused = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : fallbacks, reused)
+    for (int g = 0; g < static_cast<int>(groups.size()); ++g) {
+        const auto& ribfs = lmopair_to_ribfs_[groups[g].front()];
+        const auto J = subtensor_rows_and_cols(full_metric_, ribfs, ribfs);
+        auto fac = std::make_shared<const LocalMetricFactor>(LocalMetricFactor::build(J, mode));
+        if (fac->fell_back) ++fallbacks;
+        (void)fac->factor.liveness_token();
+        for (const int ij : groups[g]) factors[ij] = fac;
+        reused += groups[g].size() - 1;
     }
-    SparseMap repeated;
-    for (auto& [domain, group] : groups) {
-        const size_t n = domain.get().size();
-        if (group.size() < 2 || n * (n + 1) > words) continue;
-        words -= n * (n + 1);
-        repeated.push_back(std::move(group));
-    }
-    return repeated;
+    if (print_ > 1) outfile->Printf("    Reused %zu metric factors across %zu domains.\n", reused, groups.size());
+    return factors;
 }
 
-std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNOCCSD::canonical_paos_tensor(
-    const std::vector<int>& paos, const einsums::Tensor<double, 2>& F_pao) {
-    return orthocanonicalizer_tensor(subtensor_rows_and_cols(S_pao_, paos, paos),
-                                     subtensor_rows_and_cols(F_pao, paos, paos));
-}
-
-DLPNOCCSD::TensorOrbitalEigenpairs DLPNOCCSD::pair_pao_cache() {
-    const auto repeated = repeated_domains(lmopair_to_paos_, memory_ / (50 * sizeof(double)), true);
-    TensorOrbitalEigenpairs X_pao(lmopair_to_paos_.size());
-#pragma omp parallel for schedule(dynamic, 1)
-    for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
-        auto orbitals = canonical_paos_tensor(lmopair_to_paos_[repeated[g].front()], F_pao_);
-        auto X_shared = std::make_shared<const Tensor<double, 2>>(std::move(orbitals.first));
-        auto e_shared = std::make_shared<const Tensor<double, 1>>(std::move(orbitals.second));
-        for (const int ij : repeated[g]) {
-            X_pao[ij] = {X_shared, e_shared};
-        }
-    }
-    for (const auto& group : repeated) {
-        (void)X_pao[group.front()].first->liveness_token();
-        (void)X_pao[group.front()].second->liveness_token();
-    }
-    return X_pao;
+int DLPNOCCSD::solve_pair_metric(int ij, Tensor<double, 2>& rhs, MetricSolveMode mode,
+                                 const PairMetricFactors& factors, std::string& error) const {
+    const auto* fac = factors.empty() ? nullptr : factors[ij].get();
+    if (fac && fac->try_solve(rhs)) return 0;
+    const auto& ribfs = lmopair_to_ribfs_[ij];
+    const auto J = subtensor_rows_and_cols(full_metric_, ribfs, ribfs);
+    // A rejected factor or nonfinite solve falls back to LU with the original RHS.
+    return fac ? solve_linear_system(J, rhs, &error) : solve_spd_linear_system(J, rhs, mode, &error);
 }
 
 std::vector<DLPNOCCSD::SharedTensor2> DLPNOCCSD::metric_cache_tensor(const SparseMap& domains, bool pairs) {
@@ -3100,24 +3056,11 @@ void DLPNOCCSD::compute_pno_integrals() {
     const double t_cut_naf = options_.get_double("T_CUT_NAF");
     n_aux_pno_.assign(n_lmo_pairs, 0);
 
-    // Build deduplicated auxiliary metric factor cache (spectral J^{-1/2} by default, or Cholesky L when opted in).
-    std::vector<SharedTensor2> J_mhalf_ij;
-    std::vector<std::shared_ptr<const LocalMetricFactor>> metric_fac_ij;
+    // Only the selected metric representation is materialized.
     size_t metric_fallbacks = 0;
-    if (metric_mode == MetricSolveMode::Spectral) {
-        J_mhalf_ij = metric_cache_tensor(lmopair_to_ribfs_, true);
-    } else {
-        const auto repeated = repeated_domains(lmopair_to_ribfs_, memory_ / (50 * sizeof(double)), true);
-        metric_fac_ij.resize(lmopair_to_ribfs_.size());
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : metric_fallbacks)
-        for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
-            const auto& ribfs = lmopair_to_ribfs_[repeated[g].front()];
-            const auto J_PQ = subtensor_rows_and_cols(full_metric_, ribfs, ribfs);
-            auto fac = std::make_shared<const LocalMetricFactor>(LocalMetricFactor::build(J_PQ, metric_mode));
-            if (fac->fell_back) metric_fallbacks++;
-            for (const int p : repeated[g]) metric_fac_ij[p] = fac;
-        }
-    }
+    const auto metric_fac_ij = pair_metric_factors(metric_mode, memory_ / (50 * sizeof(double)), metric_fallbacks);
+    std::vector<SharedTensor2> J_mhalf_ij;
+    if (metric_mode == MetricSolveMode::Spectral) J_mhalf_ij = metric_cache_tensor(lmopair_to_ribfs_, true);
     prime_tensor_liveness_tokens(X_pno_);
 
     size_t naf_orig_sum = 0, naf_kept_sum = 0, naf_domains = 0;
@@ -3205,6 +3148,10 @@ void DLPNOCCSD::compute_pno_integrals() {
         }
         const int i_ij = lmopair_to_lmos_dense_[ij][i];
         const int j_ij = lmopair_to_lmos_dense_[ij][j];
+        // Translate the packed (u,v) addresses once per RI center, then
+        // stream its Q rows. The extended strong-pair block can be rectangular.
+        std::vector<int> uv_address(Q_uv.size());
+        int previous_center = -1;
         for (int q_ij = 0; q_ij < naux_ij; q_ij++) {
             const int q = lmopair_to_ribfs_[ij][q_ij];
             const int centerq = ribasis_->function_to_center(q);
@@ -3233,7 +3180,23 @@ void DLPNOCCSD::compute_pno_integrals() {
             ::memcpy(&q_iv(q_ij, 0), &Q_ma(i_ij, 0), static_cast<size_t>(npno_ij) * sizeof(double));
             ::memcpy(&q_jv(q_ij, 0), &Q_ma(j_ij, 0), static_cast<size_t>(npno_ij) * sizeof(double));
 
-            gather_df_uv(Q_uv, qab_[q], riatom_to_pao_pairs_dense_[centerq], riatom_to_paos_ext_dense_[centerq], paos, pao_v);
+            if (centerq != previous_center) {
+                const auto& pairs = riatom_to_pao_pairs_dense_[centerq];
+                for (size_t u = 0; u < paos.size(); ++u) {
+                    const int a = pao_dense[paos[u]];
+                    for (size_t v = 0; v < pao_v.size(); ++v) {
+                        const int b = pao_dense[pao_v[v]];
+                        uv_address[u * pao_v.size() + v] = a < 0 || b < 0 ? -1 : pairs[local_pao_pair(a, b)];
+                    }
+                }
+                previous_center = centerq;
+            }
+            const auto* packed = qab_[q].data();
+            auto* values = Q_uv.data();
+            for (size_t uv = 0; uv < uv_address.size(); ++uv) {
+                const int address = uv_address[uv];
+                values[uv] = address < 0 ? 0.0 : packed[address];
+            }
             cg::gemm<true, false>(1.0, X_pno_[ij], Q_uv, 0.0, &Q_av);
             if (is_strong_pair) {
                 ::memcpy(&q_vv_partial(q_ij, 0, 0), Q_av.data(),
@@ -3251,6 +3214,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             }
             ::memcpy(&q_vv(q_ij, 0, 0), Q_ab.data(), static_cast<size_t>(npno_ij) * npno_ij * sizeof(double));
         }
+        std::vector<int>().swap(uv_address);
         Q_uv = Tensor<double, 2>();
 
         // (P_{ij}|Q_{ij})^{-1/2} (Q_{ij}|p q)  [or L^{-1} (Q_{ij}|p q) under opt-in Cholesky]
@@ -3304,12 +3268,13 @@ void DLPNOCCSD::compute_pno_integrals() {
             }
         } else {
             LocalMetricFactor local_fac;
-            if (!metric_fac_ij[ij]) {
+            const auto* cached = metric_fac_ij.empty() ? nullptr : metric_fac_ij[ij].get();
+            if (!cached) {
                 const auto A_full = subtensor_rows_and_cols(full_metric_, lmopair_to_ribfs_[ij], lmopair_to_ribfs_[ij]);
                 local_fac = LocalMetricFactor::build(A_full, metric_mode);
                 if (local_fac.fell_back) metric_fallbacks++;
             }
-            const LocalMetricFactor& fac = metric_fac_ij[ij] ? *metric_fac_ij[ij] : local_fac;
+            const auto& fac = cached ? *cached : local_fac;
 
             if (build_large) {
                 fac.whiten_2d_inplace(q_iv_large);
@@ -3425,9 +3390,7 @@ void DLPNOCCSD::compute_pno_integrals() {
                         const int q = lmopair_to_ribfs_[ij][q_ij];
                         const int centerq = center_q[q_ij];
                         const int k_sparse = riatom_to_lmos_ext_dense_[centerq][k];
-                        const auto& pao_idx = riatom_to_paos_ext_dense_[centerq];
-                        for (size_t v = 0; v < paos_kj.size(); ++v)
-                            Q_kv(q_ij, v) = qia_[q](k_sparse, pao_idx[paos_kj[v]]);
+                        gather_df_row(Q_kv, q_ij, qia_[q], k_sparse, paos_kj, riatom_to_paos_ext_dense_[centerq]);
                     }
                     K_iakc_non_proj_[pair][k_ij] = tensor_overlap(Q_ia, Q_kv, X_pno_[kj], "K_iakc");
                     if (i == j) break;
@@ -6097,10 +6060,15 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
     }
 
     for (auto& block : sromp2_pair_energies_) block.assign(n_lmo_pairs, 0.0);
-    const auto canonical_pao_ij = pair_pao_cache();
+    size_t cache_words = memory_ / (50 * sizeof(double));
+    const auto canonical_pao_ij = pair_pao_cache(cache_words);
 
     std::vector<double> e_ijs(n_lmo_pairs, 0.0);
 
+    const auto metric_mode = parse_metric_solve_mode(options_.get_str("DLPNO_METRIC_SOLVE"));
+    size_t fallbacks = 0;
+    const auto factors = pair_metric_factors(metric_mode, cache_words, fallbacks);
+    if (fallbacks) outfile->Printf("    Repeated metric domains requiring LU fallback: %zu\n", fallbacks);
     std::vector<std::string> solve_errors(n_lmo_pairs);
 #pragma omp parallel for schedule(dynamic, 1)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
@@ -6116,20 +6084,14 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
         for (int q_ij = 0; q_ij < naux_ij; ++q_ij) {
             const int q = lmopair_to_ribfs_[ij][q_ij];
             const int centerq = ribasis_->function_to_center(q);
-            for (int a_ij = 0; a_ij < npao_ij; ++a_ij) {
-                const int a = lmopair_to_paos_[ij][a_ij];
-                i_qa(q_ij, a_ij) = qia_[q](riatom_to_lmos_ext_dense_[centerq][i],
-                                           riatom_to_paos_ext_dense_[centerq][a]);
-                j_qa(q_ij, a_ij) = qia_[q](riatom_to_lmos_ext_dense_[centerq][j],
-                                           riatom_to_paos_ext_dense_[centerq][a]);
-            }
+            const auto& lmo = riatom_to_lmos_ext_dense_[centerq];
+            const auto& pao = riatom_to_paos_ext_dense_[centerq];
+            gather_df_row(i_qa, q_ij, qia_[q], lmo[i], lmopair_to_paos_[ij], pao);
+            gather_df_row(j_qa, q_ij, qia_[q], lmo[j], lmopair_to_paos_[ij], pao);
         }
 
-        auto A_solve = subtensor_rows_and_cols(full_metric_, lmopair_to_ribfs_[ij],
-                                               lmopair_to_ribfs_[ij]);
-        const auto metric_mode = parse_metric_solve_mode(options_.get_str("DLPNO_METRIC_SOLVE"));
         std::string err;
-        if (solve_spd_linear_system(A_solve, i_qa, metric_mode, &err) != 0) {
+        if (solve_pair_metric(ij, i_qa, metric_mode, factors, err) != 0) {
             solve_errors[ij] = "RO_DLPNOCCSD::compute_pair_energies failed for pair (" + std::to_string(i) + "," +
                                std::to_string(j) + ") [ij=" + std::to_string(ij) + "]: " + err;
             continue;
