@@ -104,6 +104,7 @@ set {
     dlpno_local_orbitals ibo
     # Remove the domain and PNO screens so this compact test primarily probes
     # construction and optimization of the localization population operators.
+    dlpno_naf false
     t_cut_pno 0.0
     t_cut_do 0.0
     t_cut_do_pre 0.0

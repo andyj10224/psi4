@@ -1123,6 +1123,49 @@ Tensor<double, 2> DLPNOCCSD::tno_q_vv(const std::vector<int>& paos_ijk, const st
     return q_vv;
 }
 
+// OV-only adaptation of the Kallay NAF construction for Jiang Eq. 110.
+// Every (T0) integral has one of the three OV legs. With B = [B_i B_j B_k],
+// X = J^{-1} B already available, diagonalize B^T X (at most 3 ntno).
+// For retained modes V, R = X V lambda^{-1/2} gives R^T J R = I.
+// All spin and Lambda channels use the same projected OO, OV and packed VV.
+size_t DLPNOCCSD::compress_t0_naf(const std::array<Tensor<double, 2>*, 3>& ov,
+                                    const std::array<Tensor<double, 2>*, 3>& solved,
+                                    const std::array<Tensor<double, 2>*, 3>& oo,
+                                    Tensor<double, 2>& vv, double cutoff) {
+    const size_t q = vv.dim(0), v = ov[0]->dim(1), n = 3 * v;
+    if (!n || n >= q || cutoff <= 0.0) return q;
+    Tensor<double, 2> G("OV metric Gram", n, n);
+    for (size_t i = 0; i < 3; ++i) {
+        for (size_t j = 0; j <= i; ++j) {
+            const auto K = tensor_gemm<true, false>(*ov[i], *solved[j]);
+            for (size_t a = 0; a < v; ++a)
+                for (size_t b = 0; b < v; ++b)
+                    G.data()[(i*v+a)*n+j*v+b] = G.data()[(j*v+b)*n+i*v+a] = K.data()[a*v+b];
+        }
+    }
+    Tensor<double, 1> w("OV weights", n);
+    cg::syev(&G, &w);
+    const size_t r = naf_rank(w, cutoff);
+    if (w.data()[n-r] <= 1.e-10 * w.data()[n-1]) return q;
+    Tensor<double, 2> R("metric OV projector", q, r);
+    Tensor<double, 2> V("scaled OV modes", v, r);
+    for (size_t i = 0; i < 3; ++i) {
+        for (size_t k = 0; k < r; ++k) {
+            const double scale = 1.0 / std::sqrt(w.data()[n-r+k]);
+            for (size_t a = 0; a < v; ++a)
+                V.data()[a*r+k] = scale * G.data()[(i*v+a)*n+n-r+k];
+        }
+        cg::gemm<false, false>(1.0, *solved[i], V, i == 0 ? 0.0 : 1.0, &R);
+    }
+    for (size_t i = 0; i < 3; ++i) {
+        *ov[i] = tensor_gemm<true, false>(R, *ov[i]);
+        *solved[i] = *ov[i];
+        *oo[i] = tensor_gemm<true, false>(R, *oo[i]);
+    }
+    vv = tensor_gemm<true, false>(R, vv);
+    return r;
+}
+
 Tensor<double, 3> DLPNOCCSD::contract_vv(const Tensor<double, 2>& q_ov, const Tensor<double, 2>& q_vv, int ntno_ijk) {
     auto K_ovvv_packed = tensor_gemm<true, false>(q_ov, q_vv, "K_ovvv_packed");
     const size_t nrow = K_ovvv_packed.dim(0);
@@ -1457,8 +1500,10 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
         }
     };
 
+    const double naf_cutoff = options_.get_bool("DLPNO_NAF") ? options_.get_double("T_CUT_NAF") : 0.0;
+    size_t naf_in = 0, naf_out = 0;
     std::vector<std::string> solve_errors(n_lmo_triplets);
-#pragma omp parallel reduction(+ : E_T0, E_T_L0, de_tno, de_tno_l)
+#pragma omp parallel reduction(+ : naf_in, naf_out, E_T0, E_T_L0, de_tno, de_tno_l)
     {
         TripletT0MomentGraph wv_tpl;
         DlpnoTripletUpdateGraph t0_upd_tpl;
@@ -1545,6 +1590,12 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
             continue;
         }
         A_solve = Tensor<double, 2>();
+        if (naf_cutoff > 0.0) {
+            naf_in += naux_ijk;
+            naf_out += compress_t0_naf({&q_iv_raw, &q_jv_raw, &q_kv_raw},
+                                       {&q_iv_metric, &q_jv_metric, &q_kv_metric},
+                                       {&q_io_raw, &q_jo_raw, &q_ko_raw}, q_vv, naf_cutoff);
+        }
 
         if (thread == 0) timer_off("LCCSD(T0): Setup Integrals");
 
@@ -1905,6 +1956,7 @@ std::pair<double, double> DLPNOCCSD_T::compute_lccsd_t0(bool save_memory, bool c
     }
     } // end omp parallel
     check_parallel_errors(solve_errors);
+    if (naf_in) outfile->Printf("    (T0) OV NAF auxiliary rows: %zu -> %zu\n", naf_in, naf_out);
 
     timer_off("LCCSD(T0)");
 
@@ -2806,6 +2858,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
     size_t disk_eligible_df_memory = 0;
     size_t triples_iteration_memory = 0;
     size_t triples_iteration_resident_memory = 0;
+    const bool use_naf = options_.get_bool("DLPNO_NAF");
     size_t integral_workspace_per_thread = 0;
     size_t contraction_workspace_per_thread = 0;
     size_t lambda_qc_per_thread = 0;
@@ -2846,7 +2899,7 @@ void DLPNOCCSDT::estimate_ccsdt_memory() {
         const size_t integral_workspace =
             3 * naux * nlmo + 3 * naux * npao + naux * nlmo * ntno + naux * ntno2 +
             2 * naux * naux + nlmo * ntno + npao * npao +
-            std::max(naux * nlmo * ntno, naux * ntno2);
+            std::max({naux * nlmo * ntno, naux * ntno2, use_naf ? naf_workspace(naux) : 0});
         integral_workspace_per_thread = std::max(integral_workspace_per_thread, integral_workspace);
 
         // One contiguous U3 column permutation is formed at a time so the
@@ -3093,7 +3146,8 @@ void DLPNOCCSDT::compute_integrals() {
     K_ovov_tno_cache_.clear();
     K_ovov_tno_cache_.resize(n_lmo_triplets);
 
-#pragma omp parallel for schedule(dynamic, 1)
+    size_t naf_in = 0, naf_out = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : naf_in, naf_out)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
         int ijk = sorted_triplets_[ijk_sorted];
         if (weak_triplets_[ijk]) continue;
@@ -3158,7 +3212,7 @@ void DLPNOCCSDT::compute_integrals() {
 
         } // end q_ijk
 
-        // Multiply by (P|Q)^{-1/2} (or opt-in Cholesky L^{-1}) + optional NAF compression,
+        // Whiten with Cholesky L^{-1} or (P|Q)^{-1/2} before NAF compression,
         // and build the shared T3-to-R1/R2 exchange cache.
         const auto metric_mode = parse_metric_solve_mode(options_.get_str("DLPNO_METRIC_SOLVE"));
         const bool use_naf = options_.get_bool("DLPNO_NAF");
@@ -3226,13 +3280,11 @@ void DLPNOCCSDT::compute_integrals() {
         }
 
         if (use_naf) {
-            std::vector<Tensor<double, 1>*> b1;
-            std::vector<Tensor<double, 2>*> b2 = {&q_io_[ijk], &q_jo_[ijk], &q_ko_[ijk],
-                                                  &q_iv_[ijk], &q_jv_[ijk], &q_kv_[ijk]};
-            std::vector<Tensor<double, 3>*> b3 = {&q_ov_[ijk], &q_vv_[ijk]};
-            Tensor<double, 2> retained;
-            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
-            if (df) df->naf = std::move(retained);
+            naf_in += q_vv_[ijk].dim(0);
+            naf_out += compress_tuple_naf(
+                {&q_io_[ijk], &q_jo_[ijk], &q_ko_[ijk],
+                 &q_iv_[ijk], &q_jv_[ijk], &q_kv_[ijk]},
+                q_ov_[ijk], q_vv_[ijk], t_cut_naf, df ? &df->naf : nullptr);
         }
 
         // These three exchange matrices are used independently by the T3 -> R1
@@ -3254,6 +3306,8 @@ void DLPNOCCSDT::compute_integrals() {
         }
     } // end ijk
 
+    if (naf_in) outfile->Printf("    T3 joint NAF auxiliary rows: %zu -> %zu\n", naf_in, naf_out);
+    fold_naf_sources(3);
     if (disk_ints_) {
         tno_ints_etn_.finish_writes_and_open_readers(nthread_);
     }

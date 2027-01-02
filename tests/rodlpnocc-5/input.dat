@@ -13,6 +13,7 @@ no_com
 }
 
 set {
+  dlpno_naf false
   reference rohf
   basis cc-pvdz
   df_basis_cc cc-pvdz-ri

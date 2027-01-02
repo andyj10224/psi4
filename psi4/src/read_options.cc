@@ -3094,12 +3094,13 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
             spectral fallback), SPECTRAL (J^{-1/2} eigendecomposition), or CHOLESKY_EINSUMS
             (Einsums compute_graph potrf/trtrs with fallback). !expert -*/
         options.add_str("DLPNO_METRIC_SOLVE", "CHOLESKY", "CHOLESKY SPECTRAL CHOLESKY_EINSUMS");
-        /*- Enable Natural Auxiliary Functions (NAFs, Kallay 2014) compression of local
-            whitened DF blocks? Off by default. !expert -*/
-        options.add_bool("DLPNO_NAF", false);
-        /*- Relative discarded spectral weight threshold for NAF truncation
-            (0.0 retains full rank for orthogonal-invariance validation). !expert -*/
-        options.add_double("T_CUT_NAF", 0.0);
+        /*- Use local natural auxiliary functions (Kallay 2014) for CCSD, (T0),
+            connected triples, (Q0) and connected quadruples, including their available
+            Lambda contractions. Set to false for uncompressed factors. !expert -*/
+        options.add_bool("DLPNO_NAF", true);
+        /*- Relative discarded spectral weight for each local NAF space when DLPNO_NAF
+            is enabled. Set to zero for an untruncated auxiliary space. !expert -*/
+        options.add_double("T_CUT_NAF", 1.0e-6);
         /*- Opt-in adaptive PNO rank selection metric (Project 2 / Delta-PNOs): OCCUPATION
             (default production T_CUT_PNO/trace/energy), ABS_TRACE (absolute discarded
             occupation), AMP_NORM (M(T) = T T^T + T^T T absolute discarded trace), RESIDUAL

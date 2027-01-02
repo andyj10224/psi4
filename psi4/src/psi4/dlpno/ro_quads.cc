@@ -1102,6 +1102,7 @@ void RO_DLPNOCCSDT_Q::ro_q_estimate_memory(bool q0_only) {
     size_t max_energy_record = 0;
     size_t energy_intermediate_memory = 0;
     size_t t4_memory = 0, gamma_memory = 0;
+    const bool use_naf = options_.get_bool("DLPNO_NAF");
     size_t gamma_workspace_per_thread = 0;
     size_t in_core_workspace = 0, disk_workspace = 0;
 
@@ -1133,6 +1134,7 @@ void RO_DLPNOCCSDT_Q::ro_q_estimate_memory(bool q0_only) {
         df_ws = checked_add_size(df_ws, checked_mul_size(2, checked_mul_size(naux, nq2)));
         df_ws = checked_add_size(df_ws, checked_mul_size(2, checked_mul_size(naux, naux)));
         df_ws = checked_add_size(df_ws, checked_mul_size(npao, npao));
+        if (use_naf) df_ws = checked_add_size(df_ws, naf_workspace(naux));
         const size_t t3_ws = checked_add_size(checked_mul_size(24, checked_mul_size(nlmo, nq3)),
                                               checked_add_size(max_tno3, checked_mul_size(4, nq4)));
         const size_t t2_ws = checked_add_size(
@@ -1733,7 +1735,8 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes, const std::
         }
     };
 
-#pragma omp parallel reduction(+ : E_Q0)
+    size_t naf_in = 0, naf_out = 0;
+#pragma omp parallel reduction(+ : E_Q0, naf_in, naf_out)
     {
         RoQuadGammaIntGraph ro_q_ints_tpl;
         DlpnoRoQuadUpdateGraph q0_upd_tpl;
@@ -1846,11 +1849,11 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes, const std::
             q_vv_v = std::move(q_vv_raw);
         }
         if (use_naf) {
-            std::vector<Tensor<double, 1>*> b1;
-            std::vector<Tensor<double, 2>*> b2 = {&q_io_v[0], &q_io_v[1], &q_io_v[2], &q_io_v[3],
-                                                  &q_iv_v[0], &q_iv_v[1], &q_iv_v[2], &q_iv_v[3]};
-            std::vector<Tensor<double, 3>*> b3 = {&q_ov_v, &q_vv_v};
-            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf);
+            naf_in += q_vv_v.dim(0);
+            naf_out += compress_tuple_naf(
+                {&q_io_v[0], &q_io_v[1], &q_io_v[2], &q_io_v[3],
+                 &q_iv_v[0], &q_iv_v[1], &q_iv_v[2], &q_iv_v[3]},
+                q_ov_v, q_vv_v, t_cut_naf);
         }
 
         // =====================================================================
@@ -2478,6 +2481,7 @@ double RO_DLPNOCCSDT_Q::ro_compute_gamma_ijkl(bool store_amplitudes, const std::
         }
     }
     } // end omp parallel
+    if (naf_in) outfile->Printf("    (Q0) joint NAF auxiliary rows: %zu -> %zu\n", naf_in, naf_out);
 
     for (size_t q_dom = 0; q_dom < weak_quadruplets_.size(); ++q_dom) {
         if (!weak_quadruplets_[q_dom]) continue;
@@ -3401,6 +3405,8 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
     const size_t n_pairs = ij_to_i_j_.size();
     const size_t nthreads = static_cast<size_t>(std::max(1, nthread_ro_));
 
+    const bool use_naf = options_.get_bool("DLPNO_NAF");
+    size_t naf_build = 0;
     size_t small_qno_ints = 0;
     size_t large_qno_ints = 0;
     size_t dense_t4 = 0, packed_t4 = 0, packed_r4 = 0, frozen_r2 = 0;
@@ -3423,6 +3429,14 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
         if (weak_quadruplets_[q_dom]) continue;
         small_qno_ints = checked_add_size(small_qno_ints, 4 * naux * (nq + nlmo) + 2 * lq);
         large_qno_ints = checked_add_size(large_qno_ints, qov_vv);
+        if (use_naf) {
+            // The setup team is independent of the R4 contraction thread cap.
+            // Include uncompressed raw and whitened tensors even with QNO disk I/O.
+            const size_t p = lmoquadruplet_to_paos_ro_[q_dom].size();
+            const size_t raw = naux * (4 * (nlmo + p) + naux) + p * (nlmo + p + nq);
+            const size_t staged = checked_add_size(checked_mul_size(2, qov_vv), naf_workspace(naux));
+            naf_build = std::max(naf_build, checked_add_size(raw, staged));
+        }
 
         // A and K share the canonical T3 cache. A needs three panels and the (me|nf) slice over n.
         const size_t rows = ro_t3_panel_rows(nlmo, nq);
@@ -3617,6 +3631,11 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_estimate_memory() {
         outfile->Printf("    %-48s : %8.3f [GiB]\n\n", "Total memory given", memory_ * BYTES_TO_GIB);
 
         required_memory = std::max(conversion_peak, iter_peak);
+        if (naf_build) {
+            const size_t build_peak = checked_add_size(resident, checked_mul_size(std::min(nthreads, n_domains), naf_build));
+            print_memory_line("RO-QNO integral build with NAFs", build_peak);
+            required_memory = std::max(required_memory, build_peak);
+        }
         if (!toggle_memory_ || required_memory <= budget_words) break;
 
         if (r3_threads_ro_ > 1 && iteration + double(r3_mem) > budget_words) {
@@ -3682,7 +3701,8 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
 
     // Build shared spin-independent spatial DF 3-index integrals ONCE per spatial quadruplet domain q_dom,
     // mirroring closed-shell DLPNOCCSDTQ::compute_integrals() (Jiang 2026).
-#pragma omp parallel for schedule(dynamic, 1)
+    size_t naf_in = 0, naf_out = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : naf_in, naf_out)
     for (int dom_sorted = 0; dom_sorted < n_domains; ++dom_sorted) {
         const int q_dom = sorted_quadruplets_ro_[dom_sorted];
         if (weak_quadruplets_[q_dom]) continue;
@@ -3789,15 +3809,11 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
             q_vv_t = std::move(q_vv_raw);
         }
         if (use_naf) {
-            std::vector<Tensor<double, 1>*> b1;
-            std::vector<Tensor<double, 2>*> b2 = {&q_io_qno_ro_[q_dom][0], &q_io_qno_ro_[q_dom][1],
-                                                  &q_io_qno_ro_[q_dom][2], &q_io_qno_ro_[q_dom][3],
-                                                  &q_iv_qno_ro_[q_dom][0], &q_iv_qno_ro_[q_dom][1],
-                                                  &q_iv_qno_ro_[q_dom][2], &q_iv_qno_ro_[q_dom][3]};
-            std::vector<Tensor<double, 3>*> b3 = {&q_ov_t, &q_vv_t};
-            Tensor<double, 2> retained;
-            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
-            if (df) df->naf = std::move(retained);
+            naf_in += q_vv_t.dim(0);
+            naf_out += compress_tuple_naf(
+                {&q_io_qno_ro_[q_dom][0], &q_io_qno_ro_[q_dom][1], &q_io_qno_ro_[q_dom][2], &q_io_qno_ro_[q_dom][3],
+                 &q_iv_qno_ro_[q_dom][0], &q_iv_qno_ro_[q_dom][1], &q_iv_qno_ro_[q_dom][2], &q_iv_qno_ro_[q_dom][3]},
+                q_ov_t, q_vv_t, t_cut_naf, df ? &df->naf : nullptr);
         }
 
         if (disk_qno_integrals_ro_) {
@@ -3811,6 +3827,8 @@ void RO_DLPNOCCSDTQ::ro_ccsdtq_compute_integrals() {
         }
     }
 
+    if (naf_in) outfile->Printf("    T4 joint NAF auxiliary rows: %zu -> %zu\n", naf_in, naf_out);
+    fold_naf_sources(4);
     if (disk_qno_integrals_ro_) {
         qno_ints_etn_ro_.finish_writes_and_open_readers(nthread_ro_);
     }

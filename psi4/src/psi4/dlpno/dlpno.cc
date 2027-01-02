@@ -199,6 +199,11 @@ void DLPNO::common_init() {
 
     // Validate user options and orbital spaces up front so every active pair,
     // triplet, and quadruplet domain is guaranteed to have nonzero size.
+    if (options_.get_bool("DLPNO_NAF")) {
+        const double cutoff = options_.get_double("T_CUT_NAF");
+        if (!std::isfinite(cutoff) || cutoff < 0.0 || cutoff >= 1.0)
+            throw PSIEXCEPTION("DLPNO: T_CUT_NAF must be finite and in [0.0, 1.0).");
+    }
     if (options_.get_int("MIN_PNOS") <= 0) {
         throw PSIEXCEPTION("DLPNO: MIN_PNOS must be a positive integer (>= 1).");
     }

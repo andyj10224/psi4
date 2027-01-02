@@ -63,6 +63,8 @@ symmetry c1
         {"dlpno_quads_microiterations": 0},
         {"t_cut_iter": -1.0e-4},
         {"t_cut_iter_q": -1.0e-4},
+        {"t_cut_naf": -1.e-6, "dlpno_naf": True},
+        {"t_cut_naf": 1., "dlpno_naf": True},
         {"t_cut_do_pre": 1.5e-2, "pno_convergence": "loose"},
         {"t_cut_mkn_pre": 1.0e-4, "t_cut_mkn": 1.0e-3},
     ],
@@ -426,6 +428,8 @@ def test_dlpno_perturbative_stages(reference, charge_spin, last_h, pair_cutoff):
 def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, rank, correction, schur):
     """Frozen T3/T4 enter their own rank only through off-diagonal Fock coupling."""
     mol = _mixed_domain_molecule(reference, charge_spin, last_h, pair_cutoff)
+    # The frozen-domain reference energies use the complete local RI space.
+    psi4.set_options({"dlpno_naf": False})
     # Exercise the default with both references and check the explicit opt-out.
     assert psi4.core.get_option("DLPNO", "DLPNO_SCHUR")
     if not schur:
@@ -798,3 +802,60 @@ def test_dlpno_source_rho_complete_spaces():
         psi4.core.clean()
         psi4.core.clean_options()
     assert results[1] == pytest.approx(results[0], abs=1.e-8, rel=0.)
+
+
+@pytest.mark.parametrize("reference,geometry", [("rhf", BH), ("rohf", OH)])
+@pytest.mark.parametrize("method", ["dlpno-ccsd(t)_l", "dlpno-ccsdt(q)_l", "dlpno-ccsdtq"])
+def test_dlpno_joint_naf(reference, geometry, method, tmp_path):
+    """One switch for (T0), T3, (Q0) and T4. Check full-rank invariance and compressed disk replay."""
+    psi4.core.clean_options()
+    assert psi4.core.get_global_option("DLPNO_NAF")
+    assert psi4.core.get_global_option("T_CUT_NAF") == pytest.approx(1.e-6)
+    original = psi4.core.get_output_file()
+    output = tmp_path / "default.out"
+    results = []
+    try:
+        for enabled, cutoff, disk in [(False, None, False), (True, 0., False),
+                                      (None, None, False), (True, 1.e-6, True)]:
+            psi4.core.clean()
+            psi4.core.clean_options()
+            mol = psi4.geometry(geometry + "\nno_reorient\nno_com")
+            opts = dict(reference=reference, basis="3-21g", scf_type="df", freeze_core=True,
+                        df_basis_scf="cc-pvdz-jkfit", df_basis_cc="cc-pvdz-ri", df_basis_mp2="cc-pvdz-ri",
+                        pno_convergence="tight", t_cut_mkn=1.e-4, t_cut_mkn_pre=0.1,
+                        dlpno_ccsdt_disk_ints=disk, dlpno_ccsdtq_disk_ints=disk,
+                        e_convergence=1.e-9, r_convergence=1.e-9)
+            if enabled is not None:
+                opts["dlpno_naf"] = enabled
+            if cutoff is not None:
+                opts["t_cut_naf"] = cutoff
+            psi4.set_options(opts)
+            if enabled is None:
+                psi4.core.set_output_file(str(output), False)
+            total, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
+            if enabled is None:
+                psi4.core.set_output_file(original, True)
+            if method == "dlpno-ccsdt(q)_l":
+                results.append((total, wfn.variable("(Q)_L CORRECTION ENERGY"),
+                                wfn.variable("DLPNO CCSDT LAMBDA PSEUDOENERGY")))
+            else:
+                results.append((total,))
+    finally:
+        psi4.core.set_output_file(original, True)
+        psi4.core.clean()
+        psi4.core.clean_options()
+    # Energy parity alone would also pass if a stage silently skipped compression.
+    log = output.read_text()
+    assert "Pair NAF Compression" in log
+    stages = ["(T0) OV"]
+    if method != "dlpno-ccsd(t)_l":
+        stages.extend(["T3 joint", "(Q0) joint"])
+    if method == "dlpno-ccsdtq":
+        stages.append("T4 joint")
+    for stage in stages:
+        rows = next(line for line in log.splitlines() if f"{stage} NAF auxiliary rows:" in line)
+        initial, retained = map(int, rows.split(":")[-1].split("->"))
+        assert 0 < retained < initial
+    assert results[1] == pytest.approx(results[0], abs=1.e-9, rel=0.)
+    assert results[3] == pytest.approx(results[2], abs=1.e-9, rel=0.)
+    assert results[2] == pytest.approx(results[0], abs=1.e-5, rel=0.)

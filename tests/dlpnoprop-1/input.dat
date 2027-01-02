@@ -30,6 +30,7 @@ set {
     # coefficient, DOI, Fock-coupling, and AO-integral screens. Setting only
     # the headline pair/PNO thresholds to zero does not by itself define the
     # canonical DF limit.
+    dlpno_naf false
     t_cut_pno 0.0
     t_cut_pno_mp2 0.0
     t_cut_do 0.0

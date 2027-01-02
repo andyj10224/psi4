@@ -21,7 +21,7 @@ def tno_run(reference, geometry):
                           t_cut_tno_strong_scale=1.0, t_cut_tno_weak_scale=1.0,
                           brueckner_orbs_r_convergence=1.e-7, brueckner_maxiter=80,
                           t_cut_do=0.0, t_cut_mkn=0.0, t_cut_pno=0.0, t_cut_pno_mp2=0.0,
-                          t_cut_pairs=0.0, t_cut_tno_pre=0.0, t_cut_iter=0.0))
+                          dlpno_naf=False, t_cut_pairs=0.0, t_cut_tno_pre=0.0, t_cut_iter=0.0))
     _, ref = psi4.energy("scf", molecule=mol, return_wfn=True)
 
     def run(method, cutoff, correction):
@@ -109,7 +109,7 @@ def test_ro_lambda(method, geometry, lambda1, ordinary, asymmetric):
                           brueckner_maxiter=80, dlpno_maxiter=125, dlpno_schur=False,
                           low_memory_overlap=disk, write_qia_pno=disk, write_qab_pno=disk,
                           write_triples_intermediates=disk, write_triples_amplitudes=disk,
-                          t_cut_do=0., t_cut_mkn=0., t_cut_pno=0., t_cut_pno_mp2=0., t_cut_pairs=0.,
+                          t_cut_do=0., t_cut_mkn=0., t_cut_pno=0., t_cut_pno_mp2=0., t_cut_pairs=0., dlpno_naf=False,
                           t_cut_pairs_mp2=0., t_cut_pre=0., t_cut_do_ij=0., t_cut_tno=0.,
                           t_cut_tno_pre=0., t_cut_iter=0.))
     energy, w = psi4.energy(method, molecule=mol, return_wfn=True)
@@ -402,6 +402,7 @@ def test_bccd_lambda1_orbital_response():
         "d_convergence": 1.0e-10,
         "r_convergence": 1.0e-9,
         "brueckner_orbs_r_convergence": 1.0e-8,
+        "dlpno_naf": False,
         "t_cut_pno": 0.0,
         "t_cut_pno_mp2": 0.0,
         "t_cut_do": 0.0,

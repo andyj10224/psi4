@@ -460,6 +460,7 @@ void DLPNOCCSD::estimate_memory() {
     diagonal_fock_.resize(owners.size());
     for (size_t ij = 0; ij < owners.size(); ++ij) diagonal_fock_[ij].owner = owners[ij];
     const size_t density_words = plan_density_sources(2);
+    const bool use_naf = options_.get_bool("DLPNO_NAF");
     size_t domains = 0;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : pno, eri, qov, qvv, domains, overlaps, general_overlaps) \
     reduction(+ : singles, doubles, strong_doubles, selector, weak_extra, projected, dressed, fock, fock_temp, beta) \
@@ -540,7 +541,8 @@ void DLPNOCCSD::estimate_memory() {
             fock += 2 * q;  // Current spin sum and its replacement or adjoint
         }
         const size_t transform = q * (1 + 4 * (o + v) + ov + vv) + p * ext + (strong ? q * v * ext : 0);
-        eri_buffer = std::max(eri_buffer, transform + q * q + std::max({q * ov, q * vv, 2 * ov * ext}));
+        const size_t naf_scratch = use_naf ? naf_workspace(q) : 0;
+        eri_buffer = std::max(eri_buffer, transform + q * q + std::max({q * ov, q * vv, 2 * ov * ext, naf_scratch}));
         if (!strong) continue;
         qov += q * ov;  // B^{Q_{ij}}_{k_{ij} a_{ij}}
         qvv += q * vv;  // B^{Q_{ij}}_{a_{ij} b_{ij}}
@@ -2956,6 +2958,51 @@ void DLPNOCCSD::build_density_sources() {
     }
 }
 
+// Jiang Eqs. 98--101, fixed NAFs. Only diagonal singles enter the density.
+// When their concatenated length h is shorter than Q, store (W B_mm)^T U
+// [h,r] instead of U [Q,r]. Each m appears once, even across disjoint Q runs.
+// Called after the parallel integral build so all shared metrics are ready.
+void DLPNOCCSD::fold_naf_sources(int rank) {
+    if (diagonal_fock_.empty() || !options_.get_bool("DLPNO_NAF")) return;
+    size_t saved = 0, count = 0;
+    timer_on("DLPNO: fold NAF sources");
+#pragma omp parallel for schedule(dynamic, 1) reduction(+:saved,count)
+    for (int p = 0; p < diagonal_fock_.size(); ++p) {
+        auto& df = diagonal_fock_[p];
+        if (df.owner != p || df.rank != rank || !df.naf.size()) continue;
+        const auto& metric = *diagonal_fock_[df.metric_owner].metric;
+        const size_t q = metric.factor.dim(0);
+        if (df.naf.dim(0) != q) continue;
+        size_t h = 0;
+        int previous = -1;
+        for (const auto& run : df.sources) {
+            if (run.neighbor == previous) continue;
+            previous = run.neighbor;
+            h += diagonal_sources_[previous].Qe.dim(1);
+        }
+        if (!h || h >= q) continue;
+        Tensor<double, 2> B("diagonal sources", q, h);
+        B.zero();
+        size_t end = 0;
+        previous = -1;
+        for (const auto& [m, row, d, length] : df.sources) {
+            const auto& Qe = diagonal_sources_[m].Qe;
+            const size_t v = Qe.dim(1);
+            if (previous != m) end += v;
+            previous = m;
+            for (int k = 0; k < length; ++k)
+                std::copy_n(Qe.data() + (row+k)*v, v, B.data() + (d+k)*h + end-v);
+        }
+        metric.whiten_2d_inplace(B);
+        saved += (q-h) * df.naf.dim(1);
+        ++count;
+        df.naf = tensor_gemm<true, false>(B, df.naf, "NAF singles map");
+    }
+    timer_off("DLPNO: fold NAF sources");
+    outfile->Printf("    Rank %d folded NAF maps: %zu, %.3f MiB saved\n", rank, count,
+                     saved * sizeof(double) / 1048576.0);
+}
+
 void DLPNOCCSD::compute_pno_integrals() {
 
     const int n_lmo_pairs = ij_to_i_j_.size();
@@ -3288,7 +3335,7 @@ void DLPNOCCSD::compute_pno_integrals() {
             fac.whiten_3d_inplace(q_vv);
         }
 
-        // Optional Experiment 01B: Joint Natural Auxiliary Function (NAF) compression of all whitened
+        // Joint Natural Auxiliary Function (NAF) compression of all whitened
         // blocks sharing auxiliary domain Q_ij (q_*_metric stays in full naux_ij for raw qia/qab contractions).
         size_t eff_naux_ij = static_cast<size_t>(naux_ij);
         if (use_naf) {
@@ -3490,6 +3537,7 @@ void DLPNOCCSD::compute_pno_integrals() {
     if (write_qia_pno_) pno_qia_etn_.finish_writes_and_open_readers(nthreads);
     if (write_qab_pno_) pno_qab_etn_.finish_writes_and_open_readers(nthreads);
 
+    fold_naf_sources(2);
     if (!diagonal_sources_.empty()) {
         size_t raw = 0, metric = 0, naf = 0;
         for (const auto& src : diagonal_sources_) raw += src.Qe.size();
@@ -3594,6 +3642,7 @@ DLPNOCCSD::SinglesList DLPNOCCSD::diagonal_density(const SinglesList* alpha, con
     const int nbocc = nbeta_ - nfrzc();
     const int nsomo = nalpha_ - nbeta_;
     SinglesList v_m(alpha ? diagonal_sources_.size() : 0);
+    SinglesList singles(options_.get_bool("DLPNO_NAF") ? v_m.size() : 0);
 #pragma omp parallel for schedule(dynamic, 1) if(alpha)
     for (int m = 0; m < v_m.size(); ++m) {
         const auto& src = diagonal_sources_[m];
@@ -3604,8 +3653,21 @@ DLPNOCCSD::SinglesList DLPNOCCSD::diagonal_density(const SinglesList* alpha, con
             const double a = e < v - nsomo ? (*alpha)[m].data()[e] : 0.0;
             t.data()[e] = beta ? a + (m < nbocc ? (*beta)[m].data()[e] : 0.0) : 2.0 * a;
         }
-        v_m[m] = Tensor<double, 1>("v_m", src.auxiliary.size());
-        cg::einsum("Q <- Qe ; e", 0.0, &v_m[m], 1.0, src.Qe, t);
+        bool need_raw = singles.empty();
+        if (!need_raw) {
+            for (const auto& run : src.domains) {
+                const auto& df = diagonal_fock_[run.neighbor];
+                if (!df.naf.size() || df.naf.dim(0) == diagonal_fock_[df.metric_owner].metric->factor.dim(0)) {
+                    need_raw = true;
+                    break;
+                }
+            }
+        }
+        if (need_raw) {
+            v_m[m] = Tensor<double, 1>("v_m", src.auxiliary.size());
+            cg::einsum("Q <- Qe ; e", 0.0, &v_m[m], 1.0, src.Qe, t);
+        }
+        if (!singles.empty()) singles[m] = std::move(t);
     }
 
 #pragma omp parallel for schedule(dynamic, 1)
@@ -3617,6 +3679,21 @@ DLPNOCCSD::SinglesList DLPNOCCSD::diagonal_density(const SinglesList* alpha, con
         if (!alpha) {
             rho[p] = Tensor<double, 1>("drho_Q", df.naf.size() ? df.naf.dim(1) : q);
             rho[p].zero();
+            continue;
+        }
+        if (df.naf.size() && df.naf.dim(0) < q) {
+            Tensor<double, 1> packed("t_me", df.naf.dim(0));
+            size_t offset = 0;
+            int previous = -1;
+            for (const auto& run : df.sources) {
+                if (run.neighbor == previous) continue;
+                previous = run.neighbor;
+                const auto& t = singles[previous];
+                std::copy_n(t.data(), t.size(), packed.data() + offset);
+                offset += t.size();
+            }
+            rho[p] = Tensor<double, 1>("rho_NAF", df.naf.dim(1));
+            cg::einsum("P <- eP ; e", 0.0, &rho[p], 1.0, df.naf, packed);
             continue;
         }
         Tensor<double, 1> raw("rho_Q", q);

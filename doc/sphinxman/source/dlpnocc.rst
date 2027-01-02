@@ -302,6 +302,21 @@ NAF rotations disable this sharing. Pair blocks follow |dlpno__write_qia_pno|.
 Additional triplet and quadruplet blocks are held in memory and included
 in the memory estimates. Frozen tuples require no additional blocks.
 
+Local natural auxiliary functions (NAFs) compress density-fitting factors
+by default in both closed- and open-shell calculations. Set
+|dlpno__dlpno_naf| to false to disable compression at all ranks.
+|dlpno__t_cut_naf| bounds the discarded fraction of the positive Gram
+spectrum in each domain (default 1.0e-6). This fraction is not an energy
+tolerance. Zero keeps the full auxiliary rank.
+
+The (T0) moment uses the three occupied-virtual blocks when their combined
+dimension is smaller than the original auxiliary space. Connected triples,
+(Q0) and connected quadruples use a common auxiliary basis **within each
+tuple** for all occupied-occupied, occupied-virtual and virtual-virtual
+factors. The virtual-virtual contribution includes both triangles. The
+same projected factors enter the available Lambda equations at fixed
+orbitals. Atom selection and the TNO and QNO truncations are unchanged.
+
 When a PNO rank cuts a numerical null space of the pair density, the
 lowest projected Fock eigenvectors complete the retained space. A tied
 Fock shell at the boundary is retained as a unit. This applies to both

@@ -624,8 +624,10 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
         }
     };
 
+    const double naf_cutoff = options_.get_bool("DLPNO_NAF") ? options_.get_double("T_CUT_NAF") : 0.0;
+    size_t naf_in = 0, naf_out = 0;
     std::vector<std::string> solve_errors(ntriplets);
-#pragma omp parallel num_threads(init_threads) reduction(+ : E_T0)
+#pragma omp parallel num_threads(init_threads) reduction(+ : naf_in, naf_out, E_T0)
     {
         RoT0SameSpinGraph ro_sss_tpl;
         RoT0MixedSpinGraph ro_ssb_tpl;
@@ -683,8 +685,16 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
             continue;
         }
 
+        J_PQ = Tensor<double, 2>();
+        if (naf_cutoff > 0.0) {
+            naf_in += naux;
+            naf_out += compress_t0_naf({&q_ov[0], &q_ov[1], &q_ov[2]},
+                                       {&q_ov_metric[0], &q_ov_metric[1], &q_ov_metric[2]},
+                                       {&q_oo[0], &q_oo[1], &q_oo[2]}, q_vv, naf_cutoff);
+        }
+
         // These twelve spatial integral blocks are formed once and reused by every spin case.
-        // Reuse q_ov_metric = J_PQ^{-1} q_ov directly to avoid O(N_aux^3) J_PQ^{1/2} and a second solve.
+        // The OV metric solve above supplies both the direct and projected contractions.
         std::array<Tensor<double, 3>, 3> K_ovvv;
         for (int p = 0; p < 3; ++p) {
             if (p > 0 && occ[p] == occ[p - 1]) {
@@ -1020,6 +1030,7 @@ double RO_DLPNOCCSD_T::compute_ro_lccsd_t0(bool save_memory, std::array<double, 
     }
     } // end omp parallel
     check_parallel_errors(solve_errors);
+    if (naf_in) outfile->Printf("    (T0) OV NAF auxiliary rows: %zu -> %zu\n", naf_in, naf_out);
 
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start_time).count();
     if (save_memory) {
@@ -2203,6 +2214,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
     size_t k_ovov_cache_memory = 0;
     size_t disk_eligible_df_memory = 0;
     size_t triples_iteration_memory = 0;
+    const bool use_naf = options_.get_bool("DLPNO_NAF");
     size_t integral_workspace_per_thread = 0;
     size_t contraction_workspace_per_thread = 0;
     size_t lambda_qc_per_thread = 0;
@@ -2233,7 +2245,7 @@ void RO_DLPNOCCSDT::estimate_ccsdt_memory() {
         const size_t integral_workspace =
             3 * naux * nlmo + 3 * naux * npao + naux * nlmo * ntno + naux * ntno2 +
             2 * naux * naux + nlmo * ntno + npao * npao +
-            std::max(naux * nlmo * ntno, naux * ntno2);
+            std::max({naux * nlmo * ntno, naux * ntno2, use_naf ? naf_workspace(naux) : 0});
         integral_workspace_per_thread = std::max(integral_workspace_per_thread, integral_workspace);
 
         lambda_qc_per_thread = std::max(lambda_qc_per_thread, 6 * naux * ntno);
@@ -2406,7 +2418,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
 
     // Build shared spin-independent spatial DF factors in each common RO TNO domain,
     // matching DLPNOCCSDT::compute_integrals() identically.
-#pragma omp parallel for schedule(dynamic, 1)
+    size_t naf_in = 0, naf_out = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : naf_in, naf_out)
     for (int ijk_sorted = 0; ijk_sorted < static_cast<int>(n_lmo_triplets); ++ijk_sorted) {
         const int ijk = sorted_triplets_ro_[ijk_sorted];
         if (weak_triplets_[ijk]) continue;
@@ -2529,13 +2542,11 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
         }
 
         if (use_naf) {
-            std::vector<Tensor<double, 1>*> b1;
-            std::vector<Tensor<double, 2>*> b2 = {&q_io_ro_[ijk], &q_jo_ro_[ijk], &q_ko_ro_[ijk],
-                                                  &q_iv_ro_[ijk], &q_jv_ro_[ijk], &q_kv_ro_[ijk]};
-            std::vector<Tensor<double, 3>*> b3 = {&q_ov_ro_[ijk], &q_vv_ro_[ijk]};
-            Tensor<double, 2> retained;
-            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
-            if (df) df->naf = std::move(retained);
+            naf_in += q_vv_ro_[ijk].dim(0);
+            naf_out += compress_tuple_naf(
+                {&q_io_ro_[ijk], &q_jo_ro_[ijk], &q_ko_ro_[ijk],
+                 &q_iv_ro_[ijk], &q_jv_ro_[ijk], &q_kv_ro_[ijk]},
+                q_ov_ro_[ijk], q_vv_ro_[ijk], t_cut_naf, df ? &df->naf : nullptr);
         }
 
         // Shared spatial exchange matrices (ia|jb), (ia|kb), (ja|kb)
@@ -2555,6 +2566,8 @@ void RO_DLPNOCCSDT::ro_ccsdt_compute_integrals() {
         }
     }
 
+    if (naf_in) outfile->Printf("    T3 joint NAF auxiliary rows: %zu -> %zu\n", naf_in, naf_out);
+    fold_naf_sources(3);
     if (disk_ints_ro_) {
         tno_ints_etn_ro_.finish_writes_and_open_readers(nthread_ro_);
     }

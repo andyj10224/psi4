@@ -27,6 +27,7 @@ set {
     # used only for the comparison against conventional BCCD(T), where it
     # suppresses the remaining DF error.
     df_basis_cc cc-pV5Z-RI
+    dlpno_naf false
     t_cut_pno 0.0
     t_cut_pno_mp2 0.0
     t_cut_do 0.0

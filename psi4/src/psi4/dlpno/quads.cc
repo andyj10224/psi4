@@ -763,9 +763,9 @@ struct QuadGammaGraph {
     std::array<Tensor<double, 2>, 4> q_io_raw = {
         Tensor<double, 2>("q_io_raw_0", 1, 1), Tensor<double, 2>("q_io_raw_1", 1, 1),
         Tensor<double, 2>("q_io_raw_2", 1, 1), Tensor<double, 2>("q_io_raw_3", 1, 1)};
-    std::array<Tensor<double, 2>, 4> q_iv_pao = {
-        Tensor<double, 2>("q_iv_pao_0", 1, 1), Tensor<double, 2>("q_iv_pao_1", 1, 1),
-        Tensor<double, 2>("q_iv_pao_2", 1, 1), Tensor<double, 2>("q_iv_pao_3", 1, 1)};
+    std::array<Tensor<double, 2>, 4> q_iv_input = {
+        Tensor<double, 2>("q_iv_input_0", 1, 1), Tensor<double, 2>("q_iv_input_1", 1, 1),
+        Tensor<double, 2>("q_iv_input_2", 1, 1), Tensor<double, 2>("q_iv_input_3", 1, 1)};
     Tensor<double, 3> q_ov_raw{"q_ov_raw", 1, 1, 1};
     Tensor<double, 3> q_vv_raw{"q_vv_raw", 1, 1, 1};
     std::array<Tensor<double, 2>, 10> T_ijab;
@@ -780,7 +780,7 @@ struct QuadGammaGraph {
     Tensor<double, 4> gamma_ijkl{"gamma_ijkl", 1, 1, 1, 1};
     Tensor<double, 4> T_ijkl{"T_ijkl", 1, 1, 1, 1};
 
-    QuadGammaGraph(int mask, bool prewhitened,
+    QuadGammaGraph(int mask, bool prewhitened, bool in_qno,
                    const std::array<std::tuple<int, int, int, int>, 24>& quad_perms,
                    const std::array<const char*, 24>& quad_perm_labels) {
         const auto rep = rep_ijkl_for_mask(mask);
@@ -831,7 +831,7 @@ struct QuadGammaGraph {
         } else {
             for (int p = 0; p < 4; ++p) {
                 q_io_list[p] = &q_io_raw[p];
-                q_iv_list[p] = &graph.scratch<double, 2>("q_iv_" + std::to_string(p), 1, 1);
+                q_iv_list[p] = in_qno ? &q_iv_input[p] : &graph.scratch<double, 2>("q_iv_" + std::to_string(p), 1, 1);
             }
         }
         auto& q_ov_ein = *q_ov_ptr;
@@ -860,19 +860,19 @@ struct QuadGammaGraph {
             cg::CaptureGuard const guard(graph);
 
             // Metric^{-1/2} multiplication (Eqs. 47-50). Under Cholesky or NAF pre-whitening,
-            // q_io_raw, q_iv_pao, q_ov_raw, and q_vv_raw are already whitened in-place so all
+            // q_io_raw, q_iv_input, q_ov_raw, and q_vv_raw are already whitened in-place so all
             // ten naux x naux identity GEMMs are skipped.
             if (!prewhitened) {
                 for (int p = 0; p < 4; ++p) {
                     cg::einsum("Pm <- PQ ; Qm", 0.0, q_io_list[p], 1.0, metric_inv_sqrt, q_io_raw[p]);
-                    cg::einsum("Qa <- Qu ; ua", 0.0, q_iv_qno_ptr, 1.0, q_iv_pao[p], X_qno);
+                    cg::einsum("Qa <- Qu ; ua", 0.0, q_iv_qno_ptr, 1.0, q_iv_input[p], X_qno);
                     cg::einsum("Pa <- PQ ; Qa", 0.0, q_iv_list[p], 1.0, metric_inv_sqrt, *q_iv_qno_ptr);
                 }
                 cg::einsum("Pma <- PQ ; Qma", 0.0, &q_ov_ein, 1.0, metric_inv_sqrt, q_ov_raw);
                 cg::einsum("Pab <- PQ ; Qab", 0.0, &q_vv_ein, 1.0, metric_inv_sqrt, q_vv_raw);
-            } else {
+            } else if (!in_qno) {
                 for (int p = 0; p < 4; ++p) {
-                    cg::einsum("Pa <- Pu ; ua", 0.0, q_iv_list[p], 1.0, q_iv_pao[p], X_qno);
+                    cg::einsum("Pa <- Pu ; ua", 0.0, q_iv_list[p], 1.0, q_iv_input[p], X_qno);
                 }
             }
 
@@ -999,7 +999,7 @@ struct QuadGammaGraph {
         annotate_if_used(T_ijkl, {"nqno", "nqno", "nqno", "nqno"});
         for (int p = 0; p < 4; ++p) {
             annotate_if_used(q_io_raw[p], {"naux", "nlmo"});
-            annotate_if_used(q_iv_pao[p], {"naux", "npao"});
+            annotate_if_used(q_iv_input[p], {"naux", in_qno ? "nqno" : "npao"});
             annotate_if_used(T_mkac[p], {"nlmo", "nqno", "nqno"});
             annotate_if_used(K_iabe[p], {"nqno", "nqno", "nqno"});
         }
@@ -1699,6 +1699,7 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
     size_t max_energy_record = 0;
     size_t energy_intermediate_memory = 0;
     size_t quadruples_tensor_memory = 0, packed_r4 = 0;
+    const bool use_naf = options_.get_bool("DLPNO_NAF");
     size_t gamma_workspace_per_thread = 0;
     size_t in_core_workspace = 0, disk_workspace = 0;
 
@@ -1759,6 +1760,7 @@ void DLPNOCCSDT_Q::estimate_memory(bool q0_only) {
         df_workspace = checked_add_size(df_workspace, checked_mul_size(2, checked_mul_size(naux, nqno2)));
         df_workspace = checked_add_size(df_workspace, checked_mul_size(2, checked_mul_size(naux, naux)));
         df_workspace = checked_add_size(df_workspace, checked_mul_size(npao, npao));
+        if (use_naf) df_workspace = checked_add_size(df_workspace, naf_workspace(naux));
 
         // Budget dense storage for every fallback. The post-energy exchange
         // check holds at most Gamma, T4, a packed candidate and one dense image.
@@ -1959,7 +1961,8 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes, const std::vector
 
     OmpFirstError gamma_err;
 
-#pragma omp parallel reduction(+ : E_Q0)
+    size_t naf_in = 0, naf_out = 0;
+#pragma omp parallel reduction(+ : E_Q0, naf_in, naf_out)
     {
         std::array<std::unique_ptr<QuadGammaGraph>, 8> gamma_cache;
         QuadEnergyGraphCache energy_cache;
@@ -1983,16 +1986,16 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes, const std::vector
             // Lazily capture and optimize the symbolic QuadGammaGraph template for this mask once per thread.
             if (!gamma_cache[mask]) {
                 gamma_cache[mask] = std::make_unique<QuadGammaGraph>(
-                    mask, prewhitened_metric, quadruple_permutations_, quadruple_perm_labels_);
+                    mask, prewhitened_metric, use_naf, quadruple_permutations_, quadruple_perm_labels_);
             }
             auto& gamma_tpl = *gamma_cache[mask];
 
             // Step 1: Assemble raw local DF tensors, metric^{-1/2}, and projected pair/triplet
             // amplitudes (Algorithm 1, manuscript Eqs. (47)-(50)).
-            std::array<Tensor<double, 2>, 4> q_io_raw, q_iv_pao;
+            std::array<Tensor<double, 2>, 4> q_io_raw, q_iv_input;
             for (int p = 0; p < 4; ++p) {
                 q_io_raw[p] = Tensor<double, 2>("q_io_raw", naux, nlmo);
-                q_iv_pao[p] = Tensor<double, 2>("q_iv_pao", naux, npao);
+                q_iv_input[p] = Tensor<double, 2>("q_iv_input", naux, npao);
             }
             Tensor<double, 3> q_ov_raw("q_ov_raw", naux, nlmo, nqno);
             Tensor<double, 3> q_vv_raw("q_vv_raw", naux, nqno, nqno);
@@ -2009,7 +2012,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes, const std::vector
                 for (int p = 0; p < 4; ++p) {
                     const int i = lmo_dense[ijkl_list[p]];
                     gather_df_row(q_io_raw[p], q_ijkl, qij_[q], i, lmos_ijkl, lmo_dense);
-                    gather_df_row(q_iv_pao[p], q_ijkl, qia_[q], i, lmoquadruplet_to_paos_[ijkl], pao_dense);
+                    gather_df_row(q_iv_input[p], q_ijkl, qia_[q], i, lmoquadruplet_to_paos_[ijkl], pao_dense);
                 }
                 for (int m_ijkl = 0; m_ijkl < nlmo; ++m_ijkl) {
                     const int m_dense = riatom_to_lmos_ext_dense_[centerq][lmos_ijkl[m_ijkl]];
@@ -2033,16 +2036,20 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes, const std::vector
                 const auto fac = LocalMetricFactor::build(J_PQ, metric_mode);
                 for (int p = 0; p < 4; ++p) {
                     fac.whiten_2d_inplace(q_io_raw[p]);
-                    fac.whiten_2d_inplace(q_iv_pao[p]);
+                    // Use the same QNO-space Gram as ROHF and connected T4.
+                    // The NAF graph consumes this block directly, without a second X transform.
+                    if (use_naf)
+                        q_iv_input[p] = tensor_gemm<false, false>(q_iv_input[p], X_qno_[ijkl], "q_iv_qno");
+                    fac.whiten_2d_inplace(q_iv_input[p]);
                 }
                 fac.whiten_3d_inplace(q_ov_raw);
                 fac.whiten_3d_inplace(q_vv_raw);
                 if (use_naf) {
-                    std::vector<Tensor<double, 1>*> b1;
-                    std::vector<Tensor<double, 2>*> b2 = {&q_io_raw[0], &q_io_raw[1], &q_io_raw[2], &q_io_raw[3],
-                                                          &q_iv_pao[0], &q_iv_pao[1], &q_iv_pao[2], &q_iv_pao[3]};
-                    std::vector<Tensor<double, 3>*> b3 = {&q_ov_raw, &q_vv_raw};
-                    (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf);
+                    naf_in += q_vv_raw.dim(0);
+                    naf_out += compress_tuple_naf(
+                        {&q_io_raw[0], &q_io_raw[1], &q_io_raw[2], &q_io_raw[3],
+                         &q_iv_input[0], &q_iv_input[1], &q_iv_input[2], &q_iv_input[3]},
+                        q_ov_raw, q_vv_raw, t_cut_naf);
                 }
             }
 
@@ -2202,7 +2209,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes, const std::vector
             for (int p = 0; p < 4; ++p) {
                 const std::string s = std::to_string(p);
                 bind_if("q_io_raw_" + s, q_io_raw[p]);
-                bind_if("q_iv_pao_" + s, q_iv_pao[p]);
+                bind_if("q_iv_input_" + s, q_iv_input[p]);
                 bind_if("T_mkac_" + s, T_mkac_list[p]);
                 bind_if("K_iabe_" + s, energy_intermediates.K_iabe[p]);
             }
@@ -2279,6 +2286,7 @@ double DLPNOCCSDT_Q::compute_gamma_ijkl(bool store_amplitudes, const std::vector
         }
     } // end [Q0] parallel region
     gamma_err.rethrow_if_failed();
+    if (naf_in) outfile->Printf("    (Q0) joint NAF auxiliary rows: %zu -> %zu\n", naf_in, naf_out);
     for (size_t ijkl = 0; ijkl < weak_quadruplets_.size(); ++ijkl) {
         if (!weak_quadruplets_[ijkl]) continue;
         de_lccsdt_q_screened_ += e_ijkl_[ijkl];
@@ -3283,6 +3291,7 @@ void DLPNOCCSDTQ::estimate_memory() {
     size_t delta_l_memory = 0;
     size_t delta_m_memory = 0;
 
+    const bool use_naf = options_.get_bool("DLPNO_NAF");
     size_t integral_workspace_per_thread = 0;
     size_t delta_lm_workspace_per_thread = 0;
     size_t doubles_t4_workspace_per_thread = 0;
@@ -3398,7 +3407,7 @@ void DLPNOCCSDTQ::estimate_memory() {
         const size_t integral_workspace =
             4 * naux * (nlmo + std::max(npao, nqno)) + naux * nlmo * nqno +
             naux * nqno2 + 2 * naux * naux + nlmo * npao + npao * npao +
-            npao * nqno + nqno2 + largest_solve_rhs;
+            npao * nqno + nqno2 + std::max(largest_solve_rhs, use_naf ? naf_workspace(naux) : 0);
         integral_workspace_per_thread = std::max(integral_workspace_per_thread, integral_workspace);
         // With disk-backed QNO integrals, the Matrix and destination Einsums
         // tensor coexist while the record is copied and saved. In-core storage
@@ -3790,7 +3799,8 @@ void DLPNOCCSDTQ::compute_integrals() {
     q_ov_ijkl_.resize(n_lmo_quadruplets);
     q_vv_ijkl_.resize(n_lmo_quadruplets);
 
-#pragma omp parallel for schedule(dynamic, 1)
+    size_t naf_in = 0, naf_out = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : naf_in, naf_out)
     for (int ijkl_sorted = 0; ijkl_sorted < n_lmo_quadruplets; ++ijkl_sorted) {
         int ijkl = sorted_quadruplets_[ijkl_sorted];
         if (weak_quadruplets_[ijkl]) continue;
@@ -3850,7 +3860,7 @@ void DLPNOCCSDTQ::compute_integrals() {
             cg::gemm<true, false>(1.0, X_qno_[ijkl], q_vv_half, 0.0, &q_vv_slice);
         } // end q_ijkl
 
-        // Multiply by (P|Q)^{-1/2} (or opt-in Cholesky L^{-1}) + optional NAF compression.
+        // Whiten with Cholesky L^{-1} or (P|Q)^{-1/2} before NAF compression.
         const auto metric_mode = parse_metric_solve_mode(options_.get_str("DLPNO_METRIC_SOLVE"));
         const bool use_naf = options_.get_bool("DLPNO_NAF");
         const double t_cut_naf = options_.get_double("T_CUT_NAF");
@@ -3894,15 +3904,11 @@ void DLPNOCCSDTQ::compute_integrals() {
             q_vv_ijkl_[ijkl] = std::move(q_vv_raw);
         }
         if (use_naf) {
-            std::vector<Tensor<double, 1>*> b1;
-            std::vector<Tensor<double, 2>*> b2 = {&q_io_list_[ijkl][0], &q_io_list_[ijkl][1],
-                                                  &q_io_list_[ijkl][2], &q_io_list_[ijkl][3],
-                                                  &q_iv_list_[ijkl][0], &q_iv_list_[ijkl][1],
-                                                  &q_iv_list_[ijkl][2], &q_iv_list_[ijkl][3]};
-            std::vector<Tensor<double, 3>*> b3 = {&q_ov_ijkl_[ijkl], &q_vv_ijkl_[ijkl]};
-            Tensor<double, 2> retained;
-            (void)compress_df_blocks_naf(b1, b2, b3, t_cut_naf, df ? &retained : nullptr);
-            if (df) df->naf = std::move(retained);
+            naf_in += q_vv_ijkl_[ijkl].dim(0);
+            naf_out += compress_tuple_naf(
+                {&q_io_list_[ijkl][0], &q_io_list_[ijkl][1], &q_io_list_[ijkl][2], &q_io_list_[ijkl][3],
+                 &q_iv_list_[ijkl][0], &q_iv_list_[ijkl][1], &q_iv_list_[ijkl][2], &q_iv_list_[ijkl][3]},
+                q_ov_ijkl_[ijkl], q_vv_ijkl_[ijkl], t_cut_naf, df ? &df->naf : nullptr);
         }
 
         if (disk_qno_integrals_) {
@@ -3913,6 +3919,8 @@ void DLPNOCCSDTQ::compute_integrals() {
         }
     }
 
+    if (naf_in) outfile->Printf("    T4 joint NAF auxiliary rows: %zu -> %zu\n", naf_in, naf_out);
+    fold_naf_sources(4);
     if (disk_qno_integrals_) {
         qno_ints_etn_.finish_writes_and_open_readers(nthread_);
     }

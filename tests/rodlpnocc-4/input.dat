@@ -36,6 +36,7 @@ set {
   dlpno_maxiter 100
   dlpno_toggle_memory false
 
+  dlpno_naf false
   t_cut_pno 0.0
   t_cut_pno_mp2 0.0
   t_cut_pairs 0.0

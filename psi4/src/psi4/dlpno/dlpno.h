@@ -2834,8 +2834,33 @@ inline void dump_tensor_snapshot(const std::string& dir, const std::string& tag,
     std::fclose(fp);
 }
 
+// Extra live NAF storage in doubles per worker. The primal Gram and retained
+// columns cost at most 2 q^2 plus q eigenvalues. In the dual case, c <= q/2
+// gives 2 qc + 2 c^2 <= 1.5 q^2. The triangular VV temporary fits within
+// the existing full-size DF transformation buffer. Folding the singles map
+// also needs at most two q by h temporaries (h < q) in a separate phase.
+inline size_t naf_workspace(size_t q) {
+    return checked_add_size(checked_mul_size(2, checked_mul_size(q, q)), q);
+}
+
+// Ascending Gram spectrum. Do not split a numerically degenerate cluster at the boundary.
+inline size_t naf_rank(const einsums::Tensor<double, 1>& spectrum, double cutoff) {
+    const size_t n = spectrum.size();
+    if (cutoff <= 0.0 || n < 2) return n;
+    const auto* w = spectrum.data();
+    double total = 0.0, tail = 0.0;
+    for (size_t q = 0; q < n; ++q) total += std::max(0.0, w[q]);
+    if (!(total > 0.0)) return n;
+    size_t first = 0;
+    while (first + 1 < n && tail + std::max(0.0, w[first]) <= cutoff * total)
+        tail += std::max(0.0, w[first++]);
+    const double gap = 32 * std::numeric_limits<double>::epsilon() * n * w[n - 1];
+    while (first && w[first] - w[first - 1] <= gap) --first;
+    return n - first;
+}
+
 /// Joint Natural Auxiliary Function (NAF, Kallay JCP 141, 244113, 2014) compression of a
-/// domain's whitened DF blocks sharing auxiliary dimension naux (opt-in Experiment 01B).
+/// domain's whitened DF blocks sharing auxiliary dimension naux.
 /// Forms G = sum_s B_s B_s^T, diagonalizes G = U diag(lambda) U^T, keeps smallest r with
 /// discarded relative spectral weight <= t_cut_naf (or full rank if t_cut_naf <= 0), and
 /// replaces every block B_s by F_s = U_r^T B_s.
@@ -2854,54 +2879,76 @@ inline size_t compress_df_blocks_naf(std::vector<einsums::Tensor<double, 1>*>& b
     }
     if (naux == 0) return 0;
 
-    einsums::Tensor<double, 2> G("naf_gram", naux, naux);
-    G.zero();
-    for (auto* v : blocks_1d) {
-        if (v && v->dim(0) == naux) {
-            einsums::TensorView<double, 2> v2(v->data(), einsums::Dim<2>{naux, 1});
-            einsums::compute_graph::gemm<false, true>(1.0, v2, v2, 1.0, &G);
-        }
-    }
-    for (auto* b : blocks_2d) {
-        if (b && b->dim(0) == naux && b->dim(1) > 0) {
-            einsums::compute_graph::gemm<false, true>(1.0, *b, *b, 1.0, &G);
-        }
-    }
-    for (auto* b : blocks_3d) {
-        if (b && b->dim(0) == naux && b->dim(1) > 0 && b->dim(2) > 0) {
-            const size_t ncols = b->dim(1) * b->dim(2);
-            einsums::TensorView<double, 2> b2(b->data(), einsums::Dim<2>{naux, ncols});
-            einsums::compute_graph::gemm<false, true>(1.0, b2, b2, 1.0, &G);
-        }
-    }
-
-    einsums::Tensor<double, 1> evals("naf_evals", naux);
-    const auto U_all = tensor_syev_descending(G, evals);
-
+    // Kallay joint NAFs, evaluated on the smaller side of the local block.
+    // B^T B and B B^T have the same nonzero spectrum. Avoid packing a wide B.
+    size_t cols = 0;
+    for (auto* b : blocks_1d) if (b && b->size() == naux) ++cols;
+    for (auto* b : blocks_2d) if (b && b->size()) cols += b->dim(1);
+    for (auto* b : blocks_3d) if (b && b->size()) cols += b->dim(1) * b->dim(2);
+    bool dual = t_cut_naf > 0.0 && cols > 0 && cols <= naux / 2;
+    einsums::Tensor<double, 2> U_r;
     size_t r = naux;
-    if (t_cut_naf > 0.0) {
-        double total_weight = 0.0;
-        for (size_t q = 0; q < naux; ++q) {
-            if (evals(q) > 0.0) total_weight += evals(q);
-        }
-        if (total_weight > 0.0) {
-            double discarded = 0.0;
-            r = naux;
-            for (size_t q = naux; q-- > 1;) {
-                const double wq = std::max(0.0, evals(q));
-                if ((discarded + wq) / total_weight <= t_cut_naf) {
-                    discarded += wq;
-                    r = q;
-                } else {
-                    break;
+    for (;;) {
+        const size_t n = dual ? cols : naux;
+        einsums::Tensor<double, 2> G("naf_gram", n, n), B;
+        if (dual) {
+            B = einsums::Tensor<double, 2>("naf_columns", naux, n);
+            size_t offset = 0;
+            const auto append = [&](const auto* block) {
+                if (!block || !block->size()) return;
+                const size_t width = block->size() / naux;
+                for (size_t q = 0; q < naux; ++q)
+                    std::copy_n(block->data() + q * width, width, B.data() + q * n + offset);
+                offset += width;
+            };
+            for (auto* block : blocks_1d) append(block);
+            for (auto* block : blocks_2d) append(block);
+            for (auto* block : blocks_3d) append(block);
+            einsums::compute_graph::gemm<true, false>(1.0, B, B, 0.0, &G);
+        } else {
+            G.zero();
+            for (auto* v : blocks_1d) {
+                if (v && v->dim(0) == naux) {
+                    einsums::TensorView<double, 2> v2(v->data(), einsums::Dim<2>{naux, 1});
+                    einsums::compute_graph::gemm<false, true>(1.0, v2, v2, 1.0, &G);
                 }
             }
-        }
-    }
-    r = std::max<size_t>(1, r);
+            for (auto* b : blocks_2d) {
+                if (b && b->dim(0) == naux && b->dim(1) > 0) {
+                    einsums::compute_graph::gemm<false, true>(1.0, *b, *b, 1.0, &G);
+                }
+            }
+            for (auto* b : blocks_3d) {
+                if (b && b->dim(0) == naux && b->dim(1) > 0 && b->dim(2) > 0) {
+                    const size_t ncols = b->dim(1) * b->dim(2);
+                    einsums::TensorView<double, 2> b2(b->data(), einsums::Dim<2>{naux, ncols});
+                    einsums::compute_graph::gemm<false, true>(1.0, b2, b2, 1.0, &G);
+                }
+            }
 
-    const auto U_r = tensor_subcols(U_all, r, "U_naf");
-    if (retained) *retained = U_r;
+        }
+        einsums::Tensor<double, 1> evals("naf_evals", n);
+        einsums::compute_graph::syev(&G, &evals);
+        r = naf_rank(evals, t_cut_naf);
+        // Near the numerical null space, avoid division by poorly resolved singular values.
+        if (dual && evals.data()[n - r] <= 1.e-10 * evals.data()[n - 1]) {
+            dual = false;
+            continue;
+        }
+        einsums::Tensor<double, 2> V("NAF modes", n, r);
+        for (size_t q = 0; q < n; ++q)
+            std::reverse_copy(G.data() + (q + 1) * n - r, G.data() + (q + 1) * n, V.data() + q * r);
+        if (dual) {
+            for (size_t a = 0; a < r; ++a) {
+                const double scale = 1.0 / std::sqrt(evals.data()[n - a - 1]);
+                for (size_t q = 0; q < n; ++q) V.data()[q * r + a] *= scale;
+            }
+            U_r = tensor_gemm<false, false>(B, V, "U_naf");
+        } else {
+            U_r = std::move(V);
+        }
+        break;
+    }
     for (auto* v : blocks_1d) {
         if (v && v->dim(0) == naux) {
             einsums::Tensor<double, 1> out(v->name(), r);
@@ -2924,6 +2971,55 @@ inline size_t compress_df_blocks_naf(std::vector<einsums::Tensor<double, 1>*>& b
             einsums::TensorView<double, 2> dst_2d(out.data(), einsums::Dim<2>{r, d1 * d2});
             einsums::compute_graph::gemm<true, false>(1.0, U_r, src_2d, 0.0, &dst_2d);
             *b = std::move(out);
+        }
+    }
+    if (retained) *retained = std::move(U_r);
+    return r;
+}
+
+// Local adaptation of Kallay's joint NAF construction above for Jiang's TNO/QNO
+// integral blocks. Unlike (T0), the connected ladders and (Q0) term 6 need
+// (ae|bf), so an OV-only span is insufficient. Include all OO, OV and VV legs.
+// The symmetric VV block contributes B_aa B_aa^T + 2 sum_{a>b} B_ab B_ab^T
+// (sum over diagonal a understood). Pack once for both the Gram and projection.
+// Restore the full shape for ComputeGraph, disk records and the Lambda equations.
+inline size_t compress_tuple_naf(std::vector<einsums::Tensor<double, 2>*> occupied,
+                                 einsums::Tensor<double, 3>& ov, einsums::Tensor<double, 3>& vv,
+                                 double cutoff, einsums::Tensor<double, 2>* retained = nullptr) {
+    using einsums::Tensor;
+    const size_t q = vv.dim(0), v = vv.dim(1);
+    assert(vv.dim(2) == v && ov.dim(0) == q && ov.dim(2) == v);
+    std::vector<Tensor<double, 1>*> scalars;
+    std::vector<Tensor<double, 3>*> blocks{&ov};
+    if (cutoff <= 0.0 || v < 2) {
+        blocks.push_back(&vv);
+        return compress_df_blocks_naf(scalars, occupied, blocks, cutoff, retained);
+    }
+
+    const std::string name(vv.name());
+    const double inv_sqrt_two = 1.0 / std::sqrt(2.0);
+    const size_t pairs = v * (v + 1) / 2;
+    Tensor<double, 2> packed("weighted VV", q, pairs);
+    for (size_t Q = 0; Q < q; ++Q) {
+        const auto* src = vv.data() + Q * v * v;
+        auto* dst = packed.data() + Q * pairs;
+        for (size_t a = 0; a < v; ++a) {
+            for (size_t b = 0; b < a; ++b)
+                *dst++ = (src[a * v + b] + src[b * v + a]) * inv_sqrt_two;
+            *dst++ = src[a * v + a];
+        }
+    }
+    vv = Tensor<double, 3>(name, 0, 0, 0);
+    occupied.push_back(&packed);
+    const size_t r = compress_df_blocks_naf(scalars, occupied, blocks, cutoff, retained);
+    vv = Tensor<double, 3>(name, r, v, v);
+    for (size_t R = 0; R < r; ++R) {
+        const auto* src = packed.data() + R * pairs;
+        auto* dst = vv.data() + R * v * v;
+        for (size_t a = 0; a < v; ++a) {
+            for (size_t b = 0; b < a; ++b)
+                dst[a * v + b] = dst[b * v + a] = *src++ * inv_sqrt_two;
+            dst[a * v + a] = *src++;
         }
     }
     return r;
@@ -3776,6 +3872,9 @@ class PSI_API DLPNOCCSD : public DLPNO {
     std::vector<SharedTensor2> metric_cache_tensor(const SparseMap& domains, bool pairs);
     einsums::Tensor<double, 2> tno_q_vv(const std::vector<int>& paos_ijk, const std::vector<int>& ribfs_ijk,
                                         const einsums::Tensor<double, 2>& X_tno_ijk);
+    static size_t compress_t0_naf(const std::array<einsums::Tensor<double, 2>*, 3>& ov,
+                                  const std::array<einsums::Tensor<double, 2>*, 3>& solved,
+                                  const std::array<einsums::Tensor<double, 2>*, 3>& oo, einsums::Tensor<double, 2>& vv, double cutoff);
     static einsums::Tensor<double, 3> contract_vv(const einsums::Tensor<double, 2>& q_ov,
                                                   const einsums::Tensor<double, 2>& q_vv, int ntno_ijk);
     struct CoulombTNO {
@@ -3895,6 +3994,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     size_t plan_densities(int rank, const SparseMap& aux, const SparseMap& occupied);
     size_t plan_density_sources(int rank);
     void build_density_sources();
+    void fold_naf_sources(int rank);
     DiagonalFock* tuple_density_block(int rank, int target);
     void add_triplet_density_adjoint(int ijk, const einsums::Tensor<double, 1>& seed, SinglesList& drho,
                                       double scale) const;

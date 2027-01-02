@@ -1872,23 +1872,53 @@ void DLPNOCCSD::diagonal_density_adjoint(const SinglesList& drho, SinglesList& a
         } else {
             raw[p] = drho[p];
         }
-        metric.whiten_1d_inplace(raw[p], true);
+        if (raw[p].size() == metric.factor.dim(0)) metric.whiten_1d_inplace(raw[p], true);
     }
 
+    // Folded maps already include W and the diagonal sources. Reduce in domain
+    // order so repeated m contributions are deterministic, then apply spin weights.
+    SinglesList folded(options_.get_bool("DLPNO_NAF") ? diagonal_sources_.size() : 0);
+    if (!folded.empty()) {
+        for (size_t p = 0; p < raw.size(); ++p) {
+            const auto& df = diagonal_fock_[p];
+            if (!raw[p].size() || raw[p].size() == diagonal_fock_[df.metric_owner].metric->factor.dim(0)) continue;
+            int previous = -1;
+            size_t offset = 0;
+            for (const auto& run : df.sources) {
+                const int m = run.neighbor;
+                if (m == previous) continue;
+                previous = m;
+                const size_t v = diagonal_sources_[m].Qe.dim(1);
+                if (!folded[m].size()) {
+                    folded[m] = Tensor<double, 1>("folded dT", v);
+                    folded[m].zero();
+                }
+                for (size_t e = 0; e < v; ++e) folded[m].data()[e] += raw[p].data()[offset+e];
+                offset += v;
+            }
+            raw[p] = Tensor<double, 1>();
+        }
+    }
     // Gather by m so a single worker owns both spin contributions to dT_m.
 #pragma omp parallel for schedule(dynamic, 1)
     for (int m = 0; m < diagonal_sources_.size(); ++m) {
         const auto& src = diagonal_sources_[m];
         if (src.auxiliary.empty()) continue;
-        Tensor<double, 1> dv("dv_m", src.auxiliary.size());
-        dv.zero();
-        for (const auto& [p, row, d, length] : src.domains) {
-            if (!raw[p].size()) continue;
-            for (int k = 0; k < length; ++k) dv.data()[row + k] += raw[p].data()[d + k];
-        }
         const int v = src.Qe.dim(1);
         Tensor<double, 1> dt("dT_m", v);
-        cg::einsum("e <- Qe ; Q", 0.0, &dt, beta ? 1.0 : 2.0, src.Qe, dv);
+        dt.zero();
+        if (!folded.empty() && folded[m].size()) dt = std::move(folded[m]);
+        Tensor<double, 1> dv;
+        for (const auto& [p, row, d, length] : src.domains) {
+            if (!raw[p].size()) continue;
+            if (!dv.size()) {
+                dv = Tensor<double, 1>("dv_m", src.auxiliary.size());
+                dv.zero();
+            }
+            for (int k = 0; k < length; ++k) dv.data()[row + k] += raw[p].data()[d + k];
+        }
+        if (dv.size()) cg::einsum("e <- Qe ; Q", 1.0, &dt, 1.0, src.Qe, dv);
+        if (!beta) einsums::linear_algebra::scale(2.0, &dt);
         if (beta && m < nbocc) add_adjoint_v((*beta)[m], dt);
         std::fill_n(dt.data() + v - nsomo, nsomo, 0.0);
         add_adjoint_v(alpha[m], dt);
