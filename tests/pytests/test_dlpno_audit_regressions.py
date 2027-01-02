@@ -452,8 +452,17 @@ def test_dlpno_perturbative_stages(reference, charge_spin, last_h, pair_cutoff):
 def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, rank, correction, schur):
     """Frozen T3/T4 enter their own rank only through off-diagonal Fock coupling."""
     mol = _mixed_domain_molecule(reference, charge_spin, last_h, pair_cutoff)
-    # The frozen-domain reference energies use the complete local RI space.
+    # Keep the full local RI space throughout each frozen/active comparison.
     psi4.set_options({"dlpno_naf": False})
+    if method in ("dlpno-ccsdtq", "dlpno-ccsdt(q)_l"):
+        # The full-Q totals and Lambda3 pseudoenergies predate diagonal-pair
+        # enrichment and source-domain rho/XOSV (ddf256d), and used the same
+        # Mulliken cutoff for diagonal and off-diagonal pairs (before 2906a56).
+        psi4.set_options({
+            "t_cut_mkn": 1.e-3, "t_cut_mkn_diag": -1.,
+            "dlpno_diagonal_pair_density": False,
+            "dlpno_source_rho": False, "dlpno_shared_spaces": False,
+        })
     # Exercise the default with both references and check the explicit opt-out.
     assert psi4.core.get_option("DLPNO", "DLPNO_SCHUR")
     if not schur:
@@ -465,7 +474,6 @@ def test_frozen_feedback(reference, charge_spin, last_h, pair_cutoff, method, ra
     energy = psi4.energy(method, molecule=mol)
     if method == "dlpno-ccsdtq":
         # Mixed active/frozen domains. Check both the spin recoupling and the full R4 solve.
-        # H5 references use the atomic Mulliken RI screen, checked with packed and factorized densities.
         reference_energy = {
             ("rhf", True): -3.35237463483557,
             ("rhf", False): -3.35237438590856,
