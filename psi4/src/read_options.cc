@@ -3096,8 +3096,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_str("DLPNO_METRIC_SOLVE", "CHOLESKY", "CHOLESKY SPECTRAL CHOLESKY_EINSUMS");
         /*- Use local natural auxiliary functions (Kallay 2014) for CCSD, (T0),
             connected triples, (Q0) and connected quadruples, including their available
-            Lambda contractions. Set to false for uncompressed factors. !expert -*/
-        options.add_bool("DLPNO_NAF", true);
+            Lambda contractions. Disabled by default. !expert -*/
+        options.add_bool("DLPNO_NAF", false);
         /*- Relative discarded spectral weight for each local NAF space when DLPNO_NAF
             is enabled. Set to zero for an untruncated auxiliary space. !expert -*/
         options.add_double("T_CUT_NAF", 1.0e-6);

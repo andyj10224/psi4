@@ -809,14 +809,14 @@ def test_dlpno_source_rho_complete_spaces():
 def test_dlpno_joint_naf(reference, geometry, method, tmp_path):
     """One switch for (T0), T3, (Q0) and T4. Check full-rank invariance and compressed disk replay."""
     psi4.core.clean_options()
-    assert psi4.core.get_global_option("DLPNO_NAF")
+    assert not psi4.core.get_global_option("DLPNO_NAF")
     assert psi4.core.get_global_option("T_CUT_NAF") == pytest.approx(1.e-6)
     original = psi4.core.get_output_file()
-    output = tmp_path / "default.out"
+    output = tmp_path / "compressed.out"
     results = []
     try:
-        for enabled, cutoff, disk in [(False, None, False), (True, 0., False),
-                                      (None, None, False), (True, 1.e-6, True)]:
+        for enabled, cutoff, disk in [(None, None, False), (True, 0., False),
+                                      (True, None, False), (True, 1.e-6, True)]:
             psi4.core.clean()
             psi4.core.clean_options()
             mol = psi4.geometry(geometry + "\nno_reorient\nno_com")
@@ -830,10 +830,10 @@ def test_dlpno_joint_naf(reference, geometry, method, tmp_path):
             if cutoff is not None:
                 opts["t_cut_naf"] = cutoff
             psi4.set_options(opts)
-            if enabled is None:
+            if enabled and cutoff is None:
                 psi4.core.set_output_file(str(output), False)
             total, wfn = psi4.energy(method, molecule=mol, return_wfn=True)
-            if enabled is None:
+            if enabled and cutoff is None:
                 psi4.core.set_output_file(original, True)
             if method == "dlpno-ccsdt(q)_l":
                 results.append((total, wfn.variable("(Q)_L CORRECTION ENERGY"),

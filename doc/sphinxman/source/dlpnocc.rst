@@ -302,9 +302,10 @@ NAF rotations disable this sharing. Pair blocks follow |dlpno__write_qia_pno|.
 Additional triplet and quadruplet blocks are held in memory and included
 in the memory estimates. Frozen tuples require no additional blocks.
 
-Local natural auxiliary functions (NAFs) compress density-fitting factors
-by default in both closed- and open-shell calculations. Set
-|dlpno__dlpno_naf| to false to disable compression at all ranks.
+By default, closed- and open-shell calculations retain all auxiliary
+functions on each selected atom. Set |dlpno__dlpno_naf| to true to compress
+the local density-fitting factors with natural auxiliary functions (NAFs)
+at all ranks.
 |dlpno__t_cut_naf| bounds the discarded fraction of the positive Gram
 spectrum in each domain (default 1.0e-6). This fraction is not an energy
 tolerance. Zero keeps the full auxiliary rank.
