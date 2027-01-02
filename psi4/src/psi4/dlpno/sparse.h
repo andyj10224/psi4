@@ -47,14 +47,14 @@ std::vector<int> merge_lists(const std::vector<int>& l1, const std::vector<int>&
 /* Args: two lists of values l1 and l2 (where l2 is a subset of l1)
  * WARNING: This assumes that each list is sorted and has unique elements!
  * Returns: the position in l1 where each element of l2 is
- * Example: l1 = [2, 4, 6, 8, 10, 12], l2 = [2, 8, 12], return = [0, 3, 5] since those are the indices of [8, 10, 12] in l1
+ * Example: l1 = [2, 4, 6, 8, 10, 12], l2 = [2, 8, 12], return = [0, 3, 5] since those are the indices of [2, 8, 12] in l1
  */
 std::vector<int> PSI_API index_list(const std::vector<int>& l1, const std::vector<int>& l2);
 
-/* Args: sorted list of y, sparse map from A to another list of y (assume sorted, each possible value of y appears exactly once in entire map)
- * Returns: the union of lists in A_to_y where at least one element is in y
- */
-std::vector<int> contract_lists(const std::vector<int>& y, const SparseMap& A_to_y);
+// Expand sorted unique indices to the sorted union of their complete atom blocks.
+// Each basis function belongs to one atom and the basis is ordered by atom.
+std::vector<int> contract_lists(const std::vector<int>& selected, const SparseMap& atom_to_bf,
+                                const std::vector<int>& bf_to_atom);
 
 /* Args: x is a list of values (sorted), y is a map from values of x to values of y
  * Returns: a list of y values

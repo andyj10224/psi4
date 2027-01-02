@@ -319,6 +319,17 @@ inline size_t diis_memory_words(size_t words, int max_vecs, bool disk = false) {
     return checked_add_size(checked_mul_size(2, vectors), solve);
 }
 
+// Project locally, then lock only the destination of the adjoint accumulation.
+// The singles/doubles and triples solvers own separate pools.
+#ifdef _OPENMP
+struct StripedOmpLocks {
+    std::array<std::mutex, 64> locks;
+    std::mutex& for_ptr(const void* target) {
+        return locks[(reinterpret_cast<std::uintptr_t>(target) >> 6) % locks.size()];
+    }
+};
+#endif
+
 /// RAII guard ensuring a PSIO unit opened for DLPNO scratch is closed cleanly on every exit path.
 struct ScopedPsioFile {
     std::shared_ptr<PSIO> psio;
@@ -2902,18 +2913,20 @@ inline size_t compress_df_blocks_naf(std::vector<einsums::Tensor<double, 1>*>& b
         const size_t n = dual ? cols : naux;
         einsums::Tensor<double, 2> G("naf_gram", n, n), B;
         if (dual) {
+            // All ranks share the same leading auxiliary index. Each entry
+            // describes one row-major block with its remaining axes flattened.
+            std::vector<std::pair<const double*, size_t>> columns;
+            columns.reserve(blocks_1d.size() + blocks_2d.size() + blocks_3d.size());
+            for (const auto* b : blocks_1d) if (b && b->size() == naux) columns.emplace_back(b->data(), 1);
+            for (const auto* b : blocks_2d) if (b && b->size()) columns.emplace_back(b->data(), b->dim(1));
+            for (const auto* b : blocks_3d) if (b && b->size()) columns.emplace_back(b->data(), b->dim(1) * b->dim(2));
             B = einsums::Tensor<double, 2>("naf_columns", naux, n);
             size_t offset = 0;
-            const auto append = [&](const auto* block) {
-                if (!block || !block->size()) return;
-                const size_t width = block->size() / naux;
+            for (const auto& [data, width] : columns) {
                 for (size_t q = 0; q < naux; ++q)
-                    std::copy_n(block->data() + q * width, width, B.data() + q * n + offset);
+                    std::copy_n(data + q * width, width, B.data() + q * n + offset);
                 offset += width;
-            };
-            for (auto* block : blocks_1d) append(block);
-            for (auto* block : blocks_2d) append(block);
-            for (auto* block : blocks_3d) append(block);
+            }
             einsums::compute_graph::gemm<true, false>(1.0, B, B, 0.0, &G);
         } else {
             G.zero();
@@ -3579,6 +3592,7 @@ class DLPNO : public Wavefunction {
     // => Sparse Maps <= //
 
     // orbital / aux bases
+    std::vector<int> bf_to_atom_;  ///< Inverse map for expanding selected PAOs to complete atoms.
     SparseMap atom_to_bf_; ///< which orbital BFs are on a given atom?
     SparseMap atom_to_ribf_; ///< which aux BFs are on a given atom?
     SparseMap atom_to_shell_; ///< which orbital basis shells are on a given atom?
@@ -3705,30 +3719,6 @@ class DLPNO : public Wavefunction {
         }
     }
 
-    /// Flatten native Einsums Tensor<double, Rank> vectors into bounded DIIS Vector chunks.
-    template <size_t Rank>
-    std::vector<SharedVector> flatten_tensors_diis_chunked(
-        const std::vector<einsums::Tensor<double, Rank>>& tensors, const std::string& label) const {
-        std::vector<std::pair<const double*, size_t>> blocks;
-        blocks.reserve(tensors.size());
-        for (const auto& t : tensors) {
-            blocks.emplace_back(t.size() == 0 ? nullptr : t.data(), t.size());
-        }
-        return flatten_diis_blocks(blocks, label);
-    }
-
-    /// Scatter bounded DIIS Vector chunks back into native Einsums Tensor<double, Rank> vectors.
-    template <size_t Rank>
-    void copy_tensors_diis_chunked(const std::vector<SharedVector>& chunks,
-                                   std::vector<einsums::Tensor<double, Rank>>& tensors) const {
-        std::vector<std::pair<double*, size_t>> blocks;
-        blocks.reserve(tensors.size());
-        for (auto& t : tensors) {
-            blocks.emplace_back(t.size() == 0 ? nullptr : t.data(), t.size());
-        }
-        copy_diis_blocks(chunks, blocks);
-    }
-
     /// Rebuilds the active occupied orbitals from an accumulated rotation in a fixed reference frame
     void brueckner_rotation(const SharedMatrix &C_brueckner_ref, const SharedMatrix &kappa_total);
 
@@ -3840,6 +3830,10 @@ class PSI_API DLPNOCCSD : public DLPNO {
     bool need_pair_integrals(int i, int j) const;
     einsums::Tensor<double, 2> project_dipole_pair(int m, int n, const std::vector<int>& paos,
                                                    const einsums::Tensor<double, 2>& X) const;
+    void prepare_crude_pair_domains();
+    void prepare_refined_pair_domains(double final_mkn, double final_do);
+    void summarize_pno_selection(const std::vector<double>& de_pno_singles);
+    SparseMap spin_fock_neighbors_;  ///< Union of the alpha and beta Fock screens, through both R2 projections.
     void build_screened_R2(bool open_shell, bool parent = false);
     void dress_screened_pair(int ij, const einsums::Tensor<double, 2>& X, const einsums::Tensor<double, 1>& eps,
                              einsums::Tensor<double, 2>& T);
@@ -4595,6 +4589,8 @@ class PSI_API DLPNOCCSD_T : public DLPNOCCSD {
                                                const std::vector<uint8_t>& reuse = {});
     /// A function to estimate (T) memory costs
     void estimate_triples_memory();
+    void compute_triplet_residual(int ijk, const einsums::Tensor<double, 3>& T_ijk,
+                                  einsums::Tensor<double, 3>& R_ijk, const std::vector<int>& neighbors, double F_CUT);
     /// L_CCSD(T) iterations (Jiang Eq. 111-112)
     std::pair<double, double> lccsd_t_iterations();
 
@@ -4671,6 +4667,11 @@ class PSI_API RO_DLPNOCCSD_T : public RO_DLPNOCCSD {
     double compute_ro_lccsd_t0(bool save_memory = false, std::array<double, 4>* de_tno_spin = nullptr,
                                size_t tno_cache_words = 0, const std::vector<uint8_t>& reuse = {});
     double compute_ro_t_iteration_energy();
+    struct RoTripletFockActionGraph;
+    using TripletFockGraphs = std::array<std::unique_ptr<RoTripletFockActionGraph>, 4>;
+    void compute_ro_triplet_residual(int ijk, TripleSpinCase spin, const einsums::Tensor<double, 3>& T_ijk,
+                                     einsums::Tensor<double, 3>& R_ijk, const SpinFockNeighbors& fock_neighbors,
+                                     TripletFockGraphs& fock_tpls);
     double ro_lccsd_t_iterations();
 
     void triples_spin_enforcer(einsums::Tensor<double, 3>& X, TripleSpinCase spin, int i, int j, int k);
@@ -4863,11 +4864,6 @@ class DLPNOCCSDT : public DLPNOCCSD_T {
                                          double scale = 1.0);
     /// Shared Einsums 2.0 3D virtual-space transformation utilities reused by RO_DLPNOCCSDT.
     using DLPNOCCSD::triples_perm_order;
-    static einsums::Tensor<double, 3> transform_3d_tno(const einsums::Tensor<double, 3> &A,
-                                                       const einsums::Tensor<double, 2> &X,
-                                                       int dim_old, int dim_new) {
-        return matmul_3d_einsums(A, X, dim_old, dim_new);
-    }
     static einsums::Tensor<double, 3> transform_3d_tno_permuted(const einsums::Tensor<double, 3> &A,
                                                                 const einsums::Tensor<double, 2> &X,
                                                                 int dim_old, int dim_new,
@@ -5094,6 +5090,12 @@ class PSI_API RO_DLPNOCCSDT_Q : public RO_DLPNOCCSDT {
     double ro_compute_domain_energy(int q_dom, const ROQuadrupletEnergyIntermediates& intermediates,
                                     const std::array<einsums::Tensor<double, 2>, 2>& F_lmo_pao_spin,
                                     const std::vector<einsums::Tensor<double, 4>>* T4_override = nullptr);
+    struct TriplesInQNO;
+    struct RoQuadFockActionGraph;
+    using QuadFockGraphs = std::array<std::unique_ptr<RoQuadFockActionGraph>, 5>;
+    void compute_ro_quadruplet_residual(int sq, const einsums::Tensor<double, 4>& T_sq,
+                                        einsums::Tensor<double, 4>& R_sq, const SpinFockNeighbors& fock_neighbors,
+                                        QuadFockGraphs& fock_tpls, DlpnoQuadProj4Graph& proj4_tpl);
     /// Iterate the non-semicanonical open-shell T4 equations using full spin-dependent F_qno and F_lmo.
     double ro_lccsdt_q_iterations();
 
@@ -5117,6 +5119,7 @@ class PSI_API RO_DLPNOCCSDTQ : public RO_DLPNOCCSDT_Q {
     double compute_orbital_reference_energy() override;
     void post_ccsd_correction(DLPNOCCSDPhase phase) override;
     double compute_ro_full_quadruples_energy();
+    struct R4Intermediates;
 
     // Shared spin-independent spatial DF integrals in the common RO QNO domain of q_dom
     std::vector<std::array<einsums::Tensor<double, 2>, 4>> q_io_qno_ro_;  ///< (Q_{q_dom} | p_0..3 m_{q_dom})
@@ -5293,6 +5296,9 @@ class DLPNOCCSDT_Q : public DLPNOCCSDT {
         const std::array<einsums::Tensor<double, 4>, 10>* preprojected_T_mkl = nullptr);
     /// Estimate iterative-(Q) resident and thread-workspace peaks and select disk backing.
     void estimate_memory(bool q0_only = false);
+    void compute_quadruplet_residual(int ijkl, const einsums::Tensor<double, 4>& T_ijkl,
+                                     const einsums::RuntimeTensor<double>& e_shift, einsums::Tensor<double, 4>& R_ijkl,
+                                     const SparseMap& fock_neighbors, DlpnoQuadProj4Graph& proj4_tpl);
     /// Iterate the non-semicanonical T4 equations (canonical Eqs. (23)-(24), DLPNO Algorithm 5).
     double lccsdt_q_iterations();
 

@@ -1248,13 +1248,15 @@ void DLPNO::setup_orbitals() {
     atom_to_shell_.clear();
     atom_to_rishell_.clear();
 
+    bf_to_atom_.resize(nbf);
     atom_to_bf_.resize(natom);
     atom_to_ribf_.resize(natom);
     atom_to_shell_.resize(natom);
     atom_to_rishell_.resize(natom);
 
     for (size_t i = 0; i < nbf; ++i) {
-        atom_to_bf_[basisset_->function_to_center(i)].push_back(i);
+        bf_to_atom_[i] = basisset_->function_to_center(i);
+        atom_to_bf_[bf_to_atom_[i]].push_back(i);
     }
 
     for (size_t i = 0; i < naux; ++i) {
@@ -1603,7 +1605,7 @@ void DLPNO::compute_dipole_ints() {
                     pao_inds.push_back(u);
                 }
             }
-            pao_inds = contract_lists(pao_inds, atom_to_bf_);
+            pao_inds = contract_lists(pao_inds, atom_to_bf_, bf_to_atom_);
 
             const auto S_pao_i = subtensor_rows_and_cols(S_pao_, pao_inds, pao_inds);
             const auto F_pao_i = subtensor_rows_and_cols(*F_pao_dipole, pao_inds, pao_inds);
@@ -1790,7 +1792,7 @@ std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cu
             if (t_cut_do <= 0.0 || std::fabs(DOI_iu_(i, u)) > t_cut_do) paos_i.push_back(u);
         }
         // if any PAO on an atom is in the list, we take all of the PAOs on that atom
-        lmo_to_paos[i] = contract_lists(paos_i, atom_to_bf_);
+        lmo_to_paos[i] = contract_lists(paos_i, atom_to_bf_, bf_to_atom_);
         // The appended SOMOs are mandatory beta virtuals and must be present in every triples domain.
         for (int u = nbf; u < npao; ++u) lmo_to_paos[i].push_back(u);
     }
@@ -1818,17 +1820,6 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     const int naux = ribasis_->nbf();
     const int naocc = nalpha_ - nfrzc();
     const int npao = static_cast<int>(C_pao_.dim(1));  // either nbf or nbf + nsomo, depending on stage of computation
-
-    auto bf_to_atom = std::vector<int>(nbf);
-    auto ribf_to_atom = std::vector<int>(naux);
-
-    for (size_t i = 0; i < nbf; ++i) {
-        bf_to_atom[i] = basisset_->function_to_center(i);
-    }
-
-    for (size_t i = 0; i < naux; ++i) {
-        ribf_to_atom[i] = ribasis_->function_to_center(i);
-    }
 
     if (!final) {
         outfile->Printf("  ==> Forming Local MO Domains <==\n");
@@ -1870,10 +1861,10 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         }
 
         // if any PAO on an atom is in the list, we take all of the PAOs on that atom
-        lmo_to_paos_[i] = contract_lists(lmo_to_paos_temp, atom_to_bf_);
+        lmo_to_paos_[i] = contract_lists(lmo_to_paos_temp, atom_to_bf_, bf_to_atom_);
 
         // contains the same information as previous map
-        lmo_to_paoatoms_[i] = block_list(lmo_to_paos_[i], bf_to_atom);
+        lmo_to_paoatoms_[i] = block_list(lmo_to_paos_[i], bf_to_atom_);
 
         // Add SOMOs to each LMO (does not affect closed-shell case)
         if (final) {
@@ -2033,7 +2024,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
                 lmo_to_bfs_[i].push_back(bf_ind);
             }
         }
-        lmo_to_atoms_[i] = block_list(lmo_to_bfs_[i], bf_to_atom);
+        lmo_to_atoms_[i] = block_list(lmo_to_bfs_[i], bf_to_atom_);
     }
 
     // which basis functions (on which atoms) contribute to each projected AO?
@@ -2048,7 +2039,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
                 pao_to_bfs_[u].push_back(bf_ind);
             }
         } // end bf_ind
-        pao_to_atoms_[u] = block_list(pao_to_bfs_[u], bf_to_atom);
+        pao_to_atoms_[u] = block_list(pao_to_bfs_[u], bf_to_atom_);
     } // end u
 
     // determine maps to extended LMO domains, which are the union of an LMO's domain with domains

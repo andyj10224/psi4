@@ -60,20 +60,19 @@ std::vector<int> index_list(const std::vector<int>& l1, const std::vector<int>& 
     return lsub;
 }
 
-std::vector<int> contract_lists(const std::vector<int>& y, const SparseMap& A_to_y) {
-    // TODO: runtime is proportional to A_to_y size (system size, O(N))
-    // could maybe reduce to &y size (domain size, O(1)), probably doesn't matter
-    std::vector<int> yA;
-    size_t y_ind = 0;
-    for (const auto& block : A_to_y) {
-        if (y_ind == y.size()) break;
-        const size_t first = y_ind;
-        for (const int y_val : block) {
-            if (y_ind < y.size() && y[y_ind] == y_val) ++y_ind;
-        }
-        if (first != y_ind) yA.insert(yA.end(), block.begin(), block.end());
+std::vector<int> contract_lists(const std::vector<int>& selected, const SparseMap& atom_to_bf,
+                                const std::vector<int>& bf_to_atom) {
+    // Visit each selected center once. Sorted basis indices keep whole atoms contiguous.
+    std::vector<int> domain;
+    int previous = -1;
+    for (const int bf : selected) {
+        const int atom = bf_to_atom[bf];
+        if (atom == previous) continue;
+        const auto& block = atom_to_bf[atom];
+        domain.insert(domain.end(), block.begin(), block.end());
+        previous = atom;
     }
-    return yA;
+    return domain;
 }
 
 std::vector<int> block_list(const std::vector<int>& x_list, const std::vector<int>& x_to_y_map) {

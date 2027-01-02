@@ -2041,6 +2041,108 @@ std::pair<double, double> DLPNOCCSD_T::compute_t_iteration_energy() {
     return {E_T, E_T_L};
 }
 
+// Shared residual evaluation (Jiang Eq. 111) reused by both the colored Gauss-Seidel
+// sweep and the unscreened read-only fixed-state residual check on tentative convergence.
+void DLPNOCCSD_T::compute_triplet_residual(
+    int ijk, const Tensor<double, 3>& T_ijk, Tensor<double, 3>& R_ijk,
+    const std::vector<int>& neighbors, double F_CUT) {
+    const int naocc = nalpha_ - nfrzc();
+    const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
+    const int ntno_ijk = n_tno_[ijk];
+
+    // S integrals
+    std::vector<int> triplet_ext_domain;
+    for (const int l : neighbors) {
+        const int ijl = domain_index(i_j_k_to_ijk_, triplet_key(i, j, l, naocc));
+        const int ilk = domain_index(i_j_k_to_ijk_, triplet_key(i, l, k, naocc));
+        const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, j, k, naocc));
+
+        if (l != k && ijl != -1 && std::fabs(F_lmo_(l, k)) >= F_CUT) {
+            triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ijl]);
+        }
+        if (l != j && ilk != -1 && std::fabs(F_lmo_(l, j)) >= F_CUT) {
+            triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ilk]);
+        }
+        if (l != i && ljk != -1 && std::fabs(F_lmo_(l, i)) >= F_CUT) {
+            triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ljk]);
+        }
+    }
+
+    // Overlap integrals are formed using semi-direct algorithm
+    Tensor<double, 2> S_ijk;
+    if (!triplet_ext_domain.empty()) {
+        S_ijk = tensor_gemm<false, false>(
+            subtensor_rows_and_cols(S_pao_, triplet_ext_domain, lmotriplet_to_paos_[ijk]),
+            X_tno_[ijk], "S_ijk");
+    }
+
+    Tensor<double, 3> W_disk;
+    const Tensor<double, 3>& W_ijk =
+        write_intermediates_ ? (W_disk = load_triples_tensor("W", ijk, ntno_ijk)) : W_iajbkc_[ijk];
+
+    // => Jiang Eq. 111 <= //
+    // R_{ijk}^{abc} = W_{ijk}^{abc} + (typo in original work, plus, not minus)
+    // T_{ijk}^{abc} (e_{a} + e_{b} + e_{c} - f_{ii} - f_{jj} - f_{kk})
+    // - f_{il} t_{ljk}^{abc} - f_{jl} t_{ilk}^{abc} - f_{kl} t_{ijl}^{abc}
+    R_ijk = Tensor<double, 3>(W_ijk);
+    const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k);
+    for (int a_ijk = 0; a_ijk < ntno_ijk; ++a_ijk) {
+        const double ea = e_tno_[ijk](a_ijk) - f_occ_sum;
+        for (int b_ijk = 0; b_ijk < ntno_ijk; ++b_ijk) {
+            const double eab = ea + e_tno_[ijk](b_ijk);
+            for (int c_ijk = 0; c_ijk < ntno_ijk; ++c_ijk) {
+                R_ijk(a_ijk, b_ijk, c_ijk) += T_ijk(a_ijk, b_ijk, c_ijk) * (eab + e_tno_[ijk](c_ijk));
+            }
+        }
+    }
+
+    // This inner loop performs the operation
+    // R_{ijk}^{abc} += - f_{il} t_{ljk}^{abc} - f_{jl} t_{ilk}^{abc} - f_{kl} t_{ijl}^{abc}
+    for (const int l : neighbors) {
+        const int ijl = domain_index(i_j_k_to_ijk_, triplet_key(i, j, l, naocc));
+        if (l != k && ijl != -1 && std::fabs(F_lmo_(l, k)) >= F_CUT) {
+            // S(a_{ijk}, a_{ijl})
+            auto S_ijk_ijl = tensor_gemm<true, false>(
+                subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ijl])),
+                X_tno_[ijl], "S_ijk_ijl");
+            Tensor<double, 3> T_ijl_disk;
+            const Tensor<double, 3>& T_ijl =
+                write_amplitudes_ ? (T_ijl_disk = load_triples_tensor("T", ijl, n_tno_[ijl])) : T_iajbkc_[ijl];
+            // (a_{ijl}, b_{ijl}, c_{ijl}) -> (a_{ijk}, b_{ijk}, c_{ijk})
+            auto T_temp1 = matmul_3d_permuted(T_ijl, S_ijk_ijl, n_tno_[ijl], ntno_ijk, i, j, l);
+            cg::axpy(-F_lmo_(l, k), T_temp1, &R_ijk);
+        }
+
+        const int ilk = domain_index(i_j_k_to_ijk_, triplet_key(i, l, k, naocc));
+        if (l != j && ilk != -1 && std::fabs(F_lmo_(l, j)) >= F_CUT) {
+            // S(a_{ijk}, a_{ilk})
+            auto S_ijk_ilk = tensor_gemm<true, false>(
+                subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ilk])),
+                X_tno_[ilk], "S_ijk_ilk");
+            Tensor<double, 3> T_ilk_disk;
+            const Tensor<double, 3>& T_ilk =
+                write_amplitudes_ ? (T_ilk_disk = load_triples_tensor("T", ilk, n_tno_[ilk])) : T_iajbkc_[ilk];
+            // (a_{ilk}, b_{ilk}, c_{ilk}) -> (a_{ijk}, b_{ijk}, c_{ijk})
+            auto T_temp1 = matmul_3d_permuted(T_ilk, S_ijk_ilk, n_tno_[ilk], ntno_ijk, i, l, k);
+            cg::axpy(-F_lmo_(l, j), T_temp1, &R_ijk);
+        }
+
+        const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, j, k, naocc));
+        if (l != i && ljk != -1 && std::fabs(F_lmo_(l, i)) >= F_CUT) {
+            // S(a_{ijk}, a_{ljk})
+            auto S_ijk_ljk = tensor_gemm<true, false>(
+                subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ljk])),
+                X_tno_[ljk], "S_ijk_ljk");
+            Tensor<double, 3> T_ljk_disk;
+            const Tensor<double, 3>& T_ljk =
+                write_amplitudes_ ? (T_ljk_disk = load_triples_tensor("T", ljk, n_tno_[ljk])) : T_iajbkc_[ljk];
+            // (a_{ljk}, b_{ljk}, c_{ljk}) -> (a_{ijk}, b_{ijk}, c_{ijk})
+            auto T_temp1 = matmul_3d_permuted(T_ljk, S_ijk_ljk, n_tno_[ljk], ntno_ijk, l, j, k);
+            cg::axpy(-F_lmo_(l, i), T_temp1, &R_ijk);
+        }
+    }
+}
+
 std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
     timer_on("LCCSD(T) Iterations");
 
@@ -2130,105 +2232,6 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
 
     if (!write_amplitudes_) prime_tensor_liveness_tokens(T_iajbkc_);
 
-    // Shared residual evaluation (Jiang Eq. 111) reused by both the colored Gauss-Seidel
-    // sweep and the unscreened read-only fixed-state residual check on tentative convergence.
-    auto eval_triplet_residual = [&](int ijk, const Tensor<double, 3>& T_ijk, Tensor<double, 3>& R_ijk) {
-        const auto& [i, j, k] = ijk_to_i_j_k_[ijk];
-        const int ntno_ijk = n_tno_[ijk];
-
-        // S integrals
-        std::vector<int> triplet_ext_domain;
-        for (const int l : neighbors[ijk]) {
-            const int ijl = domain_index(i_j_k_to_ijk_, triplet_key(i, j, l, naocc));
-            const int ilk = domain_index(i_j_k_to_ijk_, triplet_key(i, l, k, naocc));
-            const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, j, k, naocc));
-
-            if (l != k && ijl != -1 && std::fabs(F_lmo_(l, k)) >= F_CUT) {
-                triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ijl]);
-            }
-            if (l != j && ilk != -1 && std::fabs(F_lmo_(l, j)) >= F_CUT) {
-                triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ilk]);
-            }
-            if (l != i && ljk != -1 && std::fabs(F_lmo_(l, i)) >= F_CUT) {
-                triplet_ext_domain = merge_lists(triplet_ext_domain, lmotriplet_to_paos_[ljk]);
-            }
-        }
-
-        // Overlap integrals are formed using semi-direct algorithm
-        Tensor<double, 2> S_ijk;
-        if (!triplet_ext_domain.empty()) {
-            S_ijk = tensor_gemm<false, false>(
-                subtensor_rows_and_cols(S_pao_, triplet_ext_domain, lmotriplet_to_paos_[ijk]),
-                X_tno_[ijk], "S_ijk");
-        }
-
-        Tensor<double, 3> W_disk;
-        const Tensor<double, 3>& W_ijk =
-            write_intermediates_ ? (W_disk = load_triples_tensor("W", ijk, ntno_ijk)) : W_iajbkc_[ijk];
-
-        // => Jiang Eq. 111 <= //
-        // R_{ijk}^{abc} = W_{ijk}^{abc} + (typo in original work, plus, not minus)
-        // T_{ijk}^{abc} (e_{a} + e_{b} + e_{c} - f_{ii} - f_{jj} - f_{kk})
-        // - f_{il} t_{ljk}^{abc} - f_{jl} t_{ilk}^{abc} - f_{kl} t_{ijl}^{abc}
-        R_ijk = Tensor<double, 3>(W_ijk);
-        const double f_occ_sum = F_lmo_(i, i) + F_lmo_(j, j) + F_lmo_(k, k);
-        for (int a_ijk = 0; a_ijk < ntno_ijk; ++a_ijk) {
-            const double ea = e_tno_[ijk](a_ijk) - f_occ_sum;
-            for (int b_ijk = 0; b_ijk < ntno_ijk; ++b_ijk) {
-                const double eab = ea + e_tno_[ijk](b_ijk);
-                for (int c_ijk = 0; c_ijk < ntno_ijk; ++c_ijk) {
-                    R_ijk(a_ijk, b_ijk, c_ijk) += T_ijk(a_ijk, b_ijk, c_ijk) * (eab + e_tno_[ijk](c_ijk));
-                }
-            }
-        }
-
-        // This inner loop performs the operation
-        // R_{ijk}^{abc} += - f_{il} t_{ljk}^{abc} - f_{jl} t_{ilk}^{abc} - f_{kl} t_{ijl}^{abc}
-        for (const int l : neighbors[ijk]) {
-            const int ijl = domain_index(i_j_k_to_ijk_, triplet_key(i, j, l, naocc));
-            if (l != k && ijl != -1 && std::fabs(F_lmo_(l, k)) >= F_CUT) {
-                // S(a_{ijk}, a_{ijl})
-                auto S_ijk_ijl = tensor_gemm<true, false>(
-                    subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ijl])),
-                    X_tno_[ijl], "S_ijk_ijl");
-                Tensor<double, 3> T_ijl_disk;
-                const Tensor<double, 3>& T_ijl =
-                    write_amplitudes_ ? (T_ijl_disk = load_triples_tensor("T", ijl, n_tno_[ijl])) : T_iajbkc_[ijl];
-                // (a_{ijl}, b_{ijl}, c_{ijl}) -> (a_{ijk}, b_{ijk}, c_{ijk})
-                auto T_temp1 = matmul_3d_permuted(T_ijl, S_ijk_ijl, n_tno_[ijl], ntno_ijk, i, j, l);
-                cg::axpy(-F_lmo_(l, k), T_temp1, &R_ijk);
-            }
-
-            const int ilk = domain_index(i_j_k_to_ijk_, triplet_key(i, l, k, naocc));
-            if (l != j && ilk != -1 && std::fabs(F_lmo_(l, j)) >= F_CUT) {
-                // S(a_{ijk}, a_{ilk})
-                auto S_ijk_ilk = tensor_gemm<true, false>(
-                    subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ilk])),
-                    X_tno_[ilk], "S_ijk_ilk");
-                Tensor<double, 3> T_ilk_disk;
-                const Tensor<double, 3>& T_ilk =
-                    write_amplitudes_ ? (T_ilk_disk = load_triples_tensor("T", ilk, n_tno_[ilk])) : T_iajbkc_[ilk];
-                // (a_{ilk}, b_{ilk}, c_{ilk}) -> (a_{ijk}, b_{ijk}, c_{ijk})
-                auto T_temp1 = matmul_3d_permuted(T_ilk, S_ijk_ilk, n_tno_[ilk], ntno_ijk, i, l, k);
-                cg::axpy(-F_lmo_(l, j), T_temp1, &R_ijk);
-            }
-
-            const int ljk = domain_index(i_j_k_to_ijk_, triplet_key(l, j, k, naocc));
-            if (l != i && ljk != -1 && std::fabs(F_lmo_(l, i)) >= F_CUT) {
-                // S(a_{ijk}, a_{ljk})
-                auto S_ijk_ljk = tensor_gemm<true, false>(
-                    subtensor_rows(S_ijk, index_list(triplet_ext_domain, lmotriplet_to_paos_[ljk])),
-                    X_tno_[ljk], "S_ijk_ljk");
-                Tensor<double, 3> T_ljk_disk;
-                const Tensor<double, 3>& T_ljk =
-                    write_amplitudes_ ? (T_ljk_disk = load_triples_tensor("T", ljk, n_tno_[ljk])) : T_iajbkc_[ljk];
-                // (a_{ljk}, b_{ljk}, c_{ljk}) -> (a_{ijk}, b_{ijk}, c_{ijk})
-                auto T_temp1 = matmul_3d_permuted(T_ljk, S_ijk_ljk, n_tno_[ljk], ntno_ijk, l, j, k);
-                cg::axpy(-F_lmo_(l, i), T_temp1, &R_ijk);
-            }
-        }
-    };
-
     const double e_tol = options_.get_double("E_CONVERGENCE");
     const double r_tol = options_.get_double("R_CONVERGENCE");
     // OpenMP workers reset distinct flags concurrently. Packed vector<bool> would share words.
@@ -2270,7 +2273,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
                             write_amplitudes_ ? (T_disk = load_triples_tensor("T", ijk, ntno_ijk)) : T_iajbkc_[ijk];
 
                         Tensor<double, 3> R_ijk;
-                        eval_triplet_residual(ijk, T_ijk, R_ijk);
+                        compute_triplet_residual(ijk, T_ijk, R_ijk, neighbors[ijk], F_CUT);
 
                         const double r_rms = tensor_rms(R_ijk);
                         if (!std::isfinite(r_rms)) {
@@ -2368,7 +2371,7 @@ std::pair<double, double> DLPNOCCSD_T::lccsd_t_iterations() {
                     const Tensor<double, 3>& T_ijk =
                         write_amplitudes_ ? (T_disk = load_triples_tensor("T", ijk, ntno_ijk)) : T_iajbkc_[ijk];
                     Tensor<double, 3> R_ijk;
-                    eval_triplet_residual(ijk, T_ijk, R_ijk);
+                    compute_triplet_residual(ijk, T_ijk, R_ijk, neighbors[ijk], F_CUT);
                     const double r_chk = tensor_rms(R_ijk);
                     if (!std::isfinite(r_chk)) {
                         check_err.record_message("Nonfinite unscreened residual in LCCSD(T) for triplet " +
@@ -3329,21 +3332,8 @@ void DLPNOCCSDT::load_qab_tno(int ijk) {
 // identical S factors. For AAB/BBA only the two like-spin columns are ordered.
 #ifdef _OPENMP
 namespace {
-struct TriplesStripedLocks {
-    static constexpr size_t kNumLocks = 64;
-    std::array<omp_lock_t, kNumLocks> locks;
-    TriplesStripedLocks() {
-        for (auto& lock : locks) omp_init_lock(&lock);
-    }
-    ~TriplesStripedLocks() {
-        for (auto& lock : locks) omp_destroy_lock(&lock);
-    }
-    omp_lock_t* for_ptr(const void* ptr) {
-        return &locks[(reinterpret_cast<std::uintptr_t>(ptr) >> 6) % kNumLocks];
-    }
-};
-TriplesStripedLocks& triples_striped_locks() {
-    static TriplesStripedLocks pool;
+StripedOmpLocks& triples_striped_locks() {
+    static StripedOmpLocks pool;
     return pool;
 }
 }  // namespace
@@ -3355,25 +3345,17 @@ void DLPNOCCSD::add_triplet_singles_row(const Tensor<double, 2>& S, const Tensor
     Tensor<double, 1> z1("z1", Z.dim(0));
     cg::einsum("p <- ap ; a", &z1, S, dT_n(l, All));
 #ifdef _OPENMP
-    omp_lock_t* lock = triples_striped_locks().for_ptr(Z.data());
-    omp_set_lock(lock);
+    std::lock_guard<std::mutex> lock(triples_striped_locks().for_ptr(Z.data()));
 #endif
     cg::axpy(1.0, z1, &Z);
-#ifdef _OPENMP
-    omp_unset_lock(lock);
-#endif
 }
 
 void DLPNOCCSDT::accumulate_lambda3_local(Tensor<double, 3>& Z, const Tensor<double, 3>& contribution, double scale) {
     if (!Z.size()) return;
 #ifdef _OPENMP
-    omp_lock_t* lock = triples_striped_locks().for_ptr(Z.data());
-    omp_set_lock(lock);
-    cg::axpy(scale, contribution, &Z);
-    omp_unset_lock(lock);
-#else
-    cg::axpy(scale, contribution, &Z);
+    std::lock_guard<std::mutex> lock(triples_striped_locks().for_ptr(Z.data()));
 #endif
+    cg::axpy(scale, contribution, &Z);
 }
 
 Lambda3Projection::Lambda3Projection() : DlpnoSymbolicGraph("lambda3_projection") {
@@ -5409,13 +5391,9 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                 const auto& S_ijk_kk = rho_x ? S_tno_xosv_[ok].at(ijk) : pno_overlap_cache.at(kk);
                 const auto& D_kk = projection->run(D_dbck[p], S_ijk_kk);
 #ifdef _OPENMP
-                omp_lock_t* lock = triples_striped_locks().for_ptr(&D_dbck_cont[ok]);
-                omp_set_lock(lock);
-                D_dbck_cont[ok] += D_kk;
-                omp_unset_lock(lock);
-#else
-                D_dbck_cont[ok] += D_kk;
+                std::lock_guard<std::mutex> lock(triples_striped_locks().for_ptr(&D_dbck_cont[ok]));
 #endif
+                D_dbck_cont[ok] += D_kk;
             }
             D.rho_exchange({&D_dbck[0], &D_dbck[1], &D_dbck[2]}, holes, D);
             D.reverse_dressed_virtual(densities);
@@ -5432,10 +5410,8 @@ void DLPNOCCSDT::compute_R_iajbkc(std::vector<Tensor<double, 3>>& R_iajbkc,
                     auto Z_lm = tensor_project(S, D.dT[0](l, m, All, All), true, "Z_lm");
 #ifdef _OPENMP
                     {
-                        omp_lock_t* lock = triples_striped_locks().for_ptr(Z_iajb_[lm].data());
-                        omp_set_lock(lock);
+                        std::lock_guard<std::mutex> lock(triples_striped_locks().for_ptr(Z_iajb_[lm].data()));
                         cg::axpy(1.0, Z_lm, &Z_iajb_[lm]);
-                        omp_unset_lock(lock);
                     }
 #else
                     cg::axpy(1.0, Z_lm, &Z_iajb_[lm]);

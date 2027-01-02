@@ -66,10 +66,15 @@ DLPNO::LMP2Overlaps DLPNO::lmp2_neighbors() const {
     const double F_CUT = options_.get_double("F_CUT");
     SparseMap neighbors(naocc);
     // Both ij and ji use these overlaps. Keep the union if F_ik and F_ki straddle the cutoff.
-    for (int i = 0; i < naocc; ++i) {
-        for (int k = 0; k < naocc; ++k) {
-            if (i != k && (std::fabs(F_lmo_(i, k)) > F_CUT || std::fabs(F_lmo_(k, i)) > F_CUT))
-                neighbors[i].push_back(k);
+    if (schur_ && fock_neighbors_.size() == neighbors.size()) {
+        const auto reverse = invert_map(fock_neighbors_, naocc);
+        for (int i = 0; i < naocc; ++i) neighbors[i] = merge_lists(fock_neighbors_[i], reverse[i]);
+    } else {
+        for (int i = 0; i < naocc; ++i) {
+            for (int k = 0; k < naocc; ++k) {
+                if (i != k && (std::fabs(F_lmo_(i, k)) > F_CUT || std::fabs(F_lmo_(k, i)) > F_CUT))
+                    neighbors[i].push_back(k);
+            }
         }
     }
 

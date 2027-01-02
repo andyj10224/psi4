@@ -270,6 +270,29 @@ def test_rohf_disk_q_and_triples_fock_graph_parity():
         assert compare_values(v_ram, v_disk, 10, f"ROHF {s} (Q) corr RAM vs disk")
 
 
+def test_rohf_quadruples_all_spin_sectors():
+    """All-electron H2O+ has five alpha and four beta occupied orbitals, so even BBBB contributes."""
+    psi4.core.clean()
+    psi4.core.clean_options()
+    mol = psi4.geometry(H2O.replace("0 1", "1 2") + "\nno_com\nno_reorient")
+    psi4.set_options(dict(reference="rohf", basis="3-21g", scf_type="df", freeze_core=False,
+                          df_basis_scf="cc-pvdz-jkfit", df_basis_cc="cc-pvdz-ri", df_basis_mp2="cc-pvdz-ri",
+                          t_cut_pairs=0., t_cut_pairs_mp2=0., t_cut_pre=0., e_convergence=1.e-9, r_convergence=1.e-9))
+    try:
+        total = psi4.energy("dlpno-ccsdtq", molecule=mol)
+        # Independent pre-refactor driver run at 2c2efec. Test individual
+        # projections before their sum can obscure a mixed-spin transposition.
+        expected = {"AAAA": -8.92164068e-7, "AAAB": -4.2960178454e-5, "AABB": -8.8140973914e-5,
+                    "BBBA": -9.794848547e-6, "BBBB": -6.56715270e-10}
+        for spin, value in expected.items():
+            assert psi4.variable(f"{spin} (Q) CORRECTION ENERGY") == pytest.approx(value, abs=1.e-10, rel=0.)
+        assert psi4.variable("Q CORRECTION ENERGY") == pytest.approx(-0.000146162301, abs=1.e-9, rel=0.)
+        assert total == pytest.approx(-75.303698589154, abs=1.e-8, rel=0.)
+    finally:
+        psi4.core.clean()
+        psi4.core.clean_options()
+
+
 def test_complete_high_rank_screening():
     """Verify clean execution without divide-by-zero when all triplets and quadruplets are screened."""
     psi4.core.clean()

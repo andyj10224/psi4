@@ -1202,7 +1202,6 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         If non-crude, computes PNOs (through PNO transform), runs full iterative LMP2
     */
 
-    const int nbf = basisset_->nbf();
     const int n_lmo_pairs = ij_to_i_j_.size();
 
     std::vector<double> e_ijs(n_lmo_pairs);
@@ -1554,57 +1553,66 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
             print_memory_line("Delta-PNO selection peak (estimate)", peak_words);
             if (use_delta) outfile->Printf("    Delta-PNO MP2 added %zu directions (ordered pairs, tau = %.4e)\n", added, parent.budget);
         }
-        // Print out PNO domain information
-        int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
-        double occ_number_total = 0.0, occ_number_min = 2.0, occ_number_max = 0.0;
-        double trace_total = 0.0, trace_min = 1.0, trace_max = 0.0;
-        double energy_total = 0.0, energy_min = 1.0, energy_max = 0.0;
-        de_pno_total_ = 0.0;
+        // Start the singles correction here. The second selection adds its own loss.
         de_pno_singles_total_ = 0.0;
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            pno_count_total += n_pno_[ij];
-            pno_count_min = std::min(pno_count_min, n_pno_[ij]);
-            pno_count_max = std::max(pno_count_max, n_pno_[ij]);
-
-            occ_number_total += occ_pno_[ij];
-            occ_number_min = std::min(occ_number_min, occ_pno_[ij]);
-            occ_number_max = std::max(occ_number_max, occ_pno_[ij]);
-
-            trace_total += trace_pno_[ij];
-            trace_min = std::min(trace_min, trace_pno_[ij]);
-            trace_max = std::max(trace_max, trace_pno_[ij]);
-
-            energy_total += e_ratio_pno_[ij];
-            energy_min = std::min(energy_min, e_ratio_pno_[ij]);
-            energy_max = std::max(energy_max, e_ratio_pno_[ij]);
-
-            de_pno_total_ += de_pno_[ij];
-            de_pno_singles_total_ += de_pno_singles[ij];
-        }
-
-        outfile->Printf("  \n");
-        outfile->Printf("    Natural Orbitals per Local MO pair:\n");
-        outfile->Printf("      Avg: %3d NOs \n", pno_count_total / n_lmo_pairs);
-        outfile->Printf("      Min: %3d NOs \n", pno_count_min);
-        outfile->Printf("      Max: %3d NOs \n\n", pno_count_max);
-
-        outfile->Printf("      Avg Occ Number Tol: %.3e \n", occ_number_total / n_lmo_pairs);
-        outfile->Printf("      Min Occ Number Tol: %.3e \n", occ_number_min);
-        outfile->Printf("      Max Occ Number Tol: %.3e \n\n", occ_number_max);
-
-        outfile->Printf("      Avg Trace Sum: %.6f \n", trace_total / n_lmo_pairs);
-        outfile->Printf("      Min Trace Sum: %.6f \n", trace_min);
-        outfile->Printf("      Max Trace Sum: %.6f \n\n", trace_max);
-
-        outfile->Printf("      Avg Energy Ratio: %.6f \n", energy_total / n_lmo_pairs);
-        outfile->Printf("      Min Energy Ratio: %.6f \n", energy_min);
-        outfile->Printf("      Max Energy Ratio: %.6f \n\n", energy_max);
-
+        summarize_pno_selection(de_pno_singles);
         outfile->Printf("    PNO truncation energy            = %.12f\n", de_pno_total_);
         outfile->Printf("      Singles Fock part              = %.12f\n", de_pno_singles_total_);
     }
 
     return e_ijs;
+}
+
+// The doubles truncation is reported separately for each PNO selection.
+// The singles correction accumulates across both stages.
+void DLPNOCCSD::summarize_pno_selection(const std::vector<double>& de_pno_singles) {
+    const int n_lmo_pairs = ij_to_i_j_.size();
+    de_pno_total_ = 0.0;
+    if (!n_lmo_pairs) return;
+    const int nbf = basisset_->nbf();
+    // Print out PNO domain information
+    int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
+    double occ_number_total = 0.0, occ_number_min = 2.0, occ_number_max = 0.0;
+    double trace_total = 0.0, trace_min = 1.0, trace_max = 0.0;
+    double energy_total = 0.0, energy_min = 1.0, energy_max = 0.0;
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
+        pno_count_total += n_pno_[ij];
+        pno_count_min = std::min(pno_count_min, n_pno_[ij]);
+        pno_count_max = std::max(pno_count_max, n_pno_[ij]);
+
+        occ_number_total += occ_pno_[ij];
+        occ_number_min = std::min(occ_number_min, occ_pno_[ij]);
+        occ_number_max = std::max(occ_number_max, occ_pno_[ij]);
+
+        trace_total += trace_pno_[ij];
+        trace_min = std::min(trace_min, trace_pno_[ij]);
+        trace_max = std::max(trace_max, trace_pno_[ij]);
+
+        energy_total += e_ratio_pno_[ij];
+        energy_min = std::min(energy_min, e_ratio_pno_[ij]);
+        energy_max = std::max(energy_max, e_ratio_pno_[ij]);
+
+        de_pno_total_ += de_pno_[ij];
+        de_pno_singles_total_ += de_pno_singles[ij];
+    }
+
+    outfile->Printf("  \n");
+    outfile->Printf("    Natural Orbitals per Local MO pair:\n");
+    outfile->Printf("      Avg: %3d NOs \n", pno_count_total / n_lmo_pairs);
+    outfile->Printf("      Min: %3d NOs \n", pno_count_min);
+    outfile->Printf("      Max: %3d NOs \n\n", pno_count_max);
+
+    outfile->Printf("      Avg Occ Number Tol: %.3e \n", occ_number_total / n_lmo_pairs);
+    outfile->Printf("      Min Occ Number Tol: %.3e \n", occ_number_min);
+    outfile->Printf("      Max Occ Number Tol: %.3e \n\n", occ_number_max);
+
+    outfile->Printf("      Avg Trace Sum: %.6f \n", trace_total / n_lmo_pairs);
+    outfile->Printf("      Min Trace Sum: %.6f \n", trace_min);
+    outfile->Printf("      Max Trace Sum: %.6f \n\n", trace_max);
+
+    outfile->Printf("      Avg Energy Ratio: %.6f \n", energy_total / n_lmo_pairs);
+    outfile->Printf("      Min Energy Ratio: %.6f \n", energy_min);
+    outfile->Printf("      Max Energy Ratio: %.6f \n\n", energy_max);
 }
 
 std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<double, 2>>& adjoint_source) {
@@ -1983,7 +1991,6 @@ void DLPNOCCSD::recompute_pnos() {
     timer_on("Compute PNOs (CCSD)");
     transport_pair_ranks(brueckner_cc_ranks_);
 
-    const int nbf = basisset_->nbf();
     const int n_lmo_pairs = ij_to_i_j_.size();
     const int MIN_PNOS = options_.get_int("MIN_PNOS");
     const std::string pno_metric = options_.get_str("DLPNO_PNO_METRIC");
@@ -2299,53 +2306,8 @@ void DLPNOCCSD::recompute_pnos() {
         T_iajb_mp2_small_ = copy_tensor_vec(T_iajb_);
     }
 
-    // Print out PNO domain information
-    int pno_count_total = 0, pno_count_min = nbf, pno_count_max = 0;
-    double occ_number_total = 0.0, occ_number_min = 2.0, occ_number_max = 0.0;
-    double trace_total = 0.0, trace_min = 1.0, trace_max = 0.0;
-    double energy_total = 0.0, energy_min = 1.0, energy_max = 0.0;
     de_weak_ = weak_doubles;
-    de_pno_total_ = 0.0;
-
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        pno_count_total += n_pno_[ij];
-        pno_count_min = std::min(pno_count_min, n_pno_[ij]);
-        pno_count_max = std::max(pno_count_max, n_pno_[ij]);
-
-        occ_number_total += occ_pno_[ij];
-        occ_number_min = std::min(occ_number_min, occ_pno_[ij]);
-        occ_number_max = std::max(occ_number_max, occ_pno_[ij]);
-
-        trace_total += trace_pno_[ij];
-        trace_min = std::min(trace_min, trace_pno_[ij]);
-        trace_max = std::max(trace_max, trace_pno_[ij]);
-
-        energy_total += e_ratio_pno_[ij];
-        energy_min = std::min(energy_min, e_ratio_pno_[ij]);
-        energy_max = std::max(energy_max, e_ratio_pno_[ij]);
-
-        de_pno_total_ += de_pno_[ij];
-        de_pno_singles_total_ += de_pno_singles[ij];
-    }
-
-    outfile->Printf("  \n");
-    outfile->Printf("    Natural Orbitals per Local MO pair:\n");
-    outfile->Printf("      Avg: %3d NOs \n", pno_count_total / n_lmo_pairs);
-    outfile->Printf("      Min: %3d NOs \n", pno_count_min);
-    outfile->Printf("      Max: %3d NOs \n\n", pno_count_max);
-
-    outfile->Printf("      Avg Occ Number Tol: %.3e \n", occ_number_total / n_lmo_pairs);
-    outfile->Printf("      Min Occ Number Tol: %.3e \n", occ_number_min);
-    outfile->Printf("      Max Occ Number Tol: %.3e \n\n", occ_number_max);
-
-    outfile->Printf("      Avg Trace Sum: %.6f \n", trace_total / n_lmo_pairs);
-    outfile->Printf("      Min Trace Sum: %.6f \n", trace_min);
-    outfile->Printf("      Max Trace Sum: %.6f \n\n", trace_max);
-
-    outfile->Printf("      Avg Energy Ratio: %.6f \n", energy_total / n_lmo_pairs);
-    outfile->Printf("      Min Energy Ratio: %.6f \n", energy_min);
-    outfile->Printf("      Max Energy Ratio: %.6f \n\n", energy_max);
-
+    summarize_pno_selection(de_pno_singles);
     outfile->Printf("    LMP2 Weak Pair energy before CCSD = %.12f\n", de_weak_);
     outfile->Printf("    PNO truncation energy            = %.12f\n", de_pno_total_);
     outfile->Printf("      Singles Fock part              = %.12f\n", de_pno_singles_total_);
@@ -2515,16 +2477,15 @@ void DLPNOCCSD::build_screened_R2(bool open_shell, bool parent) {
 
     // The selector uses a spin-free Fock matrix. Include either spin here, even
     // when alpha and beta cancel in that matrix. Test each spin separately below.
-    SparseMap spin_neighbors;
-    if (open_shell) {
-        spin_neighbors.resize(naocc);
+    if (open_shell && parent) {
+        spin_fock_neighbors_.assign(naocc, {});
         for (int i = 0; i < naocc; ++i)
             for (int k = 0; k < naocc; ++k)
                 if (i != k && (std::abs(F_lmo_a_(i, k)) > cutoff ||
                                (i < nbocc && k < nbocc && std::abs(F_lmo_b_(i, k)) > cutoff)))
-                    spin_neighbors[i].push_back(k);
+                    spin_fock_neighbors_[i].push_back(k);
     }
-    const auto& neighbors = open_shell ? spin_neighbors : fock_neighbors_;
+    const auto& neighbors = open_shell ? spin_fock_neighbors_ : fock_neighbors_;
     double norm2 = 0.0;
     OmpFirstError error;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : norm2)
@@ -2614,6 +2575,7 @@ void DLPNOCCSD::build_screened_R2(bool open_shell, bool parent) {
     dipole_paos_.clear();
     dipole_centers_ = Tensor<double, 2>();
     sc_pairs_.clear();
+    spin_fock_neighbors_.clear();
     if (!lambda_requested_) fock_neighbors_.clear();
 }
 
@@ -2841,16 +2803,25 @@ DLPNOCCSD::PairMetricFactors DLPNOCCSD::pair_metric_factors(MetricSolveMode mode
     if (groups.empty()) return {};
     PairMetricFactors factors(lmopair_to_ribfs_.size());
     size_t reused = 0;
+    OmpFirstError error;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : fallbacks, reused)
     for (int g = 0; g < static_cast<int>(groups.size()); ++g) {
-        const auto& ribfs = lmopair_to_ribfs_[groups[g].front()];
-        const auto J = subtensor_rows_and_cols(full_metric_, ribfs, ribfs);
-        auto fac = std::make_shared<const LocalMetricFactor>(LocalMetricFactor::build(J, mode));
-        if (fac->fell_back) ++fallbacks;
-        (void)fac->factor.liveness_token();
-        for (const int ij : groups[g]) factors[ij] = fac;
-        reused += groups[g].size() - 1;
+        if (error.has_error()) continue;
+        try {
+            const auto& ribfs = lmopair_to_ribfs_[groups[g].front()];
+            const auto J = subtensor_rows_and_cols(full_metric_, ribfs, ribfs);
+            auto fac = std::make_shared<const LocalMetricFactor>(LocalMetricFactor::build(J, mode));
+            if (fac->fell_back) ++fallbacks;
+            (void)fac->factor.liveness_token();
+            for (const int ij : groups[g]) factors[ij] = fac;
+            reused += groups[g].size() - 1;
+        } catch (const std::exception& e) {
+            error.record("Pair metric factor group " + std::to_string(g), e);
+        } catch (...) {
+            error.record_unknown("Pair metric factor");
+        }
     }
+    error.rethrow_if_failed();
     if (print_ > 1) outfile->Printf("    Reused %zu metric factors across %zu domains.\n", reused, groups.size());
     return factors;
 }
@@ -2868,16 +2839,25 @@ int DLPNOCCSD::solve_pair_metric(int ij, Tensor<double, 2>& rhs, MetricSolveMode
 std::vector<DLPNOCCSD::SharedTensor2> DLPNOCCSD::metric_cache_tensor(const SparseMap& domains, bool pairs) {
     const auto repeated = repeated_domains(domains, memory_ / (50 * sizeof(double)), pairs);
     std::vector<SharedTensor2> J_mhalf(domains.size());
+    OmpFirstError error;
 #pragma omp parallel for schedule(dynamic, 1)
     for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
-        const auto& ribfs = domains[repeated[g].front()];
-        auto J_PQ = subtensor_rows_and_cols(full_metric_, ribfs, ribfs);
-        auto J_inv_sqrt = std::make_shared<const Tensor<double, 2>>(
-            cg::pow(J_PQ, -0.5, 1.0e-14));
-        for (const int p : repeated[g]) {
-            J_mhalf[p] = J_inv_sqrt;
+        if (error.has_error()) continue;
+        try {
+            const auto& ribfs = domains[repeated[g].front()];
+            auto J_PQ = subtensor_rows_and_cols(full_metric_, ribfs, ribfs);
+            auto J_inv_sqrt = std::make_shared<const Tensor<double, 2>>(
+                cg::pow(J_PQ, -0.5, 1.0e-14));
+            for (const int p : repeated[g]) {
+                J_mhalf[p] = J_inv_sqrt;
+            }
+        } catch (const std::exception& e) {
+            error.record("Inverse metric group " + std::to_string(g), e);
+        } catch (...) {
+            error.record_unknown("Inverse metric");
         }
     }
+    error.rethrow_if_failed();
     for (const auto& group : repeated) {
         (void)J_mhalf[group.front()]->liveness_token();
     }
@@ -5179,19 +5159,9 @@ void DLPNOCCSD::lccsd_iterations() {
     de_weak_ = e_weak;
 }
 
-double DLPNOCCSD::compute_dlpno_ccsd_energy() {
-    timer_on("DLPNO-CCSD");
-
-    // Any Lambda amplitudes or density from an earlier Brueckner
-    // macroiteration no longer correspond to the current orbitals.
-    reset_lambda_state();
-
-    print_header();
-
-    timer_on("Setup Orbitals");
-    setup_orbitals();
-    timer_off("Setup Orbitals");
-
+// Share the spatial domain construction. Keep pair_prescreening in each
+// solver since the initial ROHF pair energies require spin-adapted SROMP2.
+void DLPNOCCSD::prepare_crude_pair_domains() {
     timer_on("Overlap Ints");
     compute_overlap_ints();
     timer_off("Overlap Ints");
@@ -5205,7 +5175,6 @@ double DLPNOCCSD::compute_dlpno_ccsd_energy() {
     timer_off("Compute Metric");
 
     // Adjust parameters for "crude" prescreening
-    const double final_mkn = T_CUT_MKN_, final_do = T_CUT_DO_;
     T_CUT_MKN_ = T_CUT_MKN_PRE_;
     T_CUT_DO_ = T_CUT_DO_PRE_;
 
@@ -5220,12 +5189,9 @@ double DLPNOCCSD::compute_dlpno_ccsd_energy() {
     timer_on("Crude DF Ints");
     compute_qia();
     timer_off("Crude DF Ints");
+}
 
-    timer_on("Initial Pair Prescreening");
-    pair_prescreening<true>();
-    timer_off("Initial Pair Prescreening");
-
-    // Reset Sparsity After
+void DLPNOCCSD::prepare_refined_pair_domains(double final_mkn, double final_do) {
     T_CUT_MKN_ = final_mkn;
     T_CUT_DO_ = final_do;
 
@@ -5236,6 +5202,27 @@ double DLPNOCCSD::compute_dlpno_ccsd_energy() {
     timer_on("Sparsity");
     prep_sparsity(false, false);
     timer_off("Sparsity");
+}
+
+double DLPNOCCSD::compute_dlpno_ccsd_energy() {
+    timer_on("DLPNO-CCSD");
+
+    // Any Lambda amplitudes or density from an earlier Brueckner
+    // macroiteration no longer correspond to the current orbitals.
+    reset_lambda_state();
+
+    print_header();
+
+    timer_on("Setup Orbitals");
+    setup_orbitals();
+    timer_off("Setup Orbitals");
+
+    const double final_mkn = T_CUT_MKN_, final_do = T_CUT_DO_;
+    prepare_crude_pair_domains();
+    timer_on("Initial Pair Prescreening");
+    pair_prescreening<true>();
+    timer_off("Initial Pair Prescreening");
+    prepare_refined_pair_domains(final_mkn, final_do);
 
     timer_on("Refined DF Ints");
     print_integral_sparsity();
@@ -8835,50 +8822,12 @@ double RO_DLPNOCCSD::compute_dlpno_ccsd_energy() {
     F_lmo_pao_ = tensor_overlap(C_lmo_, F_spin_free_ao, C_pao_, "F_lmo_pao");
     timer_off("Setup Orbitals");
 
-    timer_on("Overlap Ints");
-    compute_overlap_ints();
-    timer_off("Overlap Ints");
-
-    timer_on("Dipole Ints");
-    compute_dipole_ints();
-    timer_off("Dipole Ints");
-
-    timer_on("Compute Metric");
-    compute_metric();
-    timer_off("Compute Metric");
-
-    // Adjust parameters for "crude" prescreening
     const double final_mkn = T_CUT_MKN_, final_do = T_CUT_DO_;
-    T_CUT_MKN_ = T_CUT_MKN_PRE_;
-    T_CUT_DO_ = T_CUT_DO_PRE_;
-
-    outfile->Printf("  ==> Crude Prescreening (Determines Semicanonical-MP2 Pairs) <==\n\n");
-    outfile->Printf("    T_CUT_MKN set to %6.3e\n", T_CUT_MKN_);
-    outfile->Printf("    T_CUT_DO  set to %6.3e\n\n", T_CUT_DO_);
-
-    timer_on("Sparsity");
-    prep_sparsity(true, false);
-    timer_off("Sparsity");
-
-    timer_on("Crude DF Ints");
-    compute_qia();
-    timer_off("Crude DF Ints");
-
+    prepare_crude_pair_domains();
     timer_on("Initial Pair Prescreening");
     pair_prescreening<true>();
     timer_off("Initial Pair Prescreening");
-
-    // Reset Sparsity After
-    T_CUT_MKN_ = final_mkn;
-    T_CUT_DO_ = final_do;
-
-    outfile->Printf("  ==> Refined Prescreening (Determines Strong and Weak Pairs) <==\n\n");
-    outfile->Printf("    T_CUT_MKN reset to %6.3e\n", T_CUT_MKN_);
-    outfile->Printf("    T_CUT_DO  reset to %6.3e\n\n", T_CUT_DO_);
-
-    timer_on("Sparsity");
-    prep_sparsity(false, false);
-    timer_off("Sparsity");
+    prepare_refined_pair_domains(final_mkn, final_do);
 
     timer_on("Refined DF Ints");
     print_integral_sparsity();

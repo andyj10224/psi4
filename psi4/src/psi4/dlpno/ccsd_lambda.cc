@@ -1803,19 +1803,6 @@ size_t plan_lambda_chi(Lambda3Intermediates<Spins>& fixed, Options& options, siz
 // thread-local and synchronize only the final accumulation via striped target
 // locks so updates to distinct targets proceed concurrently.
 #ifdef _OPENMP
-struct StripedOmpLocks {
-    static constexpr size_t kNumLocks = 64;
-    std::array<omp_lock_t, kNumLocks> locks;
-    StripedOmpLocks() {
-        for (auto& lock : locks) omp_init_lock(&lock);
-    }
-    ~StripedOmpLocks() {
-        for (auto& lock : locks) omp_destroy_lock(&lock);
-    }
-    omp_lock_t* for_ptr(const void* ptr) {
-        return &locks[(reinterpret_cast<std::uintptr_t>(ptr) >> 6) % kNumLocks];
-    }
-};
 StripedOmpLocks& adjoint_locks() {
     static StripedOmpLocks pool;
     return pool;
@@ -1826,25 +1813,17 @@ StripedOmpLocks& adjoint_locks() {
 static void add_adjoint_t(Tensor<double, 2>& target, const Tensor<double, 2>& term, double scale = 1.0) {
     if (term.size() == 0 || target.size() == 0) return;
 #ifdef _OPENMP
-    omp_lock_t* lock = adjoint_locks().for_ptr(target.data());
-    omp_set_lock(lock);
-    cg::axpy(scale, term, &target);
-    omp_unset_lock(lock);
-#else
-    cg::axpy(scale, term, &target);
+    std::lock_guard<std::mutex> lock(adjoint_locks().for_ptr(target.data()));
 #endif
+    cg::axpy(scale, term, &target);
 }
 
 static void add_adjoint_v(Tensor<double, 1>& target, const Tensor<double, 1>& term, double scale) {
     if (term.size() == 0 || target.size() == 0) return;
 #ifdef _OPENMP
-    omp_lock_t* lock = adjoint_locks().for_ptr(target.data());
-    omp_set_lock(lock);
-    cg::axpy(scale, term, &target);
-    omp_unset_lock(lock);
-#else
-    cg::axpy(scale, term, &target);
+    std::lock_guard<std::mutex> lock(adjoint_locks().for_ptr(target.data()));
 #endif
+    cg::axpy(scale, term, &target);
 }
 
 // Several tuples may refer to the same density, including on different workers.
@@ -3321,23 +3300,22 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
                         S_alpha = Tensor<double, 2>(S_beta);
                         tensor_spin_enforcer_vv(S_alpha, alpha);
                     }
-                    const auto get_P = [&](int sp) -> const Tensor<double, 2>& {
-                        return (sp == 0 && nsomo) ? S_alpha : S_beta;
-                    };
+                    // With no SOMOs both spin channels use the unmasked overlap.
+                    const std::array<const Tensor<double, 2>*, 2> P = {nsomo ? &S_alpha : &S_beta, &S_beta};
                     for (const auto st : pairs) {
                         const int ds = static_cast<int>(st);
                         if (!has_lambda[ds]) continue;
                         const auto [sigma, tau] = get_spin_pair(st);
                         const int s = static_cast<int>(sigma), t = static_cast<int>(tau);
                         const auto L_kl = tensor_gemm<false, false>(
-                            tensor_gemm<true, false>(get_P(s), lambda[ds]), get_P(t));
+                            tensor_gemm<true, false>(*P[s], lambda[ds]), *P[t]);
                         dBeta[ds](m, n) = cg::dot(L_kl, T_iajb_spin_[ds][kl]);
                         add_adjoint_t(L_iajb[ds][kl], L_kl, beta_ijkl[ds][ij](m, n));
                     }
                     for (const auto sigma : spins) {
                         if (sigma == beta && k >= nbocc) continue;
                         const int s = static_cast<int>(sigma);
-                        const auto& P_s = get_P(s);
+                        const auto& P_s = *P[s];
                         const auto dT_kl = tensor_project(P_s, dFab[s], true);
                         for (const auto tau : spins) {
                             if (tau == beta && l >= nbocc) continue;

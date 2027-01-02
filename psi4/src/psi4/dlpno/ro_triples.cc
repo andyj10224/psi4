@@ -1296,6 +1296,124 @@ double RO_DLPNOCCSD_T::compute_ro_t_iteration_energy() {
     return E_T;
 }
 
+// Reusable per-thread symbolic ComputeGraph for RO-LCCSD(T) spin-dependent virtual Fock action:
+//   R_ijk += F_ad * T + F_bd * T + F_cd * T, keyed by TripleSpinCase so same-spin axes share 1 Fock slot.
+struct RO_DLPNOCCSD_T::RoTripletFockActionGraph {
+    cg::Graph graph{"ro_t_fock_tpl"};
+    bool mixed = false;
+    Tensor<double, 2> Fa{"Fa", 1, 1};
+    Tensor<double, 2> Fb{"Fb", 1, 1};
+    Tensor<double, 3> T_in{"T_in", 1, 1, 1};
+    Tensor<double, 3> R_io{"R_io", 1, 1, 1};
+
+    explicit RoTripletFockActionGraph(TripleSpinCase spin) {
+        const auto sp = get_spin_triple(spin);
+        mixed = !(sp[0] == sp[1] && sp[1] == sp[2]);
+        const Tensor<double, 2>& F0 = (!mixed || sp[0] == SpinCase::Alpha) ? Fa : Fb;
+        const Tensor<double, 2>& F1 = (!mixed || sp[1] == SpinCase::Alpha) ? Fa : Fb;
+        const Tensor<double, 2>& F2 = (!mixed || sp[2] == SpinCase::Alpha) ? Fa : Fb;
+        {
+            cg::CaptureGuard const guard(graph);
+            cg::einsum("abc <- ad ; dbc", 1.0, &R_io, 1.0, F0, T_in);
+            cg::einsum("abc <- bd ; adc", 1.0, &R_io, 1.0, F1, T_in);
+            cg::einsum("abc <- cd ; abd", 1.0, &R_io, 1.0, F2, T_in);
+        }
+        graph.annotate_dims(Fa, {"ntno", "ntno"});
+        if (mixed) graph.annotate_dims(Fb, {"ntno", "ntno"});
+        graph.annotate_dims(T_in, {"ntno", "ntno", "ntno"});
+        graph.annotate_dims(R_io, {"ntno", "ntno", "ntno"});
+        graph.apply<cg::passes::PermuteFusion>();
+        graph.apply<cg::passes::Materialization>();
+        graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
+    }
+};
+
+// Shared residual evaluation for RO-LCCSD(T), reused by both the colored sweep and the
+// unscreened fixed-state residual check on tentative convergence.
+void RO_DLPNOCCSD_T::compute_ro_triplet_residual(
+    int ijk, TripleSpinCase spin, const Tensor<double, 3>& T_ijk, Tensor<double, 3>& R_ijk,
+    const SpinFockNeighbors& fock_neighbors, TripletFockGraphs& fock_tpls) {
+    const int naocc = nalpha_ - nfrzc();
+    const std::array<const Tensor<double, 2>*, 2> F_lmo_spin = {&F_lmo_a_, &F_lmo_b_};
+    const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
+    const std::array<int, 3> occ = {i, j, k};
+    const int ntno = n_tno_ro_[ijk];
+    const int ts = static_cast<int>(spin);
+    const auto spins = get_spin_triple(spin);
+
+    const ROTriplesSpace space(ts, ntno, nalpha_ - nbeta_);
+    const std::string label = std::string("RO W ") + triple_spin_label(spin) + " " + std::to_string(ijk);
+    Tensor<double, 1> disk;
+    const auto& W = write_intermediates_ro_ ? (disk = load_triples_moment(label, moment_words_[ts][ijk][0]))
+                                            : W_iajbkc_spin_[ts][ijk];
+    if (W.size() == space.size()) {
+        R_ijk = space.expand(W);
+    } else {
+        R_ijk = Tensor<double, 3>("RO W", ntno, ntno, ntno);
+        std::copy_n(W.data(), W.size(), R_ijk.data());
+    }
+    R_ijk.set_name("RO triples residual");
+
+    // R_ijk^{abc} = W_ijk^{abc} - (F_ii + F_jj + F_kk) t_ijk^{abc}
+    //             + sum_d (F_ad t_ijk^{dbc} + F_bd t_ijk^{adc} + F_cd t_ijk^{abd})
+    // Full spin-dependent virtual Fock action in the common RO TNO basis, without spin averaging.
+    // Its diagonal gives the T0 denominator;
+    // retaining the off-diagonal part makes the iterative result invariant to the common spatial basis.
+    const double F_ii_jj_kk = (*F_lmo_spin[static_cast<int>(spins[0])])(i, i) +
+                              (*F_lmo_spin[static_cast<int>(spins[1])])(j, j) +
+                              (*F_lmo_spin[static_cast<int>(spins[2])])(k, k);
+    if (!fock_tpls[ts]) {
+        fock_tpls[ts] = std::make_unique<RoTripletFockActionGraph>(spin);
+    }
+    auto& ftpl = *fock_tpls[ts];
+    ftpl.graph.clear_bindings();
+    ftpl.graph.bind_begin();
+    if (ftpl.mixed) {
+        ftpl.graph.bind_add("Fa", F_tno_spin_[0][ijk]);
+        ftpl.graph.bind_add("Fb", F_tno_spin_[1][ijk]);
+    } else {
+        ftpl.graph.bind_add("Fa", F_tno_spin_[static_cast<int>(spins[0])][ijk]);
+    }
+    ftpl.graph.bind_add("T_in", T_ijk);
+    ftpl.graph.bind_add("R_io", R_ijk);
+    ftpl.graph.bind_commit();
+    ftpl.graph.execute();
+    cg::axpy(-F_ii_jj_kk, T_ijk, &R_ijk);
+
+    // R_ijk^{abc} -= sum_{l != i} F_li t_ljk^{abc} + sum_{l != j} F_lj t_ilk^{abc}
+    //              + sum_{l != k} F_lk t_ijl^{abc}
+    // S_{ijk,lmn} transforms each neighboring amplitude into the TNOs of ijk.
+    const bool is_mixed = (spin == TripleSpinCase::AAB || spin == TripleSpinCase::BBA);
+    for (int axis = 0; axis < 3; ++axis) {
+        const int s = static_cast<int>(spins[axis]);
+        for (const auto& [l, F_lp] : fock_neighbors[s][occ[axis]]) {
+            auto occ_l = occ;
+            occ_l[axis] = l;
+            const size_t key = triplet_key(occ_l[0], occ_l[1], occ_l[2], naocc);
+            const int lmn = domain_index(i_j_k_to_ijk_spin_[ts], key);
+            if (lmn == -1) continue;
+
+            Tensor<double, 3> T_lmn_disk;
+            const Tensor<double, 3>& T_lmn =
+                write_amplitudes_ro_
+                    ? (T_lmn_disk = load_ro_triples_tensor(ro_t_amplitude_name(spin, lmn), n_tno_ro_[lmn]))
+                    : T_iajbkc_spin_[ts][lmn];
+            auto S_ijk_lmn = tensor_overlap(
+                X_tno_ro_[ijk],
+                subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_ro_[ijk], lmotriplet_to_paos_ro_[lmn]),
+                X_tno_ro_[lmn], "S_ijk_lmn");
+            auto T_lmn_ijk = is_mixed
+                                 ? matmul_3d_permuted(T_lmn, S_ijk_lmn, n_tno_ro_[lmn], ntno,
+                                                      occ_l[0] > occ_l[1] ? 1 : 0,
+                                                      occ_l[0] > occ_l[1] ? 0 : 1, 2)
+                                 : matmul_3d_permuted(T_lmn, S_ijk_lmn, n_tno_ro_[lmn], ntno,
+                                                      occ_l[0], occ_l[1], occ_l[2]);
+            cg::axpy(-F_lp, T_lmn_ijk, &R_ijk);
+        }
+    }
+    triples_spin_enforcer(R_ijk, spin, i, j, k);
+}
+
 double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
     timer_on("RO LCCSD(T) Iterations");
 
@@ -1337,122 +1455,6 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
     }
     for (int s = 0; s < 2; ++s) prime_tensor_liveness_tokens(F_tno_spin_[s]);
 
-    // Reusable per-thread symbolic ComputeGraph for RO-LCCSD(T) spin-dependent virtual Fock action:
-    //   R_ijk += F_ad * T + F_bd * T + F_cd * T, keyed by TripleSpinCase so same-spin axes share 1 Fock slot.
-    struct RoTripletFockActionGraph {
-        cg::Graph graph{"ro_t_fock_tpl"};
-        bool mixed = false;
-        Tensor<double, 2> Fa{"Fa", 1, 1};
-        Tensor<double, 2> Fb{"Fb", 1, 1};
-        Tensor<double, 3> T_in{"T_in", 1, 1, 1};
-        Tensor<double, 3> R_io{"R_io", 1, 1, 1};
-
-        explicit RoTripletFockActionGraph(TripleSpinCase spin) {
-            const auto sp = get_spin_triple(spin);
-            mixed = !(sp[0] == sp[1] && sp[1] == sp[2]);
-            const Tensor<double, 2>& F0 = (!mixed || sp[0] == SpinCase::Alpha) ? Fa : Fb;
-            const Tensor<double, 2>& F1 = (!mixed || sp[1] == SpinCase::Alpha) ? Fa : Fb;
-            const Tensor<double, 2>& F2 = (!mixed || sp[2] == SpinCase::Alpha) ? Fa : Fb;
-            {
-                cg::CaptureGuard const guard(graph);
-                cg::einsum("abc <- ad ; dbc", 1.0, &R_io, 1.0, F0, T_in);
-                cg::einsum("abc <- bd ; adc", 1.0, &R_io, 1.0, F1, T_in);
-                cg::einsum("abc <- cd ; abd", 1.0, &R_io, 1.0, F2, T_in);
-            }
-            graph.annotate_dims(Fa, {"ntno", "ntno"});
-            if (mixed) graph.annotate_dims(Fb, {"ntno", "ntno"});
-            graph.annotate_dims(T_in, {"ntno", "ntno", "ntno"});
-            graph.annotate_dims(R_io, {"ntno", "ntno", "ntno"});
-            graph.apply<cg::passes::PermuteFusion>();
-            graph.apply<cg::passes::Materialization>();
-            graph.apply<cg::passes::FreeInsertion>(std::size_t{0});
-        }
-    };
-
-    // Shared residual evaluation for RO-LCCSD(T), reused by both the colored sweep and the
-    // unscreened fixed-state residual check on tentative convergence.
-    auto eval_ro_triplet_residual = [&](int ijk, TripleSpinCase spin, const Tensor<double, 3>& T_ijk,
-                                        Tensor<double, 3>& R_ijk,
-                                        std::array<std::unique_ptr<RoTripletFockActionGraph>, 4>& fock_tpls) {
-        const auto& [i, j, k] = ijk_to_i_j_k_ro_[ijk];
-        const std::array<int, 3> occ = {i, j, k};
-        const int ntno = n_tno_ro_[ijk];
-        const int ts = static_cast<int>(spin);
-        const auto spins = get_spin_triple(spin);
-
-        const ROTriplesSpace space(ts, ntno, nalpha_ - nbeta_);
-        const std::string label = std::string("RO W ") + triple_spin_label(spin) + " " + std::to_string(ijk);
-        Tensor<double, 1> disk;
-        const auto& W = write_intermediates_ro_ ? (disk = load_triples_moment(label, moment_words_[ts][ijk][0]))
-                                                : W_iajbkc_spin_[ts][ijk];
-        if (W.size() == space.size()) {
-            R_ijk = space.expand(W);
-        } else {
-            R_ijk = Tensor<double, 3>("RO W", ntno, ntno, ntno);
-            std::copy_n(W.data(), W.size(), R_ijk.data());
-        }
-        R_ijk.set_name("RO triples residual");
-
-        // R_ijk^{abc} = W_ijk^{abc} - (F_ii + F_jj + F_kk) t_ijk^{abc}
-        //             + sum_d (F_ad t_ijk^{dbc} + F_bd t_ijk^{adc} + F_cd t_ijk^{abd})
-        // Full spin-dependent virtual Fock action in the common RO TNO basis, without spin averaging.
-        // Its diagonal gives the T0 denominator;
-        // retaining the off-diagonal part makes the iterative result invariant to the common spatial basis.
-        const double F_ii_jj_kk = (*F_lmo_spin[static_cast<int>(spins[0])])(i, i) +
-                                  (*F_lmo_spin[static_cast<int>(spins[1])])(j, j) +
-                                  (*F_lmo_spin[static_cast<int>(spins[2])])(k, k);
-        if (!fock_tpls[ts]) {
-            fock_tpls[ts] = std::make_unique<RoTripletFockActionGraph>(spin);
-        }
-        auto& ftpl = *fock_tpls[ts];
-        ftpl.graph.clear_bindings();
-        ftpl.graph.bind_begin();
-        if (ftpl.mixed) {
-            ftpl.graph.bind_add("Fa", F_tno_spin_[0][ijk]);
-            ftpl.graph.bind_add("Fb", F_tno_spin_[1][ijk]);
-        } else {
-            ftpl.graph.bind_add("Fa", F_tno_spin_[static_cast<int>(spins[0])][ijk]);
-        }
-        ftpl.graph.bind_add("T_in", T_ijk);
-        ftpl.graph.bind_add("R_io", R_ijk);
-        ftpl.graph.bind_commit();
-        ftpl.graph.execute();
-        cg::axpy(-F_ii_jj_kk, T_ijk, &R_ijk);
-
-        // R_ijk^{abc} -= sum_{l != i} F_li t_ljk^{abc} + sum_{l != j} F_lj t_ilk^{abc}
-        //              + sum_{l != k} F_lk t_ijl^{abc}
-        // S_{ijk,lmn} transforms each neighboring amplitude into the TNOs of ijk.
-        const bool is_mixed = (spin == TripleSpinCase::AAB || spin == TripleSpinCase::BBA);
-        for (int axis = 0; axis < 3; ++axis) {
-            const int s = static_cast<int>(spins[axis]);
-            for (const auto& [l, F_lp] : fock_neighbors[s][occ[axis]]) {
-                auto occ_l = occ;
-                occ_l[axis] = l;
-                const size_t key = triplet_key(occ_l[0], occ_l[1], occ_l[2], naocc);
-                const int lmn = domain_index(i_j_k_to_ijk_spin_[ts], key);
-                if (lmn == -1) continue;
-
-                Tensor<double, 3> T_lmn_disk;
-                const Tensor<double, 3>& T_lmn =
-                    write_amplitudes_ro_
-                        ? (T_lmn_disk = load_ro_triples_tensor(ro_t_amplitude_name(spin, lmn), n_tno_ro_[lmn]))
-                        : T_iajbkc_spin_[ts][lmn];
-                auto S_ijk_lmn = tensor_overlap(
-                    X_tno_ro_[ijk],
-                    subtensor_rows_and_cols(S_pao_, lmotriplet_to_paos_ro_[ijk], lmotriplet_to_paos_ro_[lmn]),
-                    X_tno_ro_[lmn], "S_ijk_lmn");
-                auto T_lmn_ijk = is_mixed
-                                     ? matmul_3d_permuted(T_lmn, S_ijk_lmn, n_tno_ro_[lmn], ntno,
-                                                          occ_l[0] > occ_l[1] ? 1 : 0,
-                                                          occ_l[0] > occ_l[1] ? 0 : 1, 2)
-                                     : matmul_3d_permuted(T_lmn, S_ijk_lmn, n_tno_ro_[lmn], ntno,
-                                                          occ_l[0], occ_l[1], occ_l[2]);
-                cg::axpy(-F_lp, T_lmn_ijk, &R_ijk);
-            }
-        }
-        triples_spin_enforcer(R_ijk, spin, i, j, k);
-    };
-
     const double e_tol = options_.get_double("E_CONVERGENCE");
     const double r_tol = options_.get_double("R_CONVERGENCE");
     // OpenMP workers reset distinct flags concurrently. Packed vector<bool> would share words.
@@ -1469,7 +1471,7 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
 
 #pragma omp parallel reduction(+ : active_count, skipped_count)
         {
-            std::array<std::unique_ptr<RoTripletFockActionGraph>, 4> fock_tpls;
+            TripletFockGraphs fock_tpls;
             DlpnoRoTripletUpdateGraph upd_tpl;
             for (const auto& triplets : triplets_by_color) {
                 // The implicit barrier makes the updated amplitudes available to the next color.
@@ -1501,7 +1503,7 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
                                     : T_iajbkc_spin_[ts][ijk];
 
                             Tensor<double, 3> R_ijk;
-                            eval_ro_triplet_residual(ijk, spin, T_ijk, R_ijk, fock_tpls);
+                            compute_ro_triplet_residual(ijk, spin, T_ijk, R_ijk, fock_neighbors, fock_tpls);
 
                             const auto spins = get_spin_triple(spin);
                             const auto& F_ad = F_tno_spin_[static_cast<int>(spins[0])][ijk];
@@ -1607,7 +1609,7 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
             OmpFirstError check_err;
 #pragma omp parallel
             {
-                std::array<std::unique_ptr<RoTripletFockActionGraph>, 4> fock_tpls;
+                TripletFockGraphs fock_tpls;
 #pragma omp for schedule(dynamic, 1)
                 for (int ijk = 0; ijk < ntriplets; ++ijk) {
                     if (weak_triplets_[ijk]) continue;
@@ -1624,7 +1626,7 @@ double RO_DLPNOCCSD_T::ro_lccsd_t_iterations() {
                                     ? (T_disk = load_ro_triples_tensor(ro_t_amplitude_name(spin, ijk), ntno))
                                     : T_iajbkc_spin_[ts][ijk];
                             Tensor<double, 3> R_ijk;
-                            eval_ro_triplet_residual(ijk, spin, T_ijk, R_ijk, fock_tpls);
+                            compute_ro_triplet_residual(ijk, spin, T_ijk, R_ijk, fock_neighbors, fock_tpls);
                             const auto spins = get_spin_triple(spin);
                             const int a_end = (spins[0] == SpinCase::Alpha) ? ntno - nsomo : ntno;
                             const int b_end = (spins[1] == SpinCase::Alpha) ? ntno - nsomo : ntno;

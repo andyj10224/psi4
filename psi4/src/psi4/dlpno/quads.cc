@@ -2555,6 +2555,86 @@ double DLPNOCCSDT_Q::compute_quadruplet_energy(
     return quadruplet_energy;
 }
 
+// Shared streamed residual evaluation for Algorithm 5 (canonical Eqs. (23)-(24), Eq. (62)),
+// reused by both the colored Gauss-Seidel sweep and the unscreened read-only fixed-state
+// convergence verification. Scopes D_ijkl before neighbor projection and streams ONE disk
+// neighbor T4 block + overlap at a time so live peak memory stays bounded by max_u p_u^4.
+void DLPNOCCSDT_Q::compute_quadruplet_residual(
+    int ijkl, const Tensor<double, 4>& T_ijkl, const RuntimeTensor<double>& e_shift,
+    Tensor<double, 4>& R_ijkl, const SparseMap& fock_neighbors, DlpnoQuadProj4Graph& proj4_tpl) {
+    const int naocc = nalpha_ - nfrzc();
+    struct NeighborMeta {
+        int uvwx = -1;
+        int nq_old = 0;
+        const char* perm_src = nullptr;
+        double f_val = 0.0;
+    };
+
+    const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
+    const int nqno_ijkl = n_qno_[ijkl];
+
+    // Gather PAO union of coupled neighbors and collect lightweight metadata (no T4 buffers).
+    std::vector<int> quadruplet_ext_domain;
+    std::vector<NeighborMeta> neighbors;
+    // Merge in occupied-index order to preserve the original accumulation order.
+    const auto replacements = merge_lists(merge_lists(fock_neighbors[i], fock_neighbors[j]),
+                                          merge_lists(fock_neighbors[k], fock_neighbors[l]));
+    for (const int m : replacements) {
+        // -F_lm T_ijkm - F_km T_ijml - F_jm T_imkl - F_im T_mjkl
+        for (int p = 3; p >= 0; --p) {
+            std::array<int, 4> occ = {i, j, k, l};
+            const int ip = occ[p];
+            const auto& row = fock_neighbors[ip];
+            if (!std::binary_search(row.begin(), row.end(), m)) continue;
+            occ[p] = m;
+            const auto& [u, v, w, x] = occ;
+            const int uvwx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(u, v, w, x, naocc));
+            if (uvwx == -1) continue;
+            quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[uvwx]);
+            neighbors.push_back(NeighborMeta{uvwx, n_qno_[uvwx], quadruples_perm_order(u, v, w, x),
+                                             -F_lmo_(ip, m)});
+        }
+    }
+    std::ranges::stable_sort(neighbors, std::less<>{}, &NeighborMeta::nq_old);
+
+    Tensor<double, 2> S_ijkl;
+    if (!quadruplet_ext_domain.empty()) {
+        S_ijkl = tensor_gemm<false, false>(
+            subtensor_rows_and_cols(S_pao_, quadruplet_ext_domain, lmoquadruplet_to_paos_[ijkl]),
+            X_qno_[ijkl], "S_ijkl");
+    }
+
+    // Phase A: Load Gamma and apply diagonal orbital-energy action; scope D_ijkl so it dies
+    // before neighbor projection begins.
+    const int mask = quad_equality_mask(i, j, k, l);
+    if (write_quadruples_intermediates_) R_ijkl = expand_gamma(load_gamma_record(ijkl), nqno_ijkl, mask);
+    else R_ijkl = expand_gamma(gamma_ijkl_[ijkl], nqno_ijkl, mask);
+    {
+        const size_t nq_s = static_cast<size_t>(nqno_ijkl);
+        RuntimeTensor<double> D_ijkl("D_ijkl", {nq_s, nq_s, nq_s, nq_s});
+        cg::outer_sum(&D_ijkl,
+                      std::vector<RuntimeTensor<double> const*>{&e_shift, &e_shift, &e_shift, &e_shift},
+                      {1.0, 1.0, 1.0, 1.0});
+        cg::direct_product(1.0, T_ijkl, D_ijkl, 1.0, &R_ijkl);
+    }
+
+    // Phase B: Stream ONE coupled neighbor at a time through DlpnoQuadProj4Graph.
+    if (!neighbors.empty()) {
+        Tensor<double, 4> T_proj("T_nb_proj", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
+        for (const auto& nb : neighbors) {
+            const auto paos_uvwx = index_list(quadruplet_ext_domain, lmoquadruplet_to_paos_[nb.uvwx]);
+            auto S_ijkl_uvwx = tensor_gemm<true, false>(
+                subtensor_rows(S_ijkl, paos_uvwx), X_qno_[nb.uvwx], "S_ijkl_uvwx");
+            Tensor<double, 4> T_disk;
+            if (write_t4_to_disk()) T_disk = load_quadruples_tensor("T4", nb.uvwx);
+            const Tensor<double, 4>& T_uvwx =
+                write_t4_to_disk() ? T_disk : T_iajbkcld_[nb.uvwx];
+
+            add_quadruplet_fock(proj4_tpl, T_uvwx, S_ijkl_uvwx, nb.perm_src, nb.f_val, T_proj, R_ijkl);
+        }
+    }
+}
+
 double DLPNOCCSDT_Q::lccsdt_q_iterations() {
     timer_on("LCCSDT(Q) Iterations");
 
@@ -2578,6 +2658,13 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
     bool e_converged = false, r_converged = false;
 
     const double f_cut = options_.get_double("F_CUT_Q");
+    // Eq. (62) reads F(ip,m), including equality at F_CUT_Q.
+    SparseMap fock_neighbors(naocc);
+    for (int ip = 0; ip < naocc; ++ip) {
+        for (int m = 0; m < naocc; ++m) {
+            if (ip != m && std::abs(F_lmo_(ip, m)) >= f_cut) fock_neighbors[ip].push_back(m);
+        }
+    }
     const double t_cut_iter = options_.get_double("T_CUT_ITER_Q");
 
     std::vector<double> e_ijkl_old(n_lmo_quadruplets, 0.0);
@@ -2591,85 +2678,6 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
         const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
         quadruplets_by_color[(i + j + k + l) % naocc].push_back(ijkl);
     }
-
-    // Shared streamed residual evaluation for Algorithm 5 (canonical Eqs. (23)-(24), Eq. (62)),
-    // reused by both the colored Gauss-Seidel sweep and the unscreened read-only fixed-state
-    // convergence verification. Scopes D_ijkl before neighbor projection and streams ONE disk
-    // neighbor T4 block + overlap at a time so live peak memory stays bounded by max_u p_u^4.
-    struct NeighborMeta {
-        int uvwx = -1;
-        int nq_old = 0;
-        const char* perm_src = nullptr;
-        double f_val = 0.0;
-        int ord = 0;
-    };
-
-    auto eval_quadruplet_residual = [&](int ijkl, const Tensor<double, 4>& T_ijkl,
-                                        const RuntimeTensor<double>& e_shift,
-                                        Tensor<double, 4>& R_ijkl, DlpnoQuadProj4Graph& proj4_tpl) {
-        const auto& [i, j, k, l] = ijkl_to_i_j_k_l_[ijkl];
-        const int nqno_ijkl = n_qno_[ijkl];
-
-        // Gather PAO union of coupled neighbors and collect lightweight metadata (no T4 buffers).
-        std::vector<int> quadruplet_ext_domain;
-        std::vector<NeighborMeta> neighbors;
-        int ord = 0;
-        for (int m = 0; m < naocc; ++m) {
-            // -F_lm T_ijkm - F_km T_ijml - F_jm T_imkl - F_im T_mjkl
-            for (int p = 3; p >= 0; --p) {
-                std::array<int, 4> occ = {i, j, k, l};
-                const int ip = occ[p];
-                if (ip == m || std::fabs(F_lmo_(ip, m)) < f_cut) continue;
-                occ[p] = m;
-                const auto& [u, v, w, x] = occ;
-                const int uvwx = domain_index(i_j_k_l_to_ijkl_, quadruplet_key(u, v, w, x, naocc));
-                if (uvwx == -1) continue;
-                quadruplet_ext_domain = merge_lists(quadruplet_ext_domain, lmoquadruplet_to_paos_[uvwx]);
-                neighbors.push_back(NeighborMeta{uvwx, n_qno_[uvwx], quadruples_perm_order(u, v, w, x),
-                                                 -F_lmo_(ip, m), ord++});
-            }
-        }
-        std::stable_sort(neighbors.begin(), neighbors.end(), [](const NeighborMeta& a, const NeighborMeta& b) {
-            return a.nq_old < b.nq_old;
-        });
-
-        Tensor<double, 2> S_ijkl;
-        if (!quadruplet_ext_domain.empty()) {
-            S_ijkl = tensor_gemm<false, false>(
-                subtensor_rows_and_cols(S_pao_, quadruplet_ext_domain, lmoquadruplet_to_paos_[ijkl]),
-                X_qno_[ijkl], "S_ijkl");
-        }
-
-        // Phase A: Load Gamma and apply diagonal orbital-energy action; scope D_ijkl so it dies
-        // before neighbor projection begins.
-        const int mask = quad_equality_mask(i, j, k, l);
-        if (write_quadruples_intermediates_) R_ijkl = expand_gamma(load_gamma_record(ijkl), nqno_ijkl, mask);
-        else R_ijkl = expand_gamma(gamma_ijkl_[ijkl], nqno_ijkl, mask);
-        {
-            const size_t nq_s = static_cast<size_t>(nqno_ijkl);
-            RuntimeTensor<double> D_ijkl("D_ijkl", {nq_s, nq_s, nq_s, nq_s});
-            cg::outer_sum(&D_ijkl,
-                          std::vector<RuntimeTensor<double> const*>{&e_shift, &e_shift, &e_shift, &e_shift},
-                          {1.0, 1.0, 1.0, 1.0});
-            cg::direct_product(1.0, T_ijkl, D_ijkl, 1.0, &R_ijkl);
-        }
-
-        // Phase B: Stream ONE coupled neighbor at a time through DlpnoQuadProj4Graph.
-        if (!neighbors.empty()) {
-            Tensor<double, 4> T_proj("T_nb_proj", nqno_ijkl, nqno_ijkl, nqno_ijkl, nqno_ijkl);
-            for (const auto& nb : neighbors) {
-                const auto paos_uvwx = index_list(quadruplet_ext_domain, lmoquadruplet_to_paos_[nb.uvwx]);
-                auto S_ijkl_uvwx = tensor_gemm<true, false>(
-                    subtensor_rows(S_ijkl, paos_uvwx), X_qno_[nb.uvwx], "S_ijkl_uvwx");
-                Tensor<double, 4> T_disk;
-                if (write_t4_to_disk()) T_disk = load_quadruples_tensor("T4", nb.uvwx);
-                const Tensor<double, 4>& T_uvwx =
-                    write_t4_to_disk() ? T_disk : T_iajbkcld_[nb.uvwx];
-
-                add_quadruplet_fock(proj4_tpl, T_uvwx, S_ijkl_uvwx, nb.perm_src, nb.f_val, T_proj, R_ijkl);
-            }
-        }
-    };
 
     const double e_tol = options_.get_double("E_CONVERGENCE");
     const double r_tol = options_.get_double("R_CONVERGENCE");
@@ -2730,7 +2738,7 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
                         }
 
                         Tensor<double, 4> R_ijkl;
-                        eval_quadruplet_residual(ijkl, T_ijkl, e_shift, R_ijkl, proj4_tpl);
+                        compute_quadruplet_residual(ijkl, T_ijkl, e_shift, R_ijkl, fock_neighbors, proj4_tpl);
 
                         // => Phase C: Update T4 Amplitudes via DenominatorFusion (guarded) <= //
                         double r_norm2 = 0.0;
@@ -2853,7 +2861,7 @@ double DLPNOCCSDT_Q::lccsdt_q_iterations() {
                         for (int a = 0; a < nqno_ijkl; ++a) e_shift(a) = e_qno_[ijkl](a) - f_occ_quarter;
 
                         Tensor<double, 4> R_ijkl;
-                        eval_quadruplet_residual(ijkl, T_ijkl, e_shift, R_ijkl, proj4_tpl);
+                        compute_quadruplet_residual(ijkl, T_ijkl, e_shift, R_ijkl, fock_neighbors, proj4_tpl);
                         const double r_norm2 = cg::dot(R_ijkl, R_ijkl);
                         if (!std::isfinite(r_norm2)) {
                             check_err.record_message("Nonfinite unscreened residual in LCCSDT(Q) for quadruplet " +
