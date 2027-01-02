@@ -2748,6 +2748,10 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         options.add_double("T_CUT_DO", 1e-2);
         /*- Mulliken charge threshold for including aux BFs on atom (a) in domain of LMO (i) -*/
         options.add_double("T_CUT_MKN", 1e-3);
+        /*- Diagonal-pair Mulliken cutoff. Uses 1e-4 for Normal, 1e-6 for Tight and Very Tight,
+            and uniform fitting for Loose and Glacier. Set to -1 for uniform fitting or zero
+            for all centers. A diagonal domain can only expand. !expert -*/
+        options.add_double("T_CUT_MKN_DIAG", 1e-4);
         /*- Auxiliary basis set for MP2 density fitting computations.
         :ref:`Defaults <apdx:basisFamily>` to a RI basis. -*/
         options.add_str("DF_BASIS_MP2", "");
@@ -2887,7 +2891,8 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- DOI threshold for including PAO (u) in domain of LMO (i) during pre-screening. Coupled cluster defaults to twice T_CUT_DO. !expert -*/
         options.add_double("T_CUT_DO_PRE", 3e-2);
         /*- Auxiliary cutoff for preliminary pair, triplet and quadruplet domains.
-            Defaults to 100 times the selected T_CUT_MKN. !expert -*/
+            Defaults to 0.1 through Tight, 0.01 for Very Tight and 0.001 for Glacier.
+            An explicit T_CUT_MKN sets this to 100 times its value unless overridden. !expert -*/
         options.add_double("T_CUT_MKN_PRE", 1e-1);
         /*- Basis set coefficient threshold for including basis function (m) in domain of LMO (i) !expert -*/
         options.add_double("T_CUT_CLMO", 1e-4);

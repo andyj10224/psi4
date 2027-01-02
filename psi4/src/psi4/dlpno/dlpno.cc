@@ -310,7 +310,6 @@ void DLPNO::common_init() {
 
     // LMO and Auxiliary space truncation parameters
     T_CUT_DO_ = options_.get_double("T_CUT_DO");
-    T_CUT_MKN_ = options_.get_double("T_CUT_MKN");
     T_CUT_PAIRS_ = options_.get_double("T_CUT_PAIRS");
     const int max_triplet = options_.get_int("TRIPLES_MAX_WEAK_PAIRS");
     const int max_quadruplet = options_.get_int("QUADS_MAX_WEAK_PAIRS");
@@ -347,31 +346,45 @@ void DLPNO::common_init() {
     const bool T_CUT_PAIRS_changed = options_["T_CUT_PAIRS"].has_changed();
     const bool T_CUT_PRE_changed = options_["T_CUT_PRE"].has_changed();
 
-    // if not, values are determined by the user-friendly "PNO_CONVERGENCE"
+    // MP2 and both CC references share the atom-blocked fitting domains.
+    const auto tier = options_.get_str("PNO_CONVERGENCE");
+    const bool tight_fit = tier == "TIGHT" || tier == "VERY_TIGHT";
+    T_CUT_MKN_ = options_.get_double("T_CUT_MKN");
+    if (!T_CUT_MKN_changed) {
+        if (tight_fit) T_CUT_MKN_ = 1e-4;
+        if (tier == "GLACIER") T_CUT_MKN_ = 1e-5;
+    }
+
+    // A diagonal domain may only grow. Keep uniform fitting for Loose and Glacier.
+    T_CUT_MKN_DIAG_ = options_.get_double("T_CUT_MKN_DIAG");
+    if (!std::isfinite(T_CUT_MKN_DIAG_) || (T_CUT_MKN_DIAG_ < 0.0 && T_CUT_MKN_DIAG_ != -1.0))
+        throw PSIEXCEPTION("DLPNO: T_CUT_MKN_DIAG must be -1 or nonnegative.");
+    if (!options_["T_CUT_MKN_DIAG"].has_changed()) {
+        if (tight_fit) T_CUT_MKN_DIAG_ = 1e-6;
+        if (tier == "LOOSE" || tier == "GLACIER") T_CUT_MKN_DIAG_ = T_CUT_MKN_;
+    }
+    if (T_CUT_MKN_DIAG_ < 0.0 || T_CUT_MKN_DIAG_ > T_CUT_MKN_) T_CUT_MKN_DIAG_ = T_CUT_MKN_;
+
+    // The remaining presets differ between standalone MP2 and coupled cluster.
     if (algorithm_ == DLPNOMethod::MP2) {
-        if (options_.get_str("PNO_CONVERGENCE") == "LOOSE") {
+        if (tier == "LOOSE") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-7;
             if (!T_CUT_DO_changed) T_CUT_DO_ = 2e-2;
-            if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-3;
-        } else if (options_.get_str("PNO_CONVERGENCE") == "NORMAL") {
+        } else if (tier == "NORMAL") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-8;
             if (!T_CUT_DO_changed) T_CUT_DO_ = 1e-2;
-            if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-3;
-        } else if (options_.get_str("PNO_CONVERGENCE") == "TIGHT") {
+        } else if (tier == "TIGHT") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-9;
             if (!T_CUT_DO_changed) T_CUT_DO_ = 5e-3;
-            if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-3;
-        } else if (options_.get_str("PNO_CONVERGENCE") == "VERY_TIGHT") {
+        } else if (tier == "VERY_TIGHT") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-10;
             if (!T_CUT_DO_changed) T_CUT_DO_ = 5e-3;
-            if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-4;
-        } else if (options_.get_str("PNO_CONVERGENCE") == "GLACIER") {
+        } else if (tier == "GLACIER") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-12;
             if (!T_CUT_DO_changed) T_CUT_DO_ = 1e-4;
-            if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-5;
         }
     } else { // Common coupled-cluster presets through CCSDTQ
-        if (options_.get_str("PNO_CONVERGENCE") == "LOOSE") {
+        if (tier == "LOOSE") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-6;
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.9;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.9;
@@ -383,9 +396,8 @@ void DLPNO::common_init() {
             if (!T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.99;
 
             if (!T_CUT_DO_changed) T_CUT_DO_ = 2e-2;
-            if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-3;
 
-        } else if (options_.get_str("PNO_CONVERGENCE") == "NORMAL") {
+        } else if (tier == "NORMAL") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 3.33e-7;
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.99;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.99;
@@ -397,9 +409,8 @@ void DLPNO::common_init() {
             if (!T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.997;
 
             if (!T_CUT_DO_changed) T_CUT_DO_ = 1e-2;
-            if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-3;
 
-        } else if (options_.get_str("PNO_CONVERGENCE") == "TIGHT") {
+        } else if (tier == "TIGHT") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-7;
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.999;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.997;
@@ -411,9 +422,8 @@ void DLPNO::common_init() {
             if (!T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.999;
 
             if (!T_CUT_DO_changed) T_CUT_DO_ = 5e-3;
-            if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-3;
 
-        } else if (options_.get_str("PNO_CONVERGENCE") == "VERY_TIGHT") {
+        } else if (tier == "VERY_TIGHT") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-8;
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.999;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.997;
@@ -425,8 +435,7 @@ void DLPNO::common_init() {
             if (!T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.999;
 
             if (!T_CUT_DO_changed) T_CUT_DO_ = 5e-3;
-            if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-4;
-        } else if (options_.get_str("PNO_CONVERGENCE") == "GLACIER") {
+        } else if (tier == "GLACIER") {
             if (!T_CUT_PNO_changed) T_CUT_PNO_ = 1e-10;
             if (!T_CUT_TRACE_changed) T_CUT_TRACE_ = 0.9999;
             if (!T_CUT_ENERGY_changed) T_CUT_ENERGY_ = 0.999;
@@ -438,7 +447,6 @@ void DLPNO::common_init() {
             if (!T_CUT_ENERGY_MP2_changed) T_CUT_ENERGY_MP2_ = 0.9995;
 
             if (!T_CUT_DO_changed) T_CUT_DO_ = 1e-4;
-            if (!T_CUT_MKN_changed) T_CUT_MKN_ = 1e-5;
         }
     }
 
@@ -447,12 +455,12 @@ void DLPNO::common_init() {
     schur_ = algorithm_ != DLPNOMethod::MP2 && options_.get_bool("DLPNO_SCHUR") &&
              (!options_.get_bool("DLPNO_DO_ONEPDM") || options_["DLPNO_SCHUR"].has_changed());
 
-    // Use the same preliminary domains at each rank. Preserve the original
-    // crude pair multipliers and resolve them only after preset selection.
+    // Preserve the preliminary domains at every rank. Tight changes only the final
+    // fit. An explicit MKN still sets the preliminary cutoff unless PRE is supplied.
     T_CUT_DO_PRE_ = options_["T_CUT_DO_PRE"].has_changed() || algorithm_ == DLPNOMethod::MP2
                         ? options_.get_double("T_CUT_DO_PRE") : 2.0 * T_CUT_DO_;
-    T_CUT_MKN_PRE_ = options_["T_CUT_MKN_PRE"].has_changed() ? options_.get_double("T_CUT_MKN_PRE")
-                                                            : 100.0 * T_CUT_MKN_;
+    T_CUT_MKN_PRE_ = (tier == "TIGHT" && !T_CUT_MKN_changed) ? 1e-1 : 100.0 * T_CUT_MKN_;
+    if (options_["T_CUT_MKN_PRE"].has_changed()) T_CUT_MKN_PRE_ = options_.get_double("T_CUT_MKN_PRE");
 
     // Frozen tuples use preliminary domains with integrals built for the final domains.
     // A smaller preliminary threshold would request rows outside that coverage.
@@ -1902,6 +1910,12 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     lmopair_to_ribfs_.resize(n_lmo_pairs);
     lmopair_to_riatoms_.resize(n_lmo_pairs);
 
+    // Keep the original LMO lists for all i != j unions and the coarse MP2 screen.
+    // Standalone MP2 uses its first pass for the actual energy, with no crude screen.
+    const bool crude = initial && algorithm_ != DLPNOMethod::MP2;
+    const bool enrich_diagonal = !crude && T_CUT_MKN_DIAG_ < T_CUT_MKN_;
+    SparseMap diagonal_riatoms(enrich_diagonal ? naocc : 0);
+
 #pragma omp parallel for
     for (size_t ij = 0; ij < n_lmo_pairs; ++ij) {
         size_t i, j;
@@ -1910,8 +1924,35 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         lmopair_to_paos_[ij] = merge_lists(lmo_to_paos_[i], lmo_to_paos_[j]);
         lmopair_to_paoatoms_[ij] = merge_lists(lmo_to_paoatoms_[i], lmo_to_paoatoms_[j]);
 
-        lmopair_to_ribfs_[ij] = merge_lists(lmo_to_ribfs_[i], lmo_to_ribfs_[j]);
-        lmopair_to_riatoms_[ij] = merge_lists(lmo_to_riatoms_[i], lmo_to_riatoms_[j]);
+        if (enrich_diagonal && i == j) {
+            // Rebuild Q_ii in atom order after pair compaction as well as before it.
+            auto& aux = lmopair_to_ribfs_[ij];
+            aux.clear();
+            const double* population = &lmo_populations_(i, 0);
+            for (int a = 0; a < natom; ++a) {
+                if (T_CUT_MKN_DIAG_ == 0.0 || std::fabs(population[a]) > T_CUT_MKN_DIAG_) {
+                    diagonal_riatoms[i].push_back(a);
+                    const auto& block = atom_to_ribf_[a];
+                    aux.insert(aux.end(), block.begin(), block.end());
+                }
+            }
+            lmopair_to_riatoms_[ij] = diagonal_riatoms[i];
+        } else {
+            lmopair_to_ribfs_[ij] = merge_lists(lmo_to_ribfs_[i], lmo_to_ribfs_[j]);
+            lmopair_to_riatoms_[ij] = merge_lists(lmo_to_riatoms_[i], lmo_to_riatoms_[j]);
+        }
+    }
+
+    if (enrich_diagonal) {
+        size_t before = 0, after = 0, changed = 0;
+        for (int i = 0; i < naocc; ++i) {
+            const size_t naux_ii = lmopair_to_ribfs_[i_j_to_ij_[i][i]].size();
+            before += lmo_to_ribfs_[i].size();
+            after += naux_ii;
+            changed += naux_ii > lmo_to_ribfs_[i].size();
+        }
+        outfile->Printf("    Diagonal RI (%s, %.2e): %zu/%d expanded, %zu -> %zu auxiliary rows\n",
+                        initial || final ? "final" : "refined", T_CUT_MKN_DIAG_, changed, naocc, before, after);
     }
 
     // Create a list of lmos that "interact" with a lmo_pair
@@ -1973,7 +2014,9 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
     // determine maps to extended LMO domains, which are the union of an LMO's domain with domains
     //   of all interacting LMOs
 
-    lmo_to_riatoms_ext_ = extend_maps(lmo_to_riatoms_, ij_to_i_j_);
+    // Every m interacting with i needs rows on Q_ii for the forward and adjoint
+    // transformations. Expand their shared DF support without changing Q_im.
+    lmo_to_riatoms_ext_ = extend_maps(enrich_diagonal ? diagonal_riatoms : lmo_to_riatoms_, ij_to_i_j_);
     riatom_to_lmos_ext_ = invert_map(lmo_to_riatoms_ext_, natom);
     riatom_to_paos_ext_ = chain_maps(riatom_to_lmos_ext_, lmo_to_paos_);
 

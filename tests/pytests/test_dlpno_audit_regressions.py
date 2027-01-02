@@ -67,6 +67,7 @@ symmetry c1
         {"t_cut_naf": 1., "dlpno_naf": True},
         {"t_cut_do_pre": 1.5e-2, "pno_convergence": "loose"},
         {"t_cut_mkn_pre": 1.0e-4, "t_cut_mkn": 1.0e-3},
+        {"t_cut_mkn_diag": -0.1},
     ],
 )
 def test_invalid_option_bounds_and_clean_recovery(bad_opt):
@@ -774,6 +775,8 @@ def test_dlpno_pair_selection_defaults():
         "DLPNO_DELTA_PNO_TWO_STAGE": True,
         "DLPNO_SHARED_SPACES": True,
         "DLPNO_SOURCE_RHO": True,
+        "T_CUT_MKN": 1.e-3,
+        "T_CUT_MKN_DIAG": 1.e-4,
         "T_CUT_XOSV": 1.e-7,
         "T_CUT_TRIPLES_STRONG": 1.e-5,
         "T_CUT_QUADRUPLES_STRONG": 1.e-6,
@@ -859,3 +862,68 @@ def test_dlpno_joint_naf(reference, geometry, method, tmp_path):
     assert results[1] == pytest.approx(results[0], abs=1.e-9, rel=0.)
     assert results[3] == pytest.approx(results[2], abs=1.e-9, rel=0.)
     assert results[2] == pytest.approx(results[0], abs=1.e-5, rel=0.)
+
+
+@pytest.mark.parametrize("tier,mkn,diag,pre", [
+    ("loose", 1.e-3, 1.e-3, 1.e-1),
+    ("normal", 1.e-3, 1.e-4, 1.e-1),
+    ("tight", 1.e-4, 1.e-6, 1.e-1),
+    ("very_tight", 1.e-4, 1.e-6, 1.e-2),
+    ("glacier", 1.e-5, 1.e-5, 1.e-3),
+])
+def test_dlpno_mkn_presets(tier, mkn, diag, pre, tmp_path):
+    """Check the effective fitting cutoffs and keep the coarse screen independent of enrichment."""
+    original = psi4.core.get_output_file()
+    output = tmp_path / "mkn.out"
+    try:
+        psi4.core.clean_options()
+        psi4.core.set_output_file(str(output), False)
+        mol = psi4.geometry(BH)
+        psi4.set_options(dict(reference="rhf", basis="3-21g", scf_type="df", freeze_core=True,
+                              df_basis_scf="cc-pvdz-jkfit", df_basis_cc="cc-pvdz-ri", df_basis_mp2="cc-pvdz-ri",
+                              pno_convergence=tier))
+        psi4.energy("dlpno-ccsd", molecule=mol)
+    finally:
+        psi4.core.set_output_file(original, True)
+        psi4.core.clean()
+        psi4.core.clean_options()
+    log = output.read_text()
+    for key, value in [("T_CUT_MKN", mkn), ("T_CUT_MKN_DIAG", diag), ("T_CUT_MKN_PRE", pre)]:
+        row = next(line for line in log.splitlines() if line.split()[:2] == [key, "="])
+        assert float(row.split()[2]) == value
+    assert log.count("Diagonal RI (") == (2 if diag < mkn else 0)
+
+
+@pytest.mark.parametrize("reference,geometry", [("rhf", H2O), ("rohf", H2O.replace("0 1", "1 2"))])
+def test_dlpno_diagonal_ri_lambda(reference, geometry, tmp_path):
+    """Separate Q_ii from Q_ij and replay both right and left amplitudes from disk."""
+    psi4.core.clean_options()
+    original = psi4.core.get_output_file()
+    output = tmp_path / "diagonal-ri.out"
+    results = []
+    try:
+        for cutoff, disk in [(-1., False), (0.1, False), (None, False), (1.e-4, True)]:
+            psi4.core.clean()
+            psi4.core.clean_options()
+            mol = psi4.geometry(geometry + "\nno_com\nno_reorient")
+            opts = dict(reference=reference, basis="3-21g", scf_type="df", freeze_core=True,
+                        df_basis_scf="cc-pvdz-jkfit", df_basis_cc="cc-pvdz-ri", df_basis_mp2="cc-pvdz-ri",
+                        pno_convergence="normal", t_cut_mkn=0.1, t_cut_mkn_pre=0.1,
+                        write_qia_pno=disk, write_qab_pno=disk, e_convergence=1.e-9, r_convergence=1.e-9)
+            if cutoff is not None:
+                opts["t_cut_mkn_diag"] = cutoff
+            psi4.set_options(opts)
+            if disk:
+                psi4.core.set_output_file(str(output), False)
+            total, wfn = psi4.energy("dlpno-ccsd(t)_l", molecule=mol, return_wfn=True)
+            right = wfn.variable("CCSD(T) TOTAL ENERGY")
+            results.append((wfn.variable("CCSD TOTAL ENERGY"), right, total - right))
+    finally:
+        psi4.core.set_output_file(original, True)
+        psi4.core.clean()
+        psi4.core.clean_options()
+    log = output.read_text()
+    assert log.count("Diagonal RI (refined") == log.count("Diagonal RI (final") == 1
+    assert results[0] == pytest.approx(results[1], abs=1.e-9, rel=0.)
+    assert results[2] == pytest.approx(results[3], abs=1.e-9, rel=0.)
+    assert abs(results[0][0] - results[2][0]) > 1.e-9

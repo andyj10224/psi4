@@ -5888,6 +5888,8 @@ void DLPNOCCSD::print_ccsd_thresholds() {
     outfile->Printf("    T_CUT_PRE        = %6.4e \n", T_CUT_PRE_);
     outfile->Printf("    T_CUT_DO_PRE     = %6.4e \n", T_CUT_DO_PRE_);
     outfile->Printf("    T_CUT_MKN        = %6.4e \n", T_CUT_MKN_);
+    outfile->Printf("    T_CUT_MKN_DIAG   = %6.4e \n", T_CUT_MKN_DIAG_);
+    outfile->Printf("    T_CUT_MKN_PRE    = %6.4e \n", T_CUT_MKN_PRE_);
     outfile->Printf("    T_CUT_PNO_MP2    = %6.4e \n", T_CUT_PNO_MP2_);
     outfile->Printf("    T_CUT_TRACE_MP2  = %6.4e \n", T_CUT_TRACE_MP2_);
     outfile->Printf("    T_CUT_ENERGY_MP2 = %6.4e \n", T_CUT_ENERGY_MP2_);

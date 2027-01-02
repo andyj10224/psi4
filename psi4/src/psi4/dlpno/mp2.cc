@@ -375,7 +375,8 @@ void DLPNOMP2::print_header() {
     outfile->Printf("    T_CUT_DO_IJ  = %6.3e \n", options_.get_double("T_CUT_DO_IJ"));
     outfile->Printf("    T_CUT_PRE    = %6.3e \n", options_.get_double("T_CUT_PRE"));
     outfile->Printf("    T_CUT_DO_PRE = %6.3e \n", options_.get_double("T_CUT_DO_PRE"));
-    outfile->Printf("    T_CUT_MKN    = %6.3e \n", options_.get_double("T_CUT_MKN"));
+    outfile->Printf("    T_CUT_MKN      = %6.3e \n", T_CUT_MKN_);
+    outfile->Printf("    T_CUT_MKN_DIAG = %6.3e \n", T_CUT_MKN_DIAG_);
     outfile->Printf("    T_CUT_CLMO   = %6.3e \n", options_.get_double("T_CUT_CLMO"));
     outfile->Printf("    T_CUT_CPAO   = %6.3e \n", options_.get_double("T_CUT_CPAO"));
     outfile->Printf("    S_CUT        = %6.3e \n", options_.get_double("S_CUT"));

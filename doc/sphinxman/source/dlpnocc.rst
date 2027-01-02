@@ -174,9 +174,19 @@ Pair screening at higher ranks
 |dlpno__pno_convergence| selects the pair and domain thresholds through
 DLPNO-CCSDTQ, including the available Lambda variants. Explicit cutoffs
 take precedence. The final PAO and auxiliary domains use |dlpno__t_cut_do|
-and |dlpno__t_cut_mkn| at every rank. The preliminary domains use
-|dlpno__t_cut_do_pre| and |dlpno__t_cut_mkn_pre|, defaulting to twice the
-final overlap cutoff and 100 times the final population cutoff, respectively.
+and |dlpno__t_cut_mkn| at every rank. For diagonal pairs, |dlpno__t_cut_mkn_diag|
+can add whole atoms to the fitting domain in the refined and final passes.
+RHF and ROHF use the same domains for amplitudes and Lambda. Off-diagonal
+pairs, triplets and quadruplets retain the ordinary population cutoff.
+Set the diagonal cutoff to -1 for uniform fitting or to zero to include
+every center on the diagonal. A value above the ordinary cutoff has no
+effect on the domain.
+
+The preliminary pair screen excludes diagonal enrichment. By default,
+|dlpno__t_cut_do_pre| is twice the final overlap cutoff and
+|dlpno__t_cut_mkn_pre| is 0.1 for Loose through Tight, 0.01 for Very_Tight
+and 0.001 for Glacier. Setting |dlpno__t_cut_mkn| explicitly sets the
+preliminary population cutoff to 100 times that value unless overridden.
 Each explicit preliminary cutoff must be at least as large as its final
 counterpart so that the preliminary domain fits inside the final domain.
 To disable either screen, set both corresponding cutoffs to zero.
@@ -1939,25 +1949,26 @@ as well as the percentage energy recovery of the PNOs compared to the non-trunca
 
 .. table:: PNO convergence levels given in |Psifour|
 
-   +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
-   | |dlpno__pno_convergence| | T_CUT_PNO  | T_CUT_TRACE | T_CUT_ENERGY | T_CUT_DO | T_CUT_MKN | T_CUT_PAIRS | Recommended Applications  |
-   +==========================+============+=============+==============+==========+===========+=============+===========================+
-   | Loose                    | 1.0e-6     | 0.9         | 0.9          | 2e-2     | 1e-3      | 1e-3        | High-throughput screening |
-   +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
-   | Normal                   | 3.33e-7    | 0.99        | 0.99         | 1e-2     | 1e-3      | 1e-4        | Thermochemistry           |
-   +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
-   | Tight                    | 1.0e-7     | 0.999       | 0.997        | 5e-3     | 1e-3      | 1e-5        | Non-covalent Interactions |
-   +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
-   | Very_Tight               | 1.0e-8     | 0.999       | 0.997        | 5e-3     | 1e-4      | 1e-6        | Benchmarking, Focal Point |
-   +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
-   | Glacier                  | 1.0e-10    | 0.9999      | 0.999        | 1e-4     | 1e-5      | 1e-8        | Convergence checks        |
-   +--------------------------+------------+-------------+--------------+----------+-----------+-------------+---------------------------+
+   +--------------------------+------------+-------------+--------------+----------+-----------+----------------+-------------+---------------------------+
+   | |dlpno__pno_convergence| | T_CUT_PNO  | T_CUT_TRACE | T_CUT_ENERGY | T_CUT_DO | T_CUT_MKN | T_CUT_MKN_DIAG | T_CUT_PAIRS | Recommended Applications  |
+   +==========================+============+=============+==============+==========+===========+================+=============+===========================+
+   | Loose                    | 1.0e-6     | 0.9         | 0.9          | 2e-2     | 1e-3      | 1e-3           | 5e-4        | High-throughput screening |
+   +--------------------------+------------+-------------+--------------+----------+-----------+----------------+-------------+---------------------------+
+   | Normal                   | 3.33e-7    | 0.99        | 0.99         | 1e-2     | 1e-3      | 1e-4           | 3.33e-5     | Thermochemistry           |
+   +--------------------------+------------+-------------+--------------+----------+-----------+----------------+-------------+---------------------------+
+   | Tight                    | 1.0e-7     | 0.999       | 0.997        | 5e-3     | 1e-4      | 1e-6           | 1e-5        | Non-covalent Interactions |
+   +--------------------------+------------+-------------+--------------+----------+-----------+----------------+-------------+---------------------------+
+   | Very_Tight               | 1.0e-8     | 0.999       | 0.997        | 5e-3     | 1e-4      | 1e-6           | 1e-6        | Benchmarking, Focal Point |
+   +--------------------------+------------+-------------+--------------+----------+-----------+----------------+-------------+---------------------------+
+   | Glacier                  | 1.0e-10    | 0.9999      | 0.999        | 1e-4     | 1e-5      | 1e-5           | 1e-8        | Convergence checks        |
+   +--------------------------+------------+-------------+--------------+----------+-----------+----------------+-------------+---------------------------+
 
 The same presets apply from DLPNO-CCSD through DLPNO-CCSDTQ.
 
 The following thresholds control the initial pair and MP2 selections
 within those coupled-cluster methods. Standalone DLPNO-MP2 uses its own
-presets. Normal is the default convergence level.
+presets for pair and PNO selection, with the same Mulliken cutoffs in its
+single fitting pass. Normal is the default convergence level.
 
 .. csv-table:: Coupled-cluster pair screening and initial PNO selection
    :header: "Tier", "T_CUT_PRE", "T_CUT_PAIRS_MP2", "T_CUT_PNO_MP2", "T_CUT_TRACE_MP2", "T_CUT_ENERGY_MP2"

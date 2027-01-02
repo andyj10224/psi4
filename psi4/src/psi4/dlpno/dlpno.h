@@ -3407,6 +3407,7 @@ class DLPNO : public Wavefunction {
     double T_CUT_PRE_;
     /// tolerance for local density fitting (by Mulliken population)
     double T_CUT_MKN_;
+    double T_CUT_MKN_DIAG_;  ///< Effective Mulliken cutoff for diagonal pair fitting domains
     /// T_CUT_PNO scaling factor for diagonal PNOs
     double T_CUT_PNO_DIAG_SCALE_;
     /// T_CUT_PNO scaling for core orbitals
