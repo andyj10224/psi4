@@ -3068,8 +3068,11 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
 
         /*- SUBSECTION Memory Control Options -*/
 
-        /*- Use low memory PNO overlap algorithm? !expert -*/
+        /*- Recompute MP2 overlaps on demand and use low memory CCSD overlaps? !expert -*/
         options.add_bool("LOW_MEMORY_OVERLAP", false);
+        /*- Force untruncated MP2 parent records into scratch during PNO selection.
+            Automatic when the in-memory parent estimate exceeds the budget. !expert -*/
+        options.add_bool("WRITE_MP2_PARENT", false);
         /*- Write (Q_{ij} | m_{ij} a_{ij}) integrals to disk? !expert -*/
         options.add_bool("WRITE_QIA_PNO", false);
         /*- Write (Q_{ij} | a_{ij} b_{ij}) integrals to disk? !expert -*/

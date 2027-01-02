@@ -836,9 +836,23 @@ std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNO::orthoca
     }
     // PartialCholesky linear-dependency removal uses Psi4's BasisSetOrthogonalization at S_CUT.
     auto S_mat = tensor_to_matrix(S, "S_orth");
-    BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S_mat, 0.0,
-                                     options_.get_double("S_CUT"), 0);
-    const einsums::Tensor<double, 2> X_chol = matrix_to_tensor(*orthog.basis_to_orthog_basis(), "X_chol");
+    const double pivot = options_.get_double("S_CUT");
+    BasisSetOrthogonalization orthog(BasisSetOrthogonalization::PartialCholesky, S_mat, 0.0, pivot, 0);
+    SharedMatrix transform;
+    try {
+        transform = orthog.basis_to_orthog_basis();
+    } catch (const PsiException& e) {
+        // The pivot bound does not bound the smallest reduced eigenvalue.
+        // Retry only a failed X^T S X check. Keep the pivot and the same final check.
+        if (std::string(e.what()).find("BasisSetOrthogonalization::check_orth:") == std::string::npos) throw;
+        constexpr double floor = 1.e-9;
+        BasisSetOrthogonalization retry(BasisSetOrthogonalization::PartialCholesky, S_mat, floor, pivot, 0);
+        transform = retry.basis_to_orthog_basis();
+#pragma omp critical(dlpno_domain_warning)
+        outfile->Printf("    DLPNO: recovered local orthogonality (size %zu, rank %d, S_CUT %.3e, reduced floor %.3e).\n",
+                        S.dim(0), transform->ncol(), pivot, floor);
+    }
+    const auto X_chol = matrix_to_tensor(*transform, "X_chol");
     const size_t nmo_final = X_chol.dim(1);
     if (nmo_final == 0) {
         throw PSIEXCEPTION(
@@ -1349,6 +1363,7 @@ void DLPNO::lmo_canonicalize() {
         const auto F_block = tensor_project(C, F, true, "F_block");
         const auto S_block = tensor_project(C, S_ao, true, "S_block");
         auto [X, e] = orthocanonicalizer_tensor(S_block, F_block);
+        if (X.dim(1) != static_cast<size_t>(count)) throw PSIEXCEPTION("Lost rank in occupied orbital rotation.");
         C = tensor_gemm<false, false>(C, X, "C_occ_canon");
     }
     C_lmo_ = tensor_horzcat(C_occ[0], C_occ[1], "C_lmo");
@@ -1576,42 +1591,51 @@ void DLPNO::compute_dipole_ints() {
         dipole_centers_ = Tensor<double, 2>("dipole_centers", ndipole_occ, 3);
         dipole_centers_.zero();
     }
+    OmpFirstError dipole_error;
 #pragma omp parallel for schedule(dynamic, 1)
     for (int i = 0; i < ndipole_occ; ++i) {
-        std::vector<int> pao_inds;
-        for (int u = 0; u < nbf; u++) {
-            if (T_CUT_DO_PRE_ <= 0.0 || fabs(DOI_iu_(i, u)) > T_CUT_DO_PRE_) {
-                pao_inds.push_back(u);
+        if (dipole_error.has_error()) continue;
+        try {
+            std::vector<int> pao_inds;
+            for (int u = 0; u < nbf; u++) {
+                if (T_CUT_DO_PRE_ <= 0.0 || fabs(DOI_iu_(i, u)) > T_CUT_DO_PRE_) {
+                    pao_inds.push_back(u);
+                }
             }
-        }
-        pao_inds = contract_lists(pao_inds, atom_to_bf_);
+            pao_inds = contract_lists(pao_inds, atom_to_bf_);
 
-        const auto S_pao_i = subtensor_rows_and_cols(S_pao_, pao_inds, pao_inds);
-        const auto F_pao_i = subtensor_rows_and_cols(*F_pao_dipole, pao_inds, pao_inds);
+            const auto S_pao_i = subtensor_rows_and_cols(S_pao_, pao_inds, pao_inds);
+            const auto F_pao_i = subtensor_rows_and_cols(*F_pao_dipole, pao_inds, pao_inds);
 
-        auto [X_pao_i, e_pao_i] = orthocanonicalizer_tensor(S_pao_i, F_pao_i);
+            auto [X_pao_i, e_pao_i] = orthocanonicalizer_tensor(S_pao_i, F_pao_i);
 
-        const auto lmo_pao_dipx_i = tensor_gemm<false, false>(subtensor_rows_and_cols(lmo_pao_dipx, {i}, pao_inds), X_pao_i);
-        const auto lmo_pao_dipy_i = tensor_gemm<false, false>(subtensor_rows_and_cols(lmo_pao_dipy, {i}, pao_inds), X_pao_i);
-        const auto lmo_pao_dipz_i = tensor_gemm<false, false>(subtensor_rows_and_cols(lmo_pao_dipz, {i}, pao_inds), X_pao_i);
+            const auto lmo_pao_dipx_i = tensor_gemm<false, false>(subtensor_rows_and_cols(lmo_pao_dipx, {i}, pao_inds), X_pao_i);
+            const auto lmo_pao_dipy_i = tensor_gemm<false, false>(subtensor_rows_and_cols(lmo_pao_dipy, {i}, pao_inds), X_pao_i);
+            const auto lmo_pao_dipz_i = tensor_gemm<false, false>(subtensor_rows_and_cols(lmo_pao_dipz, {i}, pao_inds), X_pao_i);
 
-        const int npao_i = static_cast<int>(X_pao_i.dim(1));
-        lmo_pao_dr[i].reserve(npao_i);
-        for (int u = 0; u < npao_i; u++) {
-            lmo_pao_dr[i].push_back(Vector3(lmo_pao_dipx_i(0, u), lmo_pao_dipy_i(0, u), lmo_pao_dipz_i(0, u)));
-        }
-        if (schur_) {
-            X_dipole_[i] = std::move(X_pao_i);
-            eps_dipole_[i] = e_pao_i;
-            dipole_paos_[i] = std::move(pao_inds);
-            mu_dipole_[i] = Tensor<double, 2>("mu_dipole", npao_i, 3);
-            for (int d = 0; d < 3; ++d) {
-                dipole_centers_(i, d) = R_i[i][d];
-                for (int a = 0; a < npao_i; ++a) mu_dipole_[i](a, d) = lmo_pao_dr[i][a][d];
+            const int npao_i = static_cast<int>(X_pao_i.dim(1));
+            lmo_pao_dr[i].reserve(npao_i);
+            for (int u = 0; u < npao_i; u++) {
+                lmo_pao_dr[i].push_back(Vector3(lmo_pao_dipx_i(0, u), lmo_pao_dipy_i(0, u), lmo_pao_dipz_i(0, u)));
             }
+            if (schur_) {
+                X_dipole_[i] = std::move(X_pao_i);
+                eps_dipole_[i] = e_pao_i;
+                dipole_paos_[i] = std::move(pao_inds);
+                mu_dipole_[i] = Tensor<double, 2>("mu_dipole", npao_i, 3);
+                for (int d = 0; d < 3; ++d) {
+                    dipole_centers_(i, d) = R_i[i][d];
+                    for (int a = 0; a < npao_i; ++a) mu_dipole_[i](a, d) = lmo_pao_dr[i][a][d];
+                }
+            }
+            lmo_pao_e[i] = std::move(e_pao_i);
+        } catch (const std::exception& e) {
+            dipole_error.record("Dipole LMO " + std::to_string(i), e);
+        } catch (...) {
+            dipole_error.record_unknown("dipole PAO domain");
         }
-        lmo_pao_e[i] = std::move(e_pao_i);
     }
+    dipole_error.rethrow_if_failed();
 
     if (schur_) {
         fock_neighbors_.assign(naocc, {});
@@ -1719,8 +1743,34 @@ einsums::Tensor<double, 2> DLPNO::lmo_populations() const {
     return mkn_pop_ia;
 }
 
+// Keep an atom intact, including when no populated center clears the
+// threshold. Invalid populations leave an empty result for the serial check.
+static std::vector<int> fitting_atoms(int i, const double* population, const SparseMap& blocks, double cutoff) {
+    std::vector<int> atoms;
+    double largest = 0.0;
+    int best = -1;
+    for (int a = 0; a < static_cast<int>(blocks.size()); ++a) {
+        const double weight = std::fabs(population[a]);
+        if (!std::isfinite(weight)) return {};
+        if (blocks[a].empty()) continue;
+        if (weight > largest) {
+            largest = weight;
+            best = a;
+        }
+        if (cutoff <= 0.0 || weight > cutoff) atoms.push_back(a);
+    }
+    if (best < 0) return {};
+    if (atoms.empty()) {
+        atoms.push_back(best);
+#pragma omp critical(dlpno_domain_warning)
+        outfile->Printf("    DLPNO: empty Mulliken screen for LMO %d at %.3e, retaining atom %d (max |population| %.6e).\n",
+                        i, cutoff, best, largest);
+    }
+    return atoms;
+}
+
 std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cut_do) const {
-    const int naocc = nalpha_ - nfrzc(), natom = molecule_->natom();
+    const int naocc = nalpha_ - nfrzc();
     const int nbf = basisset_->nbf(), npao = static_cast<int>(C_pao_.dim(1));
     SparseMap lmo_to_ribfs(naocc), lmo_to_paos(naocc);
 
@@ -1728,12 +1778,9 @@ std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cu
     for (int i = 0; i < naocc; ++i) {
         // Local density fitting domains from atomic Mulliken populations for this orbital.
         const double* mkn_pop = &lmo_populations_(i, 0);
-        for (int a = 0; a < natom; ++a) {
-            // If the population passes the cutoff, take all auxiliary functions on the atom.
-            if (t_cut_mkn <= 0.0 || std::fabs(mkn_pop[a]) > t_cut_mkn) {
-                const auto& ribfs = atom_to_ribf_[a];
-                lmo_to_ribfs[i].insert(lmo_to_ribfs[i].end(), ribfs.begin(), ribfs.end());
-            }
+        for (const int a : fitting_atoms(i, mkn_pop, atom_to_ribf_, t_cut_mkn)) {
+            const auto& block = atom_to_ribf_[a];
+            lmo_to_ribfs[i].insert(lmo_to_ribfs[i].end(), block.begin(), block.end());
         }
 
         // PAO domains determined by differential overlap integral
@@ -1750,7 +1797,7 @@ std::pair<SparseMap, SparseMap> DLPNO::lmo_domains(double t_cut_mkn, double t_cu
         if (lmo_to_ribfs[i].empty()) {
             throw PSIEXCEPTION(
                 "DLPNO: empty auxiliary fitting domain for LMO " + std::to_string(i) +
-                " (decrease T_CUT_MKN / T_CUT_MKN_PRE).");
+                " (invalid populations or missing auxiliary centers).");
         }
         if (static_cast<int>(lmo_to_paos[i].size()) <= (npao - nbf)) {
             throw PSIEXCEPTION(
@@ -1798,16 +1845,10 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
 #pragma omp parallel for schedule(static)
         for (int i = 0; i < naocc; ++i) {
             const double* mkn_pop = &lmo_populations_(i, 0);
-            // if non-zero mulliken pop on atom, include atom in the LMO's fitting domain
-            for (int a = 0; a < natom; a++) {
-                if (T_CUT_MKN_ <= 0.0 || fabs(mkn_pop[a]) > T_CUT_MKN_) {
-                    lmo_to_riatoms_[i].push_back(a);
-
-                    // each atom's aux orbitals are all-or-nothing for each LMO
-                    for (const int u : atom_to_ribf_[a]) {
-                        lmo_to_ribfs_[i].push_back(u);
-                    }
-                }
+            lmo_to_riatoms_[i] = fitting_atoms(i, mkn_pop, atom_to_ribf_, T_CUT_MKN_);
+            for (const int a : lmo_to_riatoms_[i]) {
+                const auto& block = atom_to_ribf_[a];
+                lmo_to_ribfs_[i].insert(lmo_to_ribfs_[i].end(), block.begin(), block.end());
             }
         }
     } // end if
@@ -1845,7 +1886,7 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
         if (lmo_to_ribfs_[i].empty()) {
             throw PSIEXCEPTION(
                 "DLPNO: empty auxiliary fitting domain for LMO " + std::to_string(i) +
-                " (decrease T_CUT_MKN).");
+                " (invalid populations or missing auxiliary centers).");
         }
         if (static_cast<int>(lmo_to_paos_[i].size()) <= (final ? (npao - nbf) : 0)) {
             throw PSIEXCEPTION(
@@ -1929,12 +1970,10 @@ void DLPNO::prep_sparsity(bool initial, bool final) {
             auto& aux = lmopair_to_ribfs_[ij];
             aux.clear();
             const double* population = &lmo_populations_(i, 0);
-            for (int a = 0; a < natom; ++a) {
-                if (T_CUT_MKN_DIAG_ == 0.0 || std::fabs(population[a]) > T_CUT_MKN_DIAG_) {
-                    diagonal_riatoms[i].push_back(a);
-                    const auto& block = atom_to_ribf_[a];
-                    aux.insert(aux.end(), block.begin(), block.end());
-                }
+            diagonal_riatoms[i] = fitting_atoms(i, population, atom_to_ribf_, T_CUT_MKN_DIAG_);
+            for (const int a : diagonal_riatoms[i]) {
+                const auto& block = atom_to_ribf_[a];
+                aux.insert(aux.end(), block.begin(), block.end());
             }
             lmopair_to_riatoms_[ij] = diagonal_riatoms[i];
         } else {
@@ -2595,15 +2634,24 @@ std::pair<einsums::Tensor<double, 2>, einsums::Tensor<double, 1>> DLPNO::canonic
 DLPNO::TensorOrbitalEigenpairs DLPNO::pair_pao_cache(size_t& words) {
     const auto repeated = repeated_domains(lmopair_to_paos_, words, true);
     TensorOrbitalEigenpairs X_pao(lmopair_to_paos_.size());
+    OmpFirstError cache_error;
 #pragma omp parallel for schedule(dynamic, 1)
     for (int g = 0; g < static_cast<int>(repeated.size()); ++g) {
-        auto orbitals = canonical_paos_tensor(lmopair_to_paos_[repeated[g].front()], F_pao_);
-        auto X_shared = std::make_shared<const Tensor<double, 2>>(std::move(orbitals.first));
-        auto e_shared = std::make_shared<const Tensor<double, 1>>(std::move(orbitals.second));
-        for (const int ij : repeated[g]) {
-            X_pao[ij] = {X_shared, e_shared};
+        if (cache_error.has_error()) continue;
+        try {
+            auto orbitals = canonical_paos_tensor(lmopair_to_paos_[repeated[g].front()], F_pao_);
+            auto X_shared = std::make_shared<const Tensor<double, 2>>(std::move(orbitals.first));
+            auto e_shared = std::make_shared<const Tensor<double, 1>>(std::move(orbitals.second));
+            for (const int ij : repeated[g]) {
+                X_pao[ij] = {X_shared, e_shared};
+            }
+        } catch (const std::exception& e) {
+            cache_error.record("PAO cache pair " + std::to_string(repeated[g].front()), e);
+        } catch (...) {
+            cache_error.record_unknown("cache PAO domain");
         }
     }
+    cache_error.rethrow_if_failed();
     size_t reused = 0;
     for (const auto& group : repeated) {
         const auto& [X, eps] = X_pao[group.front()];
@@ -2725,7 +2773,15 @@ void DLPNO::pno_transform() {
         auto F_pao_ij = subtensor_rows_and_cols(F_pao_, paos, paos);
         const auto& [X_shared, e_shared] = canonical_pao_ij[ij];
         std::pair<Tensor<double, 2>, Tensor<double, 1>> local;
-        if (!X_shared) local = orthocanonicalizer_tensor(subtensor_rows_and_cols(S_pao_, paos, paos), F_pao_ij);
+        if (!X_shared) {
+            try {
+                local = orthocanonicalizer_tensor(subtensor_rows_and_cols(S_pao_, paos, paos), F_pao_ij);
+            } catch (const std::exception& e) {
+                solve_errors[ij] = "Canonical PAOs for pair " + std::to_string(ij) + " (size " +
+                                   std::to_string(lmopair_to_paos_[ij].size()) + "): " + e.what();
+                continue;
+            }
+        }
         const auto& X_pao_ij = X_shared ? *X_shared : local.first;
         const auto& e_pao_ij = e_shared ? *e_shared : local.second;
 
@@ -2929,8 +2985,8 @@ void DLPNO::print_lmo_domains(bool initial) {
         outfile->Printf(" \n");
         outfile->Printf("    Screened %d of %d LMO pairs (%.2f %%)\n", naocc * naocc - total_lmos, naocc * naocc,
                         100.0 - (total_lmos * 100.0) / (naocc * naocc));
-        outfile->Printf("             %d pairs met overlap criteria\n", exclude_pairs_overlap);
-        outfile->Printf("             %d pairs met energy criteria\n", exclude_pairs_energy);
+        outfile->Printf("             %d pairs failed the overlap criterion\n", exclude_pairs_overlap);
+        outfile->Printf("             %d pairs failed the energy criterion\n", exclude_pairs_energy);
         outfile->Printf(" \n");
         outfile->Printf("    Screened LMO pair energy =  %.12f \n", de_dipole_);
     }

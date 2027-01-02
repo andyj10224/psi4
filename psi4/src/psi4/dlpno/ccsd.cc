@@ -998,7 +998,7 @@ void DLPNOCCSD::add_diagonal_density(int ij, const Tensor<double, 2>& X,
 int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const Tensor<double, 1>& e_pao_ij,
                         const Tensor<double, 2>& K_pao_ij, const Tensor<double, 2>& T_pao_ij,
                         const Tensor<double, 2>& Tt_pao_ij, double e_ij_initial, double e_ij_singles_initial,
-                        double& singles_loss, const MP2Parent* parent) {
+                        double& singles_loss, MP2Parent* parent) {
     const auto [i, j] = ij_to_i_j_[ij];
     const int ji = ij_to_ji_[ij];
     const size_t nvir_ij = T_pao_ij.dim(0);
@@ -1072,26 +1072,55 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
 
     // Only baseline columns are eigenvectors of D. Report their cutoff and the augmented trace.
     const int baseline = nvir_ij_final;
-    if (parent && !parent->partners.empty() && baseline < static_cast<int>(nvir_ij)) {
+    if (parent && !parent->links.rows.empty() && baseline < static_cast<int>(nvir_ij)) {
         // One simultaneous Jacobi step of Pinski Eq. (13) in the untruncated parent.
         // Visit existing kj and ik only. The reverse pair has the same frame and T_ji = T_ij^T.
         Tensor<double, 2> dT("Occupied Fock response", nvir_ij, nvir_ij);
         dT.zero();
         bool coupled = false;
-        for (const bool left : {true, false}) {
-            const int p = left ? j : i;
-            for (const int k : parent->partners[p]) {
-                const double f = left ? F_lmo_(i, k) : F_lmo_(k, j);
-                if (k == (left ? i : j) || std::fabs(f) <= parent->cutoff) continue;
-                const bool reverse = left ? k > p : p > k;
-                const int mn = i_j_to_ij_[std::min(k, p)][std::max(k, p)];
-                const auto& X = *parent->orbitals[mn].first;
-                const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], lmopair_to_paos_[mn]);
-                const auto S = tensor_overlap(X_pao_ij, S_uv, X, "S_ij_mn");
-                const auto& T = parent->amplitudes[mn];
-                const auto ST = reverse ? tensor_gemm<false, true>(S, T) : tensor_gemm<false, false>(S, T);
-                cg::gemm<false, true>(-f, ST, S, 1.0, &dT);
-                coupled = true;
+        for (const auto& [k, mn, left, block] : parent->links.rows[ij]) {
+            const bool use_i = (left || i == j) && std::fabs(F_lmo_(i, k)) > parent->cutoff;
+            const bool use_j = (!left || i == j) && std::fabs(F_lmo_(k, j)) > parent->cutoff;
+            if (!use_i && !use_j) continue;
+
+            // Pass the block to the reciprocal target only if budget permits.
+            // A simultaneous second visitor computes its own block. No worker
+            // waits for another contraction or holds a lock during Tensor I/O.
+            std::unique_ptr<Tensor<double, 2>> overlap;
+            bool publish = false;
+            if (!parent->projections.empty()) {
+                std::lock_guard<std::mutex> lock(parent->projection_mutex);
+                auto& slot = parent->projections[block];
+                publish = !slot.pending;
+                slot.pending = publish;
+                overlap = std::move(slot.overlap);
+                if (overlap) parent->free_words += overlap->size();
+            }
+            const bool disk = !parent->store.path.empty();
+            Tensor<double, 2> local_T;
+            if (disk) parent->store.read("T" + std::to_string(mn), local_T);
+            const auto& T = disk ? local_T : parent->amplitudes[mn];
+            if (!overlap) {
+                const auto& frame = parent->orbitals[mn].first;
+                Tensor<double, 2> local_X;
+                if (!frame) parent->store.read("X" + std::to_string(mn), local_X);
+                const auto& X = frame ? *frame : local_X;
+                // Fix the contraction order independently of worker scheduling.
+                const int lo = std::min(ij, mn), hi = std::max(ij, mn);
+                const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[lo], lmopair_to_paos_[hi]);
+                overlap = std::make_unique<Tensor<double, 2>>(
+                    tensor_overlap(ij < mn ? X_pao_ij : X, S_uv, ij < mn ? X : X_pao_ij));
+            }
+            if (use_i) add_pair_projection(*overlap, T, F_lmo_(i, k), ij > mn, k > j, dT);
+            if (use_j) add_pair_projection(*overlap, T, F_lmo_(k, j), ij > mn, i > k, dT);
+            coupled = true;
+            if (publish) {
+                std::lock_guard<std::mutex> lock(parent->projection_mutex);
+                auto& slot = parent->projections[block];
+                if (slot.pending && overlap->size() <= parent->free_words) {
+                    parent->free_words -= overlap->size();
+                    slot.overlap = std::move(overlap);
+                }
             }
         }
         if (coupled) {
@@ -1205,46 +1234,69 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     const bool use_delta = !crude && T_CUT_PNO_MP2_ > 0.0 &&
                            delta_pno_enabled(options_) && options_.get_bool("DLPNO_DELTA_PNO_TWO_STAGE");
     const bool enrich = !crude && diagonal_pair_density_enabled(options_);
-    MP2Parent parent{canonical_pao_ij, {}, {}};
+    MP2Parent parent{canonical_pao_ij};
+    const size_t available = static_cast<size_t>(0.9 * memory_ / sizeof(double));
+    const size_t workers = Process::environment.get_n_threads();
+    size_t parent_words = 0, selection_words = 0, upper = 0;
+    bool disk = false;
     if (enrich) parent.diagonal.resize(i_j_to_ij_.size());
     if (use_delta || enrich) {
         parent.budget = delta_pno_cutoff(options_);
         parent.guard = options_.get_bool("DLPNO_DELTA_PNO_GUARD");
         parent.cutoff = options_.get_double("F_CUT");
-        parent.amplitudes.resize(n_lmo_pairs);
-        if (use_delta) parent.partners.resize(i_j_to_ij_.size());
-        // Bound the additional shared parent by raw PAO sizes before forming K and T.
-        // A repeated domain already owns its PAO frame. No edge stores an overlap.
-        size_t shared = memory_ / (50 * sizeof(double)) - cache_words, max_square = 0;
+        if (use_delta) parent.links = lmp2_neighbors();
+        // Count a shared canonical frame once. Its actual rank is known.
+        // Unique frames have only a raw PAO bound until the first pass.
+        size_t shared = memory_ / (50 * sizeof(double)) - cache_words;
+        shared = checked_add_size(shared, checked_mul_size(parent.links.rows.capacity(),
+                                                        sizeof(std::vector<LMP2Coupling>)) / sizeof(double));
+        size_t max_square = 0;
+        for (const auto& row : parent.links.rows)
+            shared = checked_add_size(shared, checked_mul_size(row.capacity(), sizeof(LMP2Coupling)) / sizeof(double));
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto [i, j] = ij_to_i_j_[ij];
-            if (use_delta) parent.partners[i].push_back(j);
             if (i > j) continue;
             const size_t p = lmopair_to_paos_[ij].size();
+            const auto& X = canonical_pao_ij[ij].first;
+            const size_t rank = X ? X->dim(1) : p;
             const size_t pp = checked_mul_size(p, p);
             max_square = std::max(max_square, pp);
             if (enrich && i == j) shared = checked_add_size(shared, pp);
-            shared = checked_add_size(shared, checked_mul_size(2, pp));
-            if (!canonical_pao_ij[ij].first) shared = checked_add_size(shared, checked_add_size(pp, p));
+            upper = checked_add_size(upper, checked_mul_size(2, checked_mul_size(rank, rank)));
+            if (!X) upper = checked_add_size(upper, checked_add_size(pp, p));
         }
-        // Pair projection, density, two eigensystems and orthogonalization are worker-local.
-        // Include the projected tied response shell and its small Gram problem.
-        const size_t scratch = checked_mul_size(enrich ? 24 : 21, max_square);
-        size_t workers = 1;
-#ifdef _OPENMP
-        workers = Process::environment.get_n_threads();
-#endif
-        print_memory_line("Delta-PNO MP2 parent (upper bound)", shared);
+        // Include target and source Tensor I/O buffers in the disk working set.
+        size_t scratch = checked_mul_size(enrich ? 24 : 21, max_square);
+        const size_t base = checked_add_size(df_memory(), shared);
+        const size_t ram = checked_add_size(checked_add_size(base, upper), checked_mul_size(workers, scratch));
+        disk = options_.get_bool("WRITE_MP2_PARENT") || ram > available;
+        if (disk) scratch = checked_add_size(scratch, checked_mul_size(6, max_square));
+        selection_words = checked_add_size(base, checked_mul_size(workers, scratch));
+        if (!disk) selection_words = checked_add_size(selection_words, upper);
+        print_memory_line("Delta-PNO MP2 parent (upper bound)", checked_add_size(shared, upper));
         print_memory_line("Delta-PNO selection scratch per worker (estimate)", scratch);
-        const size_t storage = checked_add_size(shared, checked_mul_size(workers, scratch));
-        const size_t available = static_cast<size_t>(0.9 * memory_ / sizeof(double));
-        const size_t required = checked_add_size(df_memory(), storage);
-        cache_words = std::min(cache_words, required < available ? available - required : 0);
-        if (required > available) {
+        if (selection_words > available) {
             if (toggle_memory_ || is_post_ccsd_t())
-                throw PSIEXCEPTION("Delta-PNO MP2 parent estimate exceeds available memory.");
-            outfile->Printf("    Warning: Delta-PNO MP2 parent estimate exceeds 90%% of available memory.\n");
+                throw PSIEXCEPTION("Delta-PNO working set exceeds available memory even with streamed parents.");
+            outfile->Printf("    Warning: Delta-PNO working set exceeds 90%% of available memory.\n");
         }
+        size_t headroom = selection_words < available ? available - selection_words : 0;
+        cache_words = std::min(cache_words, headroom);
+        selection_words += cache_words;
+        headroom -= cache_words;
+        const size_t quota = std::min(headroom / 4, static_cast<size_t>(memory_ / (50 * sizeof(double))));
+        const size_t slots = checked_mul_size(parent.links.count, sizeof(MP2Parent::Projection) +
+                                               sizeof(Tensor<double, 2>)) / sizeof(double);
+        if (use_delta && !options_.get_bool("LOW_MEMORY_OVERLAP") && slots < quota) {
+            parent.projections.resize(parent.links.count);
+            parent.free_words = quota - slots;
+            selection_words += quota;
+            print_memory_line("Delta-PNO reciprocal overlap cache (limit)", quota);
+        }
+        if (disk)
+            parent.store.open_write(dlpno_etn_scratch_path("mp2_parent", PSIF_DLPNO_QIA_PNO, this));
+        else
+            parent.amplitudes.resize(n_lmo_pairs);
     }
 
     // Step 1: compute SC-LMP2 pair energies
@@ -1253,7 +1305,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
     const auto factors = pair_metric_factors(metric_mode, cache_words, fallbacks);
     if (fallbacks) outfile->Printf("    Repeated metric domains requiring LU fallback: %zu\n", fallbacks);
     std::vector<std::string> solve_errors(n_lmo_pairs);
-#pragma omp parallel for schedule(dynamic, 1)
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : parent_words)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
         const auto& [i, j] = ij_to_i_j_[ij];
         int ji = ij_to_ji_[ij];
@@ -1300,7 +1352,13 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         // ==> Canonicalize PAOs of pair ij <== //
         std::pair<Tensor<double, 2>, Tensor<double, 1>> local_pao_ij;
         if (!canonical_pao_ij[ij].first) {
-            local_pao_ij = canonical_paos_tensor(lmopair_to_paos_[ij], F_pao_);
+            try {
+                local_pao_ij = canonical_paos_tensor(lmopair_to_paos_[ij], F_pao_);
+            } catch (const std::exception& e) {
+                solve_errors[ij] = "Canonical PAOs for pair " + std::to_string(ij) + " (size " +
+                                   std::to_string(lmopair_to_paos_[ij].size()) + "): " + e.what();
+                continue;
+            }
         }
         const Tensor<double, 2>& X_pao_ij =
             canonical_pao_ij[ij].first ? *canonical_pao_ij[ij].first : local_pao_ij.first;
@@ -1382,16 +1440,28 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 
         if constexpr (!crude) {
             if (use_delta || enrich) {
-                // Preserve immutable sources only once per unordered pair until the Jacobi step ends.
-                if (!canonical_pao_ij[ij].first) {
-                    canonical_pao_ij[ij] = {std::make_shared<const Tensor<double, 2>>(std::move(local_pao_ij.first)),
-                                            std::make_shared<const Tensor<double, 1>>(std::move(local_pao_ij.second))};
-                }
+                // Diagonal densities must be formed before moving the local frame.
                 if (enrich && i == j)
-                    parent.diagonal[i] = diagonal_density_pao(*canonical_pao_ij[ij].first, T_pao_ij, Tt_pao_ij,
+                    parent.diagonal[i] = diagonal_density_pao(X_pao_ij, T_pao_ij, Tt_pao_ij,
                                                               nsomo_ij ? &T_iajS_[ij] : nullptr);
-                K_iajb_[ij] = std::move(K_pao_ij);
-                parent.amplitudes[ij] = std::move(T_pao_ij);
+                parent_words += K_pao_ij.size() + T_pao_ij.size();
+                if (!canonical_pao_ij[ij].first) parent_words += X_pao_ij.size() + e_pao_ij.size();
+                if (disk) {
+                    const auto id = std::to_string(ij);
+                    if (!canonical_pao_ij[ij].first) {
+                        parent.store.write("X" + id, X_pao_ij);
+                        parent.store.write("e" + id, e_pao_ij);
+                    }
+                    parent.store.write("K" + id, K_pao_ij);
+                    parent.store.write("T" + id, T_pao_ij);
+                } else {
+                    if (!canonical_pao_ij[ij].first) {
+                        canonical_pao_ij[ij] = {std::make_shared<const Tensor<double, 2>>(std::move(local_pao_ij.first)),
+                                                std::make_shared<const Tensor<double, 1>>(std::move(local_pao_ij.second))};
+                    }
+                    K_iajb_[ij] = std::move(K_pao_ij);
+                    parent.amplitudes[ij] = std::move(T_pao_ij);
+                }
                 de_pno_singles[ij] = e_ij_singles_initial;
             } else {
                 select_mp2_pnos(ij, X_pao_ij, e_pao_ij, K_pao_ij, T_pao_ij, Tt_pao_ij, e_ij_initial,
@@ -1403,6 +1473,16 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
 
     if constexpr (!crude) {
         if (use_delta || enrich) {
+            if (disk) parent.store.finish_writes_and_open_readers(workers);
+            outfile->Printf("    MP2 parent records: %s, %.6f GiB (actual ranks)\n",
+                            disk ? "Tensor I/O" : "RAM", parent_words * DOUBLES_TO_GIB);
+            // Replace the unique-frame upper bound by the actual parent ranks.
+            // During selection every target releases its K but retains both
+            // ordered PNO outputs. Count these while the sources remain live.
+            if (!disk) selection_words = checked_add_size(selection_words - upper, parent_words);
+            std::atomic<size_t> live_words{selection_words};
+            size_t peak_words = selection_words;
+            const bool enforce = toggle_memory_ || is_post_ccsd_t();
             timer_on("Delta-PNO MP2 selection");
             prime_tensor_liveness_tokens(parent.amplitudes);
             prime_tensor_liveness_tokens(parent.diagonal);
@@ -1410,18 +1490,39 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
                 if (X) (void)X->liveness_token();
             size_t added = 0;
             OmpFirstError error;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : added)
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : added) reduction(max : peak_words)
             for (int ij = 0; ij < n_lmo_pairs; ++ij) {
                 const auto [i, j] = ij_to_i_j_[ij];
                 if (i > j || error.has_error()) continue;
                 try {
                     const auto& [X, eps] = canonical_pao_ij[ij];
-                    const auto& T = parent.amplitudes[ij];
-                    const auto K = std::move(K_iajb_[ij]);
+                    Tensor<double, 2> local_X, local_T, K;
+                    Tensor<double, 1> local_eps;
+                    if (disk) {
+                        const auto id = std::to_string(ij);
+                        if (!X) {
+                            parent.store.read("X" + id, local_X);
+                            parent.store.read("e" + id, local_eps);
+                        }
+                        parent.store.read("K" + id, K);
+                        parent.store.read("T" + id, local_T);
+                    } else {
+                        K = std::move(K_iajb_[ij]);
+                    }
+                    const auto& T = disk ? local_T : parent.amplitudes[ij];
                     const double singles = de_pno_singles[ij];
-                    const int extra = select_mp2_pnos(ij, *X, *eps, K, T, spin_adapt_pair(T), e_ijs[ij],
-                                                      singles, de_pno_singles[ij], &parent);
-                    added += (i == j ? 1 : 2) * extra;
+                    const int extra = select_mp2_pnos(ij, X ? *X : local_X, eps ? *eps : local_eps, K, T,
+                                                      spin_adapt_pair(T), e_ijs[ij], singles, de_pno_singles[ij], &parent);
+                    const size_t copies = i == j ? 1 : 2;
+                    added += copies * extra;
+                    const size_t retained = copies * (3 * T_iajb_[ij].size() + X_pno_[ij].size() + e_pno_[ij].size());
+                    const size_t released = disk ? 0 : K.size();
+                    const size_t live = retained >= released
+                        ? live_words.fetch_add(retained - released) + (retained - released)
+                        : live_words.fetch_sub(released - retained) - (released - retained);
+                    peak_words = std::max(peak_words, live);
+                    if (enforce && live > available)
+                        throw PSIEXCEPTION("MP2 parent plus retained PNOs exceeds available memory.");
                 } catch (const std::exception& e) {
                     error.record("Delta-PNO MP2 pair " + std::to_string(ij), e);
                 } catch (...) {
@@ -1430,6 +1531,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
             }
             timer_off("Delta-PNO MP2 selection");
             error.rethrow_if_failed();
+            print_memory_line("Delta-PNO selection peak (estimate)", peak_words);
             if (use_delta) outfile->Printf("    Delta-PNO MP2 added %zu directions (ordered pairs, tau = %.4e)\n", added, parent.budget);
         }
         // Print out PNO domain information
@@ -1506,24 +1608,14 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
     const double F_CUT = options_.get_double("F_CUT");
     auto couplings = lmp2_neighbors();
 
-    size_t pno_transform_memory = 0, amplitude_memory = 0, pno_overlap_memory = 0;
-#pragma omp parallel for schedule(dynamic, 1) reduction(+ : pno_transform_memory, amplitude_memory, pno_overlap_memory)
+    size_t pno_transform_memory = 0, amplitude_memory = 0;
+#pragma omp parallel for schedule(dynamic, 1) reduction(+ : pno_transform_memory, amplitude_memory)
     for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        const auto& [i, j] = ij_to_i_j_[ij];
         const size_t npno_ij = rank[ij];
         amplitude_memory += npno_ij * npno_ij;
         pno_transform_memory += X[ij].size() + eps[ij].size();
         if (!T_iajS_.empty()) pno_transform_memory += T_iajS_[ij].size();
-        if (i > j) continue;
-
-        pno_overlap_memory += couplings[ij].capacity() * sizeof(LMP2Coupling) / sizeof(double);
-        for (const auto& pair : couplings[ij]) {
-            if (pair.kj != -1) pno_overlap_memory += npno_ij * rank[pair.kj];
-            if (pair.ik != -1 && (i != j || pair.kj == -1)) pno_overlap_memory += npno_ij * rank[pair.ik];
-        }
     }
-
-    pno_overlap_memory += couplings.capacity() * sizeof(LMP2Overlaps::value_type) / sizeof(double);
 
     // PNO-LMP2 extrapolates all ordered pairs, before the strong-pair screen.
     const auto R_sc = schur_ && !adjoint ? screened_pair_residual() : std::vector<Tensor<double, 2>>{};
@@ -1543,8 +1635,10 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
     if (schur_) print_memory_line("Frozen dipole and SC-LMP2 pair data", frozen);
     const size_t df = df_memory();
     const size_t history = diis_memory_words(amplitude_memory, options_.get_int("DIIS_MAX_VECS"));
-    const size_t total_memory = checked_add_size(df + frozen + pno_transform_memory + pno_overlap_memory +
-                                                 4 * amplitude_memory + brueckner_memory_doubles_, history);
+    const size_t resident = checked_add_size(df + frozen + pno_transform_memory + 4 * amplitude_memory +
+                                             brueckner_memory_doubles_, history);
+    const size_t pno_overlap_memory = plan_lmp2_overlaps(couplings, X, resident);
+    const size_t total_memory = checked_add_size(resident, pno_overlap_memory);
     print_memory_line("LMO/PAO matrices, metric and occupied DF blocks", df);
     print_memory_line("PNO coefficients and orbital energies", pno_transform_memory);
     print_memory_line("Pair integrals, T, U and residuals", 4 * amplitude_memory);
@@ -1614,6 +1708,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
         const auto time_start = std::chrono::steady_clock::now();
 
         // Calculate residuals from current amplitudes
+        OmpFirstError overlap_error;
 #pragma omp parallel for schedule(dynamic, 1)
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
@@ -1630,7 +1725,15 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
 
             if (!R_sc.empty() && R_sc[ij].size() > 0) cg::axpy(1.0, R_sc[ij], &R_iajb[ij]);
 
-            add_lmp2_couplings(ij, F_CUT, couplings, T, R_iajb[ij]);
+            try {
+                add_lmp2_couplings(ij, F_CUT, couplings, X, T, R_iajb[ij]);
+            } catch (const std::exception& e) {
+                overlap_error.record("LMP2 residual pair " + std::to_string(ij), e);
+                continue;
+            } catch (...) {
+                overlap_error.record_unknown("LMP2 residual");
+                continue;
+            }
 
             R_iajb_rms[ij] = tensor_rms(R_iajb[ij]);
 
@@ -1640,6 +1743,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
                 R_iajb_rms[ji] = R_iajb_rms[ij];
             }
         }
+        overlap_error.rethrow_if_failed();
 
         r_curr = R_iajb_rms.empty() ? 0.0 : *std::max_element(R_iajb_rms.begin(), R_iajb_rms.end());
         if (!std::isfinite(r_curr)) throw PSIEXCEPTION("Nonfinite PNO-LMP2 residual.");
@@ -6099,7 +6203,13 @@ std::vector<double> RO_DLPNOCCSD::compute_semicanonical_sromp2_pair_energies(boo
         // ==> Canonicalize PAOs of pair ij <== //
         std::pair<Tensor<double, 2>, Tensor<double, 1>> local_pao_ij;
         if (!canonical_pao_ij[ij].first) {
-            local_pao_ij = canonical_paos_tensor(lmopair_to_paos_[ij], F_pao_);
+            try {
+                local_pao_ij = canonical_paos_tensor(lmopair_to_paos_[ij], F_pao_);
+            } catch (const std::exception& e) {
+                solve_errors[ij] = "Canonical PAOs for pair " + std::to_string(ij) + " (size " +
+                                   std::to_string(lmopair_to_paos_[ij].size()) + "): " + e.what();
+                continue;
+            }
         }
         const Tensor<double, 2>& X_pao_ij =
             canonical_pao_ij[ij].first ? *canonical_pao_ij[ij].first : local_pao_ij.first;

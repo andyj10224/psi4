@@ -3493,13 +3493,27 @@ class DLPNO : public Wavefunction {
 
     // Pinski Eq. (13). Only retained Fock couplings have a PNO overlap.
     struct LMP2Coupling {
-        int k, kj, ik;
-        einsums::Tensor<double, 2> S_ij_kj, S_ij_ik;
+        int k, source;
+        bool left;  // replace i in ij (both i and j for diagonal targets)
+        size_t block;
+        bool operator<(const LMP2Coupling& other) const {
+            return k != other.k ? k < other.k : left > other.left;
+        }
     };
-    using LMP2Overlaps = std::vector<std::vector<LMP2Coupling>>;
+    struct LMP2Overlaps {
+        std::vector<std::vector<LMP2Coupling>> rows;
+        std::vector<einsums::Tensor<double, 2>> blocks;
+        size_t count = 0;
+        bool direct = false;
+    };
     LMP2Overlaps lmp2_neighbors() const;
+    size_t plan_lmp2_overlaps(LMP2Overlaps& couplings, const std::vector<einsums::Tensor<double, 2>>& X,
+                              size_t resident) const;
     void compute_lmp2_overlaps(LMP2Overlaps& couplings, const std::vector<einsums::Tensor<double, 2>>& X) const;
+    static void add_pair_projection(const einsums::Tensor<double, 2>& S, const einsums::Tensor<double, 2>& T,
+                                    double f, bool transpose_S, bool transpose_T, einsums::Tensor<double, 2>& R);
     void add_lmp2_couplings(int ij, double F_CUT, const LMP2Overlaps& couplings,
+                            const std::vector<einsums::Tensor<double, 2>>& X,
                             const std::vector<einsums::Tensor<double, 2>>& T, einsums::Tensor<double, 2>& R) const;
     void project_pno_row(int ij, const std::vector<einsums::Tensor<double, 2>>& X,
                          const std::vector<std::pair<int, einsums::Tensor<double, 2>*>>& overlaps) const;
@@ -4184,7 +4198,15 @@ class PSI_API DLPNOCCSD : public DLPNO {
                               einsums::Tensor<double, 2>& density);
     struct MP2Parent {
         const TensorOrbitalEigenpairs& orbitals;
-        SparseMap partners;
+        LMP2Overlaps links;
+        EtnTensorStore store;
+        struct Projection {
+            bool pending = false;
+            std::unique_ptr<einsums::Tensor<double, 2>> overlap;
+        };
+        std::vector<Projection> projections;
+        std::mutex projection_mutex;
+        size_t free_words = 0;
         std::vector<einsums::Tensor<double, 2>> amplitudes;
         double cutoff = 0.0, budget = 0.0;
         bool guard = false;
@@ -4193,7 +4215,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     int select_mp2_pnos(int ij, const einsums::Tensor<double, 2>& X_pao_ij, const einsums::Tensor<double, 1>& e_pao_ij,
                         const einsums::Tensor<double, 2>& K_pao_ij, const einsums::Tensor<double, 2>& T_pao_ij,
                         const einsums::Tensor<double, 2>& Tt_pao_ij, double e_ij_initial, double e_ij_singles_initial,
-                        double& singles_loss, const MP2Parent* parent);
+                        double& singles_loss, MP2Parent* parent);
     template<bool crude> double filter_pairs(const std::vector<double>& e_ijs);
 
     /// Semicanonical non-Brillouin MP2 singles energy in an orthonormal virtual

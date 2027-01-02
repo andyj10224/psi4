@@ -950,3 +950,37 @@ def test_dlpno_mp2_minimum_rank_threads():
     # Check the low-Fock-energy completion even if both SCF runs happen to be identical.
     assert energies[0] == pytest.approx(-75.705892162760, abs=1.e-10, rel=0.)
     assert energies[1] == pytest.approx(energies[0], abs=1.e-11, rel=0.)
+
+
+@pytest.mark.parametrize("reference,geometry", [("rhf", H2O), ("rohf", H2O.replace("0 1", "1 2"))])
+def test_dlpno_semidirect_mp2_parent(reference, geometry, tmp_path):
+    """Replay the same Lambda calculation after forcing empty crude domains and streamed parent records."""
+    original = psi4.core.get_output_file()
+    output = tmp_path / "semidirect.out"
+    energies = []
+    try:
+        for direct in (False, True):
+            psi4.core.clean()
+            psi4.core.clean_options()
+            mol = psi4.geometry(geometry + "\nno_com\nno_reorient")
+            psi4.set_options(dict(reference=reference, basis="3-21g", scf_type="df", freeze_core=True,
+                                  df_basis_scf="cc-pvdz-jkfit", df_basis_cc="cc-pvdz-ri",
+                                  df_basis_mp2="cc-pvdz-ri", pno_convergence="tight", t_cut_mkn_pre=2.,
+                                  low_memory_overlap=direct, write_mp2_parent=direct,
+                                  e_convergence=1.e-9, r_convergence=1.e-9))
+            if direct:
+                psi4.core.set_output_file(str(output), False)
+            total, wfn = psi4.energy("dlpno-ccsd(t)_l", molecule=mol, return_wfn=True)
+            energies.append((wfn.variable("CCSD TOTAL ENERGY"), wfn.variable("CCSD(T) TOTAL ENERGY"), total))
+    finally:
+        psi4.core.set_output_file(original, True)
+        psi4.core.clean()
+        psi4.core.clean_options()
+    log = output.read_text()
+    assert "empty Mulliken screen" in log
+    assert "MP2 parent records: Tensor I/O" in log
+    assert "LMP2 overlaps: semi-direct" in log
+    if reference == "rhf":
+        assert "Lambda-PNO-LMP2 Memory Estimate" in log
+        assert log.count("LMP2 overlaps: semi-direct") == 2
+    assert energies[0] == pytest.approx(energies[1], abs=1.e-9, rel=0.)
