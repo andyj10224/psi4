@@ -2857,7 +2857,7 @@ void DLPNOCCSD::solve_lambda(bool include_singles) {
 
         // Pulay DIIS: in-core ComputeGraph DIIS when memory permits, chunked OnDisk DIIS fallback otherwise.
         if (disk_diis)
-            ccsdt_diis_step(diis, disk_diis, iteration);
+            disk_diis_step(diis, disk_diis, iteration);
         else
             diis.step();
         if (triples) {
@@ -4089,7 +4089,7 @@ void RO_DLPNOCCSD::solve_lambda(bool include_singles) {
         if (stop_iter) break;
 
         if (disk_diis)
-            ccsdt_diis_step(diis, disk_diis, iter);
+            disk_diis_step(diis, disk_diis, iter);
         else
             diis.step();
     }

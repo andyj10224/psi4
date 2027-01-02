@@ -1078,7 +1078,12 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
         Tensor<double, 2> dT("Occupied Fock response", nvir_ij, nvir_ij);
         dT.zero();
         bool coupled = false;
-        for (const auto& [k, mn, left, block] : parent->links.rows[ij]) {
+        const auto& row = parent->links.rows[ij];
+        PairProjectionRow projection;
+        const bool blocked = parent->projections.empty();
+        for (size_t edge = 0; edge < row.size(); ++edge) {
+            const auto [k, mn, left, block] = row[edge];
+            if (blocked && edge == projection.end) project_lmp2_block(ij, X_pao_ij, row, projection);
             const bool use_i = (left || i == j) && std::fabs(F_lmo_(i, k)) > parent->cutoff;
             const bool use_j = (!left || i == j) && std::fabs(F_lmo_(k, j)) > parent->cutoff;
             if (!use_i && !use_j) continue;
@@ -1105,14 +1110,19 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
                 Tensor<double, 2> local_X;
                 if (!frame) parent->store.read("X" + std::to_string(mn), local_X);
                 const auto& X = frame ? *frame : local_X;
-                // Fix the contraction order independently of worker scheduling.
-                const int lo = std::min(ij, mn), hi = std::max(ij, mn);
-                const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[lo], lmopair_to_paos_[hi]);
-                overlap = std::make_unique<Tensor<double, 2>>(
-                    tensor_overlap(ij < mn ? X_pao_ij : X, S_uv, ij < mn ? X : X_pao_ij));
+                if (blocked) {
+                    overlap = std::make_unique<Tensor<double, 2>>(finish_lmp2_projection(projection, mn, X));
+                } else {
+                    // Reciprocal cache entries always have the lower pair index on the left.
+                    const int lo = std::min(ij, mn), hi = std::max(ij, mn);
+                    const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[lo], lmopair_to_paos_[hi]);
+                    overlap = std::make_unique<Tensor<double, 2>>(
+                        tensor_overlap(ij < mn ? X_pao_ij : X, S_uv, ij < mn ? X : X_pao_ij));
+                }
             }
-            if (use_i) add_pair_projection(*overlap, T, F_lmo_(i, k), ij > mn, k > j, dT);
-            if (use_j) add_pair_projection(*overlap, T, F_lmo_(k, j), ij > mn, i > k, dT);
+            const bool transpose = !blocked && ij > mn;
+            if (use_i) add_pair_projection(*overlap, T, F_lmo_(i, k), transpose, k > j, dT);
+            if (use_j) add_pair_projection(*overlap, T, F_lmo_(k, j), transpose, i > k, dT);
             coupled = true;
             if (publish) {
                 std::lock_guard<std::mutex> lock(parent->projection_mutex);
@@ -1162,7 +1172,6 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
     // Set values for relevant PNO-related quantities
     K_iajb_[ij] = std::move(K_pno_ij);
     T_iajb_[ij] = std::move(T_pno_ij);
-    Tt_iajb_[ij] = std::move(Tt_pno_ij);
     X_pno_[ij] = std::move(X_pno_ij);
     e_pno_[ij] = std::move(e_pno_ij);
     n_pno_[ij] = nvir_ij_final;
@@ -1176,8 +1185,7 @@ int DLPNOCCSD::select_mp2_pnos(int ij, const Tensor<double, 2>& X_pao_ij, const 
     if (i < j) {
         K_iajb_[ji] = transpose_tensor(K_iajb_[ij], "K_iajb");
         T_iajb_[ji] = transpose_tensor(T_iajb_[ij], "T_iajb");
-        Tt_iajb_[ji] = transpose_tensor(Tt_iajb_[ij], "Tt_iajb");
-        X_pno_[ji] = X_pno_[ij];
+        // The spatial frame is owned by ij until CC space selection.
         e_pno_[ji] = e_pno_[ij];
         n_pno_[ji] = n_pno_[ij];
         occ_pno_[ji] = occ_pno_[ij];
@@ -1287,11 +1295,23 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
         const size_t quota = std::min(headroom / 4, static_cast<size_t>(memory_ / (50 * sizeof(double))));
         const size_t slots = checked_mul_size(parent.links.count, sizeof(MP2Parent::Projection) +
                                                sizeof(Tensor<double, 2>)) / sizeof(double);
-        if (use_delta && !options_.get_bool("LOW_MEMORY_OVERLAP") && slots < quota) {
+        // For large or streamed domains reuse the half transform within a row.
+        // Small resident parents may instead share the full reciprocal projection.
+        size_t cache_bound = slots;
+        for (size_t ij = 0; ij < parent.links.rows.size() && cache_bound < quota; ++ij) {
+            for (const auto& link : parent.links.rows[ij]) {
+                if (static_cast<size_t>(link.source) > ij)
+                    cache_bound = checked_add_size(cache_bound, checked_mul_size(lmopair_to_paos_[ij].size(),
+                                                                               lmopair_to_paos_[link.source].size()));
+            }
+        }
+        if (use_delta && !disk && !options_.get_bool("LOW_MEMORY_OVERLAP") && cache_bound <= quota) {
             parent.projections.resize(parent.links.count);
-            parent.free_words = quota - slots;
-            selection_words += quota;
-            print_memory_line("Delta-PNO reciprocal overlap cache (limit)", quota);
+            parent.free_words = cache_bound - slots;
+            selection_words += cache_bound;
+            print_memory_line("Delta-PNO reciprocal overlap cache (limit)", cache_bound);
+        } else if (use_delta) {
+            outfile->Printf("    Delta-PNO MP2 overlaps: blocked half transforms\n");
         }
         if (disk)
             parent.store.open_write(dlpno_etn_scratch_path("mp2_parent", PSIF_DLPNO_QIA_PNO, this));
@@ -1515,7 +1535,7 @@ template<bool crude> std::vector<double> DLPNOCCSD::compute_pair_energies() {
                                                       spin_adapt_pair(T), e_ijs[ij], singles, de_pno_singles[ij], &parent);
                     const size_t copies = i == j ? 1 : 2;
                     added += copies * extra;
-                    const size_t retained = copies * (3 * T_iajb_[ij].size() + X_pno_[ij].size() + e_pno_[ij].size());
+                    const size_t retained = X_pno_[ij].size() + copies * (2 * T_iajb_[ij].size() + e_pno_[ij].size());
                     const size_t released = disk ? 0 : K.size();
                     const size_t live = retained >= released
                         ? live_words.fetch_add(retained - released) + (retained - released)
@@ -1601,7 +1621,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
     const auto& source = adjoint ? adjoint_source : K_iajb_;
     auto& T = adjoint ? lambda_iajb_large_ : T_iajb_;
     std::vector<int> rank(n_lmo_pairs);
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) rank[ij] = static_cast<int>(X[ij].dim(1));
+    for (int ij = 0; ij < n_lmo_pairs; ++ij) rank[ij] = static_cast<int>(eps[ij].size());
     const char* label = adjoint ? "Lambda-PNO-LMP2" : "PNO-LMP2";
     outfile->Printf("\n  ==> %s Memory Estimate <== \n\n", label);
 
@@ -1618,10 +1638,16 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
     }
 
     // PNO-LMP2 extrapolates all ordered pairs, before the strong-pair screen.
-    const auto R_sc = schur_ && !adjoint ? screened_pair_residual() : std::vector<Tensor<double, 2>>{};
+    const bool open_shell = options_.get_str("REFERENCE") != "RHF";
+    if (schur_ && !adjoint) {
+        for (auto& block : R2_screened_) block.clear();
+        if (open_shell) build_screened_R2(true, true);
+    }
+    auto R_sc = schur_ && !adjoint ? screened_pair_residual() : std::vector<Tensor<double, 2>>{};
     size_t frozen = 0;
     for (const auto& R : R_sc) frozen += R.size();
-    if (lambda_requested_) frozen *= 3;  // R_sc, the retained copy and its dipole direction.
+    for (const auto& R : dR_sc_mp2_) frozen += R.size();
+    for (const auto& R : R_sc_mp2_) frozen += R.size();
     for (const auto& spin : R2_screened_)
         for (const auto& R : spin) frozen += R.size();
     for (const auto& T : T_sc_uv_) frozen += T.size();
@@ -1629,21 +1655,17 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
     for (const auto& mu : mu_dipole_) frozen += mu.size();
     for (const auto& eps : eps_dipole_) frozen += eps.size();
     frozen += dipole_centers_.size();
-    if (adjoint) {
-        for (const auto& R : R_sc_mp2_) frozen += 2 * R.size();
-    }
     if (schur_) print_memory_line("Frozen dipole and SC-LMP2 pair data", frozen);
     const size_t df = df_memory();
-    const size_t history = diis_memory_words(amplitude_memory, options_.get_int("DIIS_MAX_VECS"));
-    const size_t resident = checked_add_size(df + frozen + pno_transform_memory + 4 * amplitude_memory +
-                                             brueckner_memory_doubles_, history);
+    const size_t resident = checked_add_size(df + frozen + pno_transform_memory + brueckner_memory_doubles_,
+                                             checked_mul_size(3, amplitude_memory));
     const size_t pno_overlap_memory = plan_lmp2_overlaps(couplings, X, resident);
-    const size_t total_memory = checked_add_size(resident, pno_overlap_memory);
+    const size_t total_memory = checked_add_size(checked_add_size(resident, couplings.history), pno_overlap_memory);
     print_memory_line("LMO/PAO matrices, metric and occupied DF blocks", df);
     print_memory_line("PNO coefficients and orbital energies", pno_transform_memory);
-    print_memory_line("Pair integrals, T, U and residuals", 4 * amplitude_memory);
+    print_memory_line("Pair sources, amplitudes and residuals", 3 * amplitude_memory);
     print_memory_line("PNO overlaps", pno_overlap_memory);
-    print_memory_line("DIIS history and solve", history);
+    print_memory_line("DIIS history and solve", couplings.history);
     if (brueckner_memory_doubles_) print_memory_line("Outer Brueckner rotations and DIIS", brueckner_memory_doubles_);
     print_memory_line("Estimated iteration peak", total_memory);
     print_memory_line("Available memory", memory_ / sizeof(double));
@@ -1695,11 +1717,9 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
     int iteration = 1, max_iteration = options_.get_int("DLPNO_MAXITER");
     double e_curr = 0.0, e_prev = 0.0, r_curr = 0.0;
     bool e_converged = false, r_converged = false;
-    DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), "dlpno_ccsd_lmp2_diis");
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        diis.add_pair(T[ij], R_iajb[ij]);
-    }
-    diis.finalize();
+    DlpnoDiisGraph diis(options_.get_int("DIIS_MAX_VECS"), adjoint ? "lambda_lmp2" : "ccsd_lmp2");
+    register_lmp2_diis(diis, T, R_iajb);
+    std::unique_ptr<DIISManager> disk;
 
     while (!(e_converged && r_converged)) {
         // RMS of residual per LMO pair, for assessing convergence
@@ -1777,14 +1797,10 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
         }
         }
 
-        // ComputeGraph Pulay DIIS extrapolation directly in-place on T
-        diis.step();
-
-#pragma omp parallel for schedule(dynamic, 1)
-        for (int ij = 0; ij < (adjoint ? 0 : n_lmo_pairs); ++ij) {
-            cg::permute("ab <- ab", 0.0, &Tt_iajb_[ij],  2.0, T[ij]);
-            cg::permute("ab <- ba", 1.0, &Tt_iajb_[ij], -1.0, T[ij]);
-        }
+        if (couplings.disk_diis)
+            disk_diis_step(diis, disk, iteration);
+        else
+            diis.step();
 
         // evaluate convergence using current amplitudes and residuals
         e_prev = e_curr;
@@ -1793,7 +1809,7 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             e_ijs[ij] = adjoint
                             ? (0.5 * cg::dot(source[ij], T[ij]))
-                            : (cg::dot(K_iajb_[ij], Tt_iajb_[ij]) + e_lmp2_singles_ii[ij]);
+                            : cg::dot(K_iajb_[ij], spin_adapt_pair(T[ij])) + e_lmp2_singles_ii[ij];
             e_curr += e_ijs[ij];
         }
 
@@ -1819,8 +1835,11 @@ std::vector<double> DLPNOCCSD::pno_lmp2_iterations(const std::vector<Tensor<doub
     // and the retained semicanonical F_ia singles energy.
     if (adjoint)
         set_scalar_variable("DLPNO MP2 ADJOINT MAX RMS", r_curr);
-    else
+    else {
         e_lmp2_ = e_curr;
+        // The RHF Schur source can be recycled after the LMP2 solve.
+        if (schur_ && !open_shell) R2_screened_[0] = std::move(R_sc);
+    }
 
     return e_ijs;
 }
@@ -1949,12 +1968,18 @@ void DLPNOCCSD::recompute_pnos() {
 
     if (schur_) {
         if (lambda_requested_) e_pno_large_ = copy_tensor_vec(e_pno_);
-        X_pno_large_ = copy_tensor_vec(X_pno_);
+        X_pno_large_.clear();
+        X_pno_large_.resize(X_pno_.size());
         K_iajb_large_ = copy_tensor_vec(K_iajb_);
         T_iajb_mp2_large_ = copy_tensor_vec(T_iajb_);
         U_ij_.clear();
         U_ij_.resize(n_pno_.size());
     }
+    // Only the post-MP2 density and response require a persistent U = 2T - T^T.
+#pragma omp parallel for schedule(dynamic, 1)
+    for (size_t ij = 0; ij < T_iajb_.size(); ++ij)
+        Tt_iajb_[ij] = spin_adapt_pair(T_iajb_[ij], "Tt_iajb");
+
     timer_on("Compute PNOs (CCSD)");
     transport_pair_ranks(brueckner_cc_ranks_);
 
@@ -2040,16 +2065,18 @@ void DLPNOCCSD::recompute_pnos() {
                 const int ik = i_j_to_ij_[i][k];
                 const int kj = i_j_to_ij_[k][j];
                 if (ik != -1 && kj != -1) {
+                    const auto& X_ik = X_pno_[i <= k ? ik : ij_to_ji_[ik]];
+                    const auto& X_kj = X_pno_[k <= j ? kj : ij_to_ji_[kj]];
                     const auto S_ij_ik = tensor_overlap(
                         X_pno_[ij],
                         subtensor_rows_and_cols(S_pao_, paos_ij, lmopair_to_paos_[ik]),
-                        X_pno_[ik], "S_ij_ik");
+                        X_ik, "S_ij_ik");
                     const auto S_ik_kj = tensor_overlap(
-                        X_pno_[ik],
+                        X_ik,
                         subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ik], lmopair_to_paos_[kj]),
-                        X_pno_[kj], "S_ik_kj");
+                        X_kj, "S_ik_kj");
                     const auto S_kj_ij = tensor_overlap(
-                        X_pno_[kj],
+                        X_kj,
                         subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[kj], paos_ij),
                         X_pno_[ij], "S_kj_ij");
                     // Linearized CCSD ring channel in parent space: S_ij_ik * (U_ik * S_ik_kj * K_kj) * S_kj_ij
@@ -2237,6 +2264,12 @@ void DLPNOCCSD::recompute_pnos() {
         K_iajb_[ij] = std::move(K_pno_ij);
         T_iajb_[ij] = std::move(T_pno_ij);
         Tt_iajb_[ij] = std::move(Tt_pno_ij);
+        // The old frame is dead here. Materialize the reverse only for
+        // downstream ordered CC/triples consumers after the LMP2 history is gone.
+        if (schur_) {
+            X_pno_large_[ij] = std::move(X_pno_[ij]);
+            if (i < j) X_pno_large_[ji] = X_pno_large_[ij];
+        }
         X_pno_[ij] = std::move(X_pno_ij);
         e_pno_[ij] = std::move(e_pno_ij);
         n_pno_[ij] = nvir_ij_final;
@@ -2388,10 +2421,9 @@ void DLPNOCCSD::dress_screened_pair(int ij, const Tensor<double, 2>& X, const Te
         }
     }
     // Freeze in the crude PAO domain before the refined sparsity pass replaces it.
-    const int ji = ij_to_ji_[ij];
-    sc_paos_[ij] = sc_paos_[ji] = paos;
+    // T_ji = T_ij^T. Transpose after projecting the sole PAO copy.
+    sc_paos_[ij] = paos;
     T_sc_uv_[ij] = tensor_project(X, T, false, "T_sc_uv");
-    T_sc_uv_[ji] = transpose_tensor(T_sc_uv_[ij], "T_sc_uv");
     if (lambda_requested_) {
         // dT_C/d eta for K_C + eta A_CD T_D + D_C T_C = 0.
         if (T_sc.size() > 0) {
@@ -2399,7 +2431,6 @@ void DLPNOCCSD::dress_screened_pair(int ij, const Tensor<double, 2>& X, const Te
             cg::axpy(1.0, T, &T_sc);
         }
         dT_sc_uv_[ij] = tensor_project(X, T_sc, false, "dT_sc_uv");
-        dT_sc_uv_[ji] = transpose_tensor(dT_sc_uv_[ij], "dT_sc_uv");
     }
 }
 
@@ -2414,34 +2445,43 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::screened_pair_residual() {
         dR_sc_mp2_.resize(R.size());
     }
     double norm2 = 0.0;
+    OmpFirstError error;
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : norm2)
     for (size_t ij = 0; ij < ij_to_i_j_.size(); ++ij) {
-        const auto& [i, j] = ij_to_i_j_[ij];
-        if (i > j) continue;
-        for (int side = 0; side < 2; ++side) {
-            const int p = side == 0 ? i : j;
-            for (const int k : fock_neighbors_[p]) {
-                const int mn = side == 0 ? sc_pairs_[k][j] : sc_pairs_[i][k];
-                if (mn < 0 || T_sc_uv_[mn].size() == 0) continue;
-                const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], sc_paos_[mn]);
-                const auto S = tensor_gemm<true, false>(X_pno_[ij], S_uv);
-                if (R[ij].size() == 0) {
-                    R[ij] = Tensor<double, 2>("R_sc", n_pno_[ij], n_pno_[ij]);
-                    R[ij].zero();
-                }
-                const double F_pk = F_lmo_(p, k);
-                cg::axpy(-F_pk, tensor_project(S, T_sc_uv_[mn], false), &R[ij]);
-                if (lambda_requested_) {
-                    if (dR_sc_mp2_[ij].size() == 0) {
-                        dR_sc_mp2_[ij] = Tensor<double, 2>("dR_sc", n_pno_[ij], n_pno_[ij]);
-                        dR_sc_mp2_[ij].zero();
+        const auto [i, j] = ij_to_i_j_[ij];
+        if (i > j || error.has_error()) continue;
+        try {
+            for (int side = 0; side < 2; ++side) {
+                const int p = side == 0 ? i : j;
+                for (const int k : fock_neighbors_[p]) {
+                    const int m = side == 0 ? k : i, n = side == 0 ? j : k;
+                    const int mn = sc_pairs_[std::min(m, n)][std::max(m, n)];
+                    if (mn < 0 || !T_sc_uv_[mn].size()) continue;
+                    const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[ij], sc_paos_[mn]);
+                    const auto S = tensor_gemm<true, false>(X_pno_[ij], S_uv);
+                    if (!R[ij].size()) {
+                        R[ij] = Tensor<double, 2>("R_sc", n_pno_[ij], n_pno_[ij]);
+                        R[ij].zero();
+                        if (lambda_requested_) {
+                            dR_sc_mp2_[ij] = Tensor<double, 2>("dR_sc", n_pno_[ij], n_pno_[ij]);
+                            dR_sc_mp2_[ij].zero();
+                        }
                     }
-                    cg::axpy(-F_pk, tensor_project(S, dT_sc_uv_[mn], false), &dR_sc_mp2_[ij]);
+                    add_pair_projection(S, T_sc_uv_[mn], F_lmo_(p, k), false, m > n, R[ij]);
+                    if (lambda_requested_)
+                        add_pair_projection(S, dT_sc_uv_[mn], F_lmo_(p, k), false, m > n, dR_sc_mp2_[ij]);
                 }
             }
+            if (R[ij].size()) norm2 += cg::dot(R[ij], R[ij]);
+        } catch (const std::exception& e) {
+            error.record("Frozen LMP2 source pair " + std::to_string(ij), e);
+        } catch (...) {
+            error.record_unknown("Frozen LMP2 source");
         }
-        if (R[ij].size() > 0) norm2 += cg::dot(R[ij], R[ij]);
     }
+    error.rethrow_if_failed();
+    T_sc_uv_.clear();
+    sc_paos_.clear();
     set_scalar_variable("DLPNO SC-LMP2 SOURCE NORM", std::sqrt(norm2));
     outfile->Printf("    Frozen SC-LMP2 source norm (i <= j) = %.10e\n", std::sqrt(norm2));
     if (lambda_requested_) R_sc_mp2_ = copy_tensor_vec(R);
@@ -2449,14 +2489,29 @@ std::vector<Tensor<double, 2>> DLPNOCCSD::screened_pair_residual() {
     return R;
 }
 
-// Bare occupied-Fock part of R2 from pairs outside the iterative MP2 list.
-// Project once in the final CC basis, after strong-pair selection and SOMO augmentation.
-void DLPNOCCSD::build_screened_R2(bool open_shell) {
+// Freeze SC-MP2 sources before freeing the crude PAOs. RHF reuses the
+// spatial LMP2 source. ROHF needs ordered spin blocks and the SOMO rows
+// because the alpha and beta occupied Fock couplings differ. In the final
+// pass X_CC = X_MP2 U gives R_CC = U^T R_MP2 U. Add direct dipoles only then.
+void DLPNOCCSD::build_screened_R2(bool open_shell, bool parent) {
     const int naocc = nalpha_ - nfrzc(), nbocc = nbeta_ - nfrzc();
     const double cutoff = options_.get_double("F_CUT");
     const int blocks = open_shell ? 3 : 1;
-    for (auto& R : R2_screened_) R.clear();
-    for (int ds = 0; ds < blocks; ++ds) R2_screened_[ds].resize(ij_to_i_j_.size());
+    Tensor<double, 2> S_somo_pao;
+    if (parent) {
+        for (auto& R : R2_screened_) R.resize(ij_to_i_j_.size());
+        if (naocc > nbocc) {
+            const auto C_somo = tensor_col_block(C_lmo_, nbocc, naocc - nbocc);
+            const auto S_ao = matrix_to_tensor(*reference_wavefunction_->S(), "S_ao");
+            S_somo_pao = tensor_overlap(C_somo, S_ao, C_pao_);
+        }
+    }
+    // Keep the parent immutable until both RHF orientations have consumed it.
+    std::array<std::vector<Tensor<double, 2>>, 3> frozen;
+    if (!parent) {
+        frozen.swap(R2_screened_);
+        for (int ds = 0; ds < blocks; ++ds) R2_screened_[ds].resize(ij_to_i_j_.size());
+    }
 
     // The selector uses a spin-free Fock matrix. Include either spin here, even
     // when alpha and beta cancel in that matrix. Test each spin separately below.
@@ -2475,23 +2530,49 @@ void DLPNOCCSD::build_screened_R2(bool open_shell) {
 #pragma omp parallel for schedule(dynamic, 1) reduction(+ : norm2)
     for (size_t ij = 0; ij < ij_to_i_j_.size(); ++ij) {
         const auto [i, j] = ij_to_i_j_[ij];
-        if (error.has_error() || i_j_to_ij_strong_[i][j] < 0 || !n_pno_[ij]) continue;
+        if (error.has_error() || !n_pno_[ij]) continue;
+        if (!parent && i_j_to_ij_strong_[i][j] < 0) continue;
         try {
-            const auto& X = X_pno_[ij];
+            const size_t frame = i > j ? ij_to_ji_[ij] : ij;
+            const auto& X = X_pno_[frame];
             const auto& paos = lmopair_to_paos_[ij];
+            const int rank = n_pno_[ij] + (parent ? naocc - nbocc : 0);
+            if (!parent) {
+                for (int ds = 0; ds < blocks; ++ds) {
+                    const auto& source = frozen[ds][open_shell ? ij : frame];
+                    if (!source.size()) continue;
+                    auto& R = R2_screened_[ds][ij];
+                    R = tensor_project(U_ij_[ij], source, true);
+                    if (!open_shell && i > j) R = transpose_tensor(R);
+                }
+            }
             // -sum_k F_ik T_kj - sum_k F_jk T_ik. Both legs contribute for i == j.
             for (int side = 0; side < 2; ++side) {
                 const int p = side == 0 ? i : j;
                 for (const int k : neighbors[p]) {
                     const int m = side == 0 ? k : i, n = side == 0 ? j : k;
                     if (i_j_to_ij_[m][n] >= 0) continue;  // strong and weak PNO pairs already enter R2
-                    const int mn = sc_pairs_[m][n];
+                    const int mn = sc_pairs_[std::min(m, n)][std::max(m, n)];
                     Tensor<double, 2> T;
-                    if (mn < 0) {
-                        T = project_dipole_pair(m, n, paos, X);
-                    } else if (T_sc_uv_[mn].size()) {
-                        const auto S = tensor_gemm<true, false>(X, subtensor_rows_and_cols(S_pao_, paos, sc_paos_[mn]));
+                    if (parent) {
+                        if (mn < 0 || !T_sc_uv_[mn].size()) continue;
+                        const auto& source_paos = sc_paos_[mn];
+                        const auto S_uv = subtensor_rows_and_cols(S_pao_, paos, source_paos);
+                        auto S = tensor_gemm<true, false>(X, S_uv);
+                        if (S_somo_pao.size()) {
+                            // Same block identity as extend_virtual_by_somo(), including
+                            // finite-precision SOMO/PAO overlap rather than assuming zero.
+                            Tensor<double, 2> augmented("S_PNO+SOMO", rank, source_paos.size());
+                            std::copy_n(S.data(), S.size(), augmented.data());
+                            const auto rows = subtensor_cols(S_somo_pao, source_paos);
+                            std::copy_n(rows.data(), rows.size(), augmented.data() + S.size());
+                            S = std::move(augmented);
+                        }
                         T = tensor_project(S, T_sc_uv_[mn], false);
+                        if (m > n) T = transpose_tensor(T);
+                    } else {
+                        if (mn >= 0) continue;
+                        T = project_dipole_pair(m, n, paos, X);
                     }
                     if (!T.size()) continue;
                     for (int ds = 0; ds < blocks; ++ds) {
@@ -2505,7 +2586,7 @@ void DLPNOCCSD::build_screened_R2(bool open_shell) {
                         if (std::abs(f) <= cutoff) continue;
                         auto& R = R2_screened_[ds][ij];
                         if (!R.size()) {
-                            R = Tensor<double, 2>("R2 screened", n_pno_[ij], n_pno_[ij]);
+                            R = Tensor<double, 2>("R2 screened", rank, rank);
                             R.zero();
                         }
                         cg::axpy(-f, T, &R);
@@ -2524,6 +2605,7 @@ void DLPNOCCSD::build_screened_R2(bool open_shell) {
         }
     }
     error.rethrow_if_failed();
+    if (parent) return;
     set_scalar_variable("DLPNO SCREENED R2 SOURCE NORM", std::sqrt(norm2));
     outfile->Printf("    Frozen dipole + SC-MP2 R2 source norm (ordered pairs) = %.10e\n", std::sqrt(norm2));
     X_dipole_.clear();
@@ -2531,8 +2613,6 @@ void DLPNOCCSD::build_screened_R2(bool open_shell) {
     eps_dipole_.clear();
     dipole_paos_.clear();
     dipole_centers_ = Tensor<double, 2>();
-    T_sc_uv_.clear();
-    sc_paos_.clear();
     sc_pairs_.clear();
     if (!lambda_requested_) fock_neighbors_.clear();
 }
@@ -2562,7 +2642,7 @@ template<bool crude> double DLPNOCCSD::filter_pairs(const std::vector<double>& e
         for (int ij = 0; ij < n_lmo_pairs; ++ij) {
             const auto& [i, j] = ij_to_i_j_[ij];
             // Preserve the original screening decision even if dressing changes the energy.
-            const bool keep = schur_ ? (T_sc_uv_[ij].size() == 0) : (std::fabs(e_ijs[ij]) >= T_CUT_PAIRS_MP2_ || i == j);
+            const bool keep = schur_ ? (T_sc_uv_[i <= j ? ij : ij_to_ji_[ij]].size() == 0) : (std::fabs(e_ijs[ij]) >= T_CUT_PAIRS_MP2_ || i == j);
             if (keep) { // If this pair survives, it continues in the computation
                 i_j_to_ij_new[i][j] = ij_new;
                 ij_to_i_j_new.push_back(std::make_pair(i, j));

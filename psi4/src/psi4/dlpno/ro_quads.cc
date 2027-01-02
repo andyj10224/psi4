@@ -6940,7 +6940,7 @@ void RO_DLPNOCCSDTQ::ro_lccsdtq_iterations() {
         // Pulay DIIS: in-core ComputeGraph DIIS on T1--T3 and packed T4 when memory permits,
         // chunked OnDisk DIIS fallback otherwise.
         if (disk_diis)
-            ccsdt_diis_step(diis, disk_diis, iteration);
+            disk_diis_step(diis, disk_diis, iteration);
         else
             diis.step();
 

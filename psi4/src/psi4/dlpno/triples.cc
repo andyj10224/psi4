@@ -6005,7 +6005,7 @@ void DLPNOCCSDT::lccsdt_iterations() {
             }
         }
         if (disk_diis)
-            ccsdt_diis_step(diis, disk_diis, iteration);
+            disk_diis_step(diis, disk_diis, iteration);
         else
             diis.step();
         if (diis_max_rank_ >= 3) {

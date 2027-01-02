@@ -100,6 +100,15 @@ DLPNO::LMP2Overlaps DLPNO::lmp2_neighbors() const {
 size_t DLPNO::plan_lmp2_overlaps(LMP2Overlaps& couplings, const std::vector<Tensor<double, 2>>& X,
                                   size_t resident) const {
     size_t bytes = checked_mul_size(couplings.rows.capacity(), sizeof(std::vector<LMP2Coupling>));
+    size_t independent = 0;
+    // sqrt(2) weighting of a single off-diagonal block keeps the ordered
+    // Pulay metric. Budget dense diagonal blocks even when triangular.
+    for (size_t ij = 0; ij < ij_to_i_j_.size(); ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        if (i > j) continue;
+        const size_t rank = X[ij].dim(1);
+        independent = checked_add_size(independent, checked_mul_size(rank, rank));
+    }
     size_t payload = 0, largest = 0;
     for (size_t ij = 0; ij < couplings.rows.size(); ++ij) {
         const auto& row = couplings.rows[ij];
@@ -112,17 +121,43 @@ size_t DLPNO::plan_lmp2_overlaps(LMP2Overlaps& couplings, const std::vector<Tens
     }
     const size_t stored = checked_add_size(payload, checked_mul_size(couplings.count, sizeof(Tensor<double, 2>)) /
                                                        sizeof(double));
-    // Direct construction needs S_uv, the half transform and S. The stored
-    // row builder independently limits PAO unions to 5% of the job budget.
+    // Two PAO domains per worker for the union. At most S_uv and X^T S_uv,
+    // or the half transform, one gathered slice and the finished overlap.
     const size_t square = checked_mul_size(largest, largest);
     const size_t worker = checked_mul_size(Process::environment.get_n_threads(), square);
     const size_t metadata = checked_add_size(bytes, sizeof(double) - 1) / sizeof(double);
     const size_t available = static_cast<size_t>(0.9 * memory_ / sizeof(double));
-    const size_t peak = checked_add_size(checked_add_size(resident, metadata), checked_add_size(stored, worker));
-    couplings.direct = options_.get_bool("LOW_MEMORY_OVERLAP") || peak > available;
+    const size_t base = checked_add_size(resident, metadata);
+    const size_t in_core = checked_add_size(stored, worker);
+    const size_t direct = checked_mul_size(4, worker);
+    const int max_vecs = options_.get_int("DIIS_MAX_VECS");
+    const size_t history = diis_memory_words(independent, max_vecs);
+    const size_t disk = diis_memory_words(independent, max_vecs, true);
+    const bool low = options_.get_bool("LOW_MEMORY_OVERLAP");
+    const size_t smallest = low ? direct : std::min(in_core, direct);
+    const size_t minimum = checked_add_size(base, smallest);
+    couplings.disk_diis = max_vecs >= 2 && (options_.get_bool("WRITE_MP2_DIIS") ||
+                            (checked_add_size(minimum, history) > available && disk < history));
+    couplings.history = couplings.disk_diis ? disk : history;
+    const size_t peak = checked_add_size(checked_add_size(base, couplings.history), in_core);
+    couplings.direct = low || (peak > available && direct < in_core);
     outfile->Printf("    LMP2 overlaps: %s (%zu reciprocal blocks, %.6f GiB payload)\n",
                     couplings.direct ? "semi-direct" : "stored", couplings.count, payload * DOUBLES_TO_GIB);
-    return checked_add_size(metadata, couplings.direct ? checked_mul_size(3, worker) : checked_add_size(stored, worker));
+    outfile->Printf("    LMP2 DIIS: %s, %.6f GiB (symmetry checked at every step)\n",
+                    couplings.disk_diis ? "disk" : "memory", couplings.history * DOUBLES_TO_GIB);
+    return checked_add_size(metadata, couplings.direct ? direct : in_core);
+}
+
+void DLPNO::register_lmp2_diis(DlpnoDiisGraph& diis, std::vector<Tensor<double, 2>>& T,
+                                std::vector<Tensor<double, 2>>& R) const {
+    // Spatial PNO pairs only. Independent ROHF AB/BA CC amplitudes never enter here.
+    for (size_t ij = 0; ij < T.size(); ++ij) {
+        const auto [i, j] = ij_to_i_j_[ij];
+        if (i > j) continue;
+        const int ji = ij_to_ji_[ij];
+        diis.add_doubles(T[ij], R[ij], T[ji], R[ji]);
+    }
+    diis.finalize();
 }
 
 void DLPNO::compute_lmp2_overlaps(LMP2Overlaps& couplings, const std::vector<Tensor<double, 2>>& X) const {
@@ -162,25 +197,55 @@ void DLPNO::add_pair_projection(const Tensor<double, 2>& S, const Tensor<double,
     }
 }
 
+// Blocked version of project_pno_row. W_ij = X_ij^T S[ij,union] is reused
+// until the next PAO domain would exceed twice the local row width.
+void DLPNO::project_lmp2_block(int ij, const Tensor<double, 2>& X, const std::vector<LMP2Coupling>& row,
+                               PairProjectionRow& projection) const {
+    const auto& target = lmopair_to_paos_[ij];
+    auto& paos = projection.paos;
+    paos = lmopair_to_paos_[row[projection.end++].source];
+    const size_t limit = 2 * std::max(target.size(), paos.size());
+    while (projection.end < row.size()) {
+        auto merged = merge_lists(paos, lmopair_to_paos_[row[projection.end].source]);
+        if (merged.size() > limit) break;
+        paos = std::move(merged);
+        ++projection.end;
+    }
+    projection.half = Tensor<double, 2>();
+    const auto S_uv = subtensor_rows_and_cols(S_pao_, target, paos);
+    projection.half = tensor_gemm<true, false>(X, S_uv, "X_ij^T S_uv");
+}
+
+Tensor<double, 2> DLPNO::finish_lmp2_projection(const PairProjectionRow& projection, int mn,
+                                                const Tensor<double, 2>& X) const {
+    const auto& paos = lmopair_to_paos_[mn];
+    if (paos == projection.paos) return tensor_gemm<false, false>(projection.half, X);
+    const auto W = subtensor_cols(projection.half, index_list(projection.paos, paos));
+    return tensor_gemm<false, false>(W, X);
+}
+
 // Pinski Eq. (13). The ij and ji frames coincide. Keep T and F directed.
 void DLPNO::add_lmp2_couplings(int ij, double F_CUT, const LMP2Overlaps& couplings,
                                const std::vector<Tensor<double, 2>>& X,
                                const std::vector<Tensor<double, 2>>& T, Tensor<double, 2>& R) const {
     const auto [i, j] = ij_to_i_j_[ij];
     const int target = i > j ? ij_to_ji_[ij] : ij;
-    for (const auto& [k, mn, replace_i, block] : couplings.rows[target]) {
+    PairProjectionRow projection;
+    const auto& row = couplings.rows[target];
+    for (size_t edge = 0; edge < row.size(); ++edge) {
+        const auto [k, mn, replace_i, block] = row[edge];
         Tensor<double, 2> local;
         if (couplings.direct) {
-            const int lo = std::min(target, mn), hi = std::max(target, mn);
-            const auto S_uv = subtensor_rows_and_cols(S_pao_, lmopair_to_paos_[lo], lmopair_to_paos_[hi]);
-            local = tensor_overlap(X[lo], S_uv, X[hi]);
+            if (edge == projection.end) project_lmp2_block(target, X[target], row, projection);
+            local = finish_lmp2_projection(projection, mn, X[mn]);
         }
         const auto& S = couplings.direct ? local : couplings.blocks[block];
+        const bool transpose = !couplings.direct && target > mn;
         const bool left = replace_i != (i > j);
         if ((left || i == j) && std::fabs(F_lmo_(i, k)) > F_CUT)
-            add_pair_projection(S, T[i_j_to_ij_[k][j]], F_lmo_(i, k), target > mn, false, R);
+            add_pair_projection(S, T[i_j_to_ij_[k][j]], F_lmo_(i, k), transpose, false, R);
         if ((!left || i == j) && std::fabs(F_lmo_(k, j)) > F_CUT)
-            add_pair_projection(S, T[i_j_to_ij_[i][k]], F_lmo_(k, j), target > mn, false, R);
+            add_pair_projection(S, T[i_j_to_ij_[i][k]], F_lmo_(k, j), transpose, false, R);
     }
 }
 
@@ -205,13 +270,9 @@ void DLPNOMP2::lmp2_iterations(const LMP2Overlaps& couplings) {
     for (const auto& T : T_iajb_) amplitude_words = checked_add_size(amplitude_words, T.size());
     const int max_vecs = options_.get_int("DIIS_MAX_VECS");
     outfile->Printf("    Local MP2 T2 and R2                 : %8.3f [GiB]\n", 2 * amplitude_words * DOUBLES_TO_GIB);
-    outfile->Printf("    Local MP2 DIIS history and solve   : %8.3f [GiB]\n\n",
-                    diis_memory_words(amplitude_words, max_vecs) * DOUBLES_TO_GIB);
     DlpnoDiisGraph diis(max_vecs, "dlpno_lmp2_diis");
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        diis.add_pair(T_iajb_[ij], R_iajb[ij]);
-    }
-    diis.finalize();
+    register_lmp2_diis(diis, T_iajb_, R_iajb);
+    std::unique_ptr<DIISManager> disk;
     outfile->Printf("                     Corr. Energy    Delta E     Max R\n");
 
     while (!(e_converged && r_converged)) {
@@ -306,14 +367,10 @@ void DLPNOMP2::lmp2_iterations(const LMP2Overlaps& couplings) {
         }
         omp_err.rethrow_if_failed();
 
-        // ComputeGraph Pulay DIIS extrapolation directly in-place on T_iajb_
-        diis.step();
-
-#pragma omp parallel for schedule(static, 1)
-        for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-            cg::permute("ab <- ab", 0.0, &Tt_iajb_[ij],  2.0, T_iajb_[ij]);
-            cg::permute("ab <- ba", 1.0, &Tt_iajb_[ij], -1.0, T_iajb_[ij]);
-        }
+        if (couplings.disk_diis)
+            disk_diis_step(diis, disk, iteration + 1);
+        else
+            diis.step();
 
         outfile->Printf("  @LMP2 iter %3d: %16.12f %10.3e %10.3e\n", iteration, e_curr, e_curr - e_prev, r_curr);
 
@@ -338,9 +395,14 @@ void DLPNOMP2::lmp2_iterations(const LMP2Overlaps& couplings) {
 
 double DLPNOMP2::compute_iteration_energy(const std::vector<Tensor<double, 2>>& R_iajb) {
     double e_mp2 = 0.0;
-    for (size_t ij = 0; ij < Tt_iajb_.size(); ++ij) {
-        e_mp2 += cg::dot(K_iajb_[ij], Tt_iajb_[ij]);
-        e_mp2 += cg::dot(R_iajb[ij], Tt_iajb_[ij]);
+    // E = sum_ij (K_ij + R_ij) : (2 T_ij - T_ij^T). Keep only one U at a time.
+    for (size_t ij = 0; ij < T_iajb_.size(); ++ij) {
+        const auto& T = T_iajb_[ij];
+        Tensor<double, 2> U("U_ij", T.dims());
+        cg::permute("ab <- ab", 0.0, &U, 2.0, T);
+        cg::permute("ab <- ba", 1.0, &U, -1.0, T);
+        e_mp2 += cg::dot(K_iajb_[ij], U);
+        e_mp2 += cg::dot(R_iajb[ij], U);
     }
     return e_mp2;
 }
@@ -385,9 +447,9 @@ double DLPNOMP2::compute_energy_impl() {
         amplitudes = checked_add_size(amplitudes, T_iajb_[ij].size());
         resident = checked_add_size(resident, X_pno_[ij].size() + e_pno_[ij].size() + K_iajb_[ij].size());
     }
-    resident = checked_add_size(resident, checked_mul_size(3, amplitudes));
-    resident = checked_add_size(resident, diis_memory_words(amplitudes, options_.get_int("DIIS_MAX_VECS")));
+    resident = checked_add_size(resident, checked_mul_size(2, amplitudes));
     const size_t overlaps = plan_lmp2_overlaps(couplings, X_pno_, resident);
+    resident = checked_add_size(resident, couplings.history);
     outfile->Printf("    Local MP2 estimated peak: %.6f [GiB]\n", checked_add_size(resident, overlaps) * DOUBLES_TO_GIB);
     compute_lmp2_overlaps(couplings, X_pno_);
     timer_off("PNO Overlaps");

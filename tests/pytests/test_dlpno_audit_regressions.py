@@ -984,3 +984,55 @@ def test_dlpno_semidirect_mp2_parent(reference, geometry, tmp_path):
         assert "Lambda-PNO-LMP2 Memory Estimate" in log
         assert log.count("LMP2 overlaps: semi-direct") == 2
     assert energies[0] == pytest.approx(energies[1], abs=1.e-9, rel=0.)
+
+
+@pytest.mark.parametrize("reference,charge_spin,second_h,mp2_source,r2_source,ccsd,total", [
+    ("rhf", "0 1", "H -.241 .925 0", 5.8334197539e-4, 6.8605406245e-4, -151.445305119727, -151.447974081423),
+    ("rohf", "0 2", "", 6.3642990770e-4, 1.0291400747e-3, -150.792029436413, -150.793869660621),
+])
+def test_dlpno_screened_lmp2_disk_lambda(reference, charge_spin, second_h, mp2_source, r2_source, ccsd, total, tmp_path):
+    """Compare streamed (T)Lambda against the ordered-pair, in-core results from 951a92e."""
+    geometry = f"""
+    {charge_spin}
+    O 0 0 0
+    H .956 0 0
+    {second_h}
+    O 2.88 0 0
+    H 3.171 -.489 .769
+    H 3.171 -.489 -.769
+    symmetry c1
+    no_reorient
+    no_com
+    """
+    original = psi4.core.get_output_file()
+    old_threads = psi4.get_num_threads()
+    output = tmp_path / "lmp2_disk.out"
+    try:
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.set_num_threads(2)
+        psi4.core.set_output_file(str(output), False)
+        mol = psi4.geometry(geometry)
+        psi4.set_options(dict(reference=reference, basis="3-21g", scf_type="df", freeze_core=True,
+                              df_basis_scf="cc-pvdz-jkfit", df_basis_cc="cc-pvdz-ri", df_basis_mp2="cc-pvdz-ri",
+                              pno_convergence="normal", t_cut_pairs_mp2=0.003, t_cut_pairs=0.004, t_cut_pre=0.,
+                              f_cut=1.e-8, low_memory_overlap=True, write_mp2_parent=True, write_mp2_diis=True,
+                              e_convergence=1.e-9, r_convergence=1.e-9))
+        energy, wfn = psi4.energy("dlpno-ccsd(t)_l", molecule=mol, return_wfn=True)
+        assert wfn.variable("CCSD TOTAL ENERGY") == pytest.approx(ccsd, abs=1.e-8, rel=0.)
+        assert energy == pytest.approx(total, abs=1.e-8, rel=0.)
+    finally:
+        psi4.core.set_output_file(original, True)
+        psi4.core.clean()
+        psi4.core.clean_options()
+        psi4.set_num_threads(old_threads)
+    log = output.read_text()
+    assert log.count("LMP2 DIIS: disk") == (2 if reference == "rhf" else 1)
+    assert "MP2 parent records: Tensor I/O" in log
+    checks = [("Frozen SC-LMP2 source norm", mp2_source),
+              ("Frozen dipole + SC-MP2 R2 source norm", r2_source)]
+    if reference == "rhf":
+        checks.append(("Fixed-domain SC-LMP2 source derivative", -1.100030679e-3))
+    for label, expected in checks:
+        value = next(float(line.split()[-1]) for line in log.splitlines() if label in line)
+        assert value == pytest.approx(expected, abs=1.e-9, rel=0.)

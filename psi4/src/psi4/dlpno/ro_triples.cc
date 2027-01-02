@@ -5750,7 +5750,7 @@ void RO_DLPNOCCSDT::ro_lccsdt_iterations() {
         // ComputeGraph Pulay DIIS directly in-place over T1 (Alpha/Beta), strong-pair small-space
         // T2 (AA/AB/BB), and active T3 (AAA/AAB/BBA/BBB).
         if (disk_diis)
-            ccsdt_diis_step(diis, disk_diis, iteration);
+            disk_diis_step(diis, disk_diis, iteration);
         else
             diis.step();
 

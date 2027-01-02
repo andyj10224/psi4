@@ -3503,9 +3503,22 @@ class DLPNO : public Wavefunction {
     struct LMP2Overlaps {
         std::vector<std::vector<LMP2Coupling>> rows;
         std::vector<einsums::Tensor<double, 2>> blocks;
-        size_t count = 0;
-        bool direct = false;
+        size_t count = 0, history = 0;
+        bool direct = false, disk_diis = false;
     };
+    // One half-transformed row, shared by successive Fock-connected partners.
+    struct PairProjectionRow {
+        std::vector<int> paos;
+        einsums::Tensor<double, 2> half;
+        size_t end = 0;
+    };
+    void project_lmp2_block(int ij, const einsums::Tensor<double, 2>& X, const std::vector<LMP2Coupling>& row,
+                            PairProjectionRow& projection) const;
+    einsums::Tensor<double, 2> finish_lmp2_projection(const PairProjectionRow& projection, int mn,
+                                                      const einsums::Tensor<double, 2>& X) const;
+    void disk_diis_step(DlpnoDiisGraph& diis, std::unique_ptr<DIISManager>& disk, int iteration) const;
+    void register_lmp2_diis(DlpnoDiisGraph& diis, std::vector<einsums::Tensor<double, 2>>& T,
+                            std::vector<einsums::Tensor<double, 2>>& R) const;
     LMP2Overlaps lmp2_neighbors() const;
     size_t plan_lmp2_overlaps(LMP2Overlaps& couplings, const std::vector<einsums::Tensor<double, 2>>& X,
                               size_t resident) const;
@@ -3827,7 +3840,7 @@ class PSI_API DLPNOCCSD : public DLPNO {
     bool need_pair_integrals(int i, int j) const;
     einsums::Tensor<double, 2> project_dipole_pair(int m, int n, const std::vector<int>& paos,
                                                    const einsums::Tensor<double, 2>& X) const;
-    void build_screened_R2(bool open_shell);
+    void build_screened_R2(bool open_shell, bool parent = false);
     void dress_screened_pair(int ij, const einsums::Tensor<double, 2>& X, const einsums::Tensor<double, 1>& eps,
                              einsums::Tensor<double, 2>& T);
     std::vector<einsums::Tensor<double, 2>> screened_pair_residual();
@@ -3867,7 +3880,6 @@ class PSI_API DLPNOCCSD : public DLPNO {
     bool ccsdt_disk_diis_ = false;
     void add_spin_doubles(DlpnoDiisGraph& diis, DoubleSpinCase spin, int ij,
                           std::vector<einsums::Tensor<double, 2>>& T, std::vector<einsums::Tensor<double, 2>>& R) const;
-    void ccsdt_diis_step(DlpnoDiisGraph& diis, std::unique_ptr<DIISManager>& disk, int iteration) const;
     // Called when final TNO dimensions are known, before allocating the iterative (T) guess.
     virtual void estimate_ccsdt_memory() {}
     void set_quadruples_energies(double q0, double screened, double correlation, double total);

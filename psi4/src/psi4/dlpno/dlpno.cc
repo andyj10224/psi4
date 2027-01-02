@@ -696,9 +696,10 @@ void DLPNOCCSD::add_spin_doubles(DlpnoDiisGraph& diis, DoubleSpinCase spin, int 
     }
 }
 
-void DLPNOCCSD::ccsdt_diis_step(DlpnoDiisGraph& diis, std::unique_ptr<DIISManager>& disk, int iteration) const {
-    if (diis.pack_doubles()) {
-        // Longer fallback vectors need fresh PSIO keys, even after resetting the history.
+void DLPNO::disk_diis_step(DlpnoDiisGraph& diis, std::unique_ptr<DIISManager>& disk, int iteration) const {
+    if (diis.pack_doubles() || !disk) {
+        // PSIO records cannot grow in place. Key each LMP2 solve and dense fallback
+        // by its actual packed length, which can change between orbital rotations.
         size_t words = 0;
         for (const auto& T : diis.amp_views_) words = checked_add_size(words, T.size());
         disk.reset();  // Release any owned PSIO file before the new manager opens it.
@@ -714,8 +715,8 @@ void DLPNOCCSD::ccsdt_diis_step(DlpnoDiisGraph& diis, std::unique_ptr<DIISManage
     }
     for (const auto& R : diis.err_views_) residuals.emplace_back(R.data(), R.size());
 
-    auto T = flatten_diis_blocks(amplitudes, "CCSDT amplitudes");
-    auto R = flatten_diis_blocks(residuals, "CCSDT residuals");
+    auto T = flatten_diis_blocks(amplitudes, diis.name_ + " amplitudes");
+    auto R = flatten_diis_blocks(residuals, diis.name_ + " residuals");
     if (iteration == 1) {
         disk->set_error_vector_size_from_list(R);
         disk->set_vector_size_from_list(T);
@@ -2871,7 +2872,6 @@ void DLPNO::pno_transform() {
             T_iajb_[ji] = einsums::Tensor<double, 2>("T_iajb", nvir_ij_final, nvir_ij_final);
             einsums::compute_graph::permute("ba <- ab", 0.0, &K_iajb_[ji], 1.0, K_iajb_[ij]);
             einsums::compute_graph::permute("ba <- ab", 0.0, &T_iajb_[ji], 1.0, T_iajb_[ij]);
-            X_pno_[ji] = X_pno_[ij];
             e_pno_[ji] = e_pno_[ij];
             n_pno_[ji] = n_pno_[ij];
             de_pno_[ji] = de_pno_ij;
@@ -2900,12 +2900,7 @@ void DLPNO::pno_transform() {
     outfile->Printf("  \n");
     outfile->Printf("    PNO truncation energy = %.12f\n", de_pno_total_);
 
-#pragma omp parallel for schedule(static, 1)
-    for (int ij = 0; ij < n_lmo_pairs; ++ij) {
-        Tt_iajb_[ij] = einsums::Tensor<double, 2>("Tt_iajb", n_pno_[ij], n_pno_[ij]);
-        einsums::compute_graph::permute("ab <- ab", 0.0, &Tt_iajb_[ij],  2.0, T_iajb_[ij]);
-        einsums::compute_graph::permute("ab <- ba", 1.0, &Tt_iajb_[ij], -1.0, T_iajb_[ij]);
-    }
+
 }
 
 void DLPNO::print_aux_domains() {

@@ -3073,6 +3073,9 @@ int read_options(const std::string &name, Options &options, bool suppress_printi
         /*- Force untruncated MP2 parent records into scratch during PNO selection.
             Automatic when the in-memory parent estimate exceeds the budget. !expert -*/
         options.add_bool("WRITE_MP2_PARENT", false);
+        /*- Force chunked disk DIIS for the local MP2 right and adjoint iterations.
+            Automatic when semi-direct overlaps alone cannot fit the history. !expert -*/
+        options.add_bool("WRITE_MP2_DIIS", false);
         /*- Write (Q_{ij} | m_{ij} a_{ij}) integrals to disk? !expert -*/
         options.add_bool("WRITE_QIA_PNO", false);
         /*- Write (Q_{ij} | a_{ij} b_{ij}) integrals to disk? !expert -*/

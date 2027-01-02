@@ -6119,7 +6119,7 @@ void DLPNOCCSDTQ::lccsdtq_iterations() {
                 if (!weak_quadruplets_[ijkl]) RHFSpinSpace<4>::in_place(T_iajbkcld_[ijkl], false);
         }
         if (disk_diis)
-            ccsdt_diis_step(diis, disk_diis, iteration);
+            disk_diis_step(diis, disk_diis, iteration);
         else
             diis.step();
         if (diis_max_rank_ >= 3) {
